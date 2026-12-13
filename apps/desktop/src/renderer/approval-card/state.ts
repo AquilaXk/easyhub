@@ -48,7 +48,7 @@ export function useSaveChatLogins(enabled: boolean): boolean | null {
 }
 
 /** An agent's display name (its home tab title); its id until the catalog has it. */
-export function useAgentName(agentId: string): string {
+function useAgentName(agentId: string): string {
   const api = desktopApi();
   const { values } = useSidebarReferences(api, AGENT_KEYS, Boolean(agentId));
   return agentHomeTitle(agentHomeSessionId(agentId) || '', values.agents) || agentId;

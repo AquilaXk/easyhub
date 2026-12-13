@@ -127,3 +127,13 @@ export const EMPTY_SNAPSHOT: UsageDashboardSnapshot = {
 };
 
 export type UsageDashboardListener = (snapshot: UsageDashboardSnapshot) => void;
+
+export type StartUsageRefreshOptions = {
+  force?: boolean;
+  retry?: boolean;
+  providers?: readonly string[];
+  fromReset?: boolean;
+  forAuth?: boolean;
+};
+
+export type StartUsageRefreshFn = (api: UsageApi | undefined, options?: StartUsageRefreshOptions) => Promise<void>;

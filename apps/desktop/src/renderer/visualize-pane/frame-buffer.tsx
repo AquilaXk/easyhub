@@ -150,7 +150,7 @@ const embeddedPolicy = (page: boolean, spec: { networkAllowed: boolean }) =>
 const sameFrameSource = (left: { src: string; revision: number }, right: { src: string; revision: number }): boolean =>
   left.src === right.src && left.revision === right.revision;
 
-export function BufferedFrame({
+function BufferedFrame({
   src,
   revision,
   doc,

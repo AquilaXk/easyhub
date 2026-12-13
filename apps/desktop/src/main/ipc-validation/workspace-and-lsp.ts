@@ -24,7 +24,7 @@ const WORKSPACE_WRITE_KEYS = new Set(['relPath', 'content', 'expectedContent']);
 const WORKSPACE_SEARCH_KEYS = new Set(['query', 'include', 'exclude', 'matchCase', 'wholeWord', 'regex', 'maxResults']);
 const MAX_TEXT_FILE_LENGTH = 4_194_304;
 
-export interface DesktopWorkspaceSearchOptionsInput {
+interface DesktopWorkspaceSearchOptionsInput {
   query: string;
   include?: string;
   exclude?: string;

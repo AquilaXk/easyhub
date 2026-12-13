@@ -34,7 +34,7 @@ export function actionIcon(action: string, outbound: boolean): PixelIconName {
   return outbound && action !== 'form' ? 'globe' : 'form';
 }
 
-export type ApprovalModel = ReturnType<typeof approvalCardModel>;
+type ApprovalModel = ReturnType<typeof approvalCardModel>;
 
 /** The settled line once another device answered; undefined while unanswered. */
 export function approvalSettledStatus(

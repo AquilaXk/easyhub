@@ -6,23 +6,19 @@ import {
   BrowserWindow,
   clipboard,
   crashReporter,
-  dialog,
   ipcMain,
   Notification,
-  powerMonitor,
   powerSaveBlocker,
   screen,
   session,
-  shell,
 } from 'electron';
-import type { InitializeResponse, WindowFocusEntry } from '../../../../packages/protocol/src/index.ts';
+import type { InitializeResponse } from '../../../../packages/protocol/src/index.ts';
 import { watchCore } from '../../../../packages/protocol-client/src/launch/ensure-core.mjs';
 import { createLinkLog } from '../../../../packages/protocol-client/src/link-log.mjs';
 import { defaultBrowserPermissionPolicy } from '../shared/browser-permission-policy';
 import {
   DESKTOP_IPC,
   type DesktopAgentPoolRow,
-  type DesktopRemoteAccessInfo,
   type DesktopSessionSummary,
   type DesktopSettings,
   NOTIFICATION_VOLUME_DEFAULT,
@@ -32,7 +28,6 @@ import {
   resolveRuntimeRoot,
 } from '../shared/desktop-runtime/runtime/shared/runtime-root.mjs';
 import type { RemoteControllerKeyRecord, RemoteControllerKeysOwed } from '../shared/remote-controller-key';
-import { setTranscriptReadDiagnosticSink } from '../shared/transcript-read-diagnostics';
 import type { VisualizeHostEvent } from '../shared/visualize';
 import { AgentAwakeService } from './agent-awake';
 import {
@@ -44,48 +39,49 @@ import {
 import {
   createEventLoopMonitor,
   createGpuCrashHandler,
-  createRendererDiagnosticListener,
-  currentProcessMemory,
   currentSystemMemory,
   reclaimRendererMemory,
 } from './app/diagnostics-monitor';
-import { installLocalWindowFeatures, type LocalWindowFeatureContext } from './app/local-features';
+import {
+  createAppHostRole,
+  createFocusConnectionWindow,
+  createRemoteHostsController,
+  createWindowFocusPublisher,
+} from './app/host-role-wiring';
+import {
+  bindSessionLanes,
+  createDeferredServicesController,
+  createDesktopResourceDisposer,
+  createTrayController,
+  installDesktopAppMenu,
+  openDesktopDiagnostics,
+  startPowerAndMemoryWatch,
+  trayIconPath,
+} from './app/lifecycle';
+import type { LocalWindowFeatureContext } from './app/local-features';
 import { configureBrowserApprovalHooks, wireLocalProtocolEvents } from './app/protocol-events';
 import {
-  connectionPaneLayoutFile,
   connectionPartition,
-  connectionRendererCaches,
   connectionStorageKey,
   connectionWindowStatePath,
   createRendererSessionPolicyInstaller,
-  createWindowPresentation,
-  installNavigationGuards,
-  installRendererCrashRecovery,
-  installRendererHangPrompt,
-  installRendererLoadDiagnostics,
-  pinShellZoom,
   resolveRendererTarget,
 } from './app/window-policy';
+import { wireCreatedWindow, type WindowSetupContext } from './app/window-setup';
 import { createBackgroundWindow } from './background-window';
 import { createBootTimeline } from './boot-timeline';
 import { bridgeDiscoveryDirectory } from './bridge/discovery-file';
-import { agentInputInFlight } from './browser/agent-input';
 import { approvalSurfaceSessionId } from './browser/approval-requester';
 import { browserUrlPolicyFromEnvironment } from './browser/host-policy';
 import { BROWSER_PARTITION, type BrowserHost } from './browser/host-types';
 import { createBrowserLoginPopup } from './browser/login-popup';
 import { loginTakeoverOf } from './browser/login-takeover';
-import { setPageFaultDiagnosticSink } from './browser/page-fault-diagnostics';
 import { removeRetiredCookieImportFiles } from './browser/retired-import-files';
 import type { ComputerHost } from './computer';
 import { createBridgeServer as createComputerBridge } from './computer/bridge/bridge-server';
-import { readDisplays } from './computer/host/display-reads';
-import { readComputerPermissions, requestComputerPermissions } from './computer/host/permission-reads';
-import { assertPublicComputerRequest } from './computer/host/request-policy';
+import { requestComputerPermissions } from './computer/host/permission-reads';
 import { bindSavedLoginOwner } from './computer/host/saved-login-owner';
-import { electronWindowForNativeId } from './computer/observation/window-handles';
 import type { ComputerUseOverlay } from './computer/overlay';
-import type { ComputerCommand } from './computer/shared/types';
 import {
   ConnectionError,
   ConnectionPool,
@@ -94,7 +90,6 @@ import {
   createDesktopConnection,
   type DesktopConnection,
   type DesktopConnectionDependencies,
-  forwardConnectionLink,
   LOCAL_CONNECTION_ID,
   registerConnectionLinkIpc,
   resolveWindowConnection,
@@ -102,35 +97,25 @@ import {
 } from './connections';
 import { createServerConnections } from './connections/server-connections';
 import { createServerHostSettings } from './connections/server-host-settings';
-import { localizeServerNotice } from './connections/server-notice-text';
 import { createServerWindows, openEnvSshTarget } from './connections/server-window-record';
-import { installDefaultContextMenu } from './context-menu';
 import { coreLocalPages, createCoreLocalPages, setCoreLocalPages } from './core-local-pages';
 import { observeCoreForMain } from './core-observers';
 import { BootReports } from './core-port/boot-progress';
 import { watchRecovery } from './core-port/failure-recovery';
 import { CorePortRelay } from './core-port/relay';
 import { watchCrashHandler } from './crash-handler-watch';
-import { scheduleDeferredDesktopServices as scheduleAfterServiceQuiet } from './deferred-desktop-services';
-import { createDesktopDiagnostics, type DesktopDiagnostics } from './desktop-diagnostics';
+import type { DesktopDiagnostics } from './desktop-diagnostics';
 import { desktopIdentity } from './desktop-identity';
 import { createDesktopPet, type DesktopPet, type PetWindow } from './desktop-pet-window';
 import { displayExitCode } from './desktop-service-client';
-import { createDesktopTray, type DesktopTray } from './desktop-tray';
 import { errorDiagnosticFields } from './diagnostic-error';
-import { fileSnapshots } from './file-snapshot';
-import { createTranscriptTap } from './host/browser-engine/transcript';
-import { claimResources } from './host/claim-resources';
 import { createComputerSwitch } from './host/computer-scope';
 import { HOST_CAPABILITIES } from './host/connection';
 import { readHostWindowDisplayPreferences } from './host-display-preferences';
 import { notifyHostListsChanged } from './host-lists-changed';
 import type { IdleReclaim } from './idle-reclaim';
-import { registerDesktopIpc } from './ipc';
-import { acknowledgeAnnouncement, LAUNCH_VERSION_FILE, recordLaunchVersion } from './launch-version';
-import { createLocalStorageRescue, type LocalStorageRescue } from './local-storage-rescue';
+import { LAUNCH_VERSION_FILE, recordLaunchVersion } from './launch-version';
 import { MEDIA_SCHEME, registerMediaProtocol, registerMediaScheme } from './media-protocol';
-import { installNativeMenu } from './menu';
 import { readDesktopModelBootstrapSnapshot } from './model-bootstrap';
 import { nativeT } from './native-i18n';
 import { type NotificationConversation, notificationConversationOf } from './notification-decision';
@@ -140,13 +125,11 @@ import {
   createPrimaryWindowActivation,
   openDesktopNotificationSession,
 } from './notification-window';
-import { flushPaneLayoutFiles } from './pane-layout-file';
 import { createPcAccess, type PcAccess, pendingRevokesFile } from './pc-access';
 import { createPcNotificationView } from './pc-notification-view';
 import { tagRendererSurface } from './process-memory-diagnostics';
 import { createProtocolConnection } from './protocol/connection';
 import { reportDefaultsSeparation } from './protocol/defaults-separation';
-import { createLocalHostRole, readOrCreateHostId } from './protocol/desktop-host-wiring';
 import {
   type CoreBlockAccess,
   type CoreProcess,
@@ -168,12 +151,8 @@ import { onProtocolAttached } from './protocol/screen-sessions-publish';
 import { createVisualizePublisher } from './protocol/visualize-publish';
 import type { WsEndpoint } from './protocol/ws-connector';
 import { createDesktopQuitSequence, stopCoreForQuit } from './quit-sequence';
-import type { RemoteHostWindows } from './remote-host-windows';
 import { watchHostListsFeed } from './remote-hosts';
-import { showRemoteScreenIndicator } from './remote-screen/screen-indicator';
-import { installRendererConsoleErrorTail } from './renderer-console-error-tail';
 import { inlineBootScriptHash, withInlineBootScript } from './renderer-csp';
-import { screenSessionIds } from './screen-sessions';
 import { type SecureDesktopInstaller, secureDesktopInstallerFor } from './secure-desktop';
 import { createAccountAdminCheck } from './secure-desktop/account-admin';
 import { hostDeviceName } from './session-device';
@@ -182,18 +161,15 @@ import { captureTakeoverOrDecline } from './takeover-capture';
 import { TAKEOVER_EXPIRED_REASON, takeoverGate } from './takeover-gate';
 import { createTakeoverStateHandler } from './takeover-state';
 import type { TurnAttention } from './turn-attention';
-import { desktopUpdater, startAutoUpdater } from './updater';
+import { desktopUpdater } from './updater';
 import { coreLaunches } from './updater-core';
-import { computerUseOperates, createUserInputReporter, type UserInputReporter } from './user-input-report';
-import { installViewportGuard } from './viewport-guard';
+import type { UserInputReporter } from './user-input-report';
 import { VisualizeBridgeServer } from './visualize/bridge-server';
 import { createDesktopVisualize } from './visualize/host';
-import { installWhatsNewAcknowledge } from './whats-new-acknowledge';
 import {
   configureTitleBarThemePersistence,
   DESKTOP_WINDOW_OPTIONS,
   initialTitleBarWindowOverrides,
-  installDesktopWindowMaterial,
 } from './window-options';
 import { clampBoundsToWorkArea, persistWindowState, readWindowState } from './window-state';
 
@@ -474,7 +450,7 @@ const connectionDependencies: DesktopConnectionDependencies = {
       return;
     }
     diagnostics?.write('relay-redial-after-daemon-restart', { generation });
-    void startDeferredDesktopServices();
+    void deferredServices.start();
   },
 };
 const connectionPool = new ConnectionPool<DesktopConnection>();
@@ -717,7 +693,7 @@ const applyDesktopSettings = (settings: DesktopSettings): void => {
   awakeService.setEnabled(settings.keepAwake !== false);
   notificationVolume = settings.notificationVolume;
   runInBackground = settings.runInBackground !== false;
-  syncDesktopTray();
+  tray.sync();
   applyComputerControlSetting(settings.computerControl === true);
   applyComputerObserveOnlySetting(settings.computerObserveOnly === true);
   browserControlEnabled = settings.browserControl === true;
@@ -828,167 +804,39 @@ if (holdsSingleInstanceLock && bundledNativeToolKinds.length > 0) {
 onProtocolAttached(localProtocol, () => {
   void adoptProfileIfBehind(localProtocol, app.getPath('userData'));
 });
-const hostRole = createLocalHostRole({
-  showScreenIndicator: showRemoteScreenIndicator,
-  // Where this desktop keeps what the core launches for ssh (server cores, the askpass helper): sent with host/claim.
-  resources: claimResources(app.isPackaged, process.resourcesPath, existsSync),
-  protocol: localProtocol,
-  hostId: readOrCreateHostId(desktopUserData),
-  browser: () => {
-    if (!browserHost) throw new Error('The in-app browser is not open.');
-    return browserHost.hostRole();
-  },
-  // The engine lane's record of every host/browser/* call, for the golden replay: a development build only, into the folder
-  // EASYHUB_BROWSER_TRANSCRIPT names (a diagnostics location, not a choice of implementation).
-  browserEngineTranscript: createTranscriptTap({
-    dir: process.env.EASYHUB_BROWSER_TRANSCRIPT,
-    devBuild: !app.isPackaged,
-  }),
-  visualize: () => ({
-    execute: (command) => visualize.execute(command),
-    exportForDevice: (command) => visualize.exportForDevice(command),
-    snapshot: () => visualize.hostSnapshot(),
-  }),
-  onVisualizePublishFailed: (error) => reportVisualizePublishFailure('host', error),
-  onBrowserViewFailed: (error) =>
-    diagnostics?.write('browser-view-frames-failed', {
-      ...errorDiagnosticFields(error),
-    }),
-  onUpdaterInstallFailed: (error) =>
-    diagnostics?.write('updater-install-failed', {
-      ...errorDiagnosticFields(error),
-    }),
-  files: () => ({
-    captureFileSnapshot: (root, rel, grant) => fileSnapshots.capture(root, rel, grant),
-    trashItem: (path) => shell.trashItem(path),
-  }),
-  resolveProxy: (url) => session.defaultSession.resolveProxy(url),
-  computer: {
-    permissions: { read: readComputerPermissions, request: requestComputerPermissions },
-    // Upload chunks follow this PC's core limit (its initialize answer); the default chunk before the first answer.
-    pixels: { blobChunkBytes: () => coreInitialized.get(LOCAL_CONNECTION_ID)?.limits?.maxBlobPutChunkBytes },
-    environment: {
-      ready: app.whenReady(),
-      sources: () => ({ power: powerMonitor, screen }),
-      onError: (error) => console.warn('[easyhub-computer] environment takeover report failed:', error),
-    },
-    desktopHostScreen: () => {
-      const host = computerControlEnabled ? computerHost : null;
-      if (!host) return null;
-      return {
-        assertPublic: assertPublicComputerRequest,
-        answer: (command, signal) => host.answerBridgeCommand(command as ComputerCommand, signal),
-        displays: readDisplays,
-      };
-    },
-    desktopHostCommand: () => {
-      const host = computerControlEnabled ? computerHost : null;
-      if (!host) return null;
-      return {
-        assertPublic: assertPublicComputerRequest,
-        answerBridgeCommand: (command, signal) => host.answerBridgeCommand(command as ComputerCommand, signal),
-      };
-    },
-    desktopHostProcessFate: () => (computerControlEnabled ? computerHost : null),
-    computerSwitch,
-  },
-  notifications: {
-    // A server's fixed words arrive in English (its core has no UI language): shown in this PC's.
-    createNotification: (content) =>
-      new Notification({
-        ...localizeServerNotice(content, nativeT),
-        ...(process.platform === 'win32' ? {} : { icon: trayIconPath() ?? undefined }),
-        silent: process.platform === 'win32',
-      }),
-    ...(process.platform === 'win32' ? { playSound: () => playNotificationSound() } : {}),
-    // A click opens the session the toast names; a session the pet overlay shows has no toast.
-    activate: (threadId) => primaryActivation.activate(threadId),
-    showsThread: (threadId) => desktopPet?.showsSession(threadId) ?? false,
-    diagnostic: (event, details) => diagnostics?.write(event, details),
-    translate: (key) => nativeT(key),
-    isSupported: () => Notification.isSupported(),
-    idleSeconds: () => powerMonitor.getSystemIdleTime(),
-    // A click on a server's notification brings that server's window forward (on the thread it names).
-    focusConnection: (connectionId, threadId) => focusConnectionWindow(connectionId, threadId),
-  },
-  windows: {
-    // The core asks for a saved server's window (it has connected the server already): a record is made from the params and its window opens.
-    open: async (params) => {
-      const existing = connectionWindows.get(params.connectionId);
-      const opened = await serverWindows.open(params);
-      const current = connectionWindows.get(params.connectionId);
-      if (!opened || !current || current.isDestroyed()) return { opened: false };
-      if (params.windowToken) serverWindowTokens.set(current, params.windowToken);
-      else serverWindowTokens.delete(current);
-      return { opened: true, created: current !== existing };
-    },
-    close: (connectionId) => {
-      const window = connectionWindows.get(connectionId);
-      if (window && !window.isDestroyed()) {
-        closingByCore.add(window);
-        // Acknowledge only after this window can no longer be focused by the next open.
-        window.destroy();
-      }
-    },
-    focus: (connectionId, sessionId) => focusConnectionWindow(connectionId, sessionId),
-  },
-  updater: {
-    check: () => desktopUpdater.check(),
-    getState: () => desktopUpdater.getState(),
-    confirmBusy: () => desktopUpdater.confirmBusy(),
-    install: (confirmed) => desktopUpdater.install(confirmed),
-  },
-  onClaimFailed: (error) => {
-    // A client-library failure's message is a sentence in the UI language: its kind is the field the log is read by.
-    const kind = (error as { detail?: { kind?: unknown } } | null)?.detail?.kind;
-    diagnostics?.write('host-claim-failed', {
-      message: error instanceof Error ? error.message : String(error),
-      ...(typeof kind === 'string' ? { kind } : {}),
-    });
-  },
-  onHostFault: (where, error) =>
-    diagnostics?.write('host-handler-failed', {
-      where,
-      ...errorDiagnosticFields(error),
-    }),
+
+const serverWindowTokens = new WeakMap<BrowserWindow, string>();
+const closingByCore = new WeakSet<BrowserWindow>();
+const focusConnectionWindow = createFocusConnectionWindow({
+  connectionWindows,
+  connectionPool,
+  localConnection,
+  showConnectionWindow: (connection) => showConnectionWindow(connection),
+});
+const hostRole = createAppHostRole({
+  localProtocol,
+  desktopUserData,
+  coreInitialized,
+  connectionWindows,
+  serverWindowTokens,
+  closingByCore,
+  getServerWindows: () => serverWindows,
+  visualize,
+  computerSwitch,
+  reportVisualizePublishFailure,
+  trayIconPath,
+  playNotificationSound,
+  activatePrimary: (threadId) => primaryActivation.activate(threadId),
+  focusConnectionWindow,
+  getBrowserHost: () => browserHost,
+  getComputerHost: () => computerHost,
+  getComputerControlEnabled: () => computerControlEnabled,
+  getDesktopPet: () => desktopPet,
+  getDiagnostics: () => diagnostics,
 });
 hostRoleReady = true;
 
-/** Shows a connection's window (`local` is the main window), on `sessionId` when one is named. */
-function focusConnectionWindow(connectionId: string, sessionId: string | undefined): void {
-  const window = connectionWindows.get(connectionId);
-  if (!window || window.isDestroyed()) {
-    const connection = connectionId === LOCAL_CONNECTION_ID ? localConnection : connectionPool.get(connectionId);
-    if (!connection) return;
-    void showConnectionWindow(connection)
-      .then(() => {
-        const shown = connectionWindows.get(connectionId);
-        if (sessionId && shown && !shown.isDestroyed()) openDesktopNotificationSession(shown, sessionId);
-      })
-      .catch(() => {});
-    return;
-  }
-  if (!sessionId || !openDesktopNotificationSession(window, sessionId)) activateDesktopWindow(window);
-}
-
-/** Every window's state for the core's server notifier (`host/state/set` windowFocus, a method every core serves). */
-function publishWindowFocus(): void {
-  const windowHost = hostRole.host.windowHost;
-  if (!windowHost) return;
-  const windows: WindowFocusEntry[] = [];
-  for (const [connectionId, window] of connectionWindows) {
-    if (window.isDestroyed()) continue;
-    const sessionIds = screenSessionIds(window);
-    windows.push({
-      connectionId,
-      visible: window.isVisible() && !window.isMinimized(),
-      focused: window.isFocused(),
-      sessionIds,
-    });
-  }
-  windowHost.publishFocus(windows);
-}
-
+const publishWindowFocus = createWindowFocusPublisher(() => hostRole, connectionWindows);
 wireLocalProtocolEvents({
   localProtocol,
   publishWindowFocus,
@@ -1017,51 +865,19 @@ let runInBackground = true;
 let quitApproved = false;
 /** Each window's reload of its interface on the user's request (the hang prompt, the tray). */
 const interfaceReloads = new WeakMap<BrowserWindow, () => void>();
-let desktopTray: DesktopTray | null = null;
 const backgroundWindow = createBackgroundWindow({
   enabled: () => runInBackground,
   quitting: () => quitApproved || quitAfterDispose,
 });
+const tray = createTrayController({
+  isQuitApproved: () => quitApproved,
+  activatePrimaryWindow,
+  getMainWindow: () => mainWindow,
+  interfaceReloads,
+  getDiagnostics: () => diagnostics,
+  noteQuitCause,
+});
 
-function trayIconPath(): string | null {
-  const name = process.platform === 'win32' ? 'easyhub.ico' : 'easyhub.png';
-  return (
-    [...(app.isPackaged ? [join(process.resourcesPath, name)] : []), join(app.getAppPath(), 'build', name)].find(
-      (candidate) => existsSync(candidate)
-    ) ?? null
-  );
-}
-
-/** Windows and Linux carry a tray icon from launch, whatever the close
- *  setting; macOS has its Dock icon. */
-function syncDesktopTray(): void {
-  if (quitApproved || process.platform === 'darwin' || !app.isReady()) {
-    desktopTray?.dispose();
-    desktopTray = null;
-    return;
-  }
-  if (desktopTray) return;
-  const iconPath = trayIconPath();
-  if (!iconPath) return;
-  desktopTray = createDesktopTray({
-    iconPath,
-    open: activatePrimaryWindow,
-    reload: () => {
-      const reload = mainWindow && interfaceReloads.get(mainWindow);
-      if (!reload) return;
-      diagnostics?.write('renderer-reload-from-tray');
-      reload();
-      activatePrimaryWindow();
-    },
-    quit: () => {
-      noteQuitCause('tray');
-      app.quit();
-    },
-  });
-}
-
-let disposalPromise: Promise<void> | null = null;
-const DESKTOP_DISPOSE_TIMEOUT_MS = 4_000;
 /** The whole quit teardown's bound: the dispose (4 s), the core's stop request and exit wait (5 s), and margin. */
 const DESKTOP_QUIT_TEARDOWN_TIMEOUT_MS = 15_000;
 // Bounds persist per connection: each open window's writer, and the final
@@ -1071,8 +887,6 @@ let windowStateFlush: Promise<void> = Promise.resolve();
 let diagnosticsMemoryTimer: NodeJS.Timeout | null = null;
 let idleReclaim: IdleReclaim | null = null;
 const eventLoopMonitor = createEventLoopMonitor(() => diagnostics);
-let deferredServicesPromise: Promise<void> | null = null;
-let deferredServicesScheduled = false;
 // The first successful attachment to the local core, whenever it happens: a first connection that failed is opened again by
 // the next call, and what waits for "the core is up" (deferred services, the updater) must still run after that attachment.
 const firstLocalAttachment = (() => {
@@ -1095,50 +909,7 @@ const handleGpuChildCrash = createGpuCrashHandler({
   },
 });
 
-function installDesktopMenu(): void {
-  installNativeMenu(Boolean(process.env.ELECTRON_RENDERER_URL), {
-    // The OS window stays in Electron; the daemon owns both remote transports.
-    showRemoteAccess: () => {
-      void (async () => {
-        const info = await remoteAccessInfo();
-        if (!info) return;
-        const { showRemoteAccessWindow } = await import('./remote-access-window');
-        await showRemoteAccessWindow(info, mainWindow);
-      })().catch((error: unknown) => {
-        console.error('Failed to open the remote access window:', error);
-      });
-    },
-  });
-}
-
-function startDeferredDesktopServices(): Promise<void> {
-  if (deferredServicesPromise) return deferredServicesPromise;
-  const startedAt = Date.now();
-  diagnostics?.write('deferred-services-start', {});
-  // The relay starts at core boot from config (remote.enabled); the core is serving once the connection is open.
-  deferredServicesPromise = localConnection.protocol
-    .whenSynced()
-    .then(() => {
-      diagnostics?.write('deferred-services-ready', { durationMs: Date.now() - startedAt });
-    })
-    .catch((error: unknown) => {
-      diagnostics?.write('deferred-services-failed', {
-        durationMs: Date.now() - startedAt,
-        errorName: error instanceof Error ? error.name : typeof error,
-      });
-      throw error;
-    })
-    .finally(() => {
-      deferredServicesPromise = null;
-    });
-  return deferredServicesPromise;
-}
-
-async function remoteAccessInfo(options?: { activate?: boolean }): Promise<DesktopRemoteAccessInfo | null> {
-  const descriptor = await localService.invokeDesktopOperation('remoteAccessInfo', [options?.activate !== false]);
-  const { remoteAccessInfoFromDescriptor } = await import('./remote-access-window');
-  return remoteAccessInfoFromDescriptor(descriptor);
-}
+const installDesktopMenu = (): void => installDesktopAppMenu(localService, () => mainWindow);
 
 /** The one secure-desktop installer (its single in-flight latch covers the
  *  phone's requests and PC access alike). */
@@ -1186,142 +957,11 @@ function showLocalConnectionSettings(): void {
   mainWindow.focus();
   mainWindow.webContents.send(DESKTOP_IPC.showConnectionSettings);
 }
-let remoteHostWindows: Promise<RemoteHostWindows> | null = null;
-function remoteHostsHandle(): RemoteHostWindows {
-  remoteHostWindows ??= (async () => {
-    const { createRemoteHostWindows } = await import('./remote-host-windows');
-    return createRemoteHostWindows(localProtocol, join(import.meta.dirname, '../preload/remote-window.js'), {
-      showConnectionSettings: showLocalConnectionSettings,
-    });
-  })();
-  const ready = remoteHostWindows;
-  return {
-    list: async () => (await ready).list(),
-    connectByCode: async (code) => (await ready).connectByCode(code),
-    open: async (id) => (await ready).open(id),
-    forget: async (id) => (await ready).forget(id),
-    rename: async (id, name) => (await ready).rename(id, name),
-  };
-}
-
-function scheduleDeferredDesktopServices(window: BrowserWindow): void {
-  if (deferredServicesScheduled || deferredServicesPromise) return;
-  deferredServicesScheduled = true;
-  scheduleAfterServiceQuiet(window, {
-    awaitServiceReady: () => localConnection.start().catch(() => firstLocalAttachment.promise),
-    start: () => {
-      void startDeferredDesktopServices().catch((error: unknown) => {
-        console.error('Failed to start deferred Desktop services:', error);
-      });
-      diagnostics?.write('updater-start', {});
-      startAutoUpdater(
-        async () => {
-          await disposeDesktopResources();
-          // The quit sequence does not run after this (quitAfterDispose), so a core this app started ends here.
-          await stopLocalCore();
-          quitAfterDispose = true;
-        },
-        async () => {
-          const update = (await localProtocol.call('config/getUpdateSettings', {})) as { autoUpdate?: boolean } | null;
-          return typeof update?.autoUpdate === 'boolean' ? update.autoUpdate : undefined;
-        },
-        (message, data) => {
-          diagnostics?.write('updater', { message, ...data });
-        }
-      );
-    },
-    onReady: () => diagnostics?.write('deferred-services-quiet-phase', {}),
-    onCancelled: () => {
-      deferredServicesScheduled = false;
-    },
-    onError: (error) => {
-      diagnostics?.write('deferred-services-schedule-failed', {
-        errorName: error instanceof Error ? error.name : typeof error,
-      });
-    },
-  });
-}
-
-function disposeDesktopResources(): Promise<void> {
-  // Toasts this app still shows go with it.
-  hostRole.host.closeNotifications();
-  if (diagnosticsMemoryTimer) {
-    clearInterval(diagnosticsMemoryTimer);
-    diagnosticsMemoryTimer = null;
-  }
-  eventLoopMonitor.stop();
-  idleReclaim?.dispose();
-  idleReclaim = null;
-  unsubscribeAwake?.();
-  unsubscribeAwake = null;
-  unsubscribeSessionSources?.();
-  unsubscribeSessionSources = null;
-  unsubscribeServiceSettings?.();
-  unsubscribeServiceSettings = null;
-  unsubscribeTakeovers?.();
-  unsubscribeTakeovers = null;
-  browserLogin.dispose();
-  takeoverGate.dispose();
-  unsubscribeUpdaterRelay?.();
-  unsubscribeUpdaterRelay = null;
-  unsubscribeCoreObservers?.();
-  unsubscribeCoreObservers = null;
-  awakeService.dispose();
-  computerUseOverlay?.dispose();
-  computerUseOverlay = null;
-  desktopPet?.dispose();
-  desktopPet = null;
-  if (!disposalPromise) {
-    diagnostics?.write('desktop-stop');
-    // Paired phones' whole-PC screen sessions release their held keys and
-    // buttons first, within SCREEN_QUIT_BUDGET_MS (Windows' hung-app timeout)
-    // however long the rest of the teardown takes.
-    const screensStopped = browserHost?.stopRemoteScreens() ?? Promise.resolve();
-    const browserAndComputerCleanup = (async () => {
-      await browserHost?.dispose();
-      await browserHostDisposal;
-      await computerHost?.dispose();
-      await visualizeBridge.stop();
-      visualize.dispose();
-    })();
-    const cleanup = Promise.all([
-      browserAndComputerCleanup,
-      // Quit detaches from every server: this process's connections to their cores close (the core closes the tunnels; the servers'
-      // daemons keep running).
-      serverConnections.closeAll(),
-      Promise.resolve(stopHostListsFeed()),
-      Promise.resolve(corePortRelay.dispose()),
-      localConnection.dispose(),
-      windowStateFlush,
-      ...[...windowStates.values()].map((state) => state.flush()),
-      flushPaneLayoutFiles(),
-      diagnostics?.flush(),
-    ])
-      .then(() => undefined)
-      .catch((error: unknown) => {
-        console.error('Failed to dispose EasyHub session during quit:', error);
-      });
-    let timeout: NodeJS.Timeout | null = null;
-    const deadline = new Promise<void>((resolve) => {
-      timeout = setTimeout(() => {
-        diagnostics?.write('desktop-stop-timeout', { timeoutMs: DESKTOP_DISPOSE_TIMEOUT_MS });
-        resolve();
-      }, DESKTOP_DISPOSE_TIMEOUT_MS);
-    });
-    disposalPromise = Promise.all([Promise.race([cleanup, deadline]), screensStopped])
-      .then(() => undefined)
-      .finally(() => {
-        if (timeout) clearTimeout(timeout);
-      })
-      .then(
-        () => undefined,
-        (error: unknown) => {
-          console.error('Failed to detach from the EasyHub core during quit:', error);
-        }
-      );
-  }
-  return disposalPromise;
-}
+const remoteHostsHandle = createRemoteHostsController(
+  localProtocol,
+  join(import.meta.dirname, '../preload/remote-window.js'),
+  showLocalConnectionSettings
+);
 
 /** The core process this app started (none while it runs on one it found). */
 let localCoreProcess: CoreProcess | null = null;
@@ -1353,34 +993,6 @@ async function stopLocalCore(): Promise<void> {
     },
   });
 }
-
-// Windows vanish the moment a quit begins; detach, daemon stop and the
-// PostgreSQL behind it finish in this still-running main process afterwards.
-const quitSequence = createDesktopQuitSequence({
-  windows: () => BrowserWindow.getAllWindows(),
-  teardown: async () => {
-    for (const removeWindowIpc of windowIpcDisposers.values()) removeWindowIpc();
-    windowIpcDisposers.clear();
-    await disposeDesktopResources();
-    await stopLocalCore();
-  },
-  // A teardown step that never settles (a detach or a stop waiting on a hung core) must not keep the quitting app, its core and
-  // the single-instance lock alive: the next launch would wait on them behind a black window.
-  teardownTimeoutMs: DESKTOP_QUIT_TEARDOWN_TIMEOUT_MS,
-  onTeardownTimeout: async () => {
-    diagnostics?.write('desktop-quit-teardown-timeout', {
-      timeoutMs: DESKTOP_QUIT_TEARDOWN_TIMEOUT_MS,
-      corePid: localCoreProcess?.pid ?? null,
-    });
-    await forceEndCore(localCoreProcess);
-  },
-  exit: () => {
-    quitAfterDispose = true;
-    app.quit();
-  },
-  relaunch: () => app.relaunch(),
-  onError: (error) => console.error('EasyHub desktop quit step failed:', error),
-});
 
 // Set once the app is ready; every renderer session uses the same policy.
 let rendererBootScriptHash: string | null = null;
@@ -1473,8 +1085,6 @@ const showConnectionWindow = createConnectionWindowOpener<DesktopConnection, Bro
  *  for as long as the window lives this process's service connection to that server's core (the window's desktop
  *  operations, terminals, uploads and previews). The ssh session, the tunnel and the link are the core's. */
 const serverHostSettings = createServerHostSettings(localProtocol);
-const serverWindowTokens = new WeakMap<BrowserWindow, string>();
-const closingByCore = new WeakSet<BrowserWindow>();
 const serverConnections = createServerConnections<DesktopConnection>({
   pool: connectionPool,
   create: (record) =>
@@ -1516,15 +1126,148 @@ const stopHostListsFeed = holdsSingleInstanceLock
     )
   : () => undefined;
 
-function reportWindowFocusChanges(window: BrowserWindow): void {
-  window.on('show', publishWindowFocus);
-  window.on('hide', publishWindowFocus);
-  window.on('focus', publishWindowFocus);
-  window.on('blur', publishWindowFocus);
-  window.on('minimize', publishWindowFocus);
-  window.on('restore', publishWindowFocus);
-  publishWindowFocus();
-}
+const disposeDesktopResources = createDesktopResourceDisposer({
+  hostRole,
+  eventLoopMonitor,
+  awakeService,
+  browserLogin,
+  visualizeBridge,
+  visualize,
+  serverConnections,
+  stopHostListsFeed,
+  corePortRelay,
+  localConnection,
+  windowStates,
+  getWindowStateFlush: () => windowStateFlush,
+  getBrowserHostDisposal: () => browserHostDisposal,
+  getDiagnostics: () => diagnostics,
+  getBrowserHost: () => browserHost,
+  getComputerHost: () => computerHost,
+  clearDiagnosticsMemoryTimer: () => {
+    if (diagnosticsMemoryTimer) {
+      clearInterval(diagnosticsMemoryTimer);
+      diagnosticsMemoryTimer = null;
+    }
+  },
+  disposeIdleReclaim: () => {
+    idleReclaim?.dispose();
+    idleReclaim = null;
+  },
+  disposeSubscriptions: () => {
+    unsubscribeAwake?.();
+    unsubscribeAwake = null;
+    unsubscribeSessionSources?.();
+    unsubscribeSessionSources = null;
+    unsubscribeServiceSettings?.();
+    unsubscribeServiceSettings = null;
+    unsubscribeTakeovers?.();
+    unsubscribeTakeovers = null;
+    unsubscribeUpdaterRelay?.();
+    unsubscribeUpdaterRelay = null;
+    unsubscribeCoreObservers?.();
+    unsubscribeCoreObservers = null;
+  },
+  disposeComputerUseOverlay: () => {
+    computerUseOverlay?.dispose();
+    computerUseOverlay = null;
+  },
+  disposeDesktopPet: () => {
+    desktopPet?.dispose();
+    desktopPet = null;
+  },
+});
+
+const deferredServices = createDeferredServicesController({
+  localConnection,
+  localProtocol,
+  firstLocalAttachment: firstLocalAttachment.promise,
+  getDiagnostics: () => diagnostics,
+  disposeDesktopResources,
+  stopLocalCore,
+  markQuitAfterDispose: () => {
+    quitAfterDispose = true;
+  },
+});
+
+// Windows vanish the moment a quit begins; detach, daemon stop and the
+// PostgreSQL behind it finish in this still-running main process afterwards.
+const quitSequence = createDesktopQuitSequence({
+  windows: () => BrowserWindow.getAllWindows(),
+  teardown: async () => {
+    for (const removeWindowIpc of windowIpcDisposers.values()) removeWindowIpc();
+    windowIpcDisposers.clear();
+    await disposeDesktopResources();
+    await stopLocalCore();
+  },
+  // A teardown step that never settles (a detach or a stop waiting on a hung core) must not keep the quitting app, its core and
+  // the single-instance lock alive: the next launch would wait on them behind a black window.
+  teardownTimeoutMs: DESKTOP_QUIT_TEARDOWN_TIMEOUT_MS,
+  onTeardownTimeout: async () => {
+    diagnostics?.write('desktop-quit-teardown-timeout', {
+      timeoutMs: DESKTOP_QUIT_TEARDOWN_TIMEOUT_MS,
+      corePid: localCoreProcess?.pid ?? null,
+    });
+    await forceEndCore(localCoreProcess);
+  },
+  exit: () => {
+    quitAfterDispose = true;
+    app.quit();
+  },
+  relaunch: () => app.relaunch(),
+  onError: (error) => console.error('EasyHub desktop quit step failed:', error),
+});
+
+const windowSetupContext: WindowSetupContext = {
+  windowRoutes,
+  connectionWindows,
+  ipcRouter,
+  corePortRelay,
+  localProtocol,
+  localService,
+  hostRole,
+  browserLogin,
+  visualize,
+  serverHostSettings,
+  serverWindows,
+  serverConnections,
+  serverWindowTokens,
+  closingByCore,
+  userInputReporters,
+  windowStates,
+  windowIpcDisposers,
+  interfaceReloads,
+  localWindowFeatureContext,
+  remoteHostsHandle,
+  profileFileFailure,
+  launchVersionPath,
+  launchRecordWriteFailure,
+  getLaunchFollowsUpdate: () => launchFollowsUpdate,
+  getLocalCoreConfirmation: () => localCoreConfirmation,
+  playNotificationSound,
+  desktopWindowHeldHidden,
+  writeBootDiagnostic,
+  publishWindowFocus,
+  installDesktopMenu,
+  relabelTray: () => tray.relabel(),
+  startDaemonService,
+  scheduleDeferredDesktopServices: (window) => deferredServices.schedule(window),
+  appendWindowStateFlush: (flush) => {
+    windowStateFlush = Promise.all([windowStateFlush, flush]).then(
+      () => undefined,
+      (error: unknown) => {
+        console.error('Failed to flush desktop window state:', error);
+      }
+    );
+  },
+  noteQuitCause,
+  approveQuit: () => {
+    quitApproved = true;
+  },
+  isQuitApproved: () => quitApproved,
+  isQuitAfterDispose: () => quitAfterDispose,
+  getDiagnostics: () => diagnostics,
+  getCrashReporterStatus: () => boot.crashReporterStatus,
+};
 
 async function createWindow(connection: DesktopConnection): Promise<void> {
   const local = connection.kind === 'local';
@@ -1577,376 +1320,19 @@ async function createWindow(connection: DesktopConnection): Promise<void> {
       ],
     },
   });
-  // Routed before anything can load: every IPC call from this window is
-  // answered by this connection, and nothing else.
-  windowRoutes.register(window.webContents, connection.id);
-  connectionWindows.set(connection.id, window);
-  // The core's server notifier asks whether a window is on screen (windowFocus).
-  reportWindowFocusChanges(window);
-  installDesktopWindowMaterial(window, writeBootDiagnostic);
-  // The user's operations in this window reach its connection's runtime.
-  const inputReporter = createUserInputReporter({
-    report: (at) => connection.protocol?.noteUserInput(at),
-  });
-  // Not while Computer Use is executing a command against this window (its
-  // Browser Use pages, which live inside it, follow the same rule).
-  const computerUseOnWindow = () => computerUseOperates(hostRole.computerPill, electronWindowForNativeId, window);
-  inputReporter.watch(window.webContents, computerUseOnWindow);
-  userInputReporters.add(inputReporter);
-  window.once('closed', () => {
-    inputReporter.stop();
-    userInputReporters.delete(inputReporter);
-  });
   if (savedState?.maximized) window.maximize();
   const windowState = persistWindowState(window, statePath);
-  windowStates.set(window, windowState);
-  // A person's input on a Browser Use page counts; the agent's (and a paired
-  // phone's) CDP input raises the same events and is excluded while in flight,
-  // as the pane's own takeover rule does (browser/native-view.ts watch).
-  const windowBrowserHost = local
-    ? installLocalWindowFeatures(localWindowFeatureContext, window, (guest) => {
-        const unwatch = inputReporter.watch(guest, () => agentInputInFlight(guest) || computerUseOnWindow());
-        guest.once('destroyed', unwatch);
-      })
-    : null;
-  if (!local) window.webContents.on('will-attach-webview', (event) => event.preventDefault());
-  // A dead capture/automation CDP client can leave the renderer frozen at a
-  // synthetic viewport (observed 800x600) while the native window resizes —
-  // the guard detects the persistent mismatch and self-heals.
-  installViewportGuard(window);
-  // Windows logoff/shutdown: the OS ends the session, nobody is asked.
-  window.on('session-end', () => {
-    noteQuitCause('os-session-end');
-    quitApproved = true;
-  });
-  pinShellZoom(window);
-  const reloadRenderer = () => {
-    if (quitApproved || quitAfterDispose || window.isDestroyed() || window.webContents.isDestroyed()) return;
-    window.webContents.reload();
-  };
-  const localStorageRescue = createLocalStorageRescue({
-    endRenderer: () => {
-      if (!window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.forcefullyCrashRenderer();
-    },
-    report: (details) => diagnostics?.write('local-storage-backend-lost', details),
-  });
-  const disposeWindowIpc = installWindowIpc(window, connection, windowBrowserHost, localStorageRescue);
-  // A server window hears that the saved hosts changed; its link and notices, its OS notifications and its reopening at the
-  // next launch are the core's.
-  const stopLinkForward = local ? () => {} : forwardConnectionLink(window.webContents);
-  windowIpcDisposers.set(window, () => {
-    disposeWindowIpc();
-    stopLinkForward();
-  });
-  diagnostics?.write('window-created', {
-    totalMs: Date.now() - startupStartedAt,
-  });
-
-  const onRendererDiagnostic = createRendererDiagnosticListener(
+  await wireCreatedWindow(windowSetupContext, {
     window,
     connection,
-    writeBootDiagnostic,
-    () => diagnostics
-  );
-  ipcMain.on(DESKTOP_IPC.rendererDiagnostic, onRendererDiagnostic);
-  // The renderer's notice was on screen: retire the pending update announcement.
-  if (local) {
-    installWhatsNewAcknowledge(ipcMain, window, {
-      version: app.getVersion(),
-      launchRecorded: () => Promise.resolve(launchFollowsUpdate),
-      acknowledge: (version) => acknowledgeAnnouncement(launchVersionPath(), version, launchRecordWriteFailure),
-    });
-  }
-  diagnostics?.write('ipc-ready', {
-    totalMs: Date.now() - startupStartedAt,
-  });
-
-  installRendererConsoleErrorTail(window.webContents, startupStartedAt, (fields) =>
-    diagnostics?.write('renderer-console-error', fields)
-  );
-  installDefaultContextMenu(window.webContents);
-
-  installRendererLoadDiagnostics({
-    window,
     local,
     startupStartedAt,
-    presentation: () => presentation,
-    getDiagnostics: () => diagnostics,
-    getProcessMemory: () => currentProcessMemory(windowRoutes),
-    installDesktopMenu,
-    relabelTray: () => desktopTray?.relabel(),
-    notifyLanguageChanged: () => {
-      void localService.invokeDesktopOperation('notifySettingsChanged', ['desktop']).catch(() => {});
-    },
+    windowState,
+    developmentUrl,
+    packagedRendererPath,
+    rendererUrl,
+    isAllowedNavigation,
   });
-  let reloadRequested = false;
-  installRendererCrashRecovery({
-    window,
-    reloadRenderer,
-    followsStorageLoss: localStorageRescue.exited,
-    followsReloadRequest: () => {
-      const requested = reloadRequested;
-      reloadRequested = false;
-      return requested;
-    },
-    isQuitting: () => quitAfterDispose,
-    getDiagnostics: () => diagnostics,
-    getProcessMemory: () => currentProcessMemory(windowRoutes),
-    getSystemMemory: currentSystemMemory,
-    getCrashReporterStatus: () => boot.crashReporterStatus,
-  });
-  // A reload the user asked for. A hung renderer loads nothing, so a live one is ended and the recovery above loads the
-  // interface in a new one; one that already ended is loaded again as it is.
-  const reloadInterface = () => {
-    if (quitApproved || quitAfterDispose || window.isDestroyed() || window.webContents.isDestroyed()) return;
-    if (window.webContents.isCrashed()) {
-      reloadRenderer();
-      return;
-    }
-    reloadRequested = true;
-    window.webContents.forcefullyCrashRenderer();
-  };
-  interfaceReloads.set(window, reloadInterface);
-  installRendererHangPrompt({
-    window,
-    reloadInterface,
-    isQuitting: () => quitApproved || quitAfterDispose,
-    getDiagnostics: () => diagnostics,
-  });
-
-  installNavigationGuards(window, isAllowedNavigation);
-  const presentation = createWindowPresentation({
-    window,
-    startupStartedAt,
-    desktopWindowHeldHidden,
-    getDiagnostics: () => diagnostics,
-    afterRendererReady: local
-      ? () => {
-          // Idempotent fallback for recreated windows; the primary boot starts
-          // this concurrently before renderer navigation.
-          startDaemonService();
-          scheduleDeferredDesktopServices(window);
-        }
-      : () => {},
-  });
-  installWindowCloseCleanup(window, connection, windowState, presentation, onRendererDiagnostic);
-
-  try {
-    diagnostics?.write('renderer-navigation-start', {
-      totalMs: Date.now() - startupStartedAt,
-      development: Boolean(developmentUrl),
-    });
-    if (developmentUrl) {
-      await window.loadURL(rendererUrl.href);
-    } else {
-      await window.loadFile(packagedRendererPath);
-    }
-  } catch (error) {
-    if (!window.isDestroyed()) window.destroy();
-    throw error;
-  }
-}
-
-/** This window's handler table: one ipcMain registration per channel serves
- *  every window, and the router hands each call to its sender's table.
- *  Returns the disposer for both. */
-function installWindowIpc(
-  window: BrowserWindow,
-  connection: DesktopConnection,
-  windowBrowserHost: BrowserHost | null,
-  localStorageRescue: LocalStorageRescue
-): () => void {
-  const local = connection.kind === 'local';
-  const ipcScope = ipcRouter.scope(window.webContents.id, connection.id);
-  const removeWindowIpc = registerDesktopIpc(window, connection.client, {
-    app,
-    translateUi: nativeT,
-    ipcMain: ipcScope,
-    dialog,
-    shell,
-    connectionKind: connection.kind,
-    serverId: connection.id,
-    // A server window's model calls run on this PC's sign-ins (model proxy,
-    // filtered by the host's provider list): their quota is this PC's.
-    pcHost: {
-      invokeCapability: (capability, args, sessionId) => localService.invokeCapability(capability, args, sessionId),
-      readCapabilities: (requests) => localService.readCapabilities(requests),
-      // A server on its own logins reads its own quota.
-      inUse: () => !serverHostSettings.modelAccess(connection.id).serverLogin,
-      isProviderAllowed: (provider) => {
-        const allowed = serverHostSettings.modelAccess(connection.id).allowedProviders;
-        return allowed === null || allowed.includes(provider);
-      },
-    },
-    protocol: connection.protocol,
-    pcCore: localProtocol,
-    ...(local ? { prepareConfirmedAllowAllActions: () => localCoreConfirmation } : {}),
-    corePort: corePortRelay,
-    // The updater and the notification sound are this PC's: a server window
-    // gets neither (its channels are refused by the feature gates).
-    ...(local && process.platform === 'win32' ? { previewNotificationSound: playNotificationSound } : {}),
-    ...(local ? { updater: desktopUpdater } : {}),
-    // This PC's settings, Browser Use, Computer Use and phone access exist only
-    // in this PC's window; a server window refuses them (feature gates).
-    ...(windowBrowserHost
-      ? {
-          browserHost: windowBrowserHost,
-          browserLogin,
-          computer: {
-            readPermissions: readComputerPermissions,
-            requestPermissions: requestComputerPermissions,
-          },
-          visualize,
-        }
-      : {}),
-    remoteHosts: remoteHostsHandle(),
-    paneLayoutFile: connectionPaneLayoutFile(connection, profileFileFailure('pane-layout-file-failed')),
-    rendererCaches: connectionRendererCaches(connection, profileFileFailure),
-    localStorageRescue,
-  });
-  return () => {
-    removeWindowIpc();
-    ipcScope.dispose();
-  };
-}
-
-function installWindowCloseCleanup(
-  window: BrowserWindow,
-  connection: DesktopConnection,
-  windowState: ReturnType<typeof persistWindowState>,
-  presentation: ReturnType<typeof createWindowPresentation>,
-  onRendererDiagnostic: ReturnType<typeof createRendererDiagnosticListener>
-): void {
-  window.on('closed', () => {
-    presentation.cancelShowDeadline();
-    diagnostics?.write('window-closed');
-    presentation.detach();
-    ipcMain.removeListener(DESKTOP_IPC.rendererDiagnostic, onRendererDiagnostic);
-    windowStates.delete(window);
-    windowStateFlush = Promise.all([windowStateFlush, windowState.flush().finally(() => windowState.dispose())]).then(
-      () => undefined,
-      (error: unknown) => {
-        console.error('Failed to flush desktop window state:', error);
-      }
-    );
-    windowIpcDisposers.get(window)?.();
-    windowIpcDisposers.delete(window);
-    const current = connectionWindows.get(connection.id) === window;
-    if (current) connectionWindows.delete(connection.id);
-    publishWindowFocus();
-    if (connection.kind !== 'local') {
-      if (current) {
-        serverWindows.release(connection.id);
-        void serverConnections.detach(connection.id).catch((error: unknown) => {
-          console.error(`Failed to detach from ${connection.name}:`, error);
-        });
-      }
-      hostRole.host.windowHost?.windowClosed(
-        connection.id,
-        !quitApproved && !closingByCore.has(window),
-        serverWindowTokens.get(window)
-      );
-    }
-  });
-}
-
-/** Opens the desktop's diagnostics log and writes the boot timeline into it. */
-function startDesktopDiagnostics(appReadyAt: number): void {
-  const log = createDesktopDiagnostics(join(app.getPath('userData'), 'logs', 'desktop-diagnostics.jsonl'), {
-    appVersion: app.getVersion(),
-    packaged: app.isPackaged,
-    bootId: desktopBootId,
-    ...(desktopBootScenario ? { scenario: desktopBootScenario } : {}),
-  });
-  diagnostics = log;
-  setTranscriptReadDiagnosticSink((entry) => {
-    diagnostics?.write('transcript-read', { ...entry });
-  });
-  setPageFaultDiagnosticSink((entry) => diagnostics?.write('browser-page-fault', { ...entry }));
-  log.write('process-entry', {
-    occurredAt: new Date(desktopProcessStartedAt).toISOString(),
-    totalMs: 0,
-  });
-  log.write('app-ready', {
-    totalMs: appReadyAt - desktopProcessStartedAt,
-  });
-  // The daemon handshake is already running (started before whenReady);
-  // stamp its start into the timeline now that the sink exists.
-  reportDaemonServiceStart();
-  bootTimeline.open(log, () =>
-    log.write('desktop-start', {
-      totalMs: Date.now() - desktopProcessStartedAt,
-      electronVersion: process.versions.electron,
-      chromeVersion: process.versions.chrome,
-      nodeVersion: process.versions.node,
-      sessionProcess: 'daemon',
-      gpuRendering: softwareRenderingThisLaunch ? 'software-fallback' : 'hardware',
-      crashReporterStatus: boot.crashReporterStatus,
-      ...(boot.crashReporterErrorName ? { crashReporterErrorName: boot.crashReporterErrorName } : {}),
-      ...(gpuFallbackMarker ? { gpuFallbackCrashes: gpuFallbackMarker.crashesInWindow } : {}),
-    })
-  );
-  startCrashHandlerWatch();
-  eventLoopMonitor.start();
-}
-
-/** Keep-awake, taskbar attention and the turn notifier feed on
- *  the session state, roster and agent pool lanes. */
-function subscribeSessionLanes(): void {
-  // Keep-awake + taskbar attention feed on the same session state lane.
-  unsubscribeAwake = localService.subscribe((snapshot) => {
-    awakeService.onSnapshot(snapshot);
-    turnAttention?.onSnapshot(snapshot);
-  });
-  // Every session's roster and the agent pool, not just the active pane:
-  // the final-answer rule needs background work as well as turn state.
-  const unsubscribeRoster = localService.subscribeSessions((sessions) => {
-    latestSessions = sessions;
-    // Visualize holds the panel while a session's agent turn runs.
-    void visualize.observeTurns(sessions);
-  });
-  const unsubscribeAgents = localService.subscribeAgentPool((agents) => {
-    latestAgentPool = agents;
-  });
-  unsubscribeSessionSources = () => {
-    unsubscribeRoster();
-    unsubscribeAgents();
-  };
-}
-
-/** Sleep, shutdown and network changes keep the relay and server links honest;
- *  a timer samples process memory into the diagnostics log. */
-function watchPowerAndNetwork(): void {
-  // macOS/Linux shutdown or logoff: the OS ends the session, nobody is asked.
-  powerMonitor.on('shutdown', () => {
-    noteQuitCause('os-shutdown');
-    quitApproved = true;
-  });
-  powerMonitor.on('resume', () => {
-    // The blocker may have been dropped across sleep; re-assert it, and
-    // redial the relay leg instead of waiting for the ping cycle.
-    awakeService.reevaluate();
-    hostRole.host.reports.power('resume');
-    // A window's core socket may have died silently across sleep: each window's port closes and the window reopens it,
-    // reading its state afresh (what the old state bridge's resume resend did).
-    corePortRelay.closeAll('system resume');
-  });
-  // The core pauses the server links (host/power): no attempts, no failure shown; on resume each probes before it touches its tunnel.
-  powerMonitor.on('suspend', () => {
-    hostRole.host.reports.power('suspend');
-  });
-  diagnosticsMemoryTimer = setInterval(
-    () => {
-      diagnostics?.write('process-memory', {
-        ...currentProcessMemory(windowRoutes),
-        browserPages: browserHost?.pageRetention() ?? [],
-        systemMemory: currentSystemMemory(),
-      });
-    },
-    // EASYHUB_MEMORY_SAMPLE_MS shortens the period for a development run that attributes memory.
-    Math.max(2_000, Number(process.env.EASYHUB_MEMORY_SAMPLE_MS) || 5 * 60 * 1000)
-  );
-  diagnosticsMemoryTimer.unref();
 }
 
 /** The desktop pet window: frameless, transparent, always on top, off the
@@ -2055,14 +1441,44 @@ if (holdsSingleInstanceLock) {
       if (process.platform === 'win32') {
         app.setAppUserModelId(desktopBrand.appId);
       }
-      startDesktopDiagnostics(appReadyAt);
+      openDesktopDiagnostics({
+        appReadyAt,
+        desktopProcessStartedAt,
+        desktopBootId,
+        desktopBootScenario,
+        softwareRenderingThisLaunch,
+        crashReporterStatus: boot.crashReporterStatus,
+        crashReporterErrorName: boot.crashReporterErrorName,
+        gpuFallbackMarker,
+        bootTimeline,
+        setDiagnostics: (log) => {
+          diagnostics = log;
+        },
+        getDiagnostics: () => diagnostics,
+        reportDaemonServiceStart,
+        startCrashHandlerWatch,
+        eventLoopMonitor,
+      });
       // The retired cookie import's leftovers go once per start; a failure never reaches the boot.
       void removeRetiredCookieImportFiles(app.getPath('userData'));
       // The desktop pet window, when its setting is on (desktop-pet-window.ts).
       desktopPet = createDesktopPetController();
       if (mainWindow) desktopPet.attachAppWindow(mainWindow);
       desktopPet.start();
-      subscribeSessionLanes();
+      const lanes = bindSessionLanes({
+        localService,
+        awakeService,
+        visualize,
+        getTurnAttention: () => turnAttention,
+        setLatestSessions: (sessions) => {
+          latestSessions = sessions;
+        },
+        setLatestAgentPool: (agents) => {
+          latestAgentPool = agents;
+        },
+      });
+      unsubscribeAwake = lanes.unsubscribeAwake;
+      unsubscribeSessionSources = lanes.unsubscribeSessionSources;
       void settingsStore
         .read()
         .then(applyDesktopSettings)
@@ -2077,7 +1493,18 @@ if (holdsSingleInstanceLock) {
         });
       };
       void settingsStore.watch(applyDesktopSettings, settingsWatchFailed).catch(settingsWatchFailed);
-      watchPowerAndNetwork();
+      diagnosticsMemoryTimer = startPowerAndMemoryWatch({
+        awakeService,
+        hostRole,
+        corePortRelay,
+        windowRoutes,
+        getDiagnostics: () => diagnostics,
+        getBrowserHost: () => browserHost,
+        noteQuitCause,
+        approveQuit: () => {
+          quitApproved = true;
+        },
+      });
       app.on('child-process-gone', (_event, details) => {
         diagnostics?.write('child-process-gone', {
           type: details.type,
@@ -2124,7 +1551,7 @@ if (holdsSingleInstanceLock) {
       primaryActivation.flush();
       installDesktopMenu();
       // The settings read may have landed before the app was ready to host a tray.
-      syncDesktopTray();
+      tray.sync();
       app.on('activate', () => {
         // A Dock click brings back a window hidden by close-to-background.
         if (mainWindow && !mainWindow.isDestroyed()) {
@@ -2175,8 +1602,7 @@ app.on('before-quit', (event) => {
   stopCrashHandlerWatch = null;
   for (const reporter of userInputReporters) reporter.stop();
   userInputReporters.clear();
-  desktopTray?.dispose();
-  desktopTray = null;
+  tray.dispose();
   if (quitAfterDispose) return;
   event.preventDefault();
   void quitSequence.begin();

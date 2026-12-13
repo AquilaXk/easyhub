@@ -70,7 +70,7 @@ export interface LocalWindowFeatureContext {
   setIdleReclaim: (reclaim: IdleReclaim | null) => void;
 }
 
-export function createWindowsRemoteScreens(ctx: LocalWindowFeatureContext) {
+function createWindowsRemoteScreens(ctx: LocalWindowFeatureContext) {
   const environment = {
     isPackaged: app.isPackaged,
     platform: process.platform,
@@ -99,7 +99,7 @@ export function createWindowsRemoteScreens(ctx: LocalWindowFeatureContext) {
   };
 }
 
-export function createLocalComputerUseOverlay(
+function createLocalComputerUseOverlay(
   ctx: LocalWindowFeatureContext,
   overlayComputerHost: ComputerHost
 ): ComputerUseOverlay {
@@ -129,7 +129,7 @@ export function createLocalComputerUseOverlay(
   );
 }
 
-export function createLocalBrowserHost(
+function createLocalBrowserHost(
   ctx: LocalWindowFeatureContext,
   window: BrowserWindow,
   onGuest: (guest: Electron.WebContents) => void

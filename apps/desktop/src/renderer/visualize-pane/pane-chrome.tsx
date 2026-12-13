@@ -35,7 +35,7 @@ import { PaneContent } from './frame-buffer';
 import { RemotePaneContent } from './remote-pane';
 
 export type VisualizeTab = ReturnType<typeof useVisualizeState>['tabs'][number];
-export type VisualizeZoom = ReturnType<typeof useVisualizeZoom>;
+type VisualizeZoom = ReturnType<typeof useVisualizeZoom>;
 
 function problemOrigin(tab: VisualizeTab, problem: NonNullable<VisualizeTab['problems']>[number]): string {
   return [
@@ -96,7 +96,7 @@ function DeferredInlinePane(props: VisualizePaneContentInput) {
 }
 
 /** What one pane of a kept tab shows, and whether its frame is double-buffered. */
-export function visualizePaneContent({
+function visualizePaneContent({
   sessionId,
   shown,
   pane,
@@ -196,7 +196,7 @@ export function visualizePaneContent({
 }
 
 /** One pane of a kept tab: its content plus the split's name chip and enlarge button. */
-export function VisualizePaneCell({
+function VisualizePaneCell({
   sessionId,
   shown,
   pane,

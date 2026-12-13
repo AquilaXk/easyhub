@@ -10,18 +10,13 @@ import { useStableEvent } from '../use-stable-event';
 
 /** The "work in progress" confirmation: archiving or deleting a busy session
  *  waits for it; `run` is the action the confirm button performs. */
-export interface BusyPrompt {
+interface BusyPrompt {
   kind: 'archive' | 'delete';
   count: number;
   name: string;
   run(): void;
 }
-export type BusyGuard = (
-  kind: BusyPrompt['kind'],
-  ids: readonly string[],
-  run: () => void,
-  confirmedRun?: () => void
-) => void;
+type BusyGuard = (kind: BusyPrompt['kind'], ids: readonly string[], run: () => void, confirmedRun?: () => void) => void;
 
 export function busyPromptOptions(prompt: BusyPrompt) {
   const archive = prompt.kind === 'archive';

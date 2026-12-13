@@ -40,7 +40,7 @@ export function currentProcessMemory(windowRoutes: WindowRouteRegistry) {
 }
 
 /** Working set of the app's own shell renderers, for the idle-reclaim record. */
-export function rendererWorkingSetKb(windowRoutes: WindowRouteRegistry): {
+function rendererWorkingSetKb(windowRoutes: WindowRouteRegistry): {
   workingSetKb: number;
   processes: number;
 } {

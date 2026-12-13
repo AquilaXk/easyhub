@@ -236,7 +236,7 @@ export function isScopeEntryHeld(entry: RetryScopeState | undefined, now: number
   return entry !== undefined && (entry.dueAt === null || entry.dueAt > now);
 }
 
-export function isProviderRetryHeld(
+function isProviderRetryHeld(
   retryStates: ReadonlyMap<string, RetryScopeState>,
   provider: string,
   now: number

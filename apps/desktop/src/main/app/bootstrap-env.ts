@@ -9,7 +9,7 @@ import { loginShellOverrides, readLoginShellEnvironment, withHomebrewPath } from
 import { installSyncSpawnDiagnostics } from '../sync-spawn-diagnostics';
 import { micaLibraryPath } from '../window-mica';
 
-export interface PostLockBootstrapResult {
+interface PostLockBootstrapResult {
   readonly bundledNativeToolKinds: string[];
   readonly gpuFallbackEnvironment: GpuFallbackEnvironment;
   readonly gpuFallbackMarker: ReturnType<typeof readActiveGpuFallbackMarker>;

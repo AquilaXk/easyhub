@@ -30,7 +30,7 @@ import type { useComposerAttachments } from '../use-composer-attachments';
 import type { ComposerImeNewline } from '../use-composer-ime';
 import type { SubmittedDraft } from '../use-composer-submission';
 
-export type ComposerAttachmentsApi = ReturnType<typeof useComposerAttachments>;
+type ComposerAttachmentsApi = ReturnType<typeof useComposerAttachments>;
 
 // Perf diagnostics (EASYHUB_DESKTOP_PERF=1): keystroke→paint latency, logged
 // only when a frame is actually slow.

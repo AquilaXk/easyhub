@@ -16,7 +16,7 @@ import { rendererRecoveryDecision } from '../renderer-recovery';
 
 const DESKTOP_WINDOW_SHOW_DEADLINE_MS = 3_000;
 
-export function configuredDevelopmentUrl(candidate: string): URL {
+function configuredDevelopmentUrl(candidate: string): URL {
   try {
     const url = new URL(candidate);
     const localHost = url.hostname === '127.0.0.1' || url.hostname === 'localhost';
