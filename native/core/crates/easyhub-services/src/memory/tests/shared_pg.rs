@@ -424,14 +424,16 @@ fn supervisor_entry() {
 }
 async fn ensure(runtime: &Path, profile: &Path, lane: easyhub_rt::DurabilityIo) -> crate::memory::error::Result<PgCluster> {
     PgCluster::ensure(
-        PgRuntime::new(runtime),
-        profile,
-        super::support::preferred_port(),
-        lane,
-        crate::tidy::process::Processes::for_tests(),
+        crate::memory::pg::cluster::EnsureCluster {
+            runtime: PgRuntime::new(runtime),
+            profile,
+            preferred_port: super::support::preferred_port(),
+            lane,
+            processes: crate::tidy::process::Processes::for_tests(),
+            start: &Start::node(),
+            launch: &|| true,
+        },
         &CancellationToken::new(),
-        &Start::node(),
-        &|| true,
     )
     .await
 }

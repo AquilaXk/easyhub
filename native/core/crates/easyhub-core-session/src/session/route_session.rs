@@ -988,6 +988,13 @@ fn route_fields(header: &Header, route: &Route) -> HeaderChange {
     change
 }
 
+struct RouteWriteInput<'a> {
+    header: &'a Header,
+    route: &'a Route,
+    cross_provider: bool,
+    lookups: &'a RouteLookups,
+}
+
 impl SessionRouteAdapter {
     /// `advanceAgentRoute`'s one write: `updateSessionRoute(id, route, { crossProvider: true })`
     const HOP_OWNED_KEYS: &[&str] = &[
@@ -1173,7 +1180,7 @@ impl SessionRouteAdapter {
                 let lookups = change.lookups(&header, &route).await;
                 let previous: Route = ["provider", "model"].into_iter().filter_map(|key| Some((key.to_owned(), header.get(key)?.clone()))).collect();
                 moving.store(route_changed(&route, &previous), Ordering::SeqCst);
-                Self::route_write(&*change, &*clock, &header, &route, cross_provider, &lookups, extra, &seen)
+                Self::route_write(&*change, &*clock, RouteWriteInput { header: &header, route: &route, cross_provider, lookups: &lookups }, extra, &seen)
             })
         });
         match self.directory.update_header_awaiting(thread, update).await {
@@ -1189,17 +1196,14 @@ impl SessionRouteAdapter {
             Err(error) => Err(easyhub_core_ports::ports::threads::port_error(error)),
         }
     }
-    #[allow(clippy::too_many_arguments)]
     fn route_write(
         change: &dyn RouteChange,
         clock: &dyn Clock,
-        header: &Header,
-        route: &Route,
-        cross_provider: bool,
-        lookups: &RouteLookups,
+        input: RouteWriteInput<'_>,
         extra: impl FnOnce(&Header, &mut HeaderChange),
         seen: &std::sync::atomic::AtomicBool,
     ) -> HeaderChange {
+        let RouteWriteInput { header, route, cross_provider, lookups } = input;
         {
             let mut previous = Route::new();
             for key in ["provider", "model"] {

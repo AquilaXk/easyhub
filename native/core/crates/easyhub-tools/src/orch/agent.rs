@@ -161,10 +161,9 @@ pub struct ContentView {
 }
 
 #[derive(Clone, PartialEq, Debug)]
-#[allow(clippy::large_enum_variant, reason = "Keep the canonical agent reply variants and TaskView by value without a per-reply allocation solely for lint.")]
 pub enum AgentReply {
     Roster { workers: Vec<WorkerRow>, jobs: Vec<JobRow> },
-    Task { view: TaskView, diagnostics: bool },
+    Task { view: Box<TaskView>, diagnostics: bool },
     Queued(QueuedView),
     Closed(ClosedView),
     Content(ContentView),
@@ -717,11 +716,11 @@ mod tests {
             ..TaskView::default()
         };
         assert_eq!(
-            render(&AgentReply::Task { view: ack.clone(), diagnostics: false }, ""),
+            render(&AgentReply::Task { view: Box::new(ack.clone()), diagnostics: false }, ""),
             "agent task: t9\nstatus: running\ntype: spawn\ntarget: w s1\nnotification: completion will be delivered; end the turn."
         );
         assert_eq!(
-            render(&AgentReply::Task { view: ack, diagnostics: true }, ""),
+            render(&AgentReply::Task { view: Box::new(ack), diagnostics: true }, ""),
             "agent task: t9\nstatus: running\ntype: spawn\ntarget: w s1\nagent: coder\nnotification: completion will be delivered; end the turn."
         );
     }
@@ -734,7 +733,7 @@ mod tests {
             result: Some(TaskResult::Content("<final-answer id=1>\n done \n</final-answer>".into())),
             ..TaskView::default()
         };
-        assert_eq!(render(&AgentReply::Task { view: done, diagnostics: false }, ""), "agent task: t9\nstatus: completed\n\ndone");
+        assert_eq!(render(&AgentReply::Task { view: Box::new(done), diagnostics: false }, ""), "agent task: t9\nstatus: completed\n\ndone");
     }
 
     #[test]

@@ -77,13 +77,15 @@ impl Page {
         let resources = merged_resources(document, self)?;
         let mut text = TextContent::default();
         evaluator::Evaluator::new(document, fonts, self.view).get_text_content(
-            content,
-            None,
-            &resources,
-            state::StateManager::new(state::TextState::new()),
-            &[],
+            evaluator::TextContentRequest {
+                content,
+                stream_id: None,
+                resources: &resources,
+                manager: state::StateManager::new(state::TextState::new()),
+                prev_refs: &[],
+                depth: 0,
+            },
             &mut text,
-            0,
         )?;
         Ok(text)
     }

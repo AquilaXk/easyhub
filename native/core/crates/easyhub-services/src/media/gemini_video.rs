@@ -83,17 +83,18 @@ fn clip_part(clip: &MediaClip) -> Value {
     json!({ "type": "video", "data": base64::engine::general_purpose::STANDARD.encode(&clip.bytes), "mime_type": clip.mime })
 }
 
-#[allow(clippy::too_many_arguments, reason = "the adapter's own parameters, one per field of the call")]
-async fn via_omni(
-    http: &dyn JsonPost,
-    key: &str,
-    model: &str,
-    prompt: &str,
-    options: &Value,
-    references: &References,
-    clips: &[MediaClip],
-    cancel: &CancellationToken,
-) -> Result<GeminiVideo, AdapterError> {
+/// Request inputs for [`generate_video`].
+pub struct GeminiVideoRequest<'a> {
+    pub key: &'a str,
+    pub model: &'a str,
+    pub prompt: &'a str,
+    pub options: &'a Value,
+    pub references: &'a References,
+    pub clips: &'a [MediaClip],
+}
+
+async fn via_omni(http: &dyn JsonPost, req: GeminiVideoRequest<'_>, cancel: &CancellationToken) -> Result<GeminiVideo, AdapterError> {
+    let GeminiVideoRequest { key, model, prompt, options, references, clips } = req;
     let (endpoint, account) = (format!("{BASE_URL}/interactions"), key_account(key));
     // An edit or an extension reworks its one video; otherwise the clips are reference videos.
     let operation = options.get("videoOperation").and_then(Value::as_str).filter(|operation| matches!(*operation, "edit" | "extend"));
@@ -179,19 +180,15 @@ async fn via_omni(
     Err(error)
 }
 
-#[allow(clippy::too_many_arguments, reason = "the adapter's own parameters, one per field of Node's call")]
 async fn via_veo(
     http: &dyn JsonPost,
     public: &dyn PublicFetch,
     pacer: &dyn Pacer,
-    key: &str,
-    model: &str,
-    prompt: &str,
-    options: &Value,
-    references: &References,
+    req: GeminiVideoRequest<'_>,
     cancel: &CancellationToken,
     on_progress: &(dyn Fn(f64) + Send + Sync),
 ) -> Result<GeminiVideo, AdapterError> {
+    let GeminiVideoRequest { key, model, prompt, options, references, .. } = req;
     // Veo takes one start image; a second is refused, never ignored, and before any picture is read.
     if references.len() > 1 {
         return Err(LaneError {
@@ -305,25 +302,15 @@ async fn via_veo(
 
 /// `generateVideo({ model, prompt, options, references, signal, onProgress })`; `key` is the
 /// Gemini API key.
-#[allow(clippy::too_many_arguments, reason = "the adapter's own parameters, one per field of Node's call")]
 pub async fn generate_video(
     http: &dyn JsonPost,
     public: &dyn PublicFetch,
     pacer: &dyn Pacer,
-    key: &str,
-    model: &str,
-    prompt: &str,
-    options: &Value,
-    references: &References,
-    clips: &[MediaClip],
+    req: GeminiVideoRequest<'_>,
     cancel: &CancellationToken,
     on_progress: &(dyn Fn(f64) + Send + Sync),
 ) -> Result<GeminiVideo, AdapterError> {
-    if model.to_lowercase().contains("omni") {
-        via_omni(http, key, model, prompt, options, references, clips, cancel).await
-    } else {
-        via_veo(http, public, pacer, key, model, prompt, options, references, cancel, on_progress).await
-    }
+    if req.model.to_lowercase().contains("omni") { via_omni(http, req, cancel).await } else { via_veo(http, public, pacer, req, cancel, on_progress).await }
 }
 
 #[cfg(test)]
@@ -379,12 +366,14 @@ mod tests {
                 &NoHttp,
                 &NoPublic,
                 &NoPacer,
-                "gk",
-                "veo-3.1",
-                "wave",
-                &json!({"resolution": "1080p", "duration": seconds}),
-                &none,
-                &[],
+                GeminiVideoRequest {
+                    key: "gk",
+                    model: "veo-3.1",
+                    prompt: "wave",
+                    options: &json!({"resolution": "1080p", "duration": seconds}),
+                    references: &none,
+                    clips: &[],
+                },
                 &cancel,
                 &|_| {},
             )
@@ -398,12 +387,14 @@ mod tests {
             &NoHttp,
             &NoPublic,
             &NoPacer,
-            "gk",
-            "gemini-omni-1.2-flash",
-            "wave",
-            &json!({"referenceMode": "first_last_frame", "duration": 15}),
-            &two,
-            &[],
+            GeminiVideoRequest {
+                key: "gk",
+                model: "gemini-omni-1.2-flash",
+                prompt: "wave",
+                options: &json!({"referenceMode": "first_last_frame", "duration": 15}),
+                references: &two,
+                clips: &[],
+            },
             &cancel,
             &|_| {},
         )

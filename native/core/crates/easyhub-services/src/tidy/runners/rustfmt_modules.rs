@@ -147,7 +147,10 @@ async fn load(req: &RunRequest, manifest: &Path) -> Result<Load, String> {
             .map(str::to_owned)
             .chain([manifest.to_string_lossy().into_owned()])
             .collect();
-        let r = req.spawn.run(&cargo(&req.bin), &args, &req.cwd, req.timeout, req.cancel.as_ref(), None, None).await;
+        let mut options = crate::tidy::process::RunOptions::new(&req.cwd);
+        options.timeout = req.timeout;
+        options.cancel = req.cancel.as_ref();
+        let r = req.spawn.run(&cargo(&req.bin), &args, options).await;
         if let Some(why) = stopped(req, "cargo", &r) {
             return Err(why);
         }
@@ -237,7 +240,10 @@ async fn run_once(req: &RunRequest, edition: Option<&str>, roots: &[PathBuf]) ->
         args.extend(["--edition".to_owned(), edition.to_owned()]);
     }
     args.extend(roots.iter().map(|root| path_arg(&root.to_string_lossy())));
-    let r = req.spawn.run(&req.bin, &args, &req.cwd, req.timeout, req.cancel.as_ref(), None, None).await;
+    let mut options = crate::tidy::process::RunOptions::new(&req.cwd);
+    options.timeout = req.timeout;
+    options.cancel = req.cancel.as_ref();
+    let r = req.spawn.run(&req.bin, &args, options).await;
     if let Some(why) = stopped(req, "rustfmt", &r) {
         return Err(why);
     }

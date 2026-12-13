@@ -156,21 +156,24 @@ fn options_of(params: &Value) -> Value {
     }
 }
 
+/// Dependencies for constructing [`AccountService`].
+pub struct AccountServiceDeps {
+    pub admin: Arc<ProviderAdmin>,
+    pub flows: OAuthFlows,
+    pub ledger: Arc<dyn LedgerAccess>,
+    pub custom: Arc<dyn CustomProviders>,
+    pub web_search: Arc<dyn WebSearchModels>,
+    pub setup: Arc<dyn ProviderSetup>,
+    pub dashboards: Arc<Dashboards>,
+    pub sources: Arc<dyn UsageSources>,
+    pub ops: OpScopes,
+    pub publisher: Arc<dyn StatePublisher>,
+    pub wake: SectionWake,
+}
+
 impl AccountService {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        admin: Arc<ProviderAdmin>,
-        flows: OAuthFlows,
-        ledger: Arc<dyn LedgerAccess>,
-        custom: Arc<dyn CustomProviders>,
-        web_search: Arc<dyn WebSearchModels>,
-        setup: Arc<dyn ProviderSetup>,
-        dashboards: Arc<Dashboards>,
-        sources: Arc<dyn UsageSources>,
-        ops: OpScopes,
-        publisher: Arc<dyn StatePublisher>,
-        wake: SectionWake,
-    ) -> Result<Arc<Self>, String> {
+    pub fn new(deps: AccountServiceDeps) -> Result<Arc<Self>, String> {
+        let AccountServiceDeps { admin, flows, ledger, custom, web_search, setup, dashboards, sources, ops, publisher, wake } = deps;
         let files_changed = Arc::new(Notify::new());
         let trigger = FolderTrigger::start("account-files", wake.files, files_changed.clone()).map_err(|error| error.to_string())?;
         let service = Arc::new(Self { admin, flows, ledger, custom, web_search, setup, dashboards, sources, ops, pushed: SectionPush::new(publisher) });

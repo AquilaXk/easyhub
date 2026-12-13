@@ -413,7 +413,12 @@ impl SessionActor {
                     let (budget, calls, feed_id) = (self.feed.frame_budget(), self.calls.clone(), self.feed_id.clone());
                     tokio::spawn(async move {
                         let ctl = ctl("thread/window/set", &id, &ask.params.request_id, ask.cancel.clone());
-                        let read = window::demand(&deps, &id, &held, &ask.params, &feed_id, &calls, budget, &ctl).await;
+                        let read = window::demand(
+                            &deps,
+                            &id,
+                            window::DemandContext { held: &held, params: &ask.params, feed_id: &feed_id, calls: &calls, budget, ctl: &ctl },
+                        )
+                        .await;
                         let _ = jobs.send(JobDone::UnitsRead(Box::new(UnitsRead::Demand(ask, Box::new(held), read))));
                     });
                 }

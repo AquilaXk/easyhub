@@ -126,15 +126,14 @@ impl Default for ApplyPatchTool {
 }
 
 /// Why a step stopped: a model-facing failure text, or a cancellation/deadline.
-#[allow(clippy::large_enum_variant, reason = "private stop retains canonical ToolError by value; preserve its existing allocation and error payload contract")]
 enum Stop {
     Text(String),
-    Tool(ToolError),
+    Tool(Box<ToolError>),
 }
 
 impl From<ToolError> for Stop {
     fn from(e: ToolError) -> Self {
-        Stop::Tool(e)
+        Stop::Tool(Box::new(e))
     }
 }
 
@@ -189,7 +188,7 @@ async fn read_opt(ctx: &ToolContext, abs: &AbsPath) -> R<Option<Vec<u8>>> {
     match read {
         Ok(b) => Ok(Some(b.bytes)),
         Err(e) if e.kind == FsErrorKind::NotFound => Ok(None),
-        Err(e) => Err(Stop::Tool(fs_failure(&e, &shown(ctx, abs)))),
+        Err(e) => Err(Stop::Tool(Box::new(fs_failure(&e, &shown(ctx, abs))))),
     }
 }
 
@@ -730,7 +729,7 @@ async fn check_targets(ctx: &ToolContext, entries: &[Entry]) -> R<()> {
                     if err.kind == FsErrorKind::NotFound {
                         return text_err(format!("Error: ENOENT: no such file or directory, lstat '{}'", e.abs.as_path().display()));
                     }
-                    return Err(Stop::Tool(fs_failure(&err, &e.shown)));
+                    return Err(Stop::Tool(Box::new(fs_failure(&err, &e.shown))));
                 }
             }
             EKind::Delete | EKind::Modify => {}
@@ -790,7 +789,7 @@ async fn apply_ops(ctx: &ToolContext, base: &AbsPath, renames: &[RenameOp], entr
             return text_err(format!("Error: {gate}"));
         }
         let units: Vec<NativeEntry> = native.iter().filter_map(|e| e.native.clone()).collect();
-        match run_engine(ctx, base, render(&units), fuzz, opts.reject_partial, dry).await.map_err(Stop::Tool)? {
+        match run_engine(ctx, base, render(&units), fuzz, opts.reject_partial, dry).await.map_err(|e| Stop::Tool(Box::new(e)))? {
             Err(message) => {
                 let context = failure_context(ctx, &units, &failure_path(&message, &units), fuzz).await;
                 return text_err(format!("Error: native patch failed — {message}{context}"));
@@ -913,7 +912,7 @@ async fn write_rest(ctx: &ToolContext, renames: &[RenameOp], entries: &[&Entry])
     // before each rename itself, so what it answers is what the disk holds.
     if let Err(e) = publish_guarded(ctx, "apply_patch", ctx.files.write_batch_cancellable(ctx.io.durability, writes.clone(), ctx.cancel.clone())).await? {
         if let FsErrorKind::Cancelled { left } = &e.kind {
-            return Err(Stop::Tool(cancelled_write(left)));
+            return Err(Stop::Tool(Box::new(cancelled_write(left))));
         }
         let at = e.path.clone().unwrap_or_else(|| writes[0].path.clone());
         let name = shown(ctx, &at);
@@ -928,11 +927,11 @@ async fn write_rest(ctx: &ToolContext, renames: &[RenameOp], entries: &[&Entry])
                 _ => format!("Error: apply_patch: {name} changed on disk during the patch; re-read it and retry"),
             });
         }
-        return Err(Stop::Tool(fs_failure(&e, &name)));
+        return Err(Stop::Tool(Box::new(fs_failure(&e, &name))));
     }
     for (from, to) in recased {
         if let Err(e) = publish_guarded(ctx, "apply_patch", ctx.files.rename(ctx.io.durability, from, to.clone(), true)).await? {
-            return Err(Stop::Tool(fs_failure(&e, &shown(ctx, &to))));
+            return Err(Stop::Tool(Box::new(fs_failure(&e, &shown(ctx, &to)))));
         }
     }
     for path in removes {
@@ -943,7 +942,7 @@ async fn write_rest(ctx: &ToolContext, renames: &[RenameOp], entries: &[&Entry])
                 let why = fs_message(&e, "unlink", path.as_path());
                 return text_err(format!("Error: apply_patch: V4A rename failed for {} → {} ({why})", op.shown_src, op.shown_dest));
             }
-            return Err(Stop::Tool(fs_failure(&e, &shown(ctx, &path))));
+            return Err(Stop::Tool(Box::new(fs_failure(&e, &shown(ctx, &path)))));
         }
     }
     Ok(())
@@ -985,7 +984,7 @@ fn into_text(r: R<String>) -> Result<String, ToolError> {
     match r {
         Ok(t) => Ok(t),
         Err(Stop::Text(t)) => Ok(t),
-        Err(Stop::Tool(e)) => Err(e),
+        Err(Stop::Tool(e)) => Err(*e),
     }
 }
 
@@ -1150,7 +1149,7 @@ async fn rename_unit(ctx: &ToolContext, base: &AbsPath, unit: &Section, display:
 fn aborted_unit(stop: Stop) -> R<String> {
     match stop {
         Stop::Tool(e) if matches!(e.code, ToolErrorCode::Cancelled) => {
-            Ok(if e == cancelled() { "Error: apply_patch aborted".to_owned() } else { e.message_for_model })
+            Ok(if *e == cancelled() { "Error: apply_patch aborted".to_owned() } else { e.message_for_model })
         }
         other => Err(other),
     }

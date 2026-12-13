@@ -84,18 +84,21 @@ pub struct ProviderLayer {
     grok: Mutex<HashMap<PathBuf, Arc<GrokCredential>>>,
 }
 
+/// Dependencies for constructing [`ProviderLayer`].
+pub struct ProviderLayerDeps {
+    pub http: Arc<dyn HttpSend>,
+    pub post: Arc<dyn JsonPost>,
+    pub io: CredentialIo,
+    pub default_file: DefaultFile,
+    pub versions: Arc<ClientVersions>,
+    pub registry: Arc<ProviderRegistry>,
+    pub now: Clock,
+    pub codex: CodexClient,
+}
+
 impl ProviderLayer {
-    #[allow(clippy::too_many_arguments, reason = "preserve the established public provider-layer constructor and independent injected capabilities")]
-    pub fn new(
-        http: Arc<dyn HttpSend>,
-        post: Arc<dyn JsonPost>,
-        io: CredentialIo,
-        default_file: DefaultFile,
-        versions: Arc<ClientVersions>,
-        registry: Arc<ProviderRegistry>,
-        now: Clock,
-        codex: CodexClient,
-    ) -> Self {
+    pub fn new(deps: ProviderLayerDeps) -> Self {
+        let ProviderLayerDeps { http, post, io, default_file, versions, registry, now, codex } = deps;
         Self { http, post, io, default_file, versions, registry, now, codex, probe: LateProbe::default(), grok: Mutex::default() }
     }
 

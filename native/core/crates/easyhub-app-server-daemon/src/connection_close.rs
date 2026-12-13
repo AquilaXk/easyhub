@@ -123,19 +123,22 @@ impl Bound for ConnectionOwnersCell {
     }
 }
 
+pub struct CoreConnectionOwners {
+    pub terminal: Arc<TerminalService>,
+    pub screen: Arc<ScreenSessions>,
+    pub workspace: Arc<WorkspaceService>,
+    pub system: Arc<SystemService>,
+    pub devices: Arc<DeviceRegistry>,
+    pub live_view: Arc<crate::live_view::LiveViewService>,
+    pub scm: Arc<ScmService>,
+    pub browser_engine: Arc<crate::browser_engine_service::BrowserEngineService>,
+}
+
 impl ConnectionOwners {
-    #[allow(clippy::too_many_arguments, reason = "Keep the existing composed connection-owner boundary and explicit owner lifetimes unchanged.")]
-    pub fn new(
-        terminal: Arc<TerminalService>,
-        screen: Arc<ScreenSessions>,
-        workspace: Arc<WorkspaceService>,
-        system: Arc<SystemService>,
-        devices: Arc<DeviceRegistry>,
-        live_view: Arc<crate::live_view::LiveViewService>,
-        scm: Arc<ScmService>,
-        browser_engine: Arc<crate::browser_engine_service::BrowserEngineService>,
-    ) -> Self {
-        Self { owners: vec![terminal, screen, workspace, system, devices, live_view, scm, browser_engine] }
+    pub fn new(owners: CoreConnectionOwners) -> Self {
+        Self {
+            owners: vec![owners.terminal, owners.screen, owners.workspace, owners.system, owners.devices, owners.live_view, owners.scm, owners.browser_engine],
+        }
     }
 
     /// One more owner of per-connection state, released after the others (the connections service: a window's connect attempts and

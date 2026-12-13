@@ -76,12 +76,11 @@ pub struct MediaGrant {
 }
 
 /// How a phone's frames travel once it is authenticated.
-#[allow(clippy::large_enum_variant, reason = "Keep the single-owned fixed channel and replay state inline without an additional legacy connection allocation")]
 enum Link {
     /// The handshake has not completed.
     Pending,
     /// One sealed frame per relay frame.
-    Legacy(Channel),
+    Legacy(Box<Channel>),
     /// The MXT stream: relay frames carry transport messages, a direct peer may carry them too.
     Transport(Arc<TransportSession>),
 }
@@ -108,10 +107,6 @@ struct Client {
 }
 
 /// What one frame from a phone amounts to.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "Preserve the public handshake result that moves Channel directly into its transport session without boxing its payload"
-)]
 pub enum Received {
     /// Traffic of the previous leg, or an unrelated hello: dropped, never acted on.
     Dropped,
@@ -123,7 +118,7 @@ pub enum Received {
     Transport { session: Arc<TransportSession>, message: Vec<u8> },
     /// The handshake completed and negotiated the transport: the channel moves into a transport
     /// session, whose first message is the e2ee-ready text in `ready`.
-    TransportReady { channel: Channel, ready: Vec<u8> },
+    TransportReady { channel: Box<Channel>, ready: Vec<u8> },
     /// The client must be closed for this reason.
     Close(&'static str),
 }
@@ -381,11 +376,11 @@ fn handshake(identity: &ServerIdentity, client: &mut Client, text: &str, ready: 
     client.media_key = channel.media_key().copied();
     if channel.transport_enabled() {
         // Its first message is `e2ee-ready`, sent as record 1 once the session runs.
-        return Received::TransportReady { channel, ready: bytes.into_bytes() };
+        return Received::TransportReady { channel: Box::new(channel), ready: bytes.into_bytes() };
     }
     match channel.seal(bytes.as_bytes(), false) {
         Ok(sealed) => {
-            client.link = Link::Legacy(channel);
+            client.link = Link::Legacy(Box::new(channel));
             Received::Ready(vec![sealed])
         }
         Err(_) => Received::Close("relay encryption authentication failed"),

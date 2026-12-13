@@ -48,6 +48,15 @@ const MAX_BUFFER_RATIO: f64 = 0.25;
 /// Minimum share of the compaction trigger before an expired cache compacts a session.
 const COLD_COMPACT_MIN_CONTEXT_PERCENT: f64 = 10.0;
 
+struct CompactionPassSpec<'a> {
+    policy: &'a CompactPolicy,
+    trigger_kind: CompactTrigger,
+    pressure: u64,
+    budget: u64,
+    reactive: bool,
+    require_reduction: bool,
+}
+
 /// Everything the policy is resolved from; the host reads config and the
 /// route's catalog row into it.
 #[derive(Clone, Debug, Default)]
@@ -536,7 +545,8 @@ impl Run {
         if !should {
             return Ok(false);
         }
-        Ok(self.run_compaction(compactor, &policy, trigger_kind, pressure, budget, reactive, require_reduction).await? == Ran::Changed)
+        Ok(self.run_compaction(compactor, CompactionPassSpec { policy: &policy, trigger_kind, pressure, budget, reactive, require_reduction }).await?
+            == Ran::Changed)
     }
 
     /// The loop's answer to the cache owner's cold decision for the attempt it refused: a delegated agent session
@@ -587,7 +597,13 @@ impl Run {
         if !compactor.reduces(&request).await {
             return Ok(Resolution::Irreducible);
         }
-        match self.run_compaction(compactor, &policy, CompactTrigger::CacheExpired, pressure, budget, false, true).await? {
+        match self
+            .run_compaction(
+                compactor,
+                CompactionPassSpec { policy: &policy, trigger_kind: CompactTrigger::CacheExpired, pressure, budget, reactive: false, require_reduction: true },
+            )
+            .await?
+        {
             Ran::Changed => Ok(Resolution::Compacted),
             Ran::Unchanged => Ok(Resolution::Irreducible),
             Ran::QuietFailure => {
@@ -598,17 +614,8 @@ impl Run {
     }
 
     /// One decided compaction stage: its events, the pass, and the adoption of a changed transcript.
-    #[allow(clippy::too_many_arguments, reason = "the decided pass's own figures, each reported on its events")]
-    async fn run_compaction(
-        &mut self,
-        compactor: std::sync::Arc<dyn Compactor>,
-        policy: &CompactPolicy,
-        trigger_kind: CompactTrigger,
-        pressure: u64,
-        budget: u64,
-        reactive: bool,
-        require_reduction: bool,
-    ) -> Result<Ran, AgentError> {
+    async fn run_compaction(&mut self, compactor: std::sync::Arc<dyn Compactor>, spec: CompactionPassSpec<'_>) -> Result<Ran, AgentError> {
+        let CompactionPassSpec { policy, trigger_kind, pressure, budget, reactive, require_reduction } = spec;
         self.emit(RunEvent::Stage(Stage::Compacting));
         let request_messages = self.messages.clone();
         let request_tools = self.tools.definitions();

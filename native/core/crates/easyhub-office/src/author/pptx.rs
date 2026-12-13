@@ -449,20 +449,19 @@ enum Staged {
     },
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn stage_and_land<H: AuthorHost>(
-    host: &H,
-    call: &AuthorCall<'_>,
-    args: &Value,
-    script: &str,
+struct PptxStageRequest<'a> {
+    args: &'a Value,
+    script: &'a str,
     html: bool,
-    brief: &Value,
-    mode: &str,
-    target: &str,
-    staging: &Path,
-    reusable: Option<&SessionHandle>,
-    keep_staging: &mut bool,
-) -> Result<Staged, AuthorError> {
+    brief: &'a Value,
+    mode: &'a str,
+    target: &'a str,
+    staging: &'a Path,
+    reusable: Option<&'a SessionHandle>,
+}
+
+async fn stage_and_land<H: AuthorHost>(host: &H, call: &AuthorCall<'_>, req: PptxStageRequest<'_>, keep_staging: &mut bool) -> Result<Staged, AuthorError> {
+    let PptxStageRequest { args, script, html, brief, mode, target, staging, reusable } = req;
     let signal = call.signal;
     throw_if_authoring_cancelled(signal, None)?;
     let target_path = Path::new(target);
@@ -519,7 +518,13 @@ pub async fn author_pptx<H: AuthorHost>(host: &H, args: &Value, call: &AuthorCal
     let html = opens_with_markup(&script);
     let brief = parse_authoring_brief(&if html { html_brief_script(&script) } else { script.clone() });
     let mut keep_staging = false;
-    let outcome = stage_and_land(host, call, args, &script, html, &brief, &mode, &target, &staging, reusable.as_ref(), &mut keep_staging).await;
+    let outcome = stage_and_land(
+        host,
+        call,
+        PptxStageRequest { args, script: &script, html, brief: &brief, mode: &mode, target: &target, staging: &staging, reusable: reusable.as_ref() },
+        &mut keep_staging,
+    )
+    .await;
     // A refused or cancelled call discards the stage; a failed replacement that is not a cancellation leaves the valid deck
     // recoverable.
     let keep = keep_staging && !call.signal.is_some_and(CancellationToken::is_cancelled) && matches!(&outcome, Err(error) if !error.is_abort());

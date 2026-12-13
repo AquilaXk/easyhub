@@ -795,14 +795,16 @@ impl MemoryStack {
         // The start reports to the stop record synchronously where each fact becomes true: its admission before the spawn, the attach or the
         // readiness before `ensure` returns (`StackLaunch`). No await separates an established cluster from its record.
         let ensured = PgCluster::ensure(
-            runtime.clone(),
-            &self.data_dir,
-            DEFAULT_PORT,
-            self.lane,
-            self.processes.clone(),
+            crate::memory::pg::cluster::EnsureCluster {
+                runtime: runtime.clone(),
+                profile: &self.data_dir,
+                preferred_port: DEFAULT_PORT,
+                lane: self.lane,
+                processes: self.processes.clone(),
+                start: &self.start,
+                launch: &StackLaunch { stack: self, runtime: &runtime },
+            },
             cancel,
-            &self.start,
-            &StackLaunch { stack: self, runtime: &runtime },
         )
         .await;
         let cluster = match ensured {

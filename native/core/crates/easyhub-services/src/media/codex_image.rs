@@ -234,17 +234,23 @@ fn images_answer(body: &str, engine: &str, output: &Output, label: &'static str)
     Ok(CodexImage { images, mime, revised_prompt: None, actual_model: Some(engine.to_owned()), usage })
 }
 
-#[allow(clippy::too_many_arguments, reason = "one images request's whole input")]
+struct CodexImageCall<'a> {
+    engine: &'a str,
+    model: &'a str,
+    prompt: &'a str,
+    options: &'a Value,
+    output: &'a Output,
+    references: &'a References,
+}
+
 async fn via_images_endpoint(
     http: &dyn JsonPost,
     session: &dyn CodexSession,
     auth: &CodexAuth,
-    (engine, prompt): (&str, &str),
-    options: &Value,
-    output: &Output,
-    references: &References,
+    call: &CodexImageCall<'_>,
     cancel: &CancellationToken,
 ) -> Result<Option<CodexImage>, AdapterError> {
+    let CodexImageCall { engine, prompt, options, output, references, .. } = *call;
     // This branch is its own target: the images endpoint and its model, prepared here and again for the Responses fallback.
     let url = images_url(session, if references.is_empty() { "images/generations" } else { "images/edits" });
     let account = auth.account_id.clone().unwrap_or_default();
@@ -300,17 +306,14 @@ fn collect_image(event: &Value, state: &mut StreamState) {
     }
 }
 
-#[allow(clippy::too_many_arguments, reason = "one hosted-tool request's whole input")]
 async fn via_responses(
     http: &dyn JsonPost,
     session: &dyn CodexSession,
     auth: &CodexAuth,
-    (engine, model, prompt): (&str, &str, &str),
-    options: &Value,
-    output: &Output,
-    references: &References,
+    call: &CodexImageCall<'_>,
     cancel: &CancellationToken,
 ) -> Result<CodexImage, AdapterError> {
+    let CodexImageCall { engine, model, prompt, options, output, references } = *call;
     let (endpoint, account) = (session.responses_url(), auth.account_id.clone().unwrap_or_default());
     let references = references.prepare(&Target { endpoint: &endpoint, account: &account, model, operation: "responses-image" }).await?;
     // Reference images ride as input_image parts on the user turn: the same shape the chat path
@@ -397,7 +400,6 @@ async fn via_responses(
 
 /// `generateImage({ model, prompt, options, references, signal })`: `engine` draws the image, under the
 /// orchestrator `model` when the hosted tool is the route.
-#[allow(clippy::too_many_arguments, reason = "one generation's whole input")]
 pub async fn generate_image(
     http: &dyn JsonPost,
     session: &dyn CodexSession,
@@ -417,10 +419,11 @@ pub async fn generate_image(
     // Discovery and generation must report the same client version; otherwise a newly discovered
     // model can still be rejected by the Codex version gate.
     session.warm_version().await;
-    if let Some(image) = via_images_endpoint(http, session, &auth, (engine, prompt), options, &output, references, cancel).await? {
+    let call = CodexImageCall { engine, model, prompt, options, output: &output, references };
+    if let Some(image) = via_images_endpoint(http, session, &auth, &call, cancel).await? {
         return Ok(image);
     }
-    via_responses(http, session, &auth, (engine, model, prompt), options, &output, references, cancel).await
+    via_responses(http, session, &auth, &call, cancel).await
 }
 
 /// The `openai` lane: `engine` draws on the public Images API under the key.

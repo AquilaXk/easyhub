@@ -53,10 +53,10 @@ use super::computer_command::host_command;
 use super::computer_command::text;
 use super::computer_command::validate;
 use super::computer_frames::normalized_to_pixel;
-use super::computer_frames::project_box_in_space;
 use super::computer_frames::project_point_in_space;
 use super::computer_frames::space_mismatch_message;
 use super::computer_frames::stale_frame_error;
+use super::computer_frames::{BoxProjection, project_box_in_space};
 use super::computer_policy;
 use super::computer_recovery::lead_code;
 use super::computer_recovery::recapture_window;
@@ -279,22 +279,26 @@ fn truthy(value: &Value) -> bool {
 
 /// `canonicalComputerResultText`: the reply text with the call's own action and mode, the act steps in the tool's names, the host's
 /// diagnostics left out, elements and OCR text one line each and a recovery for a failure that names a code.
-#[cfg_attr(not(test), expect(dead_code, reason = "unit tests cover default frame-pixel canonicalization through canonical_text"))]
-fn canonical_text(reply: &str, action: &str, input: &Value) -> String {
-    canonical_text_in_space(reply, action, input, CoordinateSpace::FramePixels, None, None, None, None)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn canonical_text_in_space(
-    reply: &str,
-    action: &str,
-    input: &Value,
+struct CanonicalFrameCtx<'a> {
     space: CoordinateSpace,
     zoom_region: Option<[i64; 4]>,
-    reply_frame: Option<&HostFrameMeta>,
+    reply_frame: Option<&'a HostFrameMeta>,
     image_dims: Option<(i64, i64)>,
-    frames: Option<&Mutex<HostFrameCache>>,
-) -> String {
+    frames: Option<&'a Mutex<HostFrameCache>>,
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "unit tests cover default frame-pixel canonicalization through canonical_text"))]
+fn canonical_text(reply: &str, action: &str, input: &Value) -> String {
+    canonical_text_in_space(
+        reply,
+        action,
+        input,
+        CanonicalFrameCtx { space: CoordinateSpace::FramePixels, zoom_region: None, reply_frame: None, image_dims: None, frames: None },
+    )
+}
+
+fn canonical_text_in_space(reply: &str, action: &str, input: &Value, ctx: CanonicalFrameCtx<'_>) -> String {
+    let CanonicalFrameCtx { space, zoom_region, reply_frame, image_dims, frames } = ctx;
     let operation = input.get("operation");
     if action == "clipboard" && input.get("operation").and_then(Value::as_str) == Some("read") {
         return reply.to_owned();
@@ -604,7 +608,12 @@ fn tool_result(
     frames: &Mutex<HostFrameCache>,
 ) -> Result<Vec<ToolPart>, ComputerError> {
     let image_dims = decoded_image_dimensions(reply.image.as_ref());
-    let text = canonical_text_in_space(&reply.text, action, input, space, zoom_region, reply.frame.as_ref(), image_dims, Some(frames));
+    let text = canonical_text_in_space(
+        &reply.text,
+        action,
+        input,
+        CanonicalFrameCtx { space, zoom_region, reply_frame: reply.frame.as_ref(), image_dims, frames: Some(frames) },
+    );
     if reply.is_error || canonical_is_error(&text, action, input) {
         return Err(reported(text));
     }
@@ -658,14 +667,14 @@ fn project_host_element_bounds(row: &mut Value, frame_w: i64, frame_h: i64) {
             edges[2].as_f64().filter(|n| n.is_finite()),
             edges[3].as_f64().filter(|n| n.is_finite()),
         )
-        && let Some(projected) = project_box_in_space(x, y, w, h, 0, 0, frame_w, frame_h, frame_w, frame_h, CoordinateSpace::Normalized1000)
+        && let Some(projected) = project_box_in_space(BoxProjection::in_frame([x, y, w, h], (frame_w, frame_h)), CoordinateSpace::Normalized1000)
     {
         fields.insert("bounds".into(), json!(projected));
         return;
     }
     let num = |key: &str| fields.get(key).and_then(Value::as_f64).filter(|n| n.is_finite());
     if let (Some(x), Some(y), Some(w), Some(h)) = (num("x"), num("y"), num("width"), num("height"))
-        && let Some(projected) = project_box_in_space(x, y, w, h, 0, 0, frame_w, frame_h, frame_w, frame_h, CoordinateSpace::Normalized1000)
+        && let Some(projected) = project_box_in_space(BoxProjection::in_frame([x, y, w, h], (frame_w, frame_h)), CoordinateSpace::Normalized1000)
     {
         fields.insert("bounds".into(), json!(projected));
     }
@@ -679,7 +688,7 @@ fn project_host_ocr_rows(ocr: &mut Map<String, Value>, frame_w: i64, frame_h: i6
             let rect = (field_num(row, "x"), field_num(row, "y"), field_num(row, "width"), field_num(row, "height"));
             let center = (field_num(row, "center_x"), field_num(row, "center_y"));
             if let (Some(x), Some(y), Some(w), Some(h)) = rect
-                && let Some([nx, ny, nw, nh]) = project_box_in_space(x, y, w, h, 0, 0, frame_w, frame_h, frame_w, frame_h, CoordinateSpace::Normalized1000)
+                && let Some([nx, ny, nw, nh]) = project_box_in_space(BoxProjection::in_frame([x, y, w, h], (frame_w, frame_h)), CoordinateSpace::Normalized1000)
             {
                 row.insert("x".into(), json!(nx));
                 row.insert("y".into(), json!(ny));
@@ -808,7 +817,7 @@ fn rewrite_plain_frame_text(
                 let Some((x, y)) = xy.split_once(',') else { return line.to_owned() };
                 let Some((bw, bh)) = wh.split_once('x') else { return line.to_owned() };
                 if let (Ok(x), Ok(y), Ok(bw), Ok(bh)) = (x.parse::<f64>(), y.parse::<f64>(), bw.parse::<f64>(), bh.parse::<f64>())
-                    && let Some([nx, ny, nw, nh]) = project_box_in_space(x, y, bw, bh, 0, 0, w, h, w, h, CoordinateSpace::Normalized1000)
+                    && let Some([nx, ny, nw, nh]) = project_box_in_space(BoxProjection::in_frame([x, y, bw, bh], (w, h)), CoordinateSpace::Normalized1000)
                 {
                     return format!("[{nx},{ny} {nw}x{nh}] {label}");
                 }

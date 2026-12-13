@@ -56,11 +56,10 @@ pub struct SkillResource {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
-#[allow(clippy::large_enum_variant, reason = "Keep the public skill result and by-value resource ownership without a new per-load allocation")]
 pub enum SkillLoad {
     Refused(SkillRefusal),
     NotFound,
-    Loaded(SkillResource),
+    Loaded(Box<SkillResource>),
 }
 
 /// Why the catalog could not answer. Never folded into "no skills" or "not found".
@@ -312,7 +311,7 @@ impl SkillCatalog {
             return Ok(SkillLoad::Refused(refusal));
         }
         Ok(match self.resource_from(&skills, name).await? {
-            Some(resource) => SkillLoad::Loaded(resource),
+            Some(resource) => SkillLoad::Loaded(Box::new(resource)),
             None => SkillLoad::NotFound,
         })
     }

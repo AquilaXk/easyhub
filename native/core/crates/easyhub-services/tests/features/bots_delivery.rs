@@ -147,16 +147,16 @@ fn build(world: &Arc<World>, clock: &Arc<FixedClock>, dir: &std::path::Path, wit
     if with_live {
         live.set(Some(Arc::new(Live(world.clone()))));
     }
-    let delivery = AgentHomeDelivery::new(
-        Arc::new(Threads(world.clone())),
-        Arc::new(Directory(world.clone())),
+    let delivery = AgentHomeDelivery::new(easyhub_services::bots::delivery::home::HomeDeliveryDeps {
+        threads: Arc::new(Threads(world.clone())),
+        directory: Arc::new(Directory(world.clone())),
         live,
-        Arc::new(NoRooms),
-        queue.clone(),
-        clock.clone(),
-        Arc::new(Retries(world.clone())),
-        DeliveryConfig::node(),
-    );
+        room_relay: Arc::new(NoRooms),
+        queue: queue.clone(),
+        clock: clock.clone(),
+        retry: Arc::new(Retries(world.clone())),
+        config: DeliveryConfig::node(),
+    });
     (delivery, queue)
 }
 

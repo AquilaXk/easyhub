@@ -148,6 +148,23 @@ pub struct Evaluator<'a> {
     no_refs: HashSet<Ref>,
 }
 
+pub struct TextContentRequest<'a> {
+    pub content: Vec<u8>,
+    pub stream_id: Option<&'a str>,
+    pub resources: &'a Arc<Dict>,
+    pub manager: StateManager,
+    pub prev_refs: &'a [String],
+    pub depth: usize,
+}
+
+struct TextRunCtx<'a, 'b> {
+    resources: &'a Arc<Dict>,
+    builder: &'a mut Builder<'b>,
+    cache: &'a mut EmptyCache,
+    seen: &'a [String],
+    depth: usize,
+}
+
 impl<'a> Evaluator<'a> {
     pub fn new(document: &'a Document, fonts: &'a FontLoader, view_box: [f64; 4]) -> Self {
         Evaluator {
@@ -163,17 +180,8 @@ impl<'a> Evaluator<'a> {
     /// `getTextContent` of a stream: the items go to `sink` in the order pdf.js enqueues them. `stream_id` is the
     /// reference the stream was fetched as (a form met again through itself is an error), `prev_refs` the forms that
     /// are being read around it.
-    #[allow(clippy::too_many_arguments)]
-    pub fn get_text_content(
-        &self,
-        content: Vec<u8>,
-        stream_id: Option<&str>,
-        resources: &Arc<Dict>,
-        mut manager: StateManager,
-        prev_refs: &[String],
-        sink: &mut TextContent,
-        depth: usize,
-    ) -> Result<()> {
+    pub fn get_text_content(&self, req: TextContentRequest<'_>, sink: &mut TextContent) -> Result<()> {
+        let TextContentRequest { content, stream_id, resources, mut manager, prev_refs, depth } = req;
         let mut seen: Vec<String> = prev_refs.to_vec();
         if let Some(id) = stream_id {
             if prev_refs.iter().any(|reference| reference == id) {
@@ -184,7 +192,8 @@ impl<'a> Evaluator<'a> {
         let mut pre = Preprocessor::new(content, self.xref)?;
         let mut builder = Builder::new(sink, self.view_box);
         let mut cache = EmptyCache::default();
-        let outcome = self.run(&mut pre, &mut manager, resources, &mut builder, &mut cache, &seen, depth);
+        let mut ctx = TextRunCtx { resources, builder: &mut builder, cache: &mut cache, seen: &seen, depth };
+        let outcome = self.run(&mut pre, &mut manager, &mut ctx);
         match outcome {
             Ok(()) => {
                 builder.flush();
@@ -233,17 +242,9 @@ impl<'a> Evaluator<'a> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn run(
-        &self,
-        pre: &mut Preprocessor<'_>,
-        manager: &mut StateManager,
-        resources: &Arc<Dict>,
-        builder: &mut Builder<'_>,
-        cache: &mut EmptyCache,
-        seen: &[String],
-        depth: usize,
-    ) -> Result<()> {
+    fn run(&self, pre: &mut Preprocessor<'_>, manager: &mut StateManager, ctx: &mut TextRunCtx<'_, '_>) -> Result<()> {
+        let TextRunCtx { resources, builder, cache, seen, depth } = ctx;
+        let depth = *depth;
         loop {
             self.xref.guard().tick()?;
             let Some((op, args)) = pre.read(manager)? else {
@@ -332,7 +333,7 @@ impl<'a> Evaluator<'a> {
                     {
                         continue;
                     }
-                    let outcome = self.paint_xobject(name, resources, manager, builder, cache, seen, depth);
+                    let outcome = self.paint_xobject(name, manager, &mut TextRunCtx { resources, builder, cache, seen, depth });
                     self.swallow("XObject", outcome)?;
                 }
                 TextOp::SetGState => {
@@ -402,17 +403,9 @@ impl<'a> Evaluator<'a> {
 
     /// `Do`: a form XObject is read with the state it is invoked in (its matrix applied, its own resources when it
     /// has them); an XObject of another kind, or a form that showed nothing, is remembered as empty.
-    #[allow(clippy::too_many_arguments)]
-    fn paint_xobject(
-        &self,
-        name: Option<&str>,
-        resources: &Arc<Dict>,
-        manager: &StateManager,
-        builder: &mut Builder<'_>,
-        cache: &mut EmptyCache,
-        seen: &[String],
-        depth: usize,
-    ) -> Result<()> {
+    fn paint_xobject(&self, name: Option<&str>, manager: &StateManager, ctx: &mut TextRunCtx<'_, '_>) -> Result<()> {
+        let TextRunCtx { resources, builder, cache, seen, depth } = ctx;
+        let depth = *depth;
         let Some(name) = name else {
             return Err(PdfError::Format("XObject must be referred to by name.".to_owned()));
         };
@@ -453,7 +446,17 @@ impl<'a> Evaluator<'a> {
         };
         let content = stream.decode(self.xref.filters().as_ref(), self.xref.guard())?;
         let before = builder.sink.items.len();
-        self.get_text_content(content, stream.dict.obj_id.as_deref(), &form_resources, form_manager, seen, &mut *builder.sink, depth + 1)?;
+        self.get_text_content(
+            TextContentRequest {
+                content,
+                stream_id: stream.dict.obj_id.as_deref(),
+                resources: &form_resources,
+                manager: form_manager,
+                prev_refs: seen,
+                depth: depth + 1,
+            },
+            &mut *builder.sink,
+        )?;
         if builder.sink.items.len() == before {
             cache.set(name, stream.dict.obj_id.as_deref());
         }

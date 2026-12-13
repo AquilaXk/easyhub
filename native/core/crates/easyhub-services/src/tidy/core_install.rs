@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use crate::lane::in_lane;
 
 use super::catalog::{engine_entry, engines};
-use super::install::{OnProgress, install_engines, managed_engine_dir, managed_tools_dir, manifest_asset, read_engines_manifest};
+use super::install::{InstallEnginesRequest, OnProgress, install_engines, managed_engine_dir, managed_tools_dir, manifest_asset, read_engines_manifest};
 use super::install_job::{InstallJob, TIDY_CORE_ENGINE_IDS};
 use super::process::{Processes, which};
 use super::resolve::{HostModuleProbe, ResolveOptions, Resolved, probe_host_managed_module, resolve_engines};
@@ -236,9 +236,19 @@ async fn install_pending(job: &Arc<InstallJob>, options: &CoreInstall<'_>, manif
         let shared = job.clone();
         Arc::new(move |id, received, total| shared.track_download(id, received.max(0) as u64, total.max(0) as u64))
     };
-    let outcome =
-        install_engines(&options.processes, pending, Some(manifest), options.plugin_data, "auto", true, options.fetcher, &options.cancel, Some(progress), None)
-            .await;
+    let outcome = install_engines(InstallEnginesRequest {
+        processes: &options.processes,
+        ids: pending,
+        manifest: Some(manifest),
+        plugin_data: options.plugin_data,
+        policy: "auto",
+        approve_downloads: true,
+        fetcher: options.fetcher,
+        cancel: &options.cancel,
+        on_progress: Some(progress),
+        stall: None,
+    })
+    .await;
     for item in outcome["installed"].as_array().into_iter().flatten() {
         let id = item["id"].as_str().unwrap_or("");
         let version = item["version"].as_str().unwrap_or("").to_owned();

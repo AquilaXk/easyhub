@@ -99,7 +99,21 @@ impl RoomDaemon for DirectoryRoomDaemon {
             meta.insert("roomExchange".into(), Value::String(exchange.to_owned()));
         }
         let thread = ThreadId::from(session_id);
-        Ok(self.directory.submit_chained_turn(&thread, &content_of(prompt), id, options.hop.unwrap_or(0), &[], &meta, room_row).await.is_some())
+        Ok(self
+            .directory
+            .submit_chained_turn(
+                &thread,
+                easyhub_core_session::session::ChainedTurn {
+                    content: &content_of(prompt),
+                    id,
+                    hop: options.hop.unwrap_or(0),
+                    bot_chain: &[],
+                    meta: &meta,
+                    room_row,
+                },
+            )
+            .await
+            .is_some())
     }
 
     /// The room's user Stop of its frozen member submissions in `session_id` ([`SessionDirectory::stop_work`]).

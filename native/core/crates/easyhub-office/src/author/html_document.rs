@@ -184,7 +184,9 @@ pub async fn author_html_document<H: AuthorHost>(host: &H, args: &Value, call: &
         return Err(AuthorError::Failed(format!("author target already exists: {target}; pass overwrite:true to replace it")));
     }
     let staging = staging_target(host, Path::new(&target)).await?;
-    let landed = stage_and_land(host, args, call, &html, format, &mode, &target, &staging, &source_path).await;
+    let landed =
+        stage_and_land(host, args, call, StageRequest { html: &html, format, mode: &mode, target: &target, staging: &staging, source_path: &source_path })
+            .await;
     release_staging_target(host, &staging).await;
     let (run, session) = match landed? {
         Landed::Refused(answer) => return Ok(answer),
@@ -254,18 +256,17 @@ enum Landed {
     Opened { run: Value, session: crate::session::SessionHandle },
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn stage_and_land<H: AuthorHost>(
-    host: &H,
-    args: &Value,
-    call: &AuthorCall<'_>,
-    html: &str,
-    format: &str,
-    mode: &str,
-    target: &str,
-    staging: &Path,
-    source_path: &str,
-) -> Result<Landed, AuthorError> {
+struct StageRequest<'a> {
+    html: &'a str,
+    format: &'a str,
+    mode: &'a str,
+    target: &'a str,
+    staging: &'a Path,
+    source_path: &'a str,
+}
+
+async fn stage_and_land<H: AuthorHost>(host: &H, args: &Value, call: &AuthorCall<'_>, req: StageRequest<'_>) -> Result<Landed, AuthorError> {
+    let StageRequest { html, format, mode, target, staging, source_path } = req;
     let signal = call.signal;
     throw_if_authoring_cancelled(signal, None)?;
     let run = run_kind(host, format, html, staging, Path::new(target), call).await?;

@@ -1142,9 +1142,15 @@ impl Agents {
                     handed: make_handed(),
                     temp: None,
                 };
-                self.open_thread_own_server(preset, &program, thread, opening.token(), self.parts.files.clone(), make_open, wake, make_on_exit)
-                    .await
-                    .map(crate::session::OwnedSession::into_parts)
+                self.open_thread_own_server(
+                    crate::host::OwnServerSpec { preset, program: &program, files: self.parts.files.clone(), wake },
+                    thread,
+                    opening.token(),
+                    make_open,
+                    make_on_exit,
+                )
+                .await
+                .map(crate::session::OwnedSession::into_parts)
             }
             // The preset's one server, started by the first session that needs it, serves this one beside the others.
             // An open that fails says why, and leaves the server as it is: only the server's exit ends it.

@@ -89,7 +89,20 @@ fn cached_prompt_has_one_scale_in_live_reading_and_next_turn_pressure() {
             "source": "provider_send", "deltaInput": input, "deltaOutput": 1_245,
             "deltaCachedRead": 405_809, "deltaCacheWrite": 1_943, "deltaPrompt": 407_754
         });
-        usage_change(&header, &delta, &messages, &[], Some(&books), excludes, 1.0, 2.0).unwrap().apply(&mut header);
+        usage_change(
+            &header,
+            easyhub_agent::compact::pressure::UsageChangeInput {
+                delta: &delta,
+                outgoing: &messages,
+                send_tools: &[],
+                books: Some(&books),
+                input_excludes_cache: excludes,
+                sent_at: 1.0,
+                now: 2.0,
+            },
+        )
+        .unwrap()
+        .apply(&mut header);
         let mut next = messages.clone();
         next.push(AgentMessage::assistant("answer", Vec::new()));
         let pressure = send_pressure(&header, &next, &[], &books).tokens.unwrap();

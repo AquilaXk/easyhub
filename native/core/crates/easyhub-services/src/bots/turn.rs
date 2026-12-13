@@ -107,7 +107,21 @@ impl RoutineRuntime {
         let mut selection = args.skill_selection.clone().unwrap_or_else(|| body.clone());
         let mut attachments = args.attachments.clone().unwrap_or(Value::Null);
         if let Some(executor) = args.executor_agent_id.as_deref().filter(|e| !e.is_empty()) {
-            let report = self.run_executor_fire(executor, kind, name, &agent_id, &body, &selection, &attachments, args.cwd.as_deref(), cancel).await?;
+            let report = self
+                .run_executor_fire(
+                    super::executor::ExecutorFire {
+                        agent_id: executor,
+                        kind,
+                        name,
+                        owner_agent_id: &agent_id,
+                        prompt: &body,
+                        skill_selection: &selection,
+                        attachments: &attachments,
+                        cwd: args.cwd.as_deref(),
+                    },
+                    cancel,
+                )
+                .await?;
             let report = easyhub_js::js_trim(&report).to_string();
             if cancel.is_cancelled() {
                 return Err(abort_error(cancel));

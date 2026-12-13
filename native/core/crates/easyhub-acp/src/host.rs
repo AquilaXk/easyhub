@@ -584,38 +584,41 @@ impl Agents {
         cancel_on_drop.disarm();
         Ok(host)
     }
+}
 
+/// Common launch collaborators for dedicated per-session ACP servers.
+pub(crate) struct OwnServerSpec<'a> {
+    pub(crate) preset: &'a AgentPreset,
+    pub(crate) program: &'a Program,
+    pub(crate) files: Arc<dyn TextFiles>,
+    pub(crate) wake: Wake,
+}
+
+impl Agents {
     /// Starts a dedicated server process tree for one session, runs `initialize`, and opens the session on it.
     /// The process starts in `probe_cwd` with a private unpack temp folder, while the ACP session runs in `open.cwd`.
     /// Any cancellation or failure closes the process gracefully via stdin EOF and tracks its tree exit + temp cleanup.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn open_own_server(
         self: &Arc<Self>,
-        preset: &AgentPreset,
-        program: &Program,
+        spec: OwnServerSpec<'_>,
         owner: OwnHostOwner,
         opening: Option<OpeningId>,
-        files: Arc<dyn TextFiles>,
         open: Open<'_>,
-        wake: Wake,
         on_exit: Box<dyn FnOnce() + Send>,
     ) -> Result<OwnedSession, Fault> {
-        self.open_own_server_in_epoch(preset, program, owner, opening, None, files, open, wake, on_exit).await
+        self.open_own_server_in_epoch(spec, owner, opening, None, open, on_exit).await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn open_own_server_in_epoch(
         self: &Arc<Self>,
-        preset: &AgentPreset,
-        program: &Program,
+        spec: OwnServerSpec<'_>,
         owner: OwnHostOwner,
         opening: Option<OpeningId>,
         expected_epoch: Option<u64>,
-        files: Arc<dyn TextFiles>,
         open: Open<'_>,
-        wake: Wake,
         on_exit: Box<dyn FnOnce() + Send>,
     ) -> Result<OwnedSession, Fault> {
+        let OwnServerSpec { preset, program, files, wake } = spec;
         let launch_cwd = AbsPath::new(self.parts.probe_cwd.clone())
             .ok_or_else(|| Fault::Start(format!("{} is not an absolute folder to start the agent in", self.parts.probe_cwd.display())))?;
         let id = self.next_check.fetch_add(1, Ordering::Relaxed);
@@ -1247,18 +1250,15 @@ impl Agents {
     /// Opens a [`ProcessScope::PerSessionServer`] thread session by atomically claiming a ready standby or adopting an
     /// in-flight starting standby first, falling back to cold [`Self::open_own_server`] only on transport/start failure
     /// within the same account epoch.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn open_thread_own_server<'a>(
         self: &Arc<Self>,
-        preset: &'a AgentPreset,
-        program: &'a Program,
+        spec: OwnServerSpec<'a>,
         thread: &ThreadId,
         opening: OpeningId,
-        files: Arc<dyn TextFiles>,
         make_open: impl Fn() -> Open<'a>,
-        wake: Wake,
         make_on_exit: impl Fn() -> Box<dyn FnOnce() + Send>,
     ) -> Result<OwnedSession, Fault> {
+        let OwnServerSpec { preset, program, files, wake } = spec;
         let start_epoch = lock(&self.reserved_standby_epochs)
             .get(thread)
             .filter(|(preset_id, _, _)| preset_id == &preset.id)
@@ -1331,14 +1331,11 @@ impl Agents {
             self.may_open(preset)?;
         }
         self.open_own_server_in_epoch(
-            preset,
-            program,
+            OwnServerSpec { preset, program, files, wake },
             OwnHostOwner::Thread(thread.clone()),
             Some(opening),
             Some(start_epoch),
-            files,
             make_open(),
-            wake,
             make_on_exit(),
         )
         .await
@@ -1800,7 +1797,13 @@ mod tests {
                 temp: None,
             };
             agents_open
-                .open_own_server(&preset_open, &program_open, OwnHostOwner::Thread(thread_open), None, files_open, open, Arc::new(|| {}), Box::new(|| {}))
+                .open_own_server(
+                    OwnServerSpec { preset: &preset_open, program: &program_open, files: files_open, wake: Arc::new(|| {}) },
+                    OwnHostOwner::Thread(thread_open),
+                    None,
+                    open,
+                    Box::new(|| {}),
+                )
                 .await
         });
 
@@ -1949,7 +1952,13 @@ mod tests {
             temp: None,
         };
         let owned = agents
-            .open_own_server(&preset, &program, OwnHostOwner::Thread(ThreadId::from("sess_early_order")), None, files, open, Arc::new(|| {}), Box::new(|| {}))
+            .open_own_server(
+                OwnServerSpec { preset: &preset, program: &program, files, wake: Arc::new(|| {}) },
+                OwnHostOwner::Thread(ThreadId::from("sess_early_order")),
+                None,
+                open,
+                Box::new(|| {}),
+            )
             .await
             .expect("open_own_server succeeds");
         let session = owned.session().clone();
@@ -2313,11 +2322,9 @@ mod tests {
         let opening = agents.begin_opening(thread_a.clone());
         let owned = agents
             .open_thread_own_server(
-                &preset,
-                &program,
+                OwnServerSpec { preset: &preset, program: &program, files: files.clone(), wake: Arc::new(|| {}) },
                 &thread_a,
                 opening.token(),
-                files.clone(),
                 || Open {
                     preset: &preset,
                     program: &program,
@@ -2330,7 +2337,6 @@ mod tests {
                     handed: None,
                     temp: None,
                 },
-                Arc::new(|| {}),
                 || Box::new(|| {}),
             )
             .await
@@ -2396,11 +2402,9 @@ mod tests {
             let opening = agents_open.begin_opening(thread.clone());
             agents_open
                 .open_thread_own_server(
-                    &preset_open,
-                    &program,
+                    OwnServerSpec { preset: &preset_open, program: &program, files: files_open, wake: Arc::new(|| {}) },
                     &thread,
                     opening.token(),
-                    files_open,
                     || Open {
                         preset: &preset_open,
                         program: &program,
@@ -2413,7 +2417,6 @@ mod tests {
                         handed: None,
                         temp: None,
                     },
-                    Arc::new(|| {}),
                     || Box::new(|| {}),
                 )
                 .await
@@ -2573,11 +2576,9 @@ mod tests {
         let opening = agents.begin_opening(thread.clone());
         let result = agents
             .open_thread_own_server(
-                &preset,
-                &program,
+                OwnServerSpec { preset: &preset, program: &program, files, wake: Arc::new(|| {}) },
                 &thread,
                 opening.token(),
-                files,
                 || Open {
                     preset: &preset,
                     program: &program,
@@ -2590,7 +2591,6 @@ mod tests {
                     handed: None,
                     temp: None,
                 },
-                Arc::new(|| {}),
                 || Box::new(|| {}),
             )
             .await;
@@ -2707,11 +2707,9 @@ mod tests {
         let opening = agents.begin_opening(thread.clone());
         let err = agents
             .open_thread_own_server(
-                &preset,
-                &program,
+                OwnServerSpec { preset: &preset, program: &program, files: files.clone(), wake: Arc::new(|| {}) },
                 &thread,
                 opening.token(),
-                files.clone(),
                 || Open {
                     preset: &preset,
                     program: &program,
@@ -2724,7 +2722,6 @@ mod tests {
                     handed: None,
                     temp: None,
                 },
-                Arc::new(|| {}),
                 || Box::new(|| {}),
             )
             .await

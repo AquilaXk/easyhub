@@ -771,8 +771,18 @@ mod tests {
         let store = Arc::new(MediaStore::new(dir.path(), easyhub_rt::testing::tokens().durability_io));
         let store_io = store.with_proof(&easyhub_fsio::Unlaned);
         let source_bytes = png(&solid(256, 144, [255, 255, 255, 255]));
-        let source =
-            store_io.save_asset("image", DREAMINA_LANE, "seedream_5.0_lite", "a blue teapot", json!({}), "image/png", &source_bytes, Map::new()).unwrap();
+        let source = store_io
+            .save_asset(crate::media::SaveAsset {
+                kind: "image",
+                lane: DREAMINA_LANE,
+                model: "seedream_5.0_lite",
+                prompt: "a blue teapot",
+                options: json!({}),
+                mime: "image/png",
+                bytes: &source_bytes,
+                meta: Map::new(),
+            })
+            .unwrap();
         let source_id = source["id"].as_str().unwrap().to_owned();
 
         // Model leaves slightly drifted magenta marker in the added 40px bands: paid result is kept and saved with a warning.

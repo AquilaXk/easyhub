@@ -572,6 +572,16 @@ pub fn decorate_room_view(state: Option<&RoomViewState>, snapshot: &Value, hando
     apply_room_view(snapshot, room_view(state, handoff_questions).as_ref())
 }
 
+/// Inputs to [`SessionDirectory::answer_member_approval`].
+pub struct MemberApprovalAnswer<'a> {
+    pub approval_id: &'a str,
+    pub connection: ConnectionId,
+    pub device: String,
+    pub connection_kind: ConnectionKind,
+    pub origin: easyhub_protocol::Origin,
+    pub decision: Value,
+}
+
 impl SessionDirectory {
     /// The question copies `thread` holds now for the sessions it handed work to (its approvals
     /// section's `handoffQuestions`, the catalog row's `handoffQuestions` a room reads); none when
@@ -595,17 +605,8 @@ impl SessionDirectory {
     /// `approval_id` is not the approval the thread shows (Node refuses then), or when another
     /// decision resolved it first (Node's `result.approved` of the serialized answer). `decision` is the
     /// response's result (`{ approved, reason?, answers?, reply?, remember?, ... }`).
-    #[allow(clippy::too_many_arguments, reason = "Preserve the established approval-answer API and its independent provenance and decision inputs")]
-    pub async fn answer_member_approval(
-        &self,
-        thread: &ThreadId,
-        approval_id: &str,
-        connection: ConnectionId,
-        device: String,
-        connection_kind: ConnectionKind,
-        origin: easyhub_protocol::Origin,
-        decision: Value,
-    ) -> Result<bool, CoreError> {
+    pub async fn answer_member_approval(&self, thread: &ThreadId, answer: MemberApprovalAnswer<'_>) -> Result<bool, CoreError> {
+        let MemberApprovalAnswer { approval_id, connection, device, connection_kind, origin, decision } = answer;
         let Some(handle) = self.handle(thread) else { return Ok(false) };
         let shown = handle.cell.shown_approval.load_full();
         if shown.is_none_or(|request| request.id.0.to_string() != approval_id) {

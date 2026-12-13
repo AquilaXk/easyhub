@@ -1,14 +1,11 @@
 //! The tidy runners against a scripted engine: the command lines they run and what they make of the answers.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use async_trait::async_trait;
 use easyhub_services::tidy::process::ProcessResult;
 use easyhub_services::tidy::runners::{RunRequest, Spawn, runner_for};
-use tokio_util::sync::CancellationToken;
 
 type Call = (String, Vec<String>);
 
@@ -25,16 +22,7 @@ impl Script {
 
 #[async_trait]
 impl Spawn for Script {
-    async fn run(
-        &self,
-        bin: &str,
-        args: &[String],
-        _cwd: &Path,
-        _timeout: Duration,
-        _cancel: Option<&CancellationToken>,
-        _env: Option<&HashMap<String, String>>,
-        _input: Option<Vec<u8>>,
-    ) -> ProcessResult {
+    async fn run(&self, bin: &str, args: &[String], _: easyhub_services::tidy::process::RunOptions<'_>) -> ProcessResult {
         self.calls.lock().unwrap().push((bin.to_owned(), args.to_vec()));
         let mut answers = self.answers.lock().unwrap();
         if answers.is_empty() { ProcessResult::default() } else { answers.remove(0) }

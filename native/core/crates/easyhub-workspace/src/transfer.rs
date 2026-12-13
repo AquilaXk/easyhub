@@ -46,6 +46,15 @@ pub const ZIP_MAX_BYTES: u64 = 64 * 1024 * 1024;
 pub const ZIP_MAX_FILES: usize = 2_000;
 const MAX_OPEN_READS: usize = 64;
 
+struct MeasuredRead<'a> {
+    file: File,
+    version: String,
+    size: u64,
+    name: String,
+    mime: &'a str,
+    cleanup: Option<Cleanup>,
+}
+
 /// The opaque version string of a file's identity, size and modification time.
 pub fn version_string(version: &FileVersion) -> String {
     let text = format!("{}:{}:{}", version.id.key(), version.size, version.mtime_ns);
@@ -1165,11 +1174,11 @@ impl Transfers {
                 return Err(error.into());
             }
         };
-        self.register_measured(owner, file, version, size, name, mime, cleanup)
+        self.register_measured(owner, MeasuredRead { file, version, size, name, mime, cleanup })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn register_measured(&self, owner: &str, file: File, version: String, size: u64, name: String, mime: &str, cleanup: Option<Cleanup>) -> WsResult<Opened> {
+    fn register_measured(&self, owner: &str, measured: MeasuredRead<'_>) -> WsResult<Opened> {
+        let MeasuredRead { file, version, size, name, mime, cleanup } = measured;
         let mut reads = self.reads.lock().expect("transfer reads");
         if reads.len() >= MAX_OPEN_READS {
             drop(reads);
@@ -1270,7 +1279,7 @@ impl Transfers {
         .await?;
         let mut name = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "folder".into());
         name.push_str(".zip");
-        self.register_measured(owner, file, version, size, name, "application/zip", Some(Cleanup(temp)))
+        self.register_measured(owner, MeasuredRead { file, version, size, name, mime: "application/zip", cleanup: Some(Cleanup(temp)) })
     }
     /// `expected`: the version the phone leased (a phone's read names it; a mismatch is `changed`). A phone's transfer also ends
     /// when its file changed, and its idle time starts over with each read.

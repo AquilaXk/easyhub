@@ -1166,7 +1166,20 @@ fn a_providers_reading_describes_only_the_prefix_it_was_taken_for_and_the_route_
     let mut session = header(json!({ "provider": "openai", "model": "m", "contextWindow": 500_000, "compactBoundaryTokens": 500_000 }));
     let call =
         json!({ "source": "provider_send", "deltaInput": 300_000, "deltaOutput": 1_000, "deltaCachedRead": 0, "deltaCacheWrite": 0, "deltaPrompt": 300_000 });
-    usage_change(&session, &call, &sent, &[], Some(&books), false, 1.0, 2.0).unwrap().apply(&mut session);
+    usage_change(
+        &session,
+        easyhub_agent::compact::pressure::UsageChangeInput {
+            delta: &call,
+            outgoing: &sent,
+            send_tools: &[],
+            books: Some(&books),
+            input_excludes_cache: false,
+            sent_at: 1.0,
+            now: 2.0,
+        },
+    )
+    .unwrap()
+    .apply(&mut session);
     let grown = [sent[0].clone(), AgentMessage::assistant("answer", Vec::new()), AgentMessage::user("next")];
     let reading = send_pressure(&session, &grown, &[], &books);
     let growth = meter.messages(&grown[1..]);

@@ -743,7 +743,19 @@ async fn a_confirmed_large_checkout_is_made() {
     assert_eq!(refused.code(), Some(easyhub_scm::worktree::errors::WORKTREE_LARGE_REPO_CONFIRM));
     assert!(ops.create_for_session(&project, scope, "feat", None, true, &cancel).await.is_ok(), "made once confirmed");
     let branch = TxScope { session: "s1", tx_id: "tx2" };
-    let resolved = ops.resolve_branch(&repo.to_string_lossy(), "side", true, None, branch, true, &cancel).await;
+    let resolved = ops
+        .resolve_branch(
+            super::worktree_ops::BranchResolve {
+                project_path: &repo.to_string_lossy(),
+                branch: "side",
+                create: true,
+                start_point: None,
+                scope: branch,
+                confirm_large: true,
+            },
+            &cancel,
+        )
+        .await;
     assert!(resolved.is_ok_and(|resolved| resolved.entry.is_some()), "a new branch's worktree made once confirmed");
 }
 /// The agent tool's spawn admission is this runtime's gate: a spawn for a Lead whose workspace is

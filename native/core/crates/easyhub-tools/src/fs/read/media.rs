@@ -40,6 +40,15 @@ const PDF_RENDER_BATCH: usize = 12;
 const PDF_PAGE_IMAGE_MAX_BYTES: usize = 48 * 1024 * 1024;
 /// A page has a text layer when its text holds this many characters besides white space (`PDF_TEXT_LAYER_MIN_CHARS`).
 const PDF_TEXT_LAYER_MIN_CHARS: usize = 16;
+pub(super) struct DocumentRead<'a> {
+    pub abs: &'a AbsPath,
+    pub stat: &'a easyhub_core_api::domain::fs::FileStat,
+    pub document: Document,
+    pub bytes: &'a [u8],
+    pub pages: Option<&'a JsonValue>,
+    pub mode: Mode,
+}
+
 /// The bytes [`sniffed_image`] reads: the longest signature it checks (WebP's `RIFF....WEBP`).
 const IMAGE_SIGNATURE_BYTES: u64 = 12;
 
@@ -148,17 +157,8 @@ impl ReadTool {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn document(
-        &self,
-        ctx: &ToolContext,
-        abs: &AbsPath,
-        stat: &easyhub_core_api::domain::fs::FileStat,
-        document: Document,
-        bytes: &[u8],
-        pages: Option<&JsonValue>,
-        mode: Mode,
-    ) -> Result<Body, ToolError> {
+    pub(super) async fn document(&self, ctx: &ToolContext, read: DocumentRead<'_>) -> Result<Body, ToolError> {
+        let DocumentRead { abs, stat, document, bytes, pages, mode } = read;
         let mut body = match document {
             // A PDF read records no snapshot (`readMediaFile` calls `_recordReadSnapshot` for OOXML and notebooks only).
             Document::Pdf => return self.pdf(ctx, abs, bytes, stat.len, pages, matches!(mode, Mode::Child { .. })).await,

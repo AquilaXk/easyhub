@@ -275,7 +275,7 @@ impl SessionActor {
         if let Some(after) = &mut self.after_compaction
             && matches!(req.method.as_str(), "thread/clear" | "thread/rewind" | "thread/compact/start")
         {
-            after.waiting.push(Waiting::Request(req, tx));
+            after.waiting.push(Waiting::Request(Box::new(req), tx));
             #[cfg(any(test, feature = "test-support"))]
             self.cell.gate_holds.fetch_add(1, SeqCst);
             return Ok(());
@@ -490,7 +490,7 @@ impl SessionActor {
         };
         match plan.kind {
             PlanKind::StartRun(input, originals_missing, op_ref, typed) => {
-                self.start_run(input, originals_missing, op_ref, Some(reply), plan.prompt, typed);
+                self.start_run(*input, originals_missing, op_ref, Some(reply), plan.prompt, typed);
             }
             PlanKind::StartWake(batch, op_ref, submission) => self.start_completion(batch, op_ref, Some(reply), Some(submission)),
             PlanKind::Records(records, extra) => {
@@ -596,7 +596,7 @@ impl SessionActor {
             let op_ref = self.op_ref(req, None)?;
             self.submitter = submitter;
             let originals_missing = super::super::staged_originals::drop_missing(&mut params.input, &missing);
-            return Ok(Plan { kind: PlanKind::StartRun(params.input, originals_missing, op_ref, typed), value, after: None, prompt: user_prompt });
+            return Ok(Plan { kind: PlanKind::StartRun(Box::new(params.input), originals_missing, op_ref, typed), value, after: None, prompt: user_prompt });
         }
         let qid = new_id();
         let value = json!({ "kind": "queued", "queuedId": qid });

@@ -402,8 +402,17 @@ impl HandedCalls {
             let tools = lock(&lane_tools).clone();
             let progress = crate::execution::ReportScope::over(tool_env.progress.clone());
             let lane_env = ToolEnv { progress: progress.clone(), ..tool_env.clone() };
-            let mut run = Run::new(env, cancel.clone(), provider.clone(), tools, lane_env, config.clone(), Vec::new(), RunCarry::default())
-                .with_shared_repeat(shared_repeat);
+            let mut run = Run::new(crate::RunInputs {
+                env,
+                cancel: cancel.clone(),
+                provider: provider.clone(),
+                tools,
+                tool_env: lane_env,
+                config: config.clone(),
+                messages: Vec::new(),
+                carry: RunCarry::default(),
+            })
+            .with_shared_repeat(shared_repeat);
             run.outside = true;
             Lane { answer_by: run.answer_by.clone(), run, kept, progress }
         };

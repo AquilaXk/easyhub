@@ -236,14 +236,16 @@ impl Executors {
         };
         let pooled = |kind: LaneKind, params: PoolParams| {
             LaneExec::pooled(
-                kind,
-                lane_priority(kind),
-                params.threads,
-                params.max_threads,
-                params.room,
-                params.queue,
-                lane_lease(kind),
-                IDLE_GROWN,
+                pool::PoolSizing {
+                    kind,
+                    priority: lane_priority(kind),
+                    threads: params.threads,
+                    max_threads: params.max_threads,
+                    room: params.room,
+                    queue: params.queue,
+                    lease: lane_lease(kind),
+                    idle_after: IDLE_GROWN,
+                },
                 &priority_failures,
             )
         };

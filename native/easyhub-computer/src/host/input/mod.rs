@@ -282,7 +282,16 @@ impl Host {
         }
         let suffix = if changed { "; target state changed, but the requested goal is not verified" } else { "; refresh state before treating it as complete" };
         let text = format!("{} ({message_target}){suffix}", message);
-        let mut result = self.action_result(action, NATIVE_MESSAGE, "unverifiable", false, &text, None, "background", window);
+        let mut result = self.action_result(crate::host::ActionResult {
+            action,
+            path: NATIVE_MESSAGE,
+            effect: "unverifiable",
+            verified: false,
+            message: &text,
+            code: None,
+            delivery: "background",
+            window,
+        });
         result.insert("state_changed".into(), json!(changed));
         result
     }

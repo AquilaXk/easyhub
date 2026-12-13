@@ -1000,14 +1000,16 @@ async fn a_port_taken_between_the_choice_and_the_bind_moves_the_start_to_the_nex
         Box::pin(async {})
     }));
     let cluster = PgCluster::ensure(
-        PgRuntime::new(&runtime),
-        dir.path(),
-        preferred,
-        easyhub_rt::testing::tokens().durability_io,
-        crate::tidy::process::Processes::for_tests(),
+        crate::memory::pg::cluster::EnsureCluster {
+            runtime: PgRuntime::new(&runtime),
+            profile: dir.path(),
+            preferred_port: preferred,
+            lane: easyhub_rt::testing::tokens().durability_io,
+            processes: crate::tidy::process::Processes::for_tests(),
+            start: &start,
+            launch: &|| true,
+        },
         &tokio_util::sync::CancellationToken::new(),
-        &start,
-        &|| true,
     )
     .await
     .expect("the start moves on to the next port");
@@ -1029,14 +1031,16 @@ async fn a_start_ended_during_initdb_leaves_no_cluster_and_the_next_start_makes_
         async move {
             let processes = crate::tidy::process::Processes::for_tests();
             PgCluster::ensure(
-                runtime,
-                &profile,
-                super::support::preferred_port(),
-                easyhub_rt::testing::tokens().durability_io,
-                processes,
+                crate::memory::pg::cluster::EnsureCluster {
+                    runtime,
+                    profile: &profile,
+                    preferred_port: super::support::preferred_port(),
+                    lane: easyhub_rt::testing::tokens().durability_io,
+                    processes,
+                    start: &Start::node(),
+                    launch: &|| true,
+                },
                 &cancel,
-                &Start::node(),
-                &|| true,
             )
             .await
         }

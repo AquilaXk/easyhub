@@ -597,19 +597,21 @@ fn mid_turn_compaction_for(
     }
 }
 
-/// The compaction the turn makes before its prompt is sent, as a provider's session decides one before a request: due
-/// once the context the last turn left, with the `sending` tokens of what this turn's message adds, reaches the trigger.
-#[allow(clippy::too_many_arguments, reason = "the turn's start hands what it holds of the session's context")]
-fn pre_turn_compaction_due(
-    agents: &Agents,
-    preset: &AgentPreset,
-    thread: &ThreadId,
-    context: &TurnContext,
+struct PreTurnCompaction<'a> {
+    agents: &'a Agents,
+    preset: &'a AgentPreset,
+    thread: &'a ThreadId,
+    context: &'a TurnContext,
     last_context_tokens: Option<u64>,
     header_window: Option<u64>,
-    conversation: &dyn Conversation,
+    conversation: &'a dyn Conversation,
     sending: u64,
-) -> Option<Due> {
+}
+
+/// The compaction the turn makes before its prompt is sent, as a provider's session decides one before a request: due
+/// once the context the last turn left, with the `sending` tokens of what this turn's message adds, reaches the trigger.
+fn pre_turn_compaction_due(input: PreTurnCompaction<'_>) -> Option<Due> {
+    let PreTurnCompaction { agents, preset, thread, context, last_context_tokens, header_window, conversation, sending } = input;
     let policy_due = conversation.compaction_due();
     let cliff_due = last_context_tokens.map(|used| used + sending).and_then(|used| {
         let running = agents.running(thread).filter(|session| session.preset.id == preset.id);
@@ -1049,9 +1051,19 @@ async fn begin(
         _ => None,
     };
     let sending = made.as_ref().map_or(0, |(_, (blocks, ..))| sent_tokens(blocks));
-    if let (Some(_), Some(due)) =
-        (&stored, pre_turn_compaction_due(agents, preset, &thread, context, last_context_tokens, context_window, conversation.as_ref(), sending))
-    {
+    if let (Some(_), Some(due)) = (
+        &stored,
+        pre_turn_compaction_due(PreTurnCompaction {
+            agents,
+            preset,
+            thread: &thread,
+            context,
+            last_context_tokens,
+            header_window: context_window,
+            conversation: conversation.as_ref(),
+            sending,
+        }),
+    ) {
         // The pass shows as a provider's does: the spinner's `compacting` while the summary is made, the divider of the
         // compaction it stores, and the loop's marker of the pass, which the session shows where the loop's would be.
         let _ = surface.stage("compacting").await;
@@ -1555,13 +1567,10 @@ pub async fn ask_once<'a>(
         agents.await_ephemeral_stops(&preset.id).await;
         agents
             .open_own_server(
-                preset,
-                &program,
+                crate::host::OwnServerSpec { preset, program: &program, files: agents.parts.files.clone(), wake: Arc::new(|| {}) },
                 crate::host::OwnHostOwner::Ephemeral(None),
                 None,
-                agents.parts.files.clone(),
                 open,
-                Arc::new(|| {}),
                 Box::new(|| {}),
             )
             .await

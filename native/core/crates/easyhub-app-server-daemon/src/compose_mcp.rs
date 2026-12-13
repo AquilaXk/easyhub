@@ -656,16 +656,16 @@ pub async fn mcp_services(inputs: McpInputs) -> McpComposed {
         home.clone(),
         inputs.toasts.clone(),
     ));
-    let skills = Arc::new(SkillsService::new(
-        catalog.clone(),
+    let skills = Arc::new(SkillsService::new(easyhub_mcp::skills_service::SkillsServiceDeps {
+        catalog: catalog.clone(),
         settings,
-        ext_config,
+        config: ext_config,
         host,
-        inputs.project_workspaces.clone(),
-        tokens.maintenance_io,
-        tokens.durability_io,
-        data_dir.clone(),
-    ));
+        projects: inputs.project_workspaces.clone(),
+        maintenance: tokens.maintenance_io,
+        durability: tokens.durability_io,
+        data_dir: data_dir.clone(),
+    }));
     glue_host.bind_skills(skills.clone());
     extension_host.bind(glue_host);
     let skills: Arc<dyn DomainService> = skills;

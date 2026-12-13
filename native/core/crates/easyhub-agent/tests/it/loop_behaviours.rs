@@ -364,16 +364,16 @@ async fn with_todos(h: &Harness, list: &Arc<List>, tools: Vec<Arc<dyn Tool>>) ->
     let mut env = h.run_env();
     env.guards = Arc::new(guards);
     let names = tools.iter().map(|t| t.spec().name.clone()).collect();
-    Run::new(
+    Run::new(easyhub_agent::RunInputs {
         env,
-        h.cancel.clone(),
-        h.provider.clone(),
-        ToolSet::with_builtins(tools, names),
-        h.tool_env(),
-        config(),
-        vec![AgentMessage::user("go")],
-        RunCarry::default(),
-    )
+        cancel: h.cancel.clone(),
+        provider: h.provider.clone(),
+        tools: ToolSet::with_builtins(tools, names),
+        tool_env: h.tool_env(),
+        config: config(),
+        messages: vec![AgentMessage::user("go")],
+        carry: RunCarry::default(),
+    })
 }
 
 fn todo_tool(list: &Arc<List>) -> Arc<dyn Tool> {
@@ -1209,7 +1209,16 @@ async fn a_registry_tool_the_session_does_not_offer_gets_its_arguments_coerced_t
         turn(vec![text("fin"), done(StopReason::EndTurn)]),
     ]);
     let tools = ToolSet::new(Vec::new()).with_registry(Arc::new(OnlyRegistry(office.clone())), None);
-    let run = Run::new(h.run_env(), h.cancel.clone(), h.provider.clone(), tools, h.tool_env(), config(), vec![AgentMessage::user("go")], RunCarry::default());
+    let run = Run::new(easyhub_agent::RunInputs {
+        env: h.run_env(),
+        cancel: h.cancel.clone(),
+        provider: h.provider.clone(),
+        tools,
+        tool_env: h.tool_env(),
+        config: config(),
+        messages: vec![AgentMessage::user("go")],
+        carry: RunCarry::default(),
+    });
     let output = finish(run).await;
     assert_eq!(*office.received.lock().unwrap(), [json!({"count": 3, "design": {"a": 1}, "note": "{\"x\":1}", "other": "3.5"})]);
     let ghost = dump(&output.transcript).into_iter().find(|l| l.starts_with("tool#c2(")).unwrap();
@@ -1276,16 +1285,16 @@ async fn guarded(
     h.failures = Some(breaks.clone());
     let names = tools.iter().map(|t| t.spec().name.clone()).collect();
     let carry = RunCarry { prefix_guard: guard, ..RunCarry::default() };
-    let run = Run::new(
-        h.run_env(),
-        h.cancel.clone(),
-        h.provider.clone(),
-        ToolSet::with_builtins(tools, names),
-        h.tool_env(),
-        RunConfig::new(ThreadId::from("t"), TurnId::from("r"), model),
+    let run = Run::new(easyhub_agent::RunInputs {
+        env: h.run_env(),
+        cancel: h.cancel.clone(),
+        provider: h.provider.clone(),
+        tools: ToolSet::with_builtins(tools, names),
+        tool_env: h.tool_env(),
+        config: RunConfig::new(ThreadId::from("t"), TurnId::from("r"), model),
         messages,
         carry,
-    );
+    });
     let ended = run.run().await;
     let records = breaks.0.lock().unwrap().clone();
     (ended, records, h.provider.requests().len())
@@ -1363,7 +1372,16 @@ async fn a_break_the_prefix_guard_finds_is_kept_on_the_session_record_with_its_r
         let names = tools.iter().map(|t| t.spec().name.clone()).collect();
         let cfg = RunConfig::new(ThreadId::from("t"), TurnId::from("r"), model);
         let messages = vec![system("rules"), AgentMessage::user("one")];
-        let run = Run::new(h.run_env(), h.cancel.clone(), h.provider.clone(), ToolSet::with_builtins(tools, names), h.tool_env(), cfg, messages, carry);
+        let run = Run::new(easyhub_agent::RunInputs {
+            env: h.run_env(),
+            cancel: h.cancel.clone(),
+            provider: h.provider.clone(),
+            tools: ToolSet::with_builtins(tools, names),
+            tool_env: h.tool_env(),
+            config: cfg,
+            messages,
+            carry,
+        });
         run.run().await.unwrap_or_else(|f| panic!("{}", f.error)).carry
     }
     let first = turn_of("m", vec![], RunCarry::default()).await;
@@ -1644,16 +1662,16 @@ async fn cache_reads(provider: &str, read: u64) -> Vec<serde_json::Map<String, J
         let breaks = Arc::new(CacheBreaks::default());
         h.failures = Some(breaks.clone());
         let carry = RunCarry { prefix_guard: guard.take(), ..RunCarry::from_saved(&header) };
-        let run = Run::new(
-            h.run_env(),
-            h.cancel.clone(),
-            h.provider.clone(),
-            ToolSet::with_builtins(Vec::new(), Vec::new()),
-            h.tool_env(),
-            config(),
-            messages.clone(),
+        let run = Run::new(easyhub_agent::RunInputs {
+            env: h.run_env(),
+            cancel: h.cancel.clone(),
+            provider: h.provider.clone(),
+            tools: ToolSet::with_builtins(Vec::new(), Vec::new()),
+            tool_env: h.tool_env(),
+            config: config(),
+            messages: messages.clone(),
             carry,
-        );
+        });
         let output = finish(run).await;
         header.extend(output.carry.to_saved());
         // The host saves the time of the send beside the carry.

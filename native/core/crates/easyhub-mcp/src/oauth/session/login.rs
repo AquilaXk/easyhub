@@ -28,6 +28,15 @@ use crate::oauth::account::AccountMode;
 use crate::oauth::account::identity_from_token_response;
 use crate::oauth::account::set_query;
 use crate::oauth::account::with_account_params;
+
+struct AuthUrlRequest<'a> {
+    challenge: &'a str,
+    client_id: &'a str,
+    scope: Option<&'a str>,
+    renewable: bool,
+    discovery: &'a Discovery,
+    server: &'a Url,
+}
 use crate::oauth::callback::CALLBACK_PATH;
 use crate::oauth::callback::Callback;
 use crate::oauth::callback::Flush;
@@ -521,17 +530,8 @@ impl Run<'_> {
     ///
     /// `renewable`: `scope` carries the `offline_access` this login added to it, which the server grants only to a user who is
     /// asked again.
-    #[allow(clippy::too_many_arguments, reason = "one authorization request's own facts")]
-    fn authorization_url(
-        &self,
-        endpoint: Url,
-        challenge: &str,
-        client_id: &str,
-        scope: Option<&str>,
-        renewable: bool,
-        discovery: &Discovery,
-        server: &Url,
-    ) -> Url {
+    fn authorization_url(&self, endpoint: Url, req: AuthUrlRequest<'_>) -> Url {
+        let AuthUrlRequest { challenge, client_id, scope, renewable, discovery, server } = req;
         let static_client = self.oauth.binding.client.as_ref();
         let mut url = endpoint;
         {
@@ -614,7 +614,17 @@ impl Run<'_> {
             return Err(OAuthError::LoginFailed.into());
         }
         let pair = pkce();
-        let url = self.authorization_url(authorization_endpoint, &pair.challenge, &credentials.client_id, scope.as_deref(), renewable, &discovery, &server);
+        let url = self.authorization_url(
+            authorization_endpoint,
+            AuthUrlRequest {
+                challenge: &pair.challenge,
+                client_id: &credentials.client_id,
+                scope: scope.as_deref(),
+                renewable,
+                discovery: &discovery,
+                server: &server,
+            },
+        );
         self.verifier = Some(pair.verifier);
         if self.browser_opened {
             return Err(OAuthError::ReauthenticationRequired.into());

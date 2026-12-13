@@ -158,23 +158,22 @@ fn provider_send_usage(delta: &Value) -> Value {
     })
 }
 
+/// Inputs for [`usage_change`].
+pub struct UsageChangeInput<'a> {
+    pub delta: &'a Value,
+    pub outgoing: &'a [AgentMessage],
+    pub send_tools: &'a [ToolDefinition],
+    pub books: Option<&'a Books<'a>>,
+    pub input_excludes_cache: bool,
+    pub sent_at: f64,
+    pub now: f64,
+}
+
 /// `onUsageDelta(delta)` for one model call: `delta` is the call's `usageDeltaEvent`, `outgoing` the
 /// transcript its request carried (the provider's reading covers it, not the reply appended after) and
 /// `send_tools` its tools. `books`: `None` records no pressure.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Preserve the established usage projection API shared by core-session and recorded replay callers; inputs retain their independent meanings"
-)]
-pub fn usage_change(
-    header: &Header,
-    delta: &Value,
-    outgoing: &[AgentMessage],
-    send_tools: &[ToolDefinition],
-    books: Option<&Books<'_>>,
-    input_excludes_cache: bool,
-    sent_at: f64,
-    now: f64,
-) -> Option<HeaderPatch> {
+pub fn usage_change(header: &Header, input: UsageChangeInput<'_>) -> Option<HeaderPatch> {
+    let UsageChangeInput { delta, outgoing, send_tools, books, input_excludes_cache, sent_at, now } = input;
     let mut draft = Draft::new(header);
     // `sessionRef.lastProviderSendAt = sent.sendStartedAt` (`loop/send-phase.mjs`), when the response arrived:
     // before the call's usage is reported.
@@ -229,7 +228,12 @@ mod cache_evidence_tests {
             "deltaCachedRead": 0, "deltaCacheWrite": 0,
         });
         let pressure_delta = with_prompt_cache_evidence(&header, &delta, &reported);
-        usage_change(&header, &pressure_delta, &[], &[], None, true, 200.0, 210.0).unwrap().apply(&mut header);
+        usage_change(
+            &header,
+            UsageChangeInput { delta: &pressure_delta, outgoing: &[], send_tools: &[], books: None, input_excludes_cache: true, sent_at: 200.0, now: 210.0 },
+        )
+        .unwrap()
+        .apply(&mut header);
         assert_eq!(header["lastProviderSendAt"], json!(200));
         assert_eq!(header["lastProviderCachedPrefixTokens"], json!(8000));
         assert_eq!(header["contextPressureBaselineUpdatedAt"], json!(100));
@@ -258,7 +262,12 @@ mod cache_evidence_tests {
         };
         let delta = json!({ "deltaInput": 50, "deltaCachedRead": 0, "deltaCacheWrite": 0 });
         let pressure_delta = with_prompt_cache_evidence(&header, &delta, &reported);
-        usage_change(&header, &pressure_delta, &[], &[], None, true, 200.0, 210.0).unwrap().apply(&mut header);
+        usage_change(
+            &header,
+            UsageChangeInput { delta: &pressure_delta, outgoing: &[], send_tools: &[], books: None, input_excludes_cache: true, sent_at: 200.0, now: 210.0 },
+        )
+        .unwrap()
+        .apply(&mut header);
         assert_eq!(header["lastContextTokens"], json!(50));
         assert_eq!(header["lastCachedReadTokens"], json!(0));
         assert_eq!(header["lastCacheWriteTokens"], json!(0));

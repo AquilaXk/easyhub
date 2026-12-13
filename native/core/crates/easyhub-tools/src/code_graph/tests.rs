@@ -2532,14 +2532,12 @@ async fn the_worker_serves_the_tools_answer_and_drains_before_it_acknowledges() 
     while let Some(message) = reader.read::<wire::FromWorker>().unwrap() {
         replies.push(message);
     }
-    let [
-        wire::FromWorker::Ready { .. },
-        wire::FromWorker::Reply { id: 1, reply: wire::Reply::Answer { answer } },
-        wire::FromWorker::Reply { id: 2, reply: wire::Reply::DrainAck { ack } },
-    ] = replies.as_slice()
+    let [wire::FromWorker::Ready { .. }, wire::FromWorker::Reply { id: 1, reply }, wire::FromWorker::Reply { id: 2, reply: drain_reply }] = replies.as_slice()
     else {
         panic!("{replies:?}")
     };
+    let wire::Reply::Answer { answer } = reply.as_ref() else { panic!("{replies:?}") };
+    let wire::Reply::DrainAck { ack } = drain_reply.as_ref() else { panic!("{replies:?}") };
     assert_eq!(Ok((answer.text.clone(), lossy(answer.dependency_roots.clone()), Some(answer.complete))), by_tool);
     assert_eq!(answer.timings.files_parsed, 5);
     assert_eq!(ack.failure, None);

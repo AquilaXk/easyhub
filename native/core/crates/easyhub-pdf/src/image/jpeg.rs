@@ -502,19 +502,18 @@ enum Mode {
     AcSuccessive,
 }
 
-/// `decodeScan`: returns the number of bytes consumed.
-#[allow(clippy::too_many_arguments)]
-fn decode_scan(
-    data: &[u8],
-    start: usize,
-    frame: &mut Frame,
-    selected: &[usize],
+struct ScanSpec<'a> {
+    selected: &'a [usize],
     reset_interval: Option<u32>,
     spectral: (usize, usize),
     successive_prev: u32,
     successive: u32,
     parse_dnl: bool,
-) -> Step<usize> {
+}
+
+/// `decodeScan`: returns the number of bytes consumed.
+fn decode_scan(data: &[u8], start: usize, frame: &mut Frame, spec: ScanSpec<'_>) -> Step<usize> {
+    let ScanSpec { selected, reset_interval, spectral, successive_prev, successive, parse_dnl } = spec;
     let mut scan = Scan {
         data,
         offset: start,
@@ -913,7 +912,19 @@ fn read_scan(
     let spectral_end = byte(data, *offset + 1) as usize;
     let approximation = byte(data, *offset + 2);
     *offset += 3;
-    *offset += decode_scan(data, *offset, frame, &selected, reset_interval, (spectral_start, spectral_end), approximation >> 4, approximation & 15, parse_dnl)?;
+    *offset += decode_scan(
+        data,
+        *offset,
+        frame,
+        ScanSpec {
+            selected: &selected,
+            reset_interval,
+            spectral: (spectral_start, spectral_end),
+            successive_prev: approximation >> 4,
+            successive: approximation & 15,
+            parse_dnl,
+        },
+    )?;
     Ok(())
 }
 
@@ -1186,7 +1197,7 @@ fn js_int(x: f64) -> i64 {
 fn cmyk_to_rgb(cmyk: &[u8], alpha01: usize) -> Result<Vec<u8>> {
     let count = cmyk.len() / 4;
     let mut out = vec![0u8; count * (3 + alpha01)];
-    ColorSpace::cmyk().get_rgb_buffer(cmyk, 0, count, &mut out, 0, 8, alpha01)?;
+    ColorSpace::cmyk().get_rgb_buffer(cmyk, &mut out, crate::color::RgbBufferSpec { src_offset: 0, count, dest_offset: 0, bits: 8, alpha01 })?;
     if alpha01 == 1 {
         for pixel in out.chunks_exact_mut(4) {
             pixel[3] = 255;

@@ -194,11 +194,11 @@ impl Output {
 
     /// A reply too large to send fails its request instead of arriving cut.
     fn reply(&self, id: RequestId, reply: Reply) -> io::Result<()> {
-        match frame::encode(&FromWorker::Reply { id, reply }) {
+        match frame::encode(&FromWorker::Reply { id, reply: Box::new(reply) }) {
             Ok(bytes) => self.write(&bytes),
             Err(error) => {
                 let failure = WorkerFailure { kind: FailureKind::Internal, message: format!("the reply could not be sent: {error}") };
-                self.send(&FromWorker::Reply { id, reply: Reply::Failed { failure } })
+                self.send(&FromWorker::Reply { id, reply: Box::new(Reply::Failed { failure }) })
             }
         }
     }

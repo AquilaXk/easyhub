@@ -300,7 +300,16 @@ impl Host {
         let after = self.desktop.info(info.handle);
         let verified = after.is_some_and(|after| after.x == x && after.y == y && after.width == width && after.height == height);
         let message = format!("moved {} to {x},{y} size {width}x{height}", info.id());
-        Ok(self.action_result("move_window", self.desktop.name(), effect(verified), verified, &message, None, "background", Some(info.id())))
+        Ok(self.action_result(crate::host::ActionResult {
+            action: "move_window",
+            path: self.desktop.name(),
+            effect: effect(verified),
+            verified,
+            message: &message,
+            code: None,
+            delivery: "background",
+            window: Some(info.id()),
+        }))
     }
 
     pub(super) fn window_state(&self, req: &Req) -> Res<Obj> {
@@ -326,32 +335,34 @@ impl Host {
                 break;
             }
         }
-        Ok(self.action_result(
-            "window_state",
-            self.desktop.name(),
-            effect(verified),
+        let message = format!("{wanted} window {}", info.id());
+        Ok(self.action_result(crate::host::ActionResult {
+            action: "window_state",
+            path: self.desktop.name(),
+            effect: effect(verified),
             verified,
-            &format!("{wanted} window {}", info.id()),
-            None,
-            "background",
-            Some(info.id()),
-        ))
+            message: &message,
+            code: None,
+            delivery: "background",
+            window: Some(info.id()),
+        }))
     }
 
     pub(super) fn close_window(&self, req: &Req) -> Res<Obj> {
         let info = self.resolve_window(req)?;
         self.authorize(req, info.handle)?;
         if !self.desktop.close_window(info.handle)? {
-            return Ok(self.action_result(
-                "close_window",
-                self.desktop.name(),
-                "suspected_noop",
-                false,
-                &format!("could not request close for {}", info.id()),
-                Some("window_close_rejected"),
-                "background",
-                Some(info.id()),
-            ));
+            let message = format!("could not request close for {}", info.id());
+            return Ok(self.action_result(crate::host::ActionResult {
+                action: "close_window",
+                path: self.desktop.name(),
+                effect: "suspected_noop",
+                verified: false,
+                message: &message,
+                code: Some("window_close_rejected"),
+                delivery: "background",
+                window: Some(info.id()),
+            }));
         }
         sleep_ms(120);
         let verified = !self.is_window(info.handle);
@@ -360,7 +371,16 @@ impl Host {
         } else {
             format!("close requested for {}; the app may be showing a save or confirmation dialog", info.id())
         };
-        Ok(self.action_result("close_window", self.desktop.name(), effect(verified), verified, &message, None, "background", Some(info.id())))
+        Ok(self.action_result(crate::host::ActionResult {
+            action: "close_window",
+            path: self.desktop.name(),
+            effect: effect(verified),
+            verified,
+            message: &message,
+            code: None,
+            delivery: "background",
+            window: Some(info.id()),
+        }))
     }
 
     /// Killing a process has nothing to undo, so it needs the caller's repeated
@@ -370,37 +390,56 @@ impl Host {
         let id = Some(info.id());
         if req.text("confirm") != "terminate" {
             let message = format!("terminating {} discards unsaved work; confirm=terminate is required and the user has to agree first", info.id());
-            return Ok(self.action_result("terminate_process", "none", "suspected_noop", false, &message, Some("confirmation_required"), "background", id));
+            return Ok(self.action_result(crate::host::ActionResult {
+                action: "terminate_process",
+                path: "none",
+                effect: "suspected_noop",
+                verified: false,
+                message: &message,
+                code: Some("confirmation_required"),
+                delivery: "background",
+                window: id,
+            }));
         }
         if self.desktop.is_responding(info.handle) {
             let message = format!("window {} still answers; close it the ordinary way instead of killing its process", info.id());
-            return Ok(self.action_result("terminate_process", "none", "suspected_noop", false, &message, Some("window_still_responding"), "background", id));
+            return Ok(self.action_result(crate::host::ActionResult {
+                action: "terminate_process",
+                path: "none",
+                effect: "suspected_noop",
+                verified: false,
+                message: &message,
+                code: Some("window_still_responding"),
+                delivery: "background",
+                window: id,
+            }));
         }
         self.authorize(req, info.handle)?;
         if let Err(error) = self.desktop.terminate(info.pid) {
             let message = format!("could not terminate pid {}: {error}", info.pid);
-            return Ok(self.action_result(
-                "terminate_process",
-                self.desktop.name(),
-                "suspected_noop",
-                false,
-                &message,
-                Some("terminate_failed"),
-                "background",
-                id,
-            ));
+            return Ok(self.action_result(crate::host::ActionResult {
+                action: "terminate_process",
+                path: self.desktop.name(),
+                effect: "suspected_noop",
+                verified: false,
+                message: &message,
+                code: Some("terminate_failed"),
+                delivery: "background",
+                window: id,
+            }));
         }
         let verified = !self.is_window(info.handle);
-        Ok(self.action_result(
-            "terminate_process",
-            self.desktop.name(),
-            effect(verified),
+        let message = format!("terminated pid {} behind {}", info.pid, info.id());
+        Ok(self.action_result(crate::host::ActionResult {
+            action: "terminate_process",
+            path: self.desktop.name(),
+            effect: effect(verified),
             verified,
-            &format!("terminated pid {} behind {}", info.pid, info.id()),
-            None,
-            "background",
-            id,
-        ))
+            message: &message,
+            code: None,
+            delivery: "background",
+            window: id,
+        }))
     }
 
     pub(super) fn do_focus(&self, req: &Req) -> Res<Obj> {
@@ -424,16 +463,17 @@ impl Host {
         self.assert_continue()?;
         self.mark_own();
         if !self.desktop.focus(info.handle) {
-            return Ok(self.action_result(
-                "focus_window",
-                "foreground",
-                "suspected_noop",
-                false,
-                &format!("could not bring window to foreground: {}", info.title),
-                Some("foreground_unavailable"),
-                "foreground",
-                Some(info.id()),
-            ));
+            let message = format!("could not bring window to foreground: {}", info.title);
+            return Ok(self.action_result(crate::host::ActionResult {
+                action: "focus_window",
+                path: "foreground",
+                effect: "suspected_noop",
+                verified: false,
+                message: &message,
+                code: Some("foreground_unavailable"),
+                delivery: "foreground",
+                window: Some(info.id()),
+            }));
         }
         // Focus moves the desktop like any input: input from the person while
         // it settles stops it, and a target that does not keep the foreground
@@ -443,19 +483,30 @@ impl Host {
         }
         self.assert_continue()?;
         if self.desktop.foreground() != info.handle {
-            return Ok(self.action_result(
-                "focus_window",
-                "foreground",
-                "suspected_noop",
-                false,
-                &format!("the foreground moved away from {} before focus settled", info.title),
-                Some("foreground_changed"),
-                "foreground",
-                Some(info.id()),
-            ));
+            let message = format!("the foreground moved away from {} before focus settled", info.title);
+            return Ok(self.action_result(crate::host::ActionResult {
+                action: "focus_window",
+                path: "foreground",
+                effect: "suspected_noop",
+                verified: false,
+                message: &message,
+                code: Some("foreground_changed"),
+                delivery: "foreground",
+                window: Some(info.id()),
+            }));
         }
         self.session(|session| session.last_focus = info.handle);
-        Ok(self.action_result("focus_window", "foreground", "confirmed", true, &format!("focused: {}", info.title), None, "foreground", Some(info.id())))
+        let message = format!("focused: {}", info.title);
+        Ok(self.action_result(crate::host::ActionResult {
+            action: "focus_window",
+            path: "foreground",
+            effect: "confirmed",
+            verified: true,
+            message: &message,
+            code: None,
+            delivery: "foreground",
+            window: Some(info.id()),
+        }))
     }
 }
 

@@ -56,7 +56,11 @@ fn scale_image(image: Bitmap, inverse: &Matrix) -> Result<Scaled> {
             height_scale /= f64::from(painted_height) / f64::from(next_height);
         }
         let mut step = Canvas::new(next_width, next_height).map_err(raster)?;
-        step.draw_image_region(&source, 0.0, 0.0, painted_width as f32, painted_height as f32, 0.0, 0.0, next_width as f32, next_height as f32);
+        step.draw_image_region(
+            &source,
+            easyhub_raster::canvas::Region::new(0.0, 0.0, painted_width as f32, painted_height as f32),
+            easyhub_raster::canvas::Region::new(0.0, 0.0, next_width as f32, next_height as f32),
+        );
         source = Bitmap::from_canvas(&step);
         painted_width = next_width;
         painted_height = next_height;
@@ -79,7 +83,11 @@ fn draw_at_integer_coords(canvas: &mut Canvas, source: &Bitmap, (sx, sy, sw, sh)
         let bottom = (dy + dh) * d + ty;
         let height = nonzero((js_round(bottom) - top).abs());
         canvas.set_transform(js_sign(a) as f32, 0.0, 0.0, js_sign(d) as f32, left as f32, top as f32);
-        canvas.draw_image_region(source, sx, sy, sw, sh, 0.0, 0.0, width as f32, height as f32);
+        canvas.draw_image_region(
+            source,
+            easyhub_raster::canvas::Region::new(sx, sy, sw, sh),
+            easyhub_raster::canvas::Region::new(0.0, 0.0, width as f32, height as f32),
+        );
         restore(canvas);
     } else if a == 0.0 && d == 0.0 {
         let left = js_round(dy * c + tx);
@@ -89,10 +97,18 @@ fn draw_at_integer_coords(canvas: &mut Canvas, source: &Bitmap, (sx, sy, sw, sh)
         let bottom = (dx + dw) * b + ty;
         let height = nonzero((js_round(bottom) - top).abs());
         canvas.set_transform(0.0, js_sign(b) as f32, js_sign(c) as f32, 0.0, left as f32, top as f32);
-        canvas.draw_image_region(source, sx, sy, sw, sh, 0.0, 0.0, height as f32, width as f32);
+        canvas.draw_image_region(
+            source,
+            easyhub_raster::canvas::Region::new(sx, sy, sw, sh),
+            easyhub_raster::canvas::Region::new(0.0, 0.0, height as f32, width as f32),
+        );
         restore(canvas);
     } else {
-        canvas.draw_image_region(source, sx, sy, sw, sh, dx as f32, dy as f32, dw as f32, dh as f32);
+        canvas.draw_image_region(
+            source,
+            easyhub_raster::canvas::Region::new(sx, sy, sw, sh),
+            easyhub_raster::canvas::Region::new(dx as f32, dy as f32, dw as f32, dh as f32),
+        );
     }
 }
 

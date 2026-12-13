@@ -178,7 +178,16 @@ impl Host {
 
     fn no_typing_window(&self, action: &str) -> Obj {
         let message = format!("{action} requires window_id/window or a prior focus_window in this session");
-        self.action_result(action, "none", "suspected_noop", false, &message, Some("target_required"), "foreground", None)
+        self.action_result(crate::host::ActionResult {
+            action,
+            path: "none",
+            effect: "suspected_noop",
+            verified: false,
+            message: &message,
+            code: Some("target_required"),
+            delivery: "foreground",
+            window: None,
+        })
     }
 
     /// Holding a key past its command needs the real keyboard.

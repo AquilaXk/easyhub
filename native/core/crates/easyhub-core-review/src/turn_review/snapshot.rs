@@ -92,6 +92,16 @@ pub(super) struct ShadowSnapshot {
     gate: Arc<SerialChain>,
 }
 
+pub(super) struct ResumeFilePatch<'a> {
+    pub worktree: &'a str,
+    pub baseline_tree: &'a str,
+    pub paths: &'a [String],
+    pub baseline_files: &'a [Value],
+    pub path: &'a str,
+    pub old_path: &'a str,
+    pub max_bytes: usize,
+}
+
 impl ShadowSnapshot {
     fn snap(&self) -> std::sync::MutexGuard<'_, Snap> {
         self.snap.lock().unwrap_or_else(|e| e.into_inner())
@@ -176,17 +186,8 @@ impl ShadowSnapshot {
     /// `resumeTurnWorktreeFilePatch`: one file's patch of a recorded baseline against the worktree
     /// now. `paths` is the recording session's scope, every target checked on its own. `None` when
     /// the baseline is gone.
-    #[allow(clippy::too_many_arguments, reason = "Node's resumeTurnWorktreeFilePatch takes these eight")]
-    pub(super) async fn resume_file_patch(
-        repos: &ShadowRepos,
-        worktree: &str,
-        baseline_tree: &str,
-        paths: &[String],
-        baseline_files: &[Value],
-        path: &str,
-        old_path: &str,
-        max_bytes: usize,
-    ) -> Option<Obj> {
+    pub(super) async fn resume_file_patch(repos: &ShadowRepos, req: ResumeFilePatch<'_>) -> Option<Obj> {
+        let ResumeFilePatch { worktree, baseline_tree, paths, baseline_files, path, old_path, max_bytes } = req;
         let tree = clean(baseline_tree).to_owned();
         if tree.is_empty() {
             return None;

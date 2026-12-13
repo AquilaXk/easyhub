@@ -1420,6 +1420,17 @@ impl<F: Fn() -> bool> Launch for F {
     }
 }
 
+/// Inputs to [`PgCluster::ensure`] for attaching to or starting a managed PostgreSQL cluster.
+pub(crate) struct EnsureCluster<'a> {
+    pub runtime: PgRuntime,
+    pub profile: &'a Path,
+    pub preferred_port: u16,
+    pub lane: DurabilityIo,
+    pub processes: Processes,
+    pub start: &'a Start,
+    pub launch: &'a (dyn Launch + Send + Sync),
+}
+
 impl PgCluster {
     /// Attaches to or starts the cluster of the profile data directory `profile`: the cluster is `<profile>/pgdata`, the
     /// spawn lock `<profile>/pg-spawn.lock` and the server log `<profile>/pg.log`, both outside the cluster (an
@@ -1428,33 +1439,12 @@ impl PgCluster {
     /// holds the lock is followed for as long as it holds it. `cancel` ends an `initdb` in progress (it has no time limit) and a wait for another
     /// starter's lock or postmaster; a start is never begun once it is cancelled or `admit` refuses it, and one that was begun is handed to the caller's
     /// record once its postmaster has written its pid file (so the caller's stop reaches it), or ends when it has failed.
-    #[allow(clippy::too_many_arguments, reason = "Keep the cluster lifecycle boundary explicit, including admission, cancellation and process ownership")]
-    pub(crate) async fn ensure(
-        runtime: PgRuntime,
-        profile: &Path,
-        preferred_port: u16,
-        lane: DurabilityIo,
-        processes: Processes,
-        cancel: &CancellationToken,
-        start: &Start,
-        launch: &(dyn Launch + Send + Sync),
-    ) -> Result<Self> {
-        Self::ensure_inner(runtime, profile, preferred_port, lane, processes, cancel, start, launch, cfg!(target_os = "linux"), cfg!(target_os = "macos")).await
+    pub(crate) async fn ensure(req: EnsureCluster<'_>, cancel: &CancellationToken) -> Result<Self> {
+        Self::ensure_inner(req, cancel, cfg!(target_os = "linux"), cfg!(target_os = "macos")).await
     }
 
-    #[allow(clippy::too_many_arguments, reason = "Keep the cluster lifecycle boundary explicit, including admission, cancellation and process ownership")]
-    async fn ensure_inner(
-        runtime: PgRuntime,
-        profile: &Path,
-        preferred_port: u16,
-        lane: DurabilityIo,
-        processes: Processes,
-        cancel: &CancellationToken,
-        start: &Start,
-        launch: &(dyn Launch + Send + Sync),
-        linux: bool,
-        macos: bool,
-    ) -> Result<Self> {
+    async fn ensure_inner(req: EnsureCluster<'_>, cancel: &CancellationToken, linux: bool, macos: bool) -> Result<Self> {
+        let EnsureCluster { runtime, profile, preferred_port, lane, processes, start, launch } = req;
         let data_dir = profile.join(DATA_DIR);
         let log = profile.join(SERVER_LOG);
         // Every path handed to PostgreSQL's tools below is one of the profile's or the runtime's: once both are usable, each one reaches them intact.

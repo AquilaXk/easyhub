@@ -342,7 +342,6 @@ pub struct UsageDelta {
 }
 
 #[derive(Clone, PartialEq, Debug)]
-#[allow(clippy::large_enum_variant, reason = "Keep the public event constructors and direct AgentMessage forwarding without an allocation per early result")]
 pub enum RunEvent {
     Stage(Stage),
     TextDelta(String),
@@ -426,7 +425,7 @@ pub enum RunEvent {
     /// A call that ran settled (Node's early notice, `notifyEarlyResult`: `onToolResult` with `__earlyNotify`), the
     /// instant it does and in completion order, before its result commits in call order: the UI's live row and the
     /// interruption (which keeps what the stop left uncommitted) both read it. `Error` kind only for a thrown call.
-    EarlyResult(AgentMessage),
+    EarlyResult(Box<AgentMessage>),
     /// The audit of one assistant turn's tool batch (`recordToolBatch`, `tools/tool-batch-trace.mjs:16`, called from
     /// `loop/tool-phase.mjs:46` before `onToolCall`): what runs, so a bridged `call_tool` is recorded as its target. The host writes
     /// the `batch` trace row from it (`easyhub_trace::batch_record`) with a fresh batch id, and tags the batch's tool rows with it.
@@ -532,7 +531,7 @@ pub trait RunObserver: Send + Sync {
 
     /// The early result of an eager call issued in send `generation`, which may settle after a later send began.
     fn early_result_of(&self, _generation: u64, message: AgentMessage) {
-        self.event(RunEvent::EarlyResult(message));
+        self.event(RunEvent::EarlyResult(Box::new(message)));
     }
 
     /// [`Self::early_result_of`] for a run the batch does not take the result of (a read started as it streamed behind a
@@ -886,10 +885,9 @@ pub trait Yielder: Send + Sync {
 }
 
 /// What the loop does with a failure no retry covers (Node `advanceAgentRoute`'s three ends).
-#[allow(clippy::large_enum_variant, reason = "Keep the public route-switch decision and its structured route metadata by value without boxing the API")]
 pub enum RouteDecision {
     /// The request goes to the next model.
-    Switch(RouteSwitch),
+    Switch(Box<RouteSwitch>),
     /// The session was written onto a route an agent outside the loop serves, which no run of the loop sends on: the run
     /// ends, and the turn goes on on that agent.
     Outside(Box<RouteOutside>),

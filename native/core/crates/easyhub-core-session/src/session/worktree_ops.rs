@@ -62,6 +62,16 @@ fn first_line(value: &str) -> String {
     value.lines().next().unwrap_or("").trim().to_owned()
 }
 
+/// Inputs to [`Ops::resolve_branch`].
+pub struct BranchResolve<'a> {
+    pub project_path: &'a str,
+    pub branch: &'a str,
+    pub create: bool,
+    pub start_point: Option<&'a str>,
+    pub scope: TxScope<'a>,
+    pub confirm_large: bool,
+}
+
 impl Ops {
     pub fn owner(&self, session_id: &str) -> Owner {
         Owner { session_id: session_id.to_owned(), runtime_token: self.runtime_token.clone(), pid: Some(std::process::id()) }
@@ -274,24 +284,27 @@ impl Ops {
     async fn assert_base_fits(&self, repo: &RepoFacts, base_commit: &str, confirm_large: bool, cancel: &CancellationToken) -> Result<(), ScmFailure> {
         let settings = self.settings.worktree_settings().await;
         let root = names::managed_root(self.wt.data_dir(), &repo.common_dir);
-        self.wt.assert_checkout_fits(&repo.top_level, base_commit, 0, &root, settings.size_warn_bytes, confirm_large, cancel).await?;
+        self.wt
+            .assert_checkout_fits(
+                easyhub_scm::worktree::disk::CheckoutAdmission {
+                    cwd: &repo.top_level,
+                    commit: base_commit,
+                    extra_bytes: 0,
+                    root: &root,
+                    size_warn_bytes: settings.size_warn_bytes,
+                    confirm_large,
+                },
+                cancel,
+            )
+            .await?;
         Ok(())
     }
 
     /// Resolve a branch to its checkout without switching any existing folder: a retried
     /// transaction's worktree, the checkout that already holds the branch, or a new managed
     /// worktree. `create` makes the branch at `start_point` (or the project folder's branch).
-    #[allow(clippy::too_many_arguments)]
-    pub async fn resolve_branch(
-        &self,
-        project_path: &str,
-        branch: &str,
-        create: bool,
-        start_point: Option<&str>,
-        scope: TxScope<'_>,
-        confirm_large: bool,
-        cancel: &CancellationToken,
-    ) -> Result<Resolved, ScmFailure> {
+    pub async fn resolve_branch(&self, req: BranchResolve<'_>, cancel: &CancellationToken) -> Result<Resolved, ScmFailure> {
+        let BranchResolve { project_path, branch, create, start_point, scope, confirm_large } = req;
         let TxScope { session, tx_id } = scope;
         if easyhub_js::js_trim(branch).is_empty() {
             return Err(plain("branch must be a non-empty string."));

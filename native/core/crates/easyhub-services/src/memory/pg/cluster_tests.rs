@@ -188,7 +188,19 @@ fn start_in(dir: &Path, probe: &Arc<Probe>, recovery_wait: Duration, lock_wait: 
     tokio::spawn(async move {
         let lane = easyhub_rt::testing::tokens().durability_io;
         let start = Start { health: Some(probe), recovery_wait, lock_wait, before_spawn: None };
-        PgCluster::ensure(PgRuntime::new(dir.join("no-runtime")), &dir, preferred_port(), lane, Processes::for_tests(), &cancel, &start, &|| true).await
+        PgCluster::ensure(
+            EnsureCluster {
+                runtime: PgRuntime::new(dir.join("no-runtime")),
+                profile: &dir,
+                preferred_port: preferred_port(),
+                lane,
+                processes: Processes::for_tests(),
+                start: &start,
+                launch: &|| true,
+            },
+            &cancel,
+        )
+        .await
     })
 }
 /// `postmaster.pid` whole, its writer `pid`, which recorded its start now (a process already running is its writer), its eighth line the
@@ -434,7 +446,19 @@ async fn a_second_starter_follows_the_winner_through_its_recovery_and_attaches()
             let lane = easyhub_rt::testing::tokens().durability_io;
             let start = Start { health: Some(probe), recovery_wait: RECOVERY_WAIT, lock_wait: Duration::from_millis(20), before_spawn: None };
             let runtime = PgRuntime::new(profile.join("no-runtime"));
-            PgCluster::ensure(runtime, &profile, preferred_port(), lane, Processes::for_tests(), &CancellationToken::new(), &start, &*reported).await
+            PgCluster::ensure(
+                EnsureCluster {
+                    runtime,
+                    profile: &profile,
+                    preferred_port: preferred_port(),
+                    lane,
+                    processes: Processes::for_tests(),
+                    start: &start,
+                    launch: &*reported,
+                },
+                &CancellationToken::new(),
+            )
+            .await
         })
     };
     questions(&mut seen, 4, "the check before the lock, then the check after each of three lock waits that ran out").await;
@@ -465,7 +489,19 @@ async fn only_a_server_that_serves_this_data_directory_is_attached() {
         let (profile, start) = (ours.path().to_owned(), start.clone());
         async move {
             let runtime = PgRuntime::new(profile.join("no-runtime"));
-            PgCluster::ensure(runtime, &profile, preferred_port(), lane, Processes::for_tests(), &CancellationToken::new(), &start, &|| true).await
+            PgCluster::ensure(
+                EnsureCluster {
+                    runtime,
+                    profile: &profile,
+                    preferred_port: preferred_port(),
+                    lane,
+                    processes: Processes::for_tests(),
+                    start: &start,
+                    launch: &|| true,
+                },
+                &CancellationToken::new(),
+            )
+            .await
         }
     };
 
@@ -506,7 +542,19 @@ async fn a_start_does_not_wait_on_a_starting_pid_file_whose_pid_a_later_postgres
     };
     let profile = dir.path().to_owned();
     let starting = tokio::spawn(async move {
-        PgCluster::ensure(runtime, &profile, preferred_port(), lane, Processes::for_tests(), &CancellationToken::new(), &start, &|| true).await
+        PgCluster::ensure(
+            EnsureCluster {
+                runtime,
+                profile: &profile,
+                preferred_port: preferred_port(),
+                lane,
+                processes: Processes::for_tests(),
+                start: &start,
+                launch: &|| true,
+            },
+            &CancellationToken::new(),
+        )
+        .await
     });
     let failed = awaiting("the start to end with pg_ctl's failure", starting).await.unwrap().err().expect("not waited on");
     assert!(failed.message().contains("pg_ctl start failed"), "{}", failed.message());
@@ -535,7 +583,21 @@ async fn a_stop_ends_the_wait_for_a_postmaster_this_start_spawned_and_hands_it_o
     let (cancel, reported) = (CancellationToken::new(), Arc::new(Reported::default()));
     let starting = {
         let (profile, cancel, reported) = (dir.path().to_owned(), cancel.clone(), reported.clone());
-        tokio::spawn(async move { PgCluster::ensure(runtime, &profile, preferred_port(), lane, Processes::for_tests(), &cancel, &start, &*reported).await })
+        tokio::spawn(async move {
+            PgCluster::ensure(
+                EnsureCluster {
+                    runtime,
+                    profile: &profile,
+                    preferred_port: preferred_port(),
+                    lane,
+                    processes: Processes::for_tests(),
+                    start: &start,
+                    launch: &*reported,
+                },
+                &cancel,
+            )
+            .await
+        })
     };
     questions(&mut seen, 1, "the first readiness question after the spawn").await;
     cancel.cancel();
@@ -557,11 +619,21 @@ async fn a_folder_postgres_cannot_be_handed_is_refused_with_what_to_do() {
     let runtime_dir = dir.path().join(held);
     let (probe, _seen) = Probe::new();
     let start = Start { health: Some(probe), recovery_wait: RECOVERY_WAIT, lock_wait: SPAWN_LOCK_WAIT, before_spawn: None };
-    let refused =
-        PgCluster::ensure(PgRuntime::new(&runtime_dir), &profile, preferred_port(), lane, Processes::for_tests(), &CancellationToken::new(), &start, &|| true)
-            .await
-            .err()
-            .expect("refused");
+    let refused = PgCluster::ensure(
+        EnsureCluster {
+            runtime: PgRuntime::new(&runtime_dir),
+            profile: &profile,
+            preferred_port: preferred_port(),
+            lane,
+            processes: Processes::for_tests(),
+            start: &start,
+            launch: &|| true,
+        },
+        &CancellationToken::new(),
+    )
+    .await
+    .err()
+    .expect("refused");
     assert!(matches!(refused, MemoryError::UnsupportedPath(_)), "{}", refused.message());
     let told = refused.message();
     assert!(told.contains(runtime_dir.to_str().unwrap()) && told.contains("set EASYHUB_DATA_DIR") && told.contains("empty memory"), "{told}");
@@ -644,7 +716,21 @@ async fn a_pid_file_naming_the_data_folder_in_the_system_code_page_still_gives_p
     };
     let ensure = |start: &Start| {
         let (runtime, dir, start) = (runtime.clone(), dir.path().to_owned(), start.clone());
-        async move { PgCluster::ensure(runtime, &dir, preferred_port(), lane, Processes::for_tests(), &CancellationToken::new(), &start, &|| true).await }
+        async move {
+            PgCluster::ensure(
+                EnsureCluster {
+                    runtime,
+                    profile: &dir,
+                    preferred_port: preferred_port(),
+                    lane,
+                    processes: Processes::for_tests(),
+                    start: &start,
+                    launch: &|| true,
+                },
+                &CancellationToken::new(),
+            )
+            .await
+        }
     };
 
     let started = ensure(&start).await.expect("the start sees its postmaster ready");
@@ -729,10 +815,21 @@ async fn a_failed_start_names_the_last_refusal_and_only_what_its_attempt_logged(
         })),
     };
     let runtime = runtime_with_failing_pg_ctl(dir.path());
-    let failed = PgCluster::ensure(runtime, dir.path(), preferred_port(), lane, Processes::for_tests(), &CancellationToken::new(), &start, &|| true)
-        .await
-        .err()
-        .expect("the stand-in pg_ctl fails the start");
+    let failed = PgCluster::ensure(
+        EnsureCluster {
+            runtime,
+            profile: dir.path(),
+            preferred_port: preferred_port(),
+            lane,
+            processes: Processes::for_tests(),
+            start: &start,
+            launch: &|| true,
+        },
+        &CancellationToken::new(),
+    )
+    .await
+    .err()
+    .expect("the stand-in pg_ctl fails the start");
     let message = failed.message();
     assert!(message.contains("last session refusal: the test's probe refused the session"), "{message}");
     assert!(message.contains("postgres log:") && message.contains("FATAL:  lock file \"postmaster.pid\" already exists"), "{message}");
@@ -770,10 +867,21 @@ async fn a_port_taken_before_the_bind_moves_the_start_on_in_any_log_language() {
         })),
     };
     let runtime = runtime_with_failing_pg_ctl(dir.path());
-    let failed = PgCluster::ensure(runtime, dir.path(), preferred_port(), lane, Processes::for_tests(), &CancellationToken::new(), &start, &|| true)
-        .await
-        .err()
-        .expect("the stand-in pg_ctl fails on a free port too");
+    let failed = PgCluster::ensure(
+        EnsureCluster {
+            runtime,
+            profile: dir.path(),
+            preferred_port: preferred_port(),
+            lane,
+            processes: Processes::for_tests(),
+            start: &start,
+            launch: &|| true,
+        },
+        &CancellationToken::new(),
+    )
+    .await
+    .err()
+    .expect("the stand-in pg_ctl fails on a free port too");
     let ports: Vec<u16> = tried.lock().unwrap().iter().map(|(port, _)| *port).collect();
     assert_eq!(ports.len(), 2, "one more attempt, on another port: {ports:?} ({})", failed.message());
     assert!(ports[1] > ports[0], "{ports:?}");
@@ -814,7 +922,19 @@ async fn started_postmaster_waited_for_past_the_deadline(write: fn(&Path, u32, u
     };
     let profile = dir.path().to_owned();
     let starting = tokio::spawn(async move {
-        PgCluster::ensure(runtime, &profile, preferred_port(), lane, Processes::for_tests(), &CancellationToken::new(), &start, &|| true).await
+        PgCluster::ensure(
+            EnsureCluster {
+                runtime,
+                profile: &profile,
+                preferred_port: preferred_port(),
+                lane,
+                processes: Processes::for_tests(),
+                start: &start,
+                launch: &|| true,
+            },
+            &CancellationToken::new(),
+        )
+        .await
     });
     questions(&mut seen, 1, "the first readiness question after the spawn").await;
     for taken in 1..=180 {
@@ -835,7 +955,19 @@ fn pg_runtime() -> PgRuntime {
 /// A real cluster of `profile`, started or attached to as the memory stack does it.
 async fn real_cluster(profile: &Path, preferred: u16) -> Result<PgCluster> {
     let lane = easyhub_rt::testing::tokens().durability_io;
-    PgCluster::ensure(pg_runtime(), profile, preferred, lane, Processes::for_tests(), &CancellationToken::new(), &Start::node(), &|| true).await
+    PgCluster::ensure(
+        EnsureCluster {
+            runtime: pg_runtime(),
+            profile,
+            preferred_port: preferred,
+            lane,
+            processes: Processes::for_tests(),
+            start: &Start::node(),
+            launch: &|| true,
+        },
+        &CancellationToken::new(),
+    )
+    .await
 }
 
 /// One `probe` table in the cluster's memory schema, holding `owner`.
@@ -1147,8 +1279,21 @@ async fn ensure_with(dir: &Path, fake: &Arc<FakePgProcesses>, up: bool, linux: b
     probe.up.store(up, Ordering::SeqCst);
     let start = Start { health: Some(probe), recovery_wait: RECOVERY_WAIT, lock_wait: SPAWN_LOCK_WAIT, before_spawn: None };
     let processes = Processes::new(fake.clone(), lane);
-    PgCluster::ensure_inner(PgRuntime::new(&runtime_dir), dir, preferred_port(), lane, processes, &CancellationToken::new(), &start, &|| true, linux, macos)
-        .await
+    PgCluster::ensure_inner(
+        EnsureCluster {
+            runtime: PgRuntime::new(&runtime_dir),
+            profile: dir,
+            preferred_port: preferred_port(),
+            lane,
+            processes,
+            start: &start,
+            launch: &|| true,
+        },
+        &CancellationToken::new(),
+        linux,
+        macos,
+    )
+    .await
 }
 
 /// A `postgresql.conf` a crash left holding only NULs and whitespace (`holdsNoData`, JS `\s`: U+FEFF is whitespace, U+0085 is

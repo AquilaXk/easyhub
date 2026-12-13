@@ -15,18 +15,23 @@ use crate::slash::store_service_call::service_call;
 
 const SETTINGS: PromptSurface = PromptSurface::Settings;
 
+struct SettingsWrite<'a> {
+    target: &'a TextPrompt,
+    value: &'a str,
+    method: &'a str,
+    args: Vec<Value>,
+    failure_prefix: &'a str,
+}
+
 /// One acknowledged settings write: `begin`, the service call, then `finish(after)` or `fail` (restoring the typed value).
 /// `value` is what a failure restores.
 fn settings_save(
     host: &mut dyn SlashHost,
-    target: &TextPrompt,
-    value: &str,
-    method: &str,
-    args: Vec<Value>,
+    write: SettingsWrite<'_>,
     on_saved: impl FnOnce(&mut dyn SlashHost, &Value),
     after: impl FnOnce(&mut dyn SlashHost),
-    failure_prefix: &str,
 ) -> bool {
+    let SettingsWrite { target, value, method, args, failure_prefix } = write;
     let token = begin(host, SETTINGS, target);
     match service_call(host, method, args) {
         Ok(result) => {
@@ -55,13 +60,15 @@ fn set_cwd(host: &mut dyn SlashHost, target: &TextPrompt, command_text: &str) ->
     let message = format!("Project set: {}", project_name_from_path(command_text));
     settings_save(
         host,
-        target,
-        command_text,
-        "setCwd",
-        vec![json!(command_text), json!({"message": message})],
+        SettingsWrite {
+            target,
+            value: command_text,
+            method: "setCwd",
+            args: vec![json!(command_text), json!({"message": message})],
+            failure_prefix: "project switch failed",
+        },
         none_saved,
         |host| open_panel(host, Opener::Settings, json!({})),
-        "project switch failed",
     )
 }
 
@@ -138,10 +145,13 @@ fn project_create_confirm(host: &mut dyn SlashHost, target: &TextPrompt, command
 fn project_rename(host: &mut dyn SlashHost, target: &TextPrompt, command_text: &str) -> bool {
     settings_save(
         host,
-        target,
-        command_text,
-        "renameProject",
-        vec![json!(target.text("projectPath")), json!(command_text)],
+        SettingsWrite {
+            target,
+            value: command_text,
+            method: "renameProject",
+            args: vec![json!(target.text("projectPath")), json!(command_text)],
+            failure_prefix: "rename failed",
+        },
         |host, updated| {
             if truthy(updated) {
                 let name = updated.get("name").map_or_else(|| "undefined".to_owned(), value_text);
@@ -149,7 +159,6 @@ fn project_rename(host: &mut dyn SlashHost, target: &TextPrompt, command_text: &
             }
         },
         |host| open_panel(host, Opener::Project, json!({})),
-        "rename failed",
     )
 }
 
@@ -157,13 +166,9 @@ fn system_shell(host: &mut dyn SlashHost, target: &TextPrompt, command_text: &st
     // Empty is the documented reset to automatic selection.
     settings_save(
         host,
-        target,
-        command_text,
-        "setSystemShell",
-        vec![json!(command_text)],
+        SettingsWrite { target, value: command_text, method: "setSystemShell", args: vec![json!(command_text)], failure_prefix: "system shell update failed" },
         none_saved,
         |host| open_panel(host, Opener::Settings, json!({})),
-        "system shell update failed",
     )
 }
 
@@ -179,10 +184,7 @@ fn auto_clear_provider(host: &mut dyn SlashHost, target: &TextPrompt, command_te
     let (saved_provider, saved_duration) = (provider.clone(), duration.clone());
     settings_save(
         host,
-        target,
-        &duration,
-        "setAutoClear",
-        vec![patch],
+        SettingsWrite { target, value: &duration, method: "setAutoClear", args: vec![patch], failure_prefix: "autoclear failed" },
         move |host, _| {
             let text = if saved_duration.is_empty() {
                 format!("Auto-clear {saved_provider} default reset")
@@ -196,7 +198,6 @@ fn auto_clear_provider(host: &mut dyn SlashHost, target: &TextPrompt, command_te
                 host.push_notice(&format!("panel failed to open: {error}"), Tone::Error);
             }
         },
-        "autoclear failed",
     )
 }
 
@@ -205,13 +206,15 @@ fn profile_title(host: &mut dyn SlashHost, target: &TextPrompt, command_text: &s
     let text = if command_text.is_empty() { "Title cleared".to_owned() } else { format!("Title set to \"{}\"", js_trim(command_text)) };
     settings_save(
         host,
-        target,
-        command_text,
-        "setProfile",
-        vec![json!({"title": command_text})],
+        SettingsWrite {
+            target,
+            value: command_text,
+            method: "setProfile",
+            args: vec![json!({"title": command_text})],
+            failure_prefix: "profile update failed",
+        },
         move |host, _| host.push_notice(&text, Tone::Info),
         |host| open_panel(host, Opener::Profile, json!({})),
-        "profile update failed",
     )
 }
 

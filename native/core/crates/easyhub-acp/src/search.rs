@@ -395,13 +395,10 @@ impl AgentWebSearch {
                     };
                     self.agents
                         .open_own_server(
-                            preset,
-                            &program,
+                            crate::host::OwnServerSpec { preset, program: &program, files: no_read_files, wake },
                             crate::host::OwnHostOwner::Ephemeral(Some(thread_id.clone())),
                             Some(opening.token()),
-                            no_read_files,
                             open,
-                            wake,
                             Box::new(|| {}),
                         )
                         .await

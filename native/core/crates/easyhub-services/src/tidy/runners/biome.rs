@@ -392,7 +392,10 @@ fn processed_paths(output: &str, cwd: &std::path::Path) -> std::collections::Has
 /// Which of `chunk` biome processes, from its own list. `Err` when it could not run.
 async fn list_processed(req: &RunRequest, chunk: &[String]) -> Result<std::collections::HashSet<String>, String> {
     let call = Invocation::over(req, &BIOME_LIST_ARGS, chunk);
-    let r = req.spawn.run(&req.bin, &call.args, &req.cwd, req.timeout, req.cancel.as_ref(), None, None).await;
+    let mut options = crate::tidy::process::RunOptions::new(&req.cwd);
+    options.timeout = req.timeout;
+    options.cancel = req.cancel.as_ref();
+    let r = req.spawn.run(&req.bin, &call.args, options).await;
     if let Some(why) = stopped(req, "biome", &r) {
         return Err(why);
     }
@@ -434,7 +437,10 @@ fn run_json_chunks<'a>(
                 .chain(BIOME_CHECK_ARGS.iter().chain(line_ending).map(|flag| (*flag).to_owned()))
                 .chain(chunk.iter().map(|file| path_arg(file)))
                 .collect();
-            let result = req.spawn.run(&req.bin, &args, &req.cwd, req.timeout, req.cancel.as_ref(), None, None).await;
+            let mut options = crate::tidy::process::RunOptions::new(&req.cwd);
+            options.timeout = req.timeout;
+            options.cancel = req.cancel.as_ref();
+            let result = req.spawn.run(&req.bin, &args, options).await;
             out.stderr.push_str(&result.stderr);
             if let Some(why) = stopped(req, "biome", &result) {
                 out.failure = Some(why);
@@ -556,16 +562,7 @@ mod tests {
 
     #[async_trait]
     impl Spawn for Reply {
-        async fn run(
-            &self,
-            _: &str,
-            args: &[String],
-            _: &Path,
-            _: std::time::Duration,
-            _: Option<&tokio_util::sync::CancellationToken>,
-            _: Option<&HashMap<String, String>>,
-            _: Option<Vec<u8>>,
-        ) -> crate::tidy::process::ProcessResult {
+        async fn run(&self, _: &str, args: &[String], _: crate::tidy::process::RunOptions<'_>) -> crate::tidy::process::ProcessResult {
             (self.0)(args)
         }
     }
@@ -686,16 +683,7 @@ mod tests {
     }
     #[async_trait]
     impl Spawn for Splitting {
-        async fn run(
-            &self,
-            _: &str,
-            args: &[String],
-            _: &Path,
-            _: std::time::Duration,
-            _: Option<&tokio_util::sync::CancellationToken>,
-            _: Option<&HashMap<String, String>>,
-            _: Option<Vec<u8>>,
-        ) -> crate::tidy::process::ProcessResult {
+        async fn run(&self, _: &str, args: &[String], _: crate::tidy::process::RunOptions<'_>) -> crate::tidy::process::ProcessResult {
             if args.first().map(String::as_str) == Some("explain") {
                 return crate::tidy::process::ProcessResult { stdout: "- Fix: safe".into(), ..Default::default() };
             }
@@ -802,7 +790,10 @@ async fn explain_fix_kinds(req: &RunRequest, diagnostics: &[Diagnostic]) -> Hash
     names.dedup();
     map_limit(names, EXPLAIN_CONCURRENCY, |name| async move {
         let args = vec!["explain".to_owned(), name.clone()];
-        let r = req.spawn.run(&req.bin, &args, &req.cwd, EXPLAIN_TIMEOUT, req.cancel.as_ref(), None, None).await;
+        let mut options = crate::tidy::process::RunOptions::new(&req.cwd);
+        options.timeout = EXPLAIN_TIMEOUT;
+        options.cancel = req.cancel.as_ref();
+        let r = req.spawn.run(&req.bin, &args, options).await;
         (name, parse_explain_fix(&format!("{}\n{}", r.stdout, r.stderr)).to_owned())
     })
     .await

@@ -5499,7 +5499,10 @@ fn call_results_on(c: &Connection, lineage: &[LineageLevel], cut: Option<u64>, c
                 let Some(at) = left.iter().position(|call| facets.calls.iter().any(|answered| answered.as_str() == *call)) else { continue };
                 left.swap_remove(at);
                 let (frame, _) = row_frame(r)?;
-                found.push((level, history_row(c, lineage, level, floor, amend_bound(lineage, cut, level), &mut compactions, r, frame)?));
+                found.push((
+                    level,
+                    history_row(c, HistoryRowScope { lineage, level, floor, bound: amend_bound(lineage, cut, level) }, &mut compactions, r, frame)?,
+                ));
                 if left.is_empty() {
                     break;
                 }
@@ -5696,19 +5699,23 @@ pub(crate) const ROW_AMENDS_SQL: &str = "SELECT ordinal, file_no, frame_offset, 
      WHERE session = ?1 AND target_ordinal = ?2 AND ordinal < ?3 AND (superseded_rev IS NULL OR superseded_rev >= ?3)
      ORDER BY ordinal ASC";
 
-/// The history row of a `PAGE_SQL` row of `lineage[level]`; `frame` is its frame's length and live amend as read, at the
-/// amend version bound `bound`.
-#[allow(clippy::too_many_arguments)]
-fn history_row(
-    c: &Connection,
-    lineage: &[LineageLevel],
+struct HistoryRowScope<'a> {
+    lineage: &'a [LineageLevel],
     level: usize,
     floor: i64,
     bound: i64,
+}
+
+/// The history row of a `PAGE_SQL` row of `lineage[level]`; `frame` is its frame's length and live amend as read, at the
+/// amend version bound `bound`.
+fn history_row(
+    c: &Connection,
+    scope: HistoryRowScope<'_>,
     compactions: &mut crate::archive_index::Compactions<'_>,
     r: &rusqlite::Row<'_>,
     frame: (u64, Option<(FramePos, u64)>),
 ) -> Result<HistoryRow, DbError> {
+    let HistoryRowScope { lineage, level, floor, bound } = scope;
     let (frame_len, amend) = frame;
     let ordinal = r.get::<_, i64>(0)? as u64;
     let iid: String = r.get(1)?;
@@ -5832,7 +5839,8 @@ fn unit_page_on(
                 break;
             }
             bytes += cost;
-            let row = history_row(c, lineage, cur.level, floor, amend_bound(lineage, cut, cur.level), &mut compactions, r, frame)?;
+            let row =
+                history_row(c, HistoryRowScope { lineage, level: cur.level, floor, bound: amend_bound(lineage, cut, cur.level) }, &mut compactions, r, frame)?;
             cur.before = row.ordinal;
             out.push(UnitRow::Item(row));
         }
@@ -5924,7 +5932,8 @@ fn unit_page_after_on(
                 break;
             }
             bytes += cost;
-            let row = history_row(c, lineage, cur.level, floor, amend_bound(lineage, cut, cur.level), &mut compactions, r, frame)?;
+            let row =
+                history_row(c, HistoryRowScope { lineage, level: cur.level, floor, bound: amend_bound(lineage, cut, cur.level) }, &mut compactions, r, frame)?;
             cur.from = row.ordinal + 1;
             out.push(UnitRow::Item(row));
         }

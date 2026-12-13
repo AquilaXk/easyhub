@@ -2242,6 +2242,16 @@ fn mark_of(map: &Row) -> TurnMark {
     TurnMark { started: map.get("startedTurns").and_then(Value::as_u64).unwrap_or(0), last: map.get("countedTurn").and_then(Value::as_str).map(str::to_owned) }
 }
 
+struct ReleaseOneInput<'a> {
+    scope: &'a Scope,
+    id: &'a str,
+    root: &'a str,
+    tag: &'a str,
+    stamp: &'a Value,
+    now: f64,
+    mark: Option<&'a Option<TurnMark>>,
+}
+
 impl AgentRegistry {
     /// `forget_terminal_session` of `root`, `remove_worker_row` of each descendant and `mark_released` of them all, each
     /// map written once. With `at`, a member is released at its start gate and only while its turn is still the one `at`
@@ -2255,7 +2265,7 @@ impl AgentRegistry {
         for id in std::iter::once(root.clone()).chain(descendants.iter().map(|id| clean_str(id))).filter(|id| !id.is_empty()) {
             let mut decided = None;
             let mut one = || {
-                let one = self.release_one(scope, &id, &root, &tag, &stamp, now, at.and_then(|at| at.get(&id)));
+                let one = self.release_one(ReleaseOneInput { scope, id: &id, root: &root, tag: &tag, stamp: &stamp, now, mark: at.and_then(|at| at.get(&id)) });
                 let done = one.is_ok();
                 decided = Some(one);
                 done
@@ -2286,17 +2296,8 @@ impl AgentRegistry {
     /// ([`Bound::holds`]). The release is then a compare-and-set on it. It is held, until stored,
     /// superseded or replaced, with `scope`: the scope entitled to release the tree at its root, which is what recovers
     /// it, not the member's own owner.
-    #[allow(clippy::too_many_arguments)]
-    fn release_one(
-        &self,
-        scope: &Scope,
-        id: &str,
-        root: &str,
-        tag: &str,
-        stamp: &Value,
-        now: f64,
-        mark: Option<&Option<TurnMark>>,
-    ) -> Result<Release, &'static str> {
+    fn release_one(&self, target: ReleaseOneInput<'_>) -> Result<Release, &'static str> {
+        let ReleaseOneInput { scope, id, root, tag, stamp, now, mark } = target;
         let mut st = self.lock();
         let turn = st.map(id).map(mark_of);
         if mark.is_some_and(|mark| turn != *mark) {

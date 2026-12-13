@@ -3673,7 +3673,7 @@ impl Scan {
             let mut sent = 0;
             let searched = opened.and_then(|()| {
                 let mut queue = Queue { out, left: &mut *left, found: &found };
-                search_file(searcher, matcher, Linked { link, ctl }, ctl, &path, how, &mut queue, &mut sent)
+                search_file(searcher, matcher, Linked { link, ctl }, FileSearch { ctl, path: &path, how }, &mut queue, &mut sent)
             });
             // Keep `in_file` set until `settle` enqueues any file-scoped `TimedOut(Some(path))`,
             // so `Streamed::pull` cannot observe `in_file == false` at the deadline instant and
@@ -3697,19 +3697,23 @@ struct How {
     summary: bool,
 }
 
+struct FileSearch<'a> {
+    ctl: &'a Control,
+    path: &'a AbsPath,
+    how: How,
+}
+
 /// One file's search, read from `reader`, its items through `turn` (`sent`: the items it took). `Ok(true)`: `turn`
 /// took no more.
-#[allow(clippy::too_many_arguments, reason = "one file's search as both the scan and a parallel reader make it")]
 fn search_file<M: Matcher, R: Read>(
     searcher: &mut Searcher,
     matcher: &M,
     reader: R,
-    ctl: &Control,
-    path: &AbsPath,
-    how: How,
+    req: FileSearch<'_>,
     turn: &mut dyn Turn,
     sent: &mut usize,
 ) -> io::Result<bool> {
+    let FileSearch { ctl, path, how } = req;
     if how.summary {
         let mut sink = Summarize { matcher, ctl, first_per_file: how.first_per_file, count: None, binary: false };
         searcher.search_reader(matcher, reader, &mut sink)?;
@@ -4272,7 +4276,8 @@ impl<M: Matcher + Send> ReadFiles for Reader<M> {
         let mut sent = 0;
         let file = open(path.as_path());
         let opened = file.is_ok();
-        let searched = file.and_then(|file| search_file(searcher, matcher, Direct { file, ctl, window }, ctl, &path, *how, &mut lane, &mut sent));
+        let searched = file
+            .and_then(|file| search_file(searcher, matcher, Direct { file, ctl, window }, FileSearch { ctl, path: &path, how: *how }, &mut lane, &mut sent));
         // Its grant goes back with the file, the queue's sender with it.
         let turn = lane.grant.map(|grant| (grant.left, sent));
         window.finished(seq, opened, searched, turn);

@@ -458,24 +458,24 @@ pub async fn install_engine(
     result
 }
 
+/// Inputs to [`install_engines`].
+pub struct InstallEnginesRequest<'a> {
+    pub processes: &'a Processes,
+    pub ids: &'a [String],
+    pub manifest: Option<&'a Value>,
+    pub plugin_data: &'a Path,
+    pub policy: &'a str,
+    pub approve_downloads: bool,
+    pub fetcher: &'a dyn Fetcher,
+    pub cancel: &'a CancellationToken,
+    pub on_progress: Option<OnProgress>,
+    pub stall: Option<Duration>,
+}
+
 /// Plans and executes installs for `ids`. Never fails for a single engine: each failure lands
 /// in `errors` so the report can show the rest.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Preserve the established public installer boundary with independent policy, approval, cancellation and progress controls rather than redesign its API for this lint"
-)]
-pub async fn install_engines(
-    processes: &Processes,
-    ids: &[String],
-    manifest: Option<&Value>,
-    plugin_data: &Path,
-    policy: &str,
-    approve_downloads: bool,
-    fetcher: &dyn Fetcher,
-    cancel: &CancellationToken,
-    on_progress: Option<OnProgress>,
-    stall: Option<Duration>,
-) -> Value {
+pub async fn install_engines(req: InstallEnginesRequest<'_>) -> Value {
+    let InstallEnginesRequest { processes, ids, manifest, plugin_data, policy, approve_downloads, fetcher, cancel, on_progress, stall } = req;
     let loaded = manifest.cloned().unwrap_or_else(read_engines_manifest);
     let plan = plan_install(processes, ids, &loaded, plugin_data, policy, approve_downloads).await;
     let mut installed = plan.present.clone();
@@ -571,14 +571,38 @@ mod tests {
             Arc::new(move |id, got, total| seen.lock().unwrap().push((id.to_owned(), got, total)))
         };
         let p = Processes::for_tests();
-        let out = install_engines(&p, &["shfmt".into()], Some(&m), dir.path(), "auto", false, &fake, &CancellationToken::new(), Some(cb), None).await;
+        let out = install_engines(InstallEnginesRequest {
+            processes: &p,
+            ids: &["shfmt".into()],
+            manifest: Some(&m),
+            plugin_data: dir.path(),
+            policy: "auto",
+            approve_downloads: false,
+            fetcher: &fake,
+            cancel: &CancellationToken::new(),
+            on_progress: Some(cb),
+            stall: None,
+        })
+        .await;
         assert_eq!(out["installed"][0]["status"], "installed");
         let bin = managed_engine_dir(dir.path(), "shfmt", "3.0.0").join("shfmt-bin");
         assert_eq!(fs::read(&bin).unwrap(), content);
         assert_eq!(fs::read_to_string(bin.parent().unwrap().join(ENGINE_DIGEST_FILE)).unwrap(), hex(content));
         assert_eq!(seen.lock().unwrap().last().unwrap().1, content.len() as i64);
         assert!(managed_engine_binary(&p, "shfmt", &m, dir.path()).await.is_some());
-        let again = install_engines(&p, &["shfmt".into()], Some(&m), dir.path(), "auto", false, &fake, &CancellationToken::new(), None, None).await;
+        let again = install_engines(InstallEnginesRequest {
+            processes: &p,
+            ids: &["shfmt".into()],
+            manifest: Some(&m),
+            plugin_data: dir.path(),
+            policy: "auto",
+            approve_downloads: false,
+            fetcher: &fake,
+            cancel: &CancellationToken::new(),
+            on_progress: None,
+            stall: None,
+        })
+        .await;
         assert_eq!(again["installed"][0]["version"], "3.0.0");
         assert_eq!(fake.1.load(std::sync::atomic::Ordering::SeqCst), 1, "a present engine is not fetched again");
         // A tampered binary no longer verifies.
@@ -594,12 +618,36 @@ mod tests {
         m["engines"]["shfmt"]["assets"]["any"]["sha256"] = json!(hex(b"expected"));
         let fake = Fake(b"different".to_vec(), Default::default());
         let p = Processes::for_tests();
-        let out = install_engines(&p, &["shfmt".into()], Some(&m), dir.path(), "auto", false, &fake, &CancellationToken::new(), None, None).await;
+        let out = install_engines(InstallEnginesRequest {
+            processes: &p,
+            ids: &["shfmt".into()],
+            manifest: Some(&m),
+            plugin_data: dir.path(),
+            policy: "auto",
+            approve_downloads: false,
+            fetcher: &fake,
+            cancel: &CancellationToken::new(),
+            on_progress: None,
+            stall: None,
+        })
+        .await;
         assert!(out["errors"][0]["error"].as_str().unwrap().contains("sha256 mismatch"));
         assert!(out["installed"].as_array().unwrap().is_empty());
         let root = managed_tools_dir(dir.path()).join("shfmt");
         assert!(fs::read_dir(&root).unwrap().next().is_none(), "staging was removed");
-        let none = install_engines(&p, &["shfmt".into()], Some(&m), Path::new(""), "auto", false, &fake, &CancellationToken::new(), None, None).await;
+        let none = install_engines(InstallEnginesRequest {
+            processes: &p,
+            ids: &["shfmt".into()],
+            manifest: Some(&m),
+            plugin_data: Path::new(""),
+            policy: "auto",
+            approve_downloads: false,
+            fetcher: &fake,
+            cancel: &CancellationToken::new(),
+            on_progress: None,
+            stall: None,
+        })
+        .await;
         assert_eq!(none["errors"][0]["id"], "*");
     }
 }

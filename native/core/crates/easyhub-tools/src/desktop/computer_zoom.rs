@@ -24,10 +24,10 @@ use super::computer_capture::read_command;
 use super::computer_command::text;
 use super::computer_frames::Frame;
 use super::computer_frames::FrameStore;
-use super::computer_frames::project_box_in_space;
 use super::computer_frames::project_point_in_space;
 use super::computer_frames::space_mismatch_message;
 use super::computer_frames::stale_frame_error;
+use super::computer_frames::{BoxProjection, project_box_in_space};
 use super::computer_pixels::ComputerBlobs;
 use super::computer_pixels::DisplayOcr;
 use super::computer_pixels::check_shape;
@@ -225,11 +225,10 @@ fn recognized_text(result: &Map<String, Value>, frame_size: (i64, i64), space: C
                 CoordinateSpace::FramePixels => format!("[{x},{y} {width}x{height}] {text}"),
                 CoordinateSpace::Normalized1000 => {
                     if x.is_finite() && y.is_finite() && width.is_finite() && height.is_finite() {
-                        let [nx, ny, nw, nh] = project_box_in_space(x, y, width, height, 0, 0, frame_size.0, frame_size.1, frame_size.0, frame_size.1, space)
-                            .unwrap_or_else(|| {
-                                let (px, py) = project_point_in_space(x.round() as i64, y.round() as i64, frame_size.0, frame_size.1, space);
-                                [px, py, 1, 1]
-                            });
+                        let [nx, ny, nw, nh] = project_box_in_space(BoxProjection::in_frame([x, y, width, height], frame_size), space).unwrap_or_else(|| {
+                            let (px, py) = project_point_in_space(x.round() as i64, y.round() as i64, frame_size.0, frame_size.1, space);
+                            [px, py, 1, 1]
+                        });
                         format!("[{nx},{ny} {nw}x{nh}] {text}")
                     } else {
                         format!("[{x},{y} {width}x{height}] {text}")

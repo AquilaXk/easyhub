@@ -163,8 +163,7 @@ fn sha256(data: &[u8]) -> Vec<u8> {
 // ---------------------------------------------------------------------------------------------------------------
 // AES
 
-// Keep fixed-size expanded keys inline; boxing would allocate for every PDF string cipher.
-#[allow(clippy::large_enum_variant)]
+#[allow(clippy::large_enum_variant, reason = "Keep fixed-size expanded keys inline; boxing would allocate for every PDF string cipher")]
 enum AesKey {
     Aes128(Aes128),
     Aes256(Aes256),
@@ -280,8 +279,7 @@ fn aes128_cbc_encrypt(key: &[u8], data: &[u8], iv: &[u8]) -> Vec<u8> {
 // ---------------------------------------------------------------------------------------------------------------
 // Ciphers
 
-// Cipher state is bounded to about 1 KiB and short-lived; avoid per-string heap allocation.
-#[allow(clippy::large_enum_variant)]
+#[allow(clippy::large_enum_variant, reason = "Cipher state is bounded to about 1 KiB and short-lived; avoid per-string heap allocation")]
 enum Cipher {
     Null,
     Rc4(Rc4),

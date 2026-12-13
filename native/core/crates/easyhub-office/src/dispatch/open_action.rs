@@ -161,7 +161,7 @@ impl<P: WriteProof, H: Host, C: SessionCloser, R: RenderEngine, B: BatchHost> Ma
             session.active_signal = signal.cloned();
         }
         let mut settled = false;
-        let outcome = self.open_flow(&opened, action, &args, operations, cwd, started, &mut settled).await;
+        let outcome = self.open_flow(OpenFlowInput { opened: &opened, action, args: &args, operations, cwd, started }, &mut settled).await;
         lock(&handle).active_signal = None;
         if outcome.is_err() {
             self.discard_failed_session(&opened, action, settled).await;
@@ -169,17 +169,8 @@ impl<P: WriteProof, H: Host, C: SessionCloser, R: RenderEngine, B: BatchHost> Ma
         outcome
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn open_flow(
-        &self,
-        opened: &OpenedSession,
-        action: &str,
-        args: &Value,
-        operations: Vec<Value>,
-        cwd: &str,
-        started: Instant,
-        settled: &mut bool,
-    ) -> Result<Value, TransactionError> {
+    async fn open_flow(&self, input: OpenFlowInput<'_>, settled: &mut bool) -> Result<Value, TransactionError> {
+        let OpenFlowInput { opened, action, args, operations, cwd, started } = input;
         let handle: &SessionHandle = &opened.handle;
         let finalizing = args.get("finalize") == Some(&Value::Bool(true));
         let mut initial_edit: Option<Value> = None;
@@ -256,4 +247,13 @@ impl<P: WriteProof, H: Host, C: SessionCloser, R: RenderEngine, B: BatchHost> Ma
         lock(handle).active_signal = None;
         Ok(self.tool_result(Value::Object(initial), action, Some(handle), started, &[]))
     }
+}
+
+struct OpenFlowInput<'a> {
+    opened: &'a OpenedSession,
+    action: &'a str,
+    args: &'a Value,
+    operations: Vec<Value>,
+    cwd: &'a str,
+    started: Instant,
 }

@@ -720,14 +720,25 @@ impl easyhub_tools::exec::TaskNotifier for SessionDirectory {
             meta["hop"] = json!(hop);
         }
         self.show_completion(owner, notification.clone(), meta).await;
-        self.queue_notice(owner, surface, task_id, status, notification, None, None, hop).await;
+        self.queue_notice(owner, QueuedNotice { surface, task_id, status, text: notification, origin: None, durable: None, hop }).await;
     }
 }
+
+struct QueuedNotice<'a> {
+    surface: &'a str,
+    task_id: &'a str,
+    status: &'a str,
+    text: String,
+    origin: Option<&'static str>,
+    durable: Option<tokio::sync::oneshot::Sender<Result<(), super::run::RunError>>>,
+    hop: u32,
+}
+
 impl SessionDirectory {
     /// `enqueueCompletion`: the completion joins the owner's queue; a thread not loaded is
     /// opened for it (and, not live, is never woken by it).
     pub(crate) async fn queue_completion(&self, owner: &ThreadId, surface: &str, task_id: &str, status: &str, text: String) {
-        self.queue_notice(owner, surface, task_id, status, text, None, None, 0).await;
+        self.queue_notice(owner, QueuedNotice { surface, task_id, status, text, origin: None, durable: None, hop: 0 }).await;
     }
 
     /// [`Self::queue_completion`], answered once the queued entry is durable (`enqueuePendingMessage` then
@@ -735,7 +746,7 @@ impl SessionDirectory {
     /// execution queued again is one entry, so a retry under the same id is told once.
     pub(crate) async fn queue_completion_durably(&self, owner: &ThreadId, surface: &str, task_id: &str, status: &str, text: String) -> Result<(), String> {
         let (durable, stored) = tokio::sync::oneshot::channel();
-        if !self.queue_notice(owner, surface, task_id, status, text, None, Some(durable), 0).await {
+        if !self.queue_notice(owner, QueuedNotice { surface, task_id, status, text, origin: None, durable: Some(durable), hop: 0 }).await {
             return Err(format!("the notification was refused by {}", owner.as_str()));
         }
         match stored.await {
@@ -750,21 +761,15 @@ impl SessionDirectory {
     /// same path as a completion. A submit starts its turn on a thread it had to open too.
     /// False when the thread could not be opened or is gone.
     pub async fn queue_channel_notification(&self, owner: &ThreadId, text: String) -> bool {
-        self.queue_notice(owner, "", "", "", text, Some(super::completions::ORIGIN_CHANNEL), None, 0).await
+        self.queue_notice(
+            owner,
+            QueuedNotice { surface: "", task_id: "", status: "", text, origin: Some(super::completions::ORIGIN_CHANNEL), durable: None, hop: 0 },
+        )
+        .await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn queue_notice(
-        &self,
-        owner: &ThreadId,
-        surface: &str,
-        task_id: &str,
-        status: &str,
-        text: String,
-        origin: Option<&'static str>,
-        durable: Option<tokio::sync::oneshot::Sender<Result<(), super::run::RunError>>>,
-        hop: u32,
-    ) -> bool {
+    async fn queue_notice(&self, owner: &ThreadId, notice: QueuedNotice<'_>) -> bool {
+        let QueuedNotice { surface, task_id, status, text, origin, durable, hop } = notice;
         let msg = |live, durable| Inbox::TaskNotification {
             surface: surface.to_owned(),
             task_id: task_id.to_owned(),
@@ -789,6 +794,20 @@ impl SessionDirectory {
 fn exists() -> CoreError {
     CoreError::PreconditionFailed { precondition: easyhub_core_api::error::Precondition::Revision { expected: "absent".into(), actual: "exists".into() } }
 }
+struct SpawnSession {
+    id: ThreadId,
+    state: SessionState,
+    control: bool,
+    liveness: Arc<Liveness>,
+    lineage: Lineage,
+    log_id: String,
+    next_ordinal: u64,
+    log: LogInit,
+    init: Init,
+    seeded_tail: Option<SeededTail>,
+    arm_resumed_tools: bool,
+}
+
 impl DirInner {
     fn shard(&self, id: &ThreadId) -> &Mutex<HashMap<ThreadId, Slot_>> {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1448,19 +1467,19 @@ impl DirInner {
         let fenced_at = std::time::Instant::now();
         let lineage = self.lineage_of(id, &opened.state.header);
         let (ready, recovered) = tokio::sync::oneshot::channel();
-        let (handle, launch) = self.spawn(
-            id.clone(),
-            opened.state,
-            opened.control,
-            Arc::default(),
+        let (handle, launch) = self.spawn(SpawnSession {
+            id: id.clone(),
+            state: opened.state,
+            control: opened.control,
+            liveness: Arc::default(),
             lineage,
-            opened.log_id,
-            opened.next_ordinal,
-            opened.log,
-            Init::Open { fenced, ready },
-            opened.seeded_tail,
-            for_use,
-        );
+            log_id: opened.log_id,
+            next_ordinal: opened.next_ordinal,
+            log: opened.log,
+            init: Init::Open { fenced, ready },
+            seeded_tail: opened.seeded_tail,
+            arm_resumed_tools: for_use,
+        });
         // The gate shuts before the actor can take a send; the history's images are imported in the background and it opens
         // when each has a verdict.
         handle.image_gate.begin();
@@ -1510,21 +1529,8 @@ impl DirInner {
     /// Builds the handle, actor and durability task for `id`; the returned launch starts the tasks, the actor's with its
     /// [`SlotLease`]. A create calls it under the shard lock and launches after the lock is let go, so a task dropped at
     /// once (a runtime shutting down) releases its slot without that lock held.
-    #[allow(clippy::too_many_arguments)]
-    fn spawn(
-        &self,
-        id: ThreadId,
-        state: SessionState,
-        control: bool,
-        liveness: Arc<Liveness>,
-        lineage: Lineage,
-        log_id: String,
-        next_ordinal: u64,
-        log: LogInit,
-        init: Init,
-        seeded_tail: Option<SeededTail>,
-        arm_resumed_tools: bool,
-    ) -> (Arc<SessionHandle>, impl FnOnce() + use<>) {
+    fn spawn(&self, spec: SpawnSession) -> (Arc<SessionHandle>, impl FnOnce() + use<>) {
+        let SpawnSession { id, state, control, liveness, lineage, log_id, next_ordinal, log, init, seeded_tail, arm_resumed_tools } = spec;
         let deps = &self.deps;
         let limits = deps.limits;
         // The strip is part of the state the first view and the feed's first snapshot are built from: a session shown on its open
@@ -1573,18 +1579,18 @@ impl DirInner {
         let lease = SlotLease { directory: self.me.clone(), id: id.clone(), cell: cell.clone(), _ended: ended };
         let mut durability = DurabilityTask::new(id.clone(), deps.store.clone(), deps.lanes.durability, limits.batch_bytes, log, dur_in, dur_out);
         lock(&self.journals).insert(id.clone(), Journal { cell: cell.clone(), retirer: durability.retirer(), actor_ended });
-        let actor = SessionActor::new(
+        let actor = SessionActor::new(super::actor::ActorInit {
             id,
-            deps.clone(),
+            deps: deps.clone(),
             cell,
             feed,
             epoch,
             lineage,
             log_id,
-            next_ordinal,
+            acked_end: next_ordinal,
             state,
             surface,
-            ActorChannels {
+            ch: ActorChannels {
                 ctl_rx,
                 inbox_rx,
                 inbox,
@@ -1596,7 +1602,7 @@ impl DirInner {
                 #[cfg(feature = "replay-settled")]
                 settled,
             },
-        );
+        });
         let mut actor = actor;
         if let Some(seed) = seeded_tail {
             actor.seed_tail(seed.units, seed.older);
@@ -1803,19 +1809,26 @@ impl DirInner {
             }
             // A control start's liveness goes on as the thread's: an adoption that listed the start syncs the thread.
             let liveness = spec.starting.as_ref().map_or_else(Arc::default, |starting| starting.mark.clone());
-            let (handle, launch) = self.spawn(
-                id.clone(),
+            let (handle, launch) = self.spawn(SpawnSession {
+                id: id.clone(),
                 state,
                 control,
                 liveness,
                 lineage,
                 log_id,
-                0,
-                LogInit::Create,
-                Init::Create { session, tx: Some(tx), value: json!({}), seed: spec.seed, settings: spec.settings, kept: spec.method.as_str() == "thread/fork" },
-                None,
-                false,
-            );
+                next_ordinal: 0,
+                log: LogInit::Create,
+                init: Init::Create(Box::new(super::actor::InitCreate {
+                    session,
+                    tx: Some(tx),
+                    value: json!({}),
+                    seed: spec.seed,
+                    settings: spec.settings,
+                    kept: spec.method.as_str() == "thread/fork",
+                })),
+                seeded_tail: None,
+                arm_resumed_tools: false,
+            });
             shard.insert(id.clone(), Slot_::Loaded(handle.clone()));
             self.deps.store.retain(&id);
             (handle, launch)

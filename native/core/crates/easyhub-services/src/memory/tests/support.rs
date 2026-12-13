@@ -73,14 +73,16 @@ impl TestPg {
         let dir = tempfile::tempdir().expect("temp dir");
         let preferred = preferred_port();
         let cluster = PgCluster::ensure(
-            PgRuntime::new(&runtime),
-            dir.path(),
-            preferred,
-            easyhub_rt::testing::tokens().durability_io,
-            crate::tidy::process::Processes::for_tests(),
+            crate::memory::pg::cluster::EnsureCluster {
+                runtime: PgRuntime::new(&runtime),
+                profile: dir.path(),
+                preferred_port: preferred,
+                lane: easyhub_rt::testing::tokens().durability_io,
+                processes: crate::tidy::process::Processes::for_tests(),
+                start: &crate::memory::pg::cluster::Start::node(),
+                launch: &|| true,
+            },
             &tokio_util::sync::CancellationToken::new(),
-            &crate::memory::pg::cluster::Start::node(),
-            &|| true,
         )
         .await
         .expect("postgres starts");
@@ -100,14 +102,16 @@ impl TestPg {
         assert!(matches!(self.home, Home::Own), "only a cluster of the test's own is killed");
         self.stop_immediate();
         self.cluster = PgCluster::ensure(
-            PgRuntime::new(&self.runtime),
-            self.dir.path(),
-            self.cluster.port(),
-            easyhub_rt::testing::tokens().durability_io,
-            crate::tidy::process::Processes::for_tests(),
+            crate::memory::pg::cluster::EnsureCluster {
+                runtime: PgRuntime::new(&self.runtime),
+                profile: self.dir.path(),
+                preferred_port: self.cluster.port(),
+                lane: easyhub_rt::testing::tokens().durability_io,
+                processes: crate::tidy::process::Processes::for_tests(),
+                start: &crate::memory::pg::cluster::Start::node(),
+                launch: &|| true,
+            },
             &tokio_util::sync::CancellationToken::new(),
-            &crate::memory::pg::cluster::Start::node(),
-            &|| true,
         )
         .await
         .expect("postgres starts again");

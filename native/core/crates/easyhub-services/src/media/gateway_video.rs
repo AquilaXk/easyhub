@@ -112,22 +112,28 @@ async fn next_turn(pacer: &dyn Pacer, deadline: i64, label: &str, cancel: &Cance
     Ok(Duration::from_millis(remaining.min(POLL_REQUEST_TIMEOUT_MS) as u64))
 }
 
+/// Request inputs for [`generate_video`].
+pub struct GatewayVideoRequest<'a> {
+    pub auth: &'a Auth,
+    pub lane: &'a str,
+    pub model: &'a str,
+    pub controls: &'a Value,
+    pub prompt: &'a str,
+    pub options: &'a Value,
+    pub references: &'a References,
+}
+
 /// One video on a gateway lane. `controls` is what the model renders: only the settings it names are sent,
 /// and its frames bound the pictures, which are refused before any is read.
-#[allow(clippy::too_many_arguments, reason = "the adapter's own parameters, one per field of the lane's call")]
 pub async fn generate_video(
     http: &dyn JsonPost,
     public: &dyn PublicFetch,
     pacer: &dyn Pacer,
-    auth: &Auth,
-    lane: &str,
-    (model, controls): (&str, &Value),
-    prompt: &str,
-    options: &Value,
-    references: &References,
+    req: GatewayVideoRequest<'_>,
     cancel: &CancellationToken,
     on_progress: &(dyn Fn(f64) + Send + Sync),
 ) -> Result<GeneratedVideo, AdapterError> {
+    let GatewayVideoRequest { controls, references, lane, .. } = req;
     let frames = controls["maxReferences"].as_u64().unwrap_or(0) as usize;
     if references.len() > frames {
         let message = match frames {
@@ -145,25 +151,21 @@ pub async fn generate_video(
         return Err(media("This model starts from a picture. Attach one as its first frame and try again.".to_owned(), "MEDIA_OPTION_UNSUPPORTED", 400));
     }
     if lane == "openrouter" {
-        openrouter(http, public, pacer, auth, (model, controls), prompt, options, references, cancel, on_progress).await
+        openrouter(http, public, pacer, req, cancel, on_progress).await
     } else {
-        nano_gpt(http, public, pacer, auth, (model, controls), prompt, options, references, cancel, on_progress).await
+        nano_gpt(http, public, pacer, req, cancel, on_progress).await
     }
 }
 
-#[allow(clippy::too_many_arguments, reason = "the adapter's own parameters, one per field of the lane's call")]
 async fn openrouter(
     http: &dyn JsonPost,
     public: &dyn PublicFetch,
     pacer: &dyn Pacer,
-    auth: &Auth,
-    (model, controls): (&str, &Value),
-    prompt: &str,
-    options: &Value,
-    references: &References,
+    req: GatewayVideoRequest<'_>,
     cancel: &CancellationToken,
     on_progress: &(dyn Fn(f64) + Send + Sync),
 ) -> Result<GeneratedVideo, AdapterError> {
+    let GatewayVideoRequest { auth, model, controls, prompt, options, references, .. } = req;
     const LABEL: &str = "OpenRouter video";
     let endpoint = format!("{}/videos", auth.base_url);
     let account = account_of(auth);
@@ -235,19 +237,15 @@ async fn openrouter(
     }
 }
 
-#[allow(clippy::too_many_arguments, reason = "the adapter's own parameters, one per field of the lane's call")]
 async fn nano_gpt(
     http: &dyn JsonPost,
     public: &dyn PublicFetch,
     pacer: &dyn Pacer,
-    auth: &Auth,
-    (model, controls): (&str, &Value),
-    prompt: &str,
-    options: &Value,
-    references: &References,
+    req: GatewayVideoRequest<'_>,
     cancel: &CancellationToken,
     on_progress: &(dyn Fn(f64) + Send + Sync),
 ) -> Result<GeneratedVideo, AdapterError> {
+    let GatewayVideoRequest { auth, model, controls, prompt, options, references, .. } = req;
     const LABEL: &str = "NanoGPT video";
     // The video routes sit beside the versioned API the catalog and images use.
     let api = auth.base_url.strip_suffix("/v1").unwrap_or(&auth.base_url);
@@ -436,7 +434,16 @@ mod tests {
         ] {
             let http = StubHttp::with(vec![reply(200, start), reply(200, poll)]);
             let pacer = FastPacer(AtomicI64::new(0));
-            let error = generate_video(&http, &NoPublic, &pacer, &auth(), lane, ("m", &json!({})), "p", &json!({}), &none, &cancel, &|_| {}).await.unwrap_err();
+            let error = generate_video(
+                &http,
+                &NoPublic,
+                &pacer,
+                GatewayVideoRequest { auth: &auth(), lane, model: "m", controls: &json!({}), prompt: "p", options: &json!({}), references: &none },
+                &cancel,
+                &|_| {},
+            )
+            .await
+            .unwrap_err();
             assert_eq!(error.message, expected);
             assert_eq!(error.code.as_deref(), Some("MEDIA_UPSTREAM_FAILED"));
             assert_eq!(http.gets.load(Ordering::SeqCst), 1, "fails on the first bad poll instead of polling to timeout");

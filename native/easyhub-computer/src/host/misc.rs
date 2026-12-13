@@ -163,7 +163,16 @@ impl Host {
         let text = req.text("text");
         let verified = self.desktop.clipboard_write(&text)?;
         let message = if text.is_empty() { "cleared clipboard".to_string() } else { format!("clipboard set: {} chars", text.chars().count()) };
-        Ok(self.action_result("clipboard_write", "clipboard", effect(verified), verified, &message, None, "background", None))
+        Ok(self.action_result(crate::host::ActionResult {
+            action: "clipboard_write",
+            path: "clipboard",
+            effect: effect(verified),
+            verified,
+            message: &message,
+            code: None,
+            delivery: "background",
+            window: None,
+        }))
     }
 
     fn find_installed_app(&self, target: &str) -> Res<Option<AppEntry>> {
@@ -182,7 +191,17 @@ impl Host {
         self.authorize_current(0)?;
         let app = self.find_installed_app(&target)?;
         let launched = self.desktop.launch(&target, app.as_ref())?;
-        let mut result = self.action_result("launch", launched.route, "unverifiable", false, &format!("launched {target}"), None, "background", None);
+        let message = format!("launched {target}");
+        let mut result = self.action_result(crate::host::ActionResult {
+            action: "launch",
+            path: launched.route,
+            effect: "unverifiable",
+            verified: false,
+            message: &message,
+            code: None,
+            delivery: "background",
+            window: None,
+        });
         if !launched.app_id.is_empty() {
             result.insert("app_id".into(), json!(launched.app_id));
         }

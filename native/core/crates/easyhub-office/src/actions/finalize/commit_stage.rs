@@ -63,7 +63,15 @@ impl<P: WriteProof, H: Host, C: SessionCloser, R: RenderEngine, B: BatchHost> Ma
         };
         let composition = summarize_office_compositions(&format, Some(&compositions));
         let started = Instant::now();
-        let closed = close_session(self.design().lane, self.host(), self.registry(), self.environment(), handle, false, false, signal.as_ref()).await;
+        let closed = close_session(
+            self.design().lane,
+            self.host(),
+            self.registry(),
+            self.environment(),
+            handle,
+            super::session_save::CloseSessionOptions { save: false, remove_unmodified: false, signal: signal.as_ref() },
+        )
+        .await;
         metrics.record("close", started);
         let closed = closed?;
         self.forget(handle);

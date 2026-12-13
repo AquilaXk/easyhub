@@ -2355,7 +2355,7 @@ impl RemoteRuntime {
             }
             Received::Transport { session, message } => session.receive_relay(&message),
             Received::TransportReady { channel, ready } => {
-                self.open_transport(client_id, generation, channel, ready).await;
+                self.open_transport(client_id, generation, *channel, ready).await;
                 self.attach_and_open(client_id, generation).await;
             }
             Received::Plain { bytes, binary } => {

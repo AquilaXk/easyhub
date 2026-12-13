@@ -54,7 +54,15 @@ impl<P: WriteProof, H: Host, C: SessionCloser, R: RenderEngine, B: BatchHost> Ma
 
     /// `closeSession(session, { save, signal })`: the session closed and forgotten.
     pub async fn close(&self, handle: &SessionHandle, save: bool, signal: Option<&CancellationToken>) -> Result<Value, TransactionError> {
-        let closed = close_session(self.design().lane, self.host(), self.registry(), self.environment(), handle, save, !save, signal).await?;
+        let closed = close_session(
+            self.design().lane,
+            self.host(),
+            self.registry(),
+            self.environment(),
+            handle,
+            super::finalize::session_save::CloseSessionOptions { save, remove_unmodified: !save, signal },
+        )
+        .await?;
         self.forget(handle);
         Ok(closed)
     }

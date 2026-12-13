@@ -179,7 +179,7 @@ pub async fn run_docx_html_authoring(
     let measuring = DocxMeasureOptions { source_path: &source, print_path: &print, scratch: &scratch, timeout, cancel };
     let laid = measure_docx_html(endpoint, &lanes, &*note, html, measuring).await;
     let outcome = match laid {
-        Ok(laid) => Ok(finish(tokens, &lanes, registry, note, output, &artifacts, &scratch, laid).await),
+        Ok(laid) => Ok(finish(tokens, &lanes, DocxFinishCtx { registry, note, output, artifacts: &artifacts, scratch: &scratch }, laid).await),
         Err(error) => Err(error),
     };
     lanes.remove_dir_all(&scratch).await;
@@ -194,17 +194,17 @@ pub async fn run_docx_html_authoring(
     }
 }
 
-/// The half after the browser: the print's page images, the build and the write of the document.
-async fn finish(
-    tokens: LaneTokens,
-    lanes: &AuthorLanes,
+struct DocxFinishCtx<'a> {
     registry: Arc<Registry>,
     note: Arc<dyn WriteNote>,
-    output: &Path,
-    artifacts: &DocxHtmlArtifacts,
-    scratch: &Path,
-    laid: DocxLayout,
-) -> Result<Value, String> {
+    output: &'a Path,
+    artifacts: &'a DocxHtmlArtifacts,
+    scratch: &'a Path,
+}
+
+/// The half after the browser: the print's page images, the build and the write of the document.
+async fn finish(tokens: LaneTokens, lanes: &AuthorLanes, ctx: DocxFinishCtx<'_>, laid: DocxLayout) -> Result<Value, String> {
+    let DocxFinishCtx { registry, note, output, artifacts, scratch } = ctx;
     // The images of the print are the reference the review compares against; a print that cannot be drawn leaves the
     // document without them rather than failing it.
     let printed = render_pdf_pages(

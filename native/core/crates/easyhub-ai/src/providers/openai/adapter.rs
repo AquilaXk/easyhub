@@ -628,9 +628,9 @@ impl OpenAiAdapter {
         if response.is_success() {
             let token = header(&response.headers, TURN_STATE_HEADER).map(str::to_owned);
             self.remember_turn_state(request, token.as_deref());
-            return Ok(Opened::Stream(
+            return Ok(Opened::Stream(Box::new(
                 ResponsesStream::new(Source::Http(response.body), codec.responses_decoder(request)).with_attempt(identity.clone(), attempt),
-            ));
+            )));
         }
         Ok(Opened::Rejected(read_failure(response).await?))
     }
@@ -676,7 +676,7 @@ impl OpenAiAdapter {
         }
         // The first frame decides whether the server took the request.
         stream.prime().await;
-        Ok(Opened::Stream(stream))
+        Ok(Opened::Stream(Box::new(stream)))
     }
 
     /// The acquire and the request frame of one WebSocket operation (the driver bounds them together as the head).
@@ -806,9 +806,8 @@ struct Anchor {
 }
 
 /// The outcome of opening one exchange.
-#[allow(clippy::large_enum_variant, reason = "built once per attempt and matched immediately")]
 enum Opened {
-    Stream(ResponsesStream),
+    Stream(Box<ResponsesStream>),
     /// A non-success response head: a status, headers and body.
     Rejected(ErrorResponse),
 }
@@ -1243,14 +1242,15 @@ impl ModelStream for ResponsesSend {
     fn on_wire_left(&mut self, _left: Arc<dyn Fn() + Send + Sync>) {}
 }
 
-#[allow(clippy::large_enum_variant, reason = "Keep the live WebSocket checkout and pending frame inline rather than add an allocation to every stream")]
+struct WsSource {
+    checkout: Checkout,
+    /// The first frame, read before the stream was handed out.
+    pending: Option<Result<Message, TransportFault>>,
+}
+
 enum Source {
     Http(Box<dyn BodyStream>),
-    Ws {
-        checkout: Checkout,
-        /// The first frame, read before the stream was handed out.
-        pending: Option<Result<Message, TransportFault>>,
-    },
+    Ws(Box<WsSource>),
 }
 
 impl Source {
@@ -1258,10 +1258,10 @@ impl Source {
     async fn next_unit(&mut self) -> Option<Result<Bytes, TransportFault>> {
         match self {
             Self::Http(body) => body.next().await,
-            Self::Ws { checkout, pending } => loop {
-                let item = match pending.take() {
+            Self::Ws(ws) => loop {
+                let item = match ws.pending.take() {
                     Some(item) => Some(item),
-                    None => checkout.socket.as_mut()?.recv().await,
+                    None => ws.checkout.socket.as_mut()?.recv().await,
                 };
                 match item? {
                     Ok(Message::Text(text)) => return Some(Ok(Bytes::copy_from_slice(text.as_bytes()))),
@@ -1351,7 +1351,7 @@ fn frame_turn_state(unit: &[u8]) -> Option<String> {
 
 impl ResponsesStream {
     fn new(source: Source, decoder: ResponsesDecoder) -> Self {
-        let ws = matches!(source, Source::Ws { .. });
+        let ws = matches!(source, Source::Ws(_));
         Self {
             source: Some(source),
             ws,
@@ -1384,7 +1384,7 @@ impl ResponsesStream {
         attempt: ModelAttempt,
         body: serde_json::Map<String, Value>,
     ) -> Self {
-        let mut stream = Self::new(Source::Ws { checkout, pending: None }, decoder).with_bound(identity, attempt);
+        let mut stream = Self::new(Source::Ws(Box::new(WsSource { checkout, pending: None })), decoder).with_bound(identity, attempt);
         stream.anchor = Some(Anchor { body, response_id: None, items: Vec::new() });
         stream
     }
@@ -1409,7 +1409,8 @@ impl ResponsesStream {
     /// Reads a WebSocket's first frame ahead of the consumer, under the attempt's first-payload window. A socket that takes the
     /// request and sends nothing fails the stream as a stall, which the send's retry ladder takes.
     pub(crate) async fn prime(&mut self) {
-        let (Some(attempt), Some(Source::Ws { checkout, pending })) = (&self.bound, &mut self.source) else { return };
+        let (Some(attempt), Some(Source::Ws(ws))) = (&self.bound, &mut self.source) else { return };
+        let WsSource { checkout, pending } = ws.as_mut();
         let Some(socket) = checkout.socket.as_mut() else { return };
         match attempt.bound(socket.recv()).await {
             Ok(first) => *pending = first,
@@ -1537,7 +1538,7 @@ impl ResponsesStream {
             return;
         }
         let ending = match &self.source {
-            Some(Source::Ws { checkout, .. }) => checkout.socket.as_ref().and_then(|socket| socket.ending()),
+            Some(Source::Ws(ws)) => ws.checkout.socket.as_ref().and_then(|socket| socket.ending()),
             _ => None,
         };
         let connection = match &self.source {
@@ -1578,7 +1579,7 @@ impl ResponsesStream {
     /// The response completed: a pooled socket keeps the anchor; an HTTP body is read off to its end once let go.
     fn park(&mut self) {
         let checkout = match self.source.take() {
-            Some(Source::Ws { checkout, .. }) => checkout,
+            Some(Source::Ws(ws)) => ws.checkout,
             Some(Source::Http(mut body)) => {
                 body.drain_on_drop();
                 return;
@@ -1602,8 +1603,8 @@ impl Drop for ResponsesStream {
     fn drop(&mut self) {
         if self.decoder.terminal_seen() {
             self.park();
-        } else if let Some(Source::Ws { checkout, .. }) = self.source.as_mut() {
-            checkout.abandon(4002, "aborted");
+        } else if let Some(Source::Ws(ws)) = self.source.as_mut() {
+            ws.checkout.abandon(4002, "aborted");
         }
     }
 }
@@ -2160,7 +2161,7 @@ impl OpenAiAdapter {
                     if wire_kind == Wire::Http {
                         stream.updates = std::mem::take(&mut http_updates);
                     }
-                    return Ok(stream);
+                    return Ok(*stream);
                 }
                 Opened::Rejected(rejected) => rejected,
             };

@@ -422,7 +422,21 @@ fn provider_usage_reaches_pressure_status_as_prompt_and_output_evidence() {
         live["contextOutputTokens"] = json!(reported.output_tokens);
         live["contextMeasuredTokens"] = json!(measured_context_tokens(&reported));
         let evidence = with_prompt_cache_evidence(&base, &live, &reported);
-        let after_call = applied(&base, usage_change(&base, &evidence, &[], &[], None, excludes_cache, 100.0, 200.0));
+        let after_call = applied(
+            &base,
+            usage_change(
+                &base,
+                easyhub_agent::compact::pressure::UsageChangeInput {
+                    delta: &evidence,
+                    outgoing: &[],
+                    send_tools: &[],
+                    books: None,
+                    input_excludes_cache: excludes_cache,
+                    sent_at: 100.0,
+                    now: 200.0,
+                },
+            ),
+        );
         let settled = Settled { transcript: &[], usage: &reported, last_turn_usage: &reported, tool_calls_total: 0, send_tools: &[] };
         let after_turn = applied(&after_call, settled_change(&after_call, &settled, true, None, excludes_cache, 300.0));
         for header in [&after_call, &after_turn] {
@@ -469,7 +483,21 @@ fn a_turns_summed_usage_never_anchors_the_pressure_baseline_or_the_meter() {
         live["contextOutputTokens"] = json!(reported.output_tokens);
         live["contextMeasuredTokens"] = json!(measured_context_tokens(reported));
         let evidence = with_prompt_cache_evidence(header, &live, reported);
-        applied(header, usage_change(header, &evidence, &[], &[], Some(&books), false, 100.0, 200.0))
+        applied(
+            header,
+            usage_change(
+                header,
+                easyhub_agent::compact::pressure::UsageChangeInput {
+                    delta: &evidence,
+                    outgoing: &[],
+                    send_tools: &[],
+                    books: Some(&books),
+                    input_excludes_cache: false,
+                    sent_at: 100.0,
+                    now: 200.0,
+                },
+            ),
+        )
     };
     let settle = |header: &Header, usage: &Usage, last: &Usage| {
         let settled = Settled { transcript: &[], usage, last_turn_usage: last, tool_calls_total: 0, send_tools: &[] };
@@ -530,7 +558,21 @@ fn a_multi_hop_call_reads_the_same_in_the_run_as_in_the_session() {
     live["contextCachedReadTokens"] = json!(cached);
     live["contextOutputTokens"] = json!(hops.output_tokens);
     let evidence = with_prompt_cache_evidence(&base, &live, &hops);
-    let session = applied(&base, usage_change(&base, &evidence, &[], &[], Some(&books), false, 100.0, 200.0));
+    let session = applied(
+        &base,
+        usage_change(
+            &base,
+            easyhub_agent::compact::pressure::UsageChangeInput {
+                delta: &evidence,
+                outgoing: &[],
+                send_tools: &[],
+                books: Some(&books),
+                input_excludes_cache: false,
+                sent_at: 100.0,
+                now: 200.0,
+            },
+        ),
+    );
     assert_eq!(session["contextPressureBaselineTokens"], json!(350));
     assert_eq!(session["lastContextTokens"], json!(300));
 

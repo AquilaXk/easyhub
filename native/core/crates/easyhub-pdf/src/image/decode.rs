@@ -497,19 +497,19 @@ mod tests {
     }
 }
 
+pub(super) struct PdfImageInit<'a> {
+    pub(super) res: Option<&'a Dict>,
+    pub(super) is_inline: bool,
+    pub(super) smask: Option<&'a Arc<PdfStream>>,
+    pub(super) mask: Option<MaskInput>,
+    pub(super) is_mask: bool,
+    pub(super) fallback_dims: Option<(f64, f64)>,
+}
+
 impl PdfImage {
     /// The `PDFImage` constructor. `res` is the resources of the content stream (read only for an inline image).
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn new(
-        xref: &Xref,
-        res: Option<&Dict>,
-        image: &Arc<PdfStream>,
-        is_inline: bool,
-        smask: Option<&Arc<PdfStream>>,
-        mask: Option<MaskInput>,
-        is_mask: bool,
-        fallback_dims: Option<(f64, f64)>,
-    ) -> Result<PdfImage> {
+    pub(super) fn new(xref: &Xref, image: &Arc<PdfStream>, init: PdfImageInit<'_>) -> Result<PdfImage> {
+        let PdfImageInit { res, is_inline, smask, mask, is_mask, fallback_dims } = init;
         let dict = &image.dict;
         let chain = image.chain();
         let codec = chain.last().map_or(Codec::None, |f| codec_of(&f.name));
@@ -559,12 +559,17 @@ impl PdfImage {
         };
         let dims = Some((size.width_f, size.height_f));
         if let Some(smask) = smask {
-            result.smask = Some(Box::new(PdfImage::new(xref, res, smask, is_inline, None, None, false, dims)?));
+            result.smask =
+                Some(Box::new(PdfImage::new(xref, smask, PdfImageInit { res, is_inline, smask: None, mask: None, is_mask: false, fallback_dims: dims })?));
         } else if let Some(mask) = mask {
             match mask {
                 MaskInput::Stream(stream) => {
                     if truthy(&xref.get2(&stream.dict, "IM", "ImageMask")?) {
-                        result.mask = MaskKind::Image(Box::new(PdfImage::new(xref, res, &stream, is_inline, None, None, true, dims)?));
+                        result.mask = MaskKind::Image(Box::new(PdfImage::new(
+                            xref,
+                            &stream,
+                            PdfImageInit { res, is_inline, smask: None, mask: None, is_mask: true, fallback_dims: dims },
+                        )?));
                     } else {
                         tracing::warn!("Ignoring /Mask in image without /ImageMask.");
                     }
@@ -597,7 +602,7 @@ impl PdfImage {
                 _ => tracing::warn!("Unsupported /Mask format."),
             }
         }
-        PdfImage::new(xref, res, image, is_inline, smask_stream.as_ref(), mask, false, None)
+        PdfImage::new(xref, image, PdfImageInit { res, is_inline, smask: smask_stream.as_ref(), mask, is_mask: false, fallback_dims: None })
     }
 
     /// `drawWidth`.
@@ -841,9 +846,45 @@ impl PdfImage {
             self.decode_buffer(&mut comps);
         }
         match &comps {
-            Comps::U8(c) => space.fill_rgb(&mut data, width, height, draw_width, draw_height, actual_height, bpc, c, alpha01)?,
-            Comps::U16(c) => space.fill_rgb(&mut data, width, height, draw_width, draw_height, actual_height, bpc, c, alpha01)?,
-            Comps::U32(c) => space.fill_rgb(&mut data, width, height, draw_width, draw_height, actual_height, bpc, c, alpha01)?,
+            Comps::U8(c) => space.fill_rgb(
+                &mut data,
+                c,
+                crate::color::FillRgbSpec {
+                    original_width: width,
+                    original_height: height,
+                    width: draw_width,
+                    height: draw_height,
+                    actual_height,
+                    bpc,
+                    alpha01,
+                },
+            )?,
+            Comps::U16(c) => space.fill_rgb(
+                &mut data,
+                c,
+                crate::color::FillRgbSpec {
+                    original_width: width,
+                    original_height: height,
+                    width: draw_width,
+                    height: draw_height,
+                    actual_height,
+                    bpc,
+                    alpha01,
+                },
+            )?,
+            Comps::U32(c) => space.fill_rgb(
+                &mut data,
+                c,
+                crate::color::FillRgbSpec {
+                    original_width: width,
+                    original_height: height,
+                    width: draw_width,
+                    height: draw_height,
+                    actual_height,
+                    bpc,
+                    alpha01,
+                },
+            )?,
         }
         if maybe_undo_preblend {
             self.undo_preblend(&mut data, draw_width, actual_height)?;

@@ -162,18 +162,18 @@ async fn rig_over(has_flow: bool, adc: Result<Option<String>, String>, http: Arc
     });
     let started = Arc::new(Mutex::new(Vec::new()));
     let signed_in = Arc::new(AtomicBool::new(false));
-    let admin = ProviderAdmin::new(
-        vec![Arc::new(FakeOAuth { has_flow, started: started.clone(), signed_in: signed_in.clone() })],
-        world.builder.clone(),
-        world.accounts.clone(),
-        world.vault.clone(),
-        world.config.clone(),
-        world.refresh.clone(),
-        Arc::new(FakeAdc(adc)),
-        Arc::new(ProviderRegistry::new(world.builder.clone())),
-        usage,
-        io(),
-    );
+    let admin = ProviderAdmin::new(crate::domains::ai_account::admin::ProviderAdminDeps {
+        providers: vec![Arc::new(FakeOAuth { has_flow, started: started.clone(), signed_in: signed_in.clone() })],
+        builder: world.builder.clone(),
+        accounts: world.accounts.clone(),
+        vault: world.vault.clone(),
+        config: world.config.clone(),
+        refresh: world.refresh.clone(),
+        vertex_adc: Arc::new(FakeAdc(adc)),
+        registry: Arc::new(ProviderRegistry::new(world.builder.clone())),
+        oauth_usage: usage,
+        credential_io: io(),
+    });
     Rig { admin, world, started, signed_in }
 }
 

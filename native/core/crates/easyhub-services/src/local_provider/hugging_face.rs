@@ -203,8 +203,18 @@ fn verified_gguf(files: &[&Value], filename: &str) -> Result<(i64, String), HfEr
     Ok((size, sha256.to_owned()))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn preview_model(repository: &str, sha: &str, filename: &str, url: &str, size: i64, sha256: &str, license: &str, plan: &Value) -> Value {
+struct PreviewAsset<'a> {
+    repository: &'a str,
+    sha: &'a str,
+    filename: &'a str,
+    url: &'a str,
+    size: i64,
+    sha256: &'a str,
+    license: &'a str,
+}
+
+fn preview_model(asset: PreviewAsset<'_>, plan: &Value) -> Value {
+    let PreviewAsset { repository, sha, filename, url, size, sha256, license } = asset;
     let digest: String = Sha256::digest(format!("{repository}|{sha}|{filename}").as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
     let id = format!("hf-{}", &digest[..24]);
     let mut model = Map::from_iter([
@@ -403,7 +413,7 @@ impl HuggingFaceCatalog {
             None => default_gguf_memory_plan(&header, size, max_gpu_memory)?,
             Some(c) => gguf_memory_plan(&header, size, c)?,
         };
-        let model = preview_model(repository, sha, filename, &url, size, &sha256, license, &plan);
+        let model = preview_model(PreviewAsset { repository, sha, filename, url: &url, size, sha256: &sha256, license }, &plan);
         let now = now_ms();
         let preview_id = uuid::Uuid::new_v4().to_string();
         {

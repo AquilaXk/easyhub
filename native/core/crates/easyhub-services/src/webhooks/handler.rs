@@ -286,6 +286,14 @@ fn parse_body_json(text: &str) -> Result<Value, String> {
     easyhub_js::json_parse(text).map_err(|e| e.to_string())
 }
 
+struct VerifyTarget<'a> {
+    name: &'a str,
+    endpoint: &'a Endpoint,
+    parser: Option<&'a str>,
+    in_table: bool,
+    secret: Option<&'a str>,
+}
+
 /// `Some(true)` for a probe whose header and in-body marker agree, `Some(false)` when
 /// they disagree. The marker sits inside the signed body, the header does not, so either
 /// alone is rejected. A probe never dispatches.
@@ -372,17 +380,8 @@ impl WebhookService {
         endpoint.parser.clone().or_else(|| config.endpoints.get(name).and_then(|e| e.parser.clone())).filter(|p| !p.is_empty())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn verify(
-        &self,
-        name: &str,
-        endpoint: &Endpoint,
-        parser: Option<&str>,
-        in_table: bool,
-        secret: Option<&str>,
-        body: &[u8],
-        headers: &Headers,
-    ) -> Result<(), HttpReply> {
+    fn verify(&self, target: VerifyTarget<'_>, body: &[u8], headers: &Headers) -> Result<(), HttpReply> {
+        let VerifyTarget { name, endpoint, parser, in_table, secret } = target;
         let config = self.config.read().unwrap();
         if let Some(secret) = secret {
             let Some(sig) = extract_signature(headers, parser) else {
@@ -465,7 +464,9 @@ impl WebhookService {
             Some("telegram") => own_secret,
             _ => own_secret.or_else(|| self.config.read().unwrap().secret.clone().filter(|s| !s.is_empty())),
         };
-        if let Err(reply) = self.verify(name, &endpoint, parser.as_deref(), in_table, secret.as_deref(), raw_body, headers) {
+        if let Err(reply) =
+            self.verify(VerifyTarget { name, endpoint: &endpoint, parser: parser.as_deref(), in_table, secret: secret.as_deref() }, raw_body, headers)
+        {
             return Ok(reply);
         }
         if let Some(agree) = test_probe(headers, raw_body) {

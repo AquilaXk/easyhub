@@ -685,22 +685,14 @@ impl Soffice {
         let extension = output.extension().map(|extension| extension.to_string_lossy().to_lowercase()).unwrap_or_default();
         let output_dir = make_temp_dir(proof, &self.host.temp_dir, "easyhub-office-legacy-")
             .map_err(|error| ConvertError::Failed(os_message(&error, "mkdtemp", &self.host.temp_dir)))?;
-        let outcome = self.convert_legacy_in(proof, &program, path, output, &extension, cancel, &output_dir);
+        let outcome =
+            self.convert_legacy_in(proof, LegacyConversion { program: &program, path, output, extension: &extension, cancel, output_dir: &output_dir });
         remove_scratch_with(proof, &output_dir, hooks);
         outcome
     }
 
-    #[allow(clippy::too_many_arguments, reason = "one conversion's own facts")]
-    fn convert_legacy_in<P: WriteProof>(
-        &self,
-        proof: &P,
-        program: &str,
-        path: &Path,
-        output: &Path,
-        extension: &str,
-        cancel: Option<&AtomicBool>,
-        output_dir: &Path,
-    ) -> Result<PathBuf, ConvertError> {
+    fn convert_legacy_in<P: WriteProof>(&self, proof: &P, spec: LegacyConversion<'_>) -> Result<PathBuf, ConvertError> {
+        let LegacyConversion { program, path, output, extension, cancel, output_dir } = spec;
         let aborted = || cancel.is_some_and(|flag| flag.load(Ordering::SeqCst));
         // The scratch folder is this function's own: no error leaves naming it (a failed copy reports both of its paths). A
         // cancellation stays an abort.
@@ -771,6 +763,15 @@ impl Soffice {
         }
         Ok(output.to_path_buf())
     }
+}
+
+struct LegacyConversion<'a> {
+    program: &'a str,
+    path: &'a Path,
+    output: &'a Path,
+    extension: &'a str,
+    cancel: Option<&'a AtomicBool>,
+    output_dir: &'a Path,
 }
 
 #[cfg(test)]

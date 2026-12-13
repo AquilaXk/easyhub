@@ -12,8 +12,17 @@ use super::{Body, Entry, HUGE_CHUNK, MAX_FILE_BYTES, Mode, Observed, ReadTool, T
 const MAX_RENDERED_LINE_CHARS: usize = 2_000;
 const BINARY_PREVIEW_BYTES: usize = 256;
 
+pub(super) struct HugeRead<'a> {
+    pub entry: &'a Entry,
+    pub abs: &'a AbsPath,
+    pub shown: &'a str,
+    pub stat: &'a easyhub_core_api::domain::fs::FileStat,
+    pub version: Option<FileVersion>,
+    pub mode: Mode,
+    pub head: Vec<u8>,
+}
+
 impl ReadTool {
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn large_tail(
         &self,
         ctx: &ToolContext,
@@ -54,18 +63,8 @@ impl ReadTool {
     /// A file past the 10 MiB buffered cap that is no document, read with its window (`head` is its first 64 KiB): a
     /// UTF-16 body is refused (it is decoded whole), a binary one previewed, any other streamed from disk a megabyte at
     /// a time.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn read_huge(
-        &self,
-        ctx: &ToolContext,
-        e: &Entry,
-        abs: &AbsPath,
-        shown: &str,
-        stat: &easyhub_core_api::domain::fs::FileStat,
-        version: Option<FileVersion>,
-        mode: Mode,
-        head: Vec<u8>,
-    ) -> Result<Body, ToolError> {
+    pub(super) async fn read_huge(&self, ctx: &ToolContext, read: HugeRead<'_>) -> Result<Body, ToolError> {
+        let HugeRead { entry: e, abs, shown, stat, version, mode, head } = read;
         let key_path = super::super::read_state::canonical_key(&fwd(abs.as_path()));
         if utf16_bom(&head).is_some() {
             let text = format!(

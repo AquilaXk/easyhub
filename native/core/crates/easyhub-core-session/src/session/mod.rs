@@ -138,7 +138,7 @@ pub mod read_trace;
 mod reads;
 mod routine_turn;
 pub mod turn_warm;
-pub use routine_turn::SendSettle;
+pub use routine_turn::{ChainedTurn, SendSettle};
 pub mod agent_route;
 pub mod approval_notification;
 pub mod composer_image;

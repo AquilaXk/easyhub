@@ -390,16 +390,7 @@ mod tests {
 
     #[async_trait]
     impl Spawn for FakeShfmt {
-        async fn run(
-            &self,
-            _: &str,
-            args: &[String],
-            _: &Path,
-            _: Duration,
-            _: Option<&CancellationToken>,
-            _: Option<&HashMap<String, String>>,
-            _: Option<Vec<u8>>,
-        ) -> ProcessResult {
+        async fn run(&self, _: &str, args: &[String], _: crate::tidy::process::RunOptions<'_>) -> ProcessResult {
             self.calls.lock().unwrap().push(args.to_vec());
             if args.iter().any(|a| a == "-w") {
                 std::fs::write(self.dir.join("a.sh"), "formatted\n").unwrap();
@@ -480,16 +471,7 @@ mod tests {
 
     #[async_trait]
     impl Spawn for Picky {
-        async fn run(
-            &self,
-            _: &str,
-            args: &[String],
-            _: &Path,
-            _: Duration,
-            _: Option<&CancellationToken>,
-            _: Option<&HashMap<String, String>>,
-            _: Option<Vec<u8>>,
-        ) -> ProcessResult {
+        async fn run(&self, _: &str, args: &[String], _: crate::tidy::process::RunOptions<'_>) -> ProcessResult {
             let files: Vec<&String> = args.iter().filter(|a| a.ends_with(".sh")).collect();
             if args.iter().any(|a| a == "-w") {
                 files.iter().for_each(|f| std::fs::write(self.0.join(f), "formatted\n").unwrap());

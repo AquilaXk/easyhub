@@ -193,7 +193,10 @@ async fn run_spawns(req: &RunRequest, verify: bool, spawns: &[Spawn1], root: &Pa
         }
         args.extend(["--report".to_owned(), report.to_string_lossy().into_owned(), "--include".to_owned()]);
         args.extend(spawn.files.iter().map(|file| path_arg(file)));
-        let r = req.spawn.run(&req.bin, &args, &req.cwd, req.timeout, req.cancel.as_ref(), None, None).await;
+        let mut options = crate::tidy::process::RunOptions::new(&req.cwd);
+        options.timeout = req.timeout;
+        options.cancel = req.cancel.as_ref();
+        let r = req.spawn.run(&req.bin, &args, options).await;
         stderr.push_str(&r.stderr);
         if let Some(why) = stopped(req, ID, &r) {
             return engine_stopped(why);

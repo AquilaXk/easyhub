@@ -172,7 +172,7 @@ impl ModelBroker {
                     permit.finish(Outcome::Abandoned);
                     return Err(SendError::Cancelled);
                 }
-                Err(Stop::Failed(err)) => err,
+                Err(Stop::Failed(err)) => *err,
             };
             // A gateway knows the wire a send goes out on only once an attempt did: its stages follow it.
             stages = adapter.send_stages_of(&send.request);
@@ -276,7 +276,7 @@ impl ModelBroker {
                             if let Some(usage) = &failure.partial_usage {
                                 sink.abandoned(usage, failure.partial_model.as_deref());
                             }
-                            return Err(SendError::Provider(end(permit, error)));
+                            return Err(SendError::Provider(end(permit, *error)));
                         }
                         Err(Stop::Failed(_)) if exhausted => return Err(SendError::Exhausted(end(permit, failure))),
                         Err(Stop::Failed(_)) => return Err(SendError::Provider(end(permit, failure))),
@@ -360,7 +360,7 @@ impl ModelBroker {
                 },
             )
             .await?;
-        let stream = opened.map_err(Stop::Failed)?;
+        let stream = opened.map_err(|err| Stop::Failed(Box::new(err)))?;
         if by_connection {
             // The stream opened: a failure from here on is the stream's, not the request's.
             *streamed = true;
@@ -380,7 +380,7 @@ impl ModelBroker {
         let stream = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(Stop::Cancelled),
-            opened = adapter.recover_spent(request.clone()) => opened.map_err(Stop::Failed)?,
+            opened = adapter.recover_spent(request.clone()) => opened.map_err(|err| Stop::Failed(Box::new(err)))?,
         };
         Self::consume(stream, sink, cancel, None, liveness).await
     }
@@ -430,7 +430,7 @@ impl ModelBroker {
                 Some(Err(mut err)) => {
                     err.exposure.text_emitted |= shown;
                     err.exposure.tool_dispatched |= called;
-                    return Err(Stop::Failed(err));
+                    return Err(Stop::Failed(Box::new(err)));
                 }
                 None => {
                     // A stream that ends silently is a protocol fault by the
@@ -441,7 +441,7 @@ impl ModelBroker {
                     fault.exposure.text_emitted = shown;
                     fault.exposure.tool_dispatched = called;
                     fault.partial_usage = reported.map(Box::new);
-                    return Err(Stop::Failed(fault));
+                    return Err(Stop::Failed(Box::new(fault)));
                 }
             }
         }
@@ -464,10 +464,9 @@ impl Drop for Group<'_> {
     }
 }
 
-#[allow(clippy::large_enum_variant, reason = "Forward the canonical ProviderError through the broker without an extra allocation on the failure path")]
 enum Stop {
     Cancelled,
-    Failed(ProviderError),
+    Failed(Box<ProviderError>),
 }
 
 /// The failure's text repeats what the endpoint answered: any credential the process holds is redacted before a line is written.

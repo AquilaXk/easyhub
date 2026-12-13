@@ -92,7 +92,16 @@ impl GmailCardEnricher {
             .ok()?
             .map(|account| easyhub_core_api::domain::tool::ConnectorAccountBinding { name: account.name, id: account.id });
         let output = server
-            .call_tool_unlisted_bound("card:describe_emails", "describe_emails", request, &CancellationToken::new(), None, account.as_ref())
+            .call_tool_unlisted_bound(
+                crate::server::ToolCall {
+                    owner: "card:describe_emails",
+                    tool: "describe_emails",
+                    arguments: request,
+                    cancel: &CancellationToken::new(),
+                    deadline: None,
+                },
+                account.as_ref(),
+            )
             .await
             .ok()?;
         // A reply with any part that is not text reaches Node's `JSON.parse` as an object, not a

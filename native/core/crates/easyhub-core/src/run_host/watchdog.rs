@@ -22,19 +22,22 @@ pub fn registration_id() -> String {
     uuid::Uuid::new_v4().to_string()[..8].to_owned()
 }
 
+/// Inputs to [`stall_abort_ctx`].
+pub struct StallAbortInput<'a> {
+    pub session_id: &'a str,
+    pub agent: Option<&'a str>,
+    pub site: &'a StallSite,
+    pub policy: &'a WatchdogPolicy,
+    pub anchor_ts: i64,
+    pub snapshot: &'a Snapshot,
+    pub message: &'a str,
+    pub now: i64,
+}
+
 /// The `ctx` of `abortAgentProgressWatchdog` for a stop judged at `now` on `snapshot` with `message`, armed at `anchor_ts`
 /// (the fields `easyhub_trace::watchdog_abort_records` reads).
-#[allow(clippy::too_many_arguments, reason = "Preserve the public watchdog-context API and its independent provenance, policy, timing and snapshot inputs")]
-pub fn stall_abort_ctx(
-    session_id: &str,
-    agent: Option<&str>,
-    site: &StallSite,
-    policy: &WatchdogPolicy,
-    anchor_ts: i64,
-    snapshot: &Snapshot,
-    message: &str,
-    now: i64,
-) -> Map<String, Value> {
+pub fn stall_abort_ctx(input: StallAbortInput<'_>) -> Map<String, Value> {
+    let StallAbortInput { session_id, agent, site, policy, anchor_ts, snapshot, message, now } = input;
     let mut ctx = Map::new();
     ctx.insert("sessionId".into(), json!(session_id));
     ctx.insert("agent".into(), json!(agent));

@@ -207,21 +207,24 @@ impl Worktrees {
         let listing = self.scm().git.text(cancel, cwd, &["ls-tree", "-r", "-l", "-z", "--full-tree", commit], &options).await?;
         Ok(parse_tree_sizes(&listing))
     }
+}
 
+/// Checkout sizing and confirmation inputs for [`Worktrees::assert_checkout_fits`].
+pub struct CheckoutAdmission<'a> {
+    pub cwd: &'a Path,
+    pub commit: &'a str,
+    pub extra_bytes: u64,
+    pub root: &'a Path,
+    pub size_warn_bytes: u64,
+    pub confirm_large: bool,
+}
+
+impl Worktrees {
     /// Refuses a worktree the volume cannot hold (`WORKTREE_DISK_INSUFFICIENT`) and one over the
     /// size threshold until the user confirmed (`WORKTREE_LARGE_REPO_CONFIRM`). Returns the
     /// tracked sizes and the bytes needed.
-    #[allow(clippy::too_many_arguments, reason = "preserve the established public checkout admission API and its independent size/confirmation inputs")]
-    pub async fn assert_checkout_fits(
-        &self,
-        cwd: &Path,
-        commit: &str,
-        extra_bytes: u64,
-        root: &Path,
-        size_warn_bytes: u64,
-        confirm_large: bool,
-        cancel: &CancellationToken,
-    ) -> Result<(Tracked, u64), ScmFailure> {
+    pub async fn assert_checkout_fits(&self, admission: CheckoutAdmission<'_>, cancel: &CancellationToken) -> Result<(Tracked, u64), ScmFailure> {
+        let CheckoutAdmission { cwd, commit, extra_bytes, root, size_warn_bytes, confirm_large } = admission;
         let tracked = self.tracked_checkout_bytes(cwd, commit, cancel).await?;
         let estimate = tracked.bytes + extra_bytes;
         let needed = required_bytes(estimate);
@@ -472,8 +475,8 @@ impl SizeCache {
 
     /// Runs the walk on its own task: it settles the slot and publishes to `flight` on every outcome,
     /// and a refresh's `turn` is given back when the walk on the lane ends or is never run.
-    #[allow(clippy::too_many_arguments, reason = "the walk's slot identity, its measure and its result channel are independent inputs")]
-    fn start(self: &Arc<Self>, lane: MaintenanceIo, path: &Path, key: String, token: u64, measure: Measure, flight: Flight, turn: Option<RefreshTurn>) {
+    fn start(self: &Arc<Self>, lane: MaintenanceIo, path: &Path, walk: WalkSlot, turn: Option<RefreshTurn>) {
+        let WalkSlot { key, token, measure, flight } = walk;
         let (cache, folder) = (self.clone(), path.to_path_buf());
         tokio::spawn(async move {
             // The walk itself holds the turn: a lane job runs on after the task awaiting it is dropped.
@@ -522,7 +525,7 @@ impl SizeCache {
             }
         };
         if started && let Some(flight) = &flight {
-            self.start(lane, path, key, token, measure, flight.clone(), turn);
+            self.start(lane, path, WalkSlot { key, token, measure, flight: flight.clone() }, turn);
         }
         if let Some(measured) = cached {
             return Ok(measured);
@@ -536,4 +539,11 @@ impl SizeCache {
             futures::future::Either::Right((Err(_), _)) => Err(ScmFailure::Cancelled),
         }
     }
+}
+
+struct WalkSlot {
+    key: String,
+    token: u64,
+    measure: Measure,
+    flight: Flight,
 }

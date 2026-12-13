@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use super::apply::{WriteHost, apply_structural_fixes, escaping_write_targets};
 use super::catalog::{engine_entry, engines_for_languages};
 use super::function_length::{OutlineSource, summarize_function_lengths};
-use super::install::{install_engines, plan_install, read_engines_manifest};
+use super::install::{InstallEnginesRequest, install_engines, plan_install, read_engines_manifest};
 use super::languages::{
     Detected, GraphLangs, detect_languages, files_for_languages, is_known_language, language_with, normalize_rel, project_relative, requested_paths_on_disk,
 };
@@ -1071,18 +1071,9 @@ sys.exit(0 if kept else 1)
 
     #[async_trait]
     impl super::super::runners::shared::Spawn for StartsOnlyToCheck {
-        async fn run(
-            &self,
-            _: &str,
-            args: &[String],
-            cwd: &Path,
-            _: std::time::Duration,
-            _: Option<&CancellationToken>,
-            _: Option<&HashMap<String, String>>,
-            _: Option<Vec<u8>>,
-        ) -> super::super::process::ProcessResult {
+        async fn run(&self, _: &str, args: &[String], options: super::super::process::RunOptions<'_>) -> super::super::process::ProcessResult {
             use super::super::process::ProcessResult;
-            self.0.lock().unwrap().push(cwd.to_owned());
+            self.0.lock().unwrap().push(options.cwd.to_owned());
             if args.iter().any(|a| a == "-w") {
                 return ProcessResult { code: -1, error: "shfmt: program not found".into(), error_code: "NotFound".into(), ..Default::default() };
             }
@@ -1524,7 +1515,19 @@ impl TidyTool {
         }
         let fetcher = self.host.fetcher();
         let cancel = run.cancel.cloned().unwrap_or_default();
-        let outcome = install_engines(&self.processes, &installable, Some(manifest), &plugin_data, &policy, true, fetcher.as_ref(), &cancel, None, None).await;
+        let outcome = install_engines(InstallEnginesRequest {
+            processes: &self.processes,
+            ids: &installable,
+            manifest: Some(manifest),
+            plugin_data: &plugin_data,
+            policy: &policy,
+            approve_downloads: true,
+            fetcher: fetcher.as_ref(),
+            cancel: &cancel,
+            on_progress: None,
+            stall: None,
+        })
+        .await;
         let ids: Vec<String> = if run.engine_filter.is_empty() { resolution.engines.iter().map(|e| e.id.clone()).collect() } else { run.engine_filter.clone() };
         let languages: Vec<String> = resolution.engines.iter().flat_map(|e| e.languages.clone()).collect();
         let refreshed = resolve_engines(
@@ -1904,18 +1907,18 @@ impl TidyTool {
         let (resolution, manifest) = self.resolve(run, None, false).await?;
         let fetcher = self.host.fetcher();
         let cancel = run.cancel.cloned().unwrap_or_default();
-        let outcome = install_engines(
-            &self.processes,
-            &run.engine_filter,
-            Some(&manifest),
-            &self.host.plugin_data(),
-            &resolution.policy.downloads,
-            args.get("approveDownloads") == Some(&Value::Bool(true)),
-            fetcher.as_ref(),
-            &cancel,
-            None,
-            None,
-        )
+        let outcome = install_engines(InstallEnginesRequest {
+            processes: &self.processes,
+            ids: &run.engine_filter,
+            manifest: Some(&manifest),
+            plugin_data: &self.host.plugin_data(),
+            policy: &resolution.policy.downloads,
+            approve_downloads: args.get("approveDownloads") == Some(&Value::Bool(true)),
+            fetcher: fetcher.as_ref(),
+            cancel: &cancel,
+            on_progress: None,
+            stall: None,
+        })
         .await;
         let errors = outcome["errors"].as_array().cloned().unwrap_or_default();
         Ok(build_tidy_report(ReportInput {

@@ -366,10 +366,7 @@ fn serve_client(server: &mut ServerPipe, state: &InstallState, shutdown: &Helper
                     if let Some(control) = control.as_mut() {
                         let now = Instant::now();
                         let effect = dispatch_refreshed(
-                            &mut injector,
-                            control,
-                            &mut loaded_state,
-                            &mut read_state,
+                            RefreshContext { injector: &mut injector, control, last: &mut loaded_state, read_state: &mut read_state },
                             message,
                             now,
                             &crate::security::ecdsa_p256_verify,
@@ -662,19 +659,23 @@ fn apply_control<S: inject::InputSink>(
 /// file; tests substitute an in-memory one they can change between dispatches.
 type ReadState<'a> = &'a mut dyn FnMut() -> std::io::Result<Vec<u8>>;
 
-#[allow(clippy::too_many_arguments)]
+/// Mutable state threaded through [`dispatch_refreshed`].
+struct RefreshContext<'a, S: inject::InputSink> {
+    injector: &'a mut inject::Injector<S>,
+    control: &'a mut Control,
+    last: &'a mut Option<Vec<u8>>,
+    read_state: ReadState<'a>,
+}
+
 fn dispatch_refreshed<S: inject::InputSink>(
-    injector: &mut inject::Injector<S>,
-    control: &mut Control,
-    last: &mut Option<Vec<u8>>,
-    read_state: ReadState<'_>,
+    ctx: RefreshContext<'_, S>,
     message: Message,
     now: Instant,
     verify: Verify<'_>,
     replies: &mut Vec<Message>,
 ) -> Effect {
-    apply_refresh(injector, control, last, read_state(), replies);
-    apply_control(injector, control, message, now, verify, replies)
+    apply_refresh(ctx.injector, ctx.control, ctx.last, (ctx.read_state)(), replies);
+    apply_control(ctx.injector, ctx.control, message, now, verify, replies)
 }
 
 fn accept_grant(control: &mut Control, challenge: &str, epoch: u64, signature: &str, now: Instant, verify: Verify<'_>, replies: &mut Vec<Message>) {
@@ -1411,7 +1412,7 @@ mod tests {
         while let Some(decoded) = acc.next_frame(now, FRAME_DEADLINE).unwrap() {
             let Decoded::Control(message) = decoded else { panic!("expected a control frame") };
             let mut replies = Vec::new();
-            let effect = dispatch_refreshed(injector, control, last, &mut read, message, now, &fake_verify, &mut replies);
+            let effect = dispatch_refreshed(RefreshContext { injector, control, last, read_state: &mut read }, message, now, &fake_verify, &mut replies);
             out.push((effect, replies));
             if let Some(bytes) = commit.take() {
                 *disk.borrow_mut() = bytes;
@@ -1430,7 +1431,13 @@ mod tests {
         let mut last = None;
         let mut read = || -> std::io::Result<Vec<u8>> { Ok(disk.borrow().clone()) };
         let mut replies = Vec::new();
-        dispatch_refreshed(&mut injector, &mut control, &mut last, &mut read, grant(&challenge, 1, &GOOD_SIGNATURE), t0, &fake_verify, &mut replies);
+        dispatch_refreshed(
+            RefreshContext { injector: &mut injector, control: &mut control, last: &mut last, read_state: &mut read },
+            grant(&challenge, 1, &GOOD_SIGNATURE),
+            t0,
+            &fake_verify,
+            &mut replies,
+        );
         assert!(codes(&replies).is_empty() && control.authorized(t0), "{replies:?}");
         assert_eq!(control.granted_key, Some(KEY));
         (injector, control, last, disk)

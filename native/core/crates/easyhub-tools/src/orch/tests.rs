@@ -238,20 +238,23 @@ mod agent_calls {
                 ..TaskView::default()
             };
             Ok(match request.args["type"].as_str().unwrap_or("spawn") {
-                "spawn" => AgentReply::Task { view: TaskView { agent: Some("coder".into()), ..task("running") }, diagnostics: false },
+                "spawn" => AgentReply::Task { view: Box::new(TaskView { agent: Some("coder".into()), ..task("running") }), diagnostics: false },
                 "status" => AgentReply::Task {
-                    view: TaskView {
+                    view: Box::new(TaskView {
                         agent: Some("coder".into()),
                         provider: Some("p".into()),
                         model: Some("m".into()),
                         stage: Some("streaming".into()),
                         worker_status: Some("running".into()),
                         ..task("running")
-                    },
+                    }),
                     diagnostics: true,
                 },
                 "read" => AgentReply::Task {
-                    view: TaskView { result: Some(TaskResult::Content("<final-answer>\nThe answer is 42.\n</final-answer>".into())), ..task("completed") },
+                    view: Box::new(TaskView {
+                        result: Some(TaskResult::Content("<final-answer>\nThe answer is 42.\n</final-answer>".into())),
+                        ..task("completed")
+                    }),
                     diagnostics: false,
                 },
                 "list" => AgentReply::Roster {

@@ -392,7 +392,7 @@ impl Ctx {
         let halted = move || ctx.halted();
         match poll_for_answer(host.as_ref(), &self.state, &session, started_at as f64, &halted).await? {
             Polled::Halted(outcome) => Ok(Attempt::Return(of_halt(outcome))),
-            Polled::Answered { answer, snapshot } => Ok(Attempt::Answered { answer, snapshot, started_at: started_at as f64 }),
+            Polled::Answered { answer, snapshot } => Ok(Attempt::Answered { answer: *answer, snapshot, started_at: started_at as f64 }),
         }
     }
 }

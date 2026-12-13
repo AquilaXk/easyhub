@@ -156,7 +156,9 @@ impl Host {
             );
         }
         if let (Route::Keys(preferred), Some(background)) = (route, background) {
-            if let Some(result) = self.write_by_keys(background, &reference, &*element, top, preferred, text, id.clone())? {
+            if let Some(result) =
+                self.write_by_keys(background, KeyWrite { reference: &reference, element: &*element, top, preferred, text, id: id.clone() })?
+            {
                 return Ok(result);
             }
         }
@@ -185,7 +187,17 @@ impl Host {
         }
         let (prefix, tree) = self.semantic_words();
         let (verified, message) = written_value_verdict(reference, &format!("through {tree}"), actual == text, self.is_web_page(top));
-        Ok(self.action_result("set_value", &format!("{prefix}_value"), effect(verified), verified, &message, None, "background", id))
+        let path = format!("{prefix}_value");
+        Ok(self.action_result(crate::host::ActionResult {
+            action: "set_value",
+            path: &path,
+            effect: effect(verified),
+            verified,
+            message: &message,
+            code: None,
+            delivery: "background",
+            window: id,
+        }))
     }
 
     fn is_web_page(&self, window: Wid) -> bool {
@@ -208,20 +220,20 @@ impl Host {
         }
         let matches = element.value().unwrap_or_default() == text;
         let (verified, message) = written_value_verdict(reference, "through MSAA", matches, self.is_web_page(element.top_window()));
-        Ok(self.action_result("set_value", "msaa_value", effect(verified), verified, &message, None, "background", id))
+        Ok(self.action_result(crate::host::ActionResult {
+            action: "set_value",
+            path: "msaa_value",
+            effect: effect(verified),
+            verified,
+            message: &message,
+            code: None,
+            delivery: "background",
+            window: id,
+        }))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn write_by_keys(
-        &self,
-        background: &dyn Background,
-        reference: &str,
-        element: &dyn Element,
-        top: Wid,
-        preferred: Wid,
-        text: &str,
-        id: Option<String>,
-    ) -> Res<Option<Obj>> {
+    fn write_by_keys(&self, background: &dyn Background, input: KeyWrite<'_>) -> Res<Option<Obj>> {
+        let KeyWrite { reference, element, top, preferred, text, id } = input;
         let Some(before) = element.value() else {
             return Ok(Some(self.background_unavailable(
                 "set_value",
@@ -243,7 +255,16 @@ impl Host {
                 let message = format!(
                     "sent Delete to the selected text of {reference}, but the control still holds text, so nothing was typed; refresh state before writing again"
                 );
-                let mut kept = self.action_result("set_value", "win32_message", "unverifiable", false, &message, None, "background", id);
+                let mut kept = self.action_result(crate::host::ActionResult {
+                    action: "set_value",
+                    path: "win32_message",
+                    effect: "unverifiable",
+                    verified: false,
+                    message: &message,
+                    code: None,
+                    delivery: "background",
+                    window: id,
+                });
                 kept.insert("input_may_have_executed".into(), json!(true));
                 Ok(Some(kept))
             }
@@ -252,10 +273,28 @@ impl Host {
                 let readback =
                     if verified { "readback=True" } else { "it does not read back as the requested text; refresh state before treating it as complete" };
                 let message = format!("replaced {reference} value with native keyboard messages; {readback}");
-                Ok(Some(self.action_result("set_value", "win32_message", effect(verified), verified, &message, None, "background", id)))
+                Ok(Some(self.action_result(crate::host::ActionResult {
+                    action: "set_value",
+                    path: "win32_message",
+                    effect: effect(verified),
+                    verified,
+                    message: &message,
+                    code: None,
+                    delivery: "background",
+                    window: id,
+                })))
             }
         }
     }
+}
+
+struct KeyWrite<'a> {
+    reference: &'a str,
+    element: &'a dyn Element,
+    top: Wid,
+    preferred: Wid,
+    text: &'a str,
+    id: Option<String>,
 }
 
 #[cfg(test)]

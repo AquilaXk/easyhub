@@ -227,38 +227,27 @@ impl LangExtractors {
     /// Identifier tokens, exact identifier counts, and the file's package/namespace declaration
     /// from one visited node: they ride the same walk, one table lookup per node, with no second
     /// pass over the source.
-    #[allow(clippy::too_many_arguments, reason = "hot single-walk accumulator")]
-    fn harvest_node<'t>(
-        &self,
-        node: &Node<'t, StrDoc<ScanLang>>,
-        kind: u16,
-        has_named_child: bool,
-        text: &'t str,
-        tokens: &mut HashSet<&'t str>,
-        ident_counts: &mut HashMap<&'t str, u32>,
-        ident_starts: &mut Vec<(&'t str, usize)>,
-        meta: &mut FileMeta,
-    ) {
+    fn harvest_node<'t>(&self, node: &Node<'t, StrDoc<ScanLang>>, kind: u16, has_named_child: bool, text: &'t str, acc: &mut HarvestAcc<'t>) {
         match self.kinds.role(kind) {
             KindRole::None => {}
             KindRole::Identifier => {
                 let range = node.range();
                 if let Some(slice) = text.get(range.clone()) {
-                    *ident_counts.entry(slice).or_insert(0) += 1;
-                    ident_starts.push((slice, range.start));
+                    *acc.ident_counts.entry(slice).or_insert(0) += 1;
+                    acc.ident_starts.push((slice, range.start));
                     if !has_named_child {
                         crate::tokens::identifier_runs(slice, |run| {
-                            tokens.insert(run);
+                            acc.tokens.insert(run);
                         });
                     } else if crate::tokens::is_single_run(slice) {
-                        tokens.insert(slice);
+                        acc.tokens.insert(slice);
                     }
                 }
             }
             KindRole::Meta(field) => {
                 let range = node.range();
                 if let Some(name) = meta_name(node, text) {
-                    meta.note(field, range.start, name);
+                    acc.meta.note(field, range.start, name);
                 }
             }
         }
@@ -270,10 +259,7 @@ impl LangExtractors {
     pub(super) fn extract<'t>(&self, root: Node<'t, StrDoc<ScanLang>>, text: &'t str) -> Walked<'t> {
         let mut items: Vec<WalkedItem<'t>> = Vec::new();
         let mut calls: Vec<crate::calls::RawCall> = Vec::new();
-        let mut tokens: HashSet<&'t str> = HashSet::new();
-        let mut ident_counts: HashMap<&'t str, u32> = HashMap::new();
-        let mut ident_starts: Vec<(&'t str, usize)> = Vec::new();
-        let mut meta = FileMeta::default();
+        let mut acc = HarvestAcc::default();
         let has_calls = !self.calls.is_empty();
         // Explicit stack: source files nest deeply enough that recursion is a
         // stack-overflow risk on generated code.
@@ -328,11 +314,19 @@ impl LangExtractors {
                 }
             }
             if !self.has_anon_rules || node.is_named() {
-                self.harvest_node(&node, kind, has_named_child, text, &mut tokens, &mut ident_counts, &mut ident_starts, &mut meta);
+                self.harvest_node(&node, kind, has_named_child, text, &mut acc);
             }
         }
-        Walked { items, calls, tokens, ident_counts, ident_starts, meta }
+        Walked { items, calls, tokens: acc.tokens, ident_counts: acc.ident_counts, ident_starts: acc.ident_starts, meta: acc.meta }
     }
+}
+
+#[derive(Default)]
+struct HarvestAcc<'t> {
+    tokens: HashSet<&'t str>,
+    ident_counts: HashMap<&'t str, u32>,
+    ident_starts: Vec<(&'t str, usize)>,
+    meta: FileMeta,
 }
 
 /// Declared name of a package/namespace node: its first named child whose

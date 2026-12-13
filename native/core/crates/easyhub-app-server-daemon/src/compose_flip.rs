@@ -1994,21 +1994,21 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
     // The media generator and its ledger (wp-svc-misc-12..-29, wp-ai-svc-18, wp-ws-2). One routed JSON post, one `FileAccountProbe`.
     let selected_accounts: Arc<dyn easyhub_services::media::SelectedAccounts> = Arc::new(crate::compose_mcp::AccountPoolSelected(account_store.clone())); // async trait (wp-svc-misc-13): read per call, no snapshot
     let json_post = Arc::new(easyhub_services::media::adapter_http::RoutedJsonPost::new(routed_clients.clone()));
-    let provider_layer = Arc::new(easyhub_services::media::provider_layer::ProviderLayer::new(
-        http_send.clone(),
-        json_post.clone(),
-        credential_io,
-        easyhub_services::media::provider_layer::ProviderLayer::default_file_of(account_store.clone()),
-        client_versions.clone(),
-        registry.clone(),
-        easyhub_ai::client_versions::system_clock(),
-        easyhub_services::media::provider_layer::CodexClient {
+    let provider_layer = Arc::new(easyhub_services::media::provider_layer::ProviderLayer::new(easyhub_services::media::provider_layer::ProviderLayerDeps {
+        http: http_send.clone(),
+        post: json_post.clone(),
+        io: credential_io,
+        default_file: easyhub_services::media::provider_layer::ProviderLayer::default_file_of(account_store.clone()),
+        versions: client_versions.clone(),
+        registry: registry.clone(),
+        now: easyhub_ai::client_versions::system_clock(),
+        codex: easyhub_services::media::provider_layer::CodexClient {
             user_agent: client_ids.codex.user_agent.clone(),
             version: client_ids.codex.version.clone(),
             originator: easyhub_services::media::provider_layer::CodexProviderSession::originator_of(b.env.clone()),
             random_hex: Arc::new(|| rand::random::<[u8; 16]>().iter().map(|byte| format!("{byte:02x}")).collect()),
         },
-    ));
+    }));
     let acp_image: Arc<dyn easyhub_services::media::AcpImageBackend> =
         Arc::new(crate::acp_tools::AcpImageAdapter(easyhub_acp::image::AgentImageGen::new(acp_agents.clone())));
     // The Dreamina connector: the lane's sign-in check and catalog, its generations, and the connector settings.
@@ -4104,16 +4104,16 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
     // Node's `agentRoomHost()` registry: the delivery asks it on every relay, and it refuses with Node's text while no host is registered. The rooms stack below
     // registers its `MemberRelay` once the rooms are recovered, and `Real::runtime_stop_steps` unregisters it (the desktop service's dispose in Node).
     let room_hosts = Arc::new(easyhub_core_rooms::rooms::room_hosts::RoomHostRegistry::default());
-    let home_delivery = easyhub_services::bots::delivery::home::AgentHomeDelivery::new(
-        Arc::new(easyhub_core_session::session::home_threads::DirectoryHomeThreads::new(directory.clone())),
-        Arc::new(easyhub_core::run_host::home_directory::DefinitionsDirectory::new(agents.clone())),
-        live_slot.clone(),
-        room_hosts.clone(),
-        routine_queue,
-        scheduler_clock,
-        Arc::new(easyhub_services::bots::delivery::env::SleepRetry),
-        easyhub_services::bots::delivery::env::DeliveryConfig::node(),
-    );
+    let home_delivery = easyhub_services::bots::delivery::home::AgentHomeDelivery::new(easyhub_services::bots::delivery::home::HomeDeliveryDeps {
+        threads: Arc::new(easyhub_core_session::session::home_threads::DirectoryHomeThreads::new(directory.clone())),
+        directory: Arc::new(easyhub_core::run_host::home_directory::DefinitionsDirectory::new(agents.clone())),
+        live: live_slot.clone(),
+        room_relay: room_hosts.clone(),
+        queue: routine_queue,
+        clock: scheduler_clock,
+        retry: Arc::new(easyhub_services::bots::delivery::env::SleepRetry),
+        config: easyhub_services::bots::delivery::env::DeliveryConfig::node(),
+    });
     home_delivery.redact_with(sensitive.clone());
     held_home.bind_delivery(home_delivery.clone()).map_err(|_| ComposeError::AlreadyBound("held home delivery"))?;
     bot_world.bind(home_delivery.clone()).map_err(|_| ComposeError::AlreadyBound("bot world delivery"))?;
@@ -5614,40 +5614,42 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
         flows: login_flows.clone(),
         ops: account_ops.clone(),
         inner: easyhub_core_domains::domains::ai_account::account::AccountService::new(
-            provider_admin.clone(),
-            login_flows,
-            ledger_source.clone(),
-            custom_providers,
-            Arc::new(easyhub_acp::routes::AgentWebSearchModels {
-                inner: web_search_models.clone(),
-                agents: acp_agents.clone(),
-                settings: {
-                    let config = config.clone();
-                    Arc::new(move || config.agent().get("modelSettings").and_then(serde_json::Value::as_object).cloned().unwrap_or_default())
-                },
-            }),
-            provider_setup.clone(),
-            dashboards.clone(),
-            usage_sources.clone(),
-            account_ops,
-            state.publisher.clone(), // `providerSetup` and `providerAccounts`
-            easyhub_core_domains::domains::ai_account::account::SectionWake {
-                config: config.changes(),
-                // The credential files Node reads on every call, and the stored-secret marker.
-                files: easyhub_core_config::section_watch::Watched {
-                    roots: vec![b.data_dir.join("provider-accounts")],
-                    files: [
-                        easyhub_ai::accounts::ACCOUNT_PROVIDERS.iter().map(|provider| format!("{provider}.json")).collect::<Vec<_>>(),
-                        vec![
-                            "provider-accounts.json".to_owned(),
-                            "anthropic-oauth-credentials.json".to_owned(),
-                            easyhub_core_config::config::secret_changes::SecretChanges::marker_name().to_owned(),
-                        ],
-                    ]
-                    .concat()
-                    .into_iter()
-                    .map(|name| (b.data_dir.clone(), std::ffi::OsString::from(name)))
-                    .collect(),
+            easyhub_core_domains::domains::ai_account::account::AccountServiceDeps {
+                admin: provider_admin.clone(),
+                flows: login_flows,
+                ledger: ledger_source.clone(),
+                custom: custom_providers,
+                web_search: Arc::new(easyhub_acp::routes::AgentWebSearchModels {
+                    inner: web_search_models.clone(),
+                    agents: acp_agents.clone(),
+                    settings: {
+                        let config = config.clone();
+                        Arc::new(move || config.agent().get("modelSettings").and_then(serde_json::Value::as_object).cloned().unwrap_or_default())
+                    },
+                }),
+                setup: provider_setup.clone(),
+                dashboards: dashboards.clone(),
+                sources: usage_sources.clone(),
+                ops: account_ops,
+                publisher: state.publisher.clone(), // `providerSetup` and `providerAccounts`
+                wake: easyhub_core_domains::domains::ai_account::account::SectionWake {
+                    config: config.changes(),
+                    // The credential files Node reads on every call, and the stored-secret marker.
+                    files: easyhub_core_config::section_watch::Watched {
+                        roots: vec![b.data_dir.join("provider-accounts")],
+                        files: [
+                            easyhub_ai::accounts::ACCOUNT_PROVIDERS.iter().map(|provider| format!("{provider}.json")).collect::<Vec<_>>(),
+                            vec![
+                                "provider-accounts.json".to_owned(),
+                                "anthropic-oauth-credentials.json".to_owned(),
+                                easyhub_core_config::config::secret_changes::SecretChanges::marker_name().to_owned(),
+                            ],
+                        ]
+                        .concat()
+                        .into_iter()
+                        .map(|name| (b.data_dir.clone(), std::ffi::OsString::from(name)))
+                        .collect(),
+                    },
                 },
             },
         )
@@ -5825,16 +5827,16 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
     let connection_owners = crate::connection_close::ConnectionOwnersCell::default();
     connection_owners
         .bind(
-            crate::connection_close::ConnectionOwners::new(
-                terminal.clone(),
-                screen.clone(),
-                workspace.clone(),
-                composed.system.clone(),
-                built_remote.registry.clone(),
+            crate::connection_close::ConnectionOwners::new(crate::connection_close::CoreConnectionOwners {
+                terminal: terminal.clone(),
+                screen: screen.clone(),
+                workspace: workspace.clone(),
+                system: composed.system.clone(),
+                devices: built_remote.registry.clone(),
                 live_view,
-                scm_service.clone(),
+                scm: scm_service.clone(),
                 browser_engine,
-            )
+            })
             .with_owner(connections.service().clone())
             .with_owner(built_remote.runtime.clone())
             .with_owner(computer.scope_reports.clone())

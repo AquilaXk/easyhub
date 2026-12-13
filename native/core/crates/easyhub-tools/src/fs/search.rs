@@ -1405,14 +1405,16 @@ async fn adaptive_body(
     let expanded = super::grep_context::expand(
         io,
         matches,
-        pattern,
-        window.case_insensitive,
-        window.offset,
-        window.limit,
-        known,
-        window.context.unwrap_or(0),
-        budget.saturating_sub(suffix.len()),
-        prefix,
+        super::grep_context::ExpandSpec {
+            pattern,
+            case_insensitive: window.case_insensitive,
+            offset: window.offset,
+            limit: window.limit,
+            known,
+            requested: window.context.unwrap_or(0),
+            char_budget: budget.saturating_sub(suffix.len()),
+            prefix,
+        },
     )
     .await?;
     let mut out = if expanded.text.is_empty() { no_matches(known) } else { expanded.text };
@@ -1794,18 +1796,17 @@ fn path_in_noise_dir(path: &Path, root: &Path) -> bool {
     rel.components().any(|c| super::list::is_noise(&c.as_os_str().to_string_lossy()))
 }
 
-/// Visit files under `root` matching any pattern, in walk order.
-#[allow(clippy::too_many_arguments, reason = "the walk scope, budget and visitor are independent inputs")]
-async fn visit_glob(
-    ctx: &ToolContext,
-    root: &AbsPath,
+struct GlobWalk {
     globs: OrderedGlobs,
     include_noise: bool,
     cap: Option<usize>,
     budget: u64,
     unique: bool,
-    visit: impl FnMut(DirEntry) -> bool,
-) -> Result<(bool, bool), ToolError> {
+}
+
+/// Visit files under `root` matching any pattern, in walk order.
+async fn visit_glob(ctx: &ToolContext, root: &AbsPath, walk: GlobWalk, visit: impl FnMut(DirEntry) -> bool) -> Result<(bool, bool), ToolError> {
+    let GlobWalk { globs, include_noise, cap, budget, unique } = walk;
     let root_path = root.as_path();
     let descent = Descent { max_depth: globs.max_depth, bare: if include_noise { Vec::new() } else { noise_bare() }, ..Descent::default() };
     let request = WalkRequest {
@@ -1850,7 +1851,7 @@ pub(crate) async fn glob_files(
     let globs = compile_globs(patterns)?;
     let work = |budget: u64| async move {
         let mut entries = Vec::new();
-        let (complete, capped) = visit_glob(ctx, root, globs, include_noise, cap, budget, false, |entry| {
+        let (complete, capped) = visit_glob(ctx, root, GlobWalk { globs, include_noise, cap, budget, unique: false }, |entry| {
             entries.push(entry);
             true
         })
@@ -1972,7 +1973,7 @@ async fn rank_glob_group(
         let remaining = ranking.cap.map_or(usize::MAX, |cap| cap.saturating_sub(ranking.total));
         if ranking.natural {
             let mut merged_cap = false;
-            let (complete, walk_cap) = visit_glob(ctx, root, globs, include_noise, ranking.cap, budget, true, |entry| {
+            let (complete, walk_cap) = visit_glob(ctx, root, GlobWalk { globs, include_noise, cap: ranking.cap, budget, unique: true }, |entry| {
                 if !new_glob_path(&entry.path, seen, added.as_mut()) {
                     return true;
                 }
@@ -1992,7 +1993,7 @@ async fn rank_glob_group(
         let mut entries = Vec::new();
         let mut followed_link = false;
         let mut merged_cap = false;
-        let (complete, walk_cap) = visit_glob(ctx, root, globs, include_noise, ranking.cap, budget, true, |entry| {
+        let (complete, walk_cap) = visit_glob(ctx, root, GlobWalk { globs, include_noise, cap: ranking.cap, budget, unique: true }, |entry| {
             followed_link |= entry.kind == EntryKind::Symlink;
             if !new_glob_path(&entry.path, seen, added.as_mut()) {
                 return true;
@@ -3075,6 +3076,19 @@ fn path_list(args: &JsonValue) -> Vec<String> {
     list
 }
 
+#[derive(Clone, Copy)]
+struct PageBudget {
+    mode: Mode,
+    budget: usize,
+    fit: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct PageScope {
+    fanout: bool,
+    section: bool,
+}
+
 impl GrepTool {
     /// One grep call's text, its context renderings fitted to `budget` characters.
     async fn answer(&self, (ctx, sources): GrepIo<'_>, args: JsonValue, budget: usize, fit: Option<usize>, complete: &mut bool) -> Result<String, ToolError> {
@@ -3138,21 +3152,19 @@ impl GrepTool {
     ) -> Result<String, ToolError> {
         let (patterns, note) = pattern_list(patterns);
         let mode = mode_of(args);
-        Ok(format!("{note}{}", self.answer_patterns(io, args, &patterns, mode, budget, fit, complete).await?))
+        Ok(format!("{note}{}", self.answer_patterns(io, args, &patterns, PageBudget { mode, budget, fit }, complete).await?))
     }
 
     /// One path's answer to its (distinct, capped) patterns.
-    #[allow(clippy::too_many_arguments)]
     async fn answer_patterns(
         &self,
         (ctx, sources): GrepIo<'_>,
         args: &JsonValue,
         patterns: &[String],
-        mode: Mode,
-        budget: usize,
-        fit: Option<usize>,
+        page: PageBudget,
         complete: &mut bool,
     ) -> Result<String, ToolError> {
+        let PageBudget { mode, budget, fit } = page;
         let args = args.clone();
         let patterns = patterns.to_vec();
         // Node `runGrepPatternFanout`: several content patterns are independent greps, one section
@@ -3183,7 +3195,17 @@ impl GrepTool {
                         bodies.push(match found {
                             Ok(found) => {
                                 *complete &= found.complete && found.errors.is_empty();
-                                match Self::page((ctx, sources), found, window, pattern, (mode, true, false), per_pattern, None, Totals::Streamed).await {
+                                match Self::page(
+                                    (ctx, sources),
+                                    found,
+                                    window,
+                                    pattern,
+                                    PageScope { fanout: true, section: false },
+                                    PageBudget { mode, budget: per_pattern, fit: None },
+                                    Totals::Streamed,
+                                )
+                                .await
+                                {
                                     Ok(paged) => paged.text,
                                     Err(e) if matches!(e.code, ToolErrorCode::Cancelled) => return Err(e),
                                     Err(e) => {
@@ -3216,25 +3238,15 @@ impl GrepTool {
             return Ok(text);
         }
         let pattern = if patterns.len() == 1 { patterns[0].clone() } else { combined_regex(&patterns) };
-        self.search((ctx, sources), &args, &pattern, mode, false, budget, fit, complete).await
+        self.search((ctx, sources), &args, &pattern, false, PageBudget { mode, budget, fit }, complete).await
     }
 
     /// One grep of `pattern`, rendered. `fanout`: a section of a several-pattern answer, whose
     /// bare match lines carry their file (Node's combined pass, `disableContentGrouping`). `fit`: the byte cap the text must
     /// come within, by delivering fewer whole results ([`Paged`]).
-    #[allow(clippy::too_many_arguments)]
-    async fn search(
-        &self,
-        io: GrepIo<'_>,
-        args: &JsonValue,
-        pattern: &str,
-        mode: Mode,
-        fanout: bool,
-        budget: usize,
-        fit: Option<usize>,
-        complete: &mut bool,
-    ) -> Result<String, ToolError> {
-        let paged = self.search_paged(io, args, pattern, mode, fanout, false, budget, fit, complete).await?;
+    async fn search(&self, io: GrepIo<'_>, args: &JsonValue, pattern: &str, fanout: bool, page: PageBudget, complete: &mut bool) -> Result<String, ToolError> {
+        let fit = page.fit;
+        let paged = self.search_paged(io, args, pattern, PageScope { fanout, section: false }, page, complete).await?;
         *complete &= !paged.by_cap;
         match (paged.oversize, paged.next) {
             // A result named for being too large is not skipped: the call that goes on after it is given, as a section of a
@@ -3257,40 +3269,37 @@ impl GrepTool {
     /// with the matches it covers, a file row, a count row), and the renderer's own paging notice names the offset of the
     /// first one not delivered. `section`: the page is one section of a compound answer, whose cursor names that offset,
     /// so it is rendered as such a prefix whatever left results behind (the limit, the context budget or the byte cap).
-    #[allow(clippy::too_many_arguments)]
     async fn search_paged(
         &self,
         io: GrepIo<'_>,
         args: &JsonValue,
         pattern: &str,
-        mode: Mode,
-        fanout: bool,
-        section: bool,
-        budget: usize,
-        fit: Option<usize>,
+        scope: PageScope,
+        page: PageBudget,
         complete: &mut bool,
     ) -> Result<Paged, ToolError> {
+        let mode = page.mode;
         let window = Window::of(args, mode);
         // The native search window (serve_search/search.rs `collect_until`): the scan stops one hit past what the call
         // can show, so the length of a cut stream is unknown.
         let collected = self.collect(io.0, args, pattern, mode, window.stream_bound(mode), SearchClass::Interactive).await?;
         *complete &= collected.complete && collected.errors.is_empty();
-        Self::page(io, collected, window, pattern, (mode, fanout, section), budget, fit, Totals::Streamed).await
+        Self::page(io, collected, window, pattern, scope, page, Totals::Streamed).await
     }
 
     /// The page of hits already collected: rendered as `totals` says (a path's own scan is a stream cut at its window; a
     /// section of the combined scan knows its totals and keeps the scan's order), cut to fit `fit`, with what it delivered.
-    #[allow(clippy::too_many_arguments)]
     async fn page(
         (ctx, sources): GrepIo<'_>,
         collected: Collected,
         window: Window,
         pattern: &str,
-        (mode, fanout, section): (Mode, bool, bool),
-        budget: usize,
-        fit: Option<usize>,
+        scope: PageScope,
+        page: PageBudget,
         totals: Totals,
     ) -> Result<Paged, ToolError> {
+        let PageScope { fanout, section } = scope;
+        let PageBudget { mode, budget, fit } = page;
         let Collected { all, complete, timed_out, scan_errors, binary_skipped, binary_matched, errors, single, all_bad } = collected;
         if all.is_empty() && !errors.is_empty() {
             // A pattern the parser refused is a failed call, as Node's caller takes it; a missing path is a miss.
@@ -3451,15 +3460,24 @@ impl GrepTool {
                             collected,
                             Window::of(&one, mode),
                             pattern,
-                            (mode, false, true),
-                            room.max(512),
-                            Some(room.max(1)),
+                            PageScope { fanout: false, section: true },
+                            PageBudget { mode, budget: room.max(512), fit: Some(room.max(1)) },
                             Totals::Combined,
                         )
                         .await
                     }
                 }
-                None => self.search_paged((ctx, sources), &one, &pats[j], mode, by_pattern, true, room.max(512), Some(room.max(1)), complete).await,
+                None => {
+                    self.search_paged(
+                        (ctx, sources),
+                        &one,
+                        &pats[j],
+                        PageScope { fanout: by_pattern, section: true },
+                        PageBudget { mode, budget: room.max(512), fit: Some(room.max(1)) },
+                        complete,
+                    )
+                    .await
+                }
             };
             let paged = match outcome {
                 Ok(paged) => paged,

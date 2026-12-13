@@ -122,10 +122,7 @@ impl Runner for Shellcheck {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::Arc;
-
-    use tokio_util::sync::CancellationToken;
 
     use super::*;
 
@@ -135,16 +132,7 @@ mod tests {
 
     #[async_trait]
     impl Spawn for Fake {
-        async fn run(
-            &self,
-            _: &str,
-            args: &[String],
-            _: &Path,
-            _: std::time::Duration,
-            _: Option<&CancellationToken>,
-            _: Option<&HashMap<String, String>>,
-            _: Option<Vec<u8>>,
-        ) -> ProcessResult {
+        async fn run(&self, _: &str, args: &[String], _: crate::tidy::process::RunOptions<'_>) -> ProcessResult {
             (self.0)(args)
         }
     }

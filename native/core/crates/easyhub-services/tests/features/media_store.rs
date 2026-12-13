@@ -35,7 +35,18 @@ impl Rig {
 
     fn save(&self, kind: &str, lane: &str, model: &str, mime: &str) -> Value {
         self.clock.fetch_add(1, Ordering::SeqCst);
-        self.io().save_asset(kind, lane, model, "a prompt", json!({"aspectRatio": "1:1"}), mime, b"bytes", Map::new()).unwrap()
+        self.io()
+            .save_asset(easyhub_services::media::SaveAsset {
+                kind,
+                lane,
+                model,
+                prompt: "a prompt",
+                options: json!({"aspectRatio": "1:1"}),
+                mime,
+                bytes: b"bytes",
+                meta: Map::new(),
+            })
+            .unwrap()
     }
 
     fn media(&self) -> PathBuf {
@@ -87,7 +98,19 @@ fn a_prompt_is_kept_only_to_four_thousand_characters_and_the_caller_may_add_fiel
     let r = rig();
     let mut meta = Map::new();
     meta.insert("durationSeconds".into(), json!(6));
-    let saved = r.io().save_asset("video", "xai", "m", &"x".repeat(5000), json!({}), "video/mp4", b"v", meta).unwrap();
+    let saved = r
+        .io()
+        .save_asset(easyhub_services::media::SaveAsset {
+            kind: "video",
+            lane: "xai",
+            model: "m",
+            prompt: &"x".repeat(5000),
+            options: json!({}),
+            mime: "video/mp4",
+            bytes: b"v",
+            meta,
+        })
+        .unwrap();
     assert_eq!(saved["prompt"].as_str().map(str::len), Some(4000));
     assert_eq!(saved["durationSeconds"], 6);
 }

@@ -308,19 +308,21 @@ struct Driver {
     was_busy: bool,
 }
 
+struct DriverInit<'a> {
+    app: AppState,
+    clock: Clock,
+    env: &'a ModeEnv,
+    restorer: TerminalRestorer,
+    store: Arc<SessionStore>,
+    runtime: Handle,
+    tx: Sender<LoopEvent>,
+    size: (u16, u16),
+    cleanup: SignalCleanup,
+}
+
 impl Driver {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        app: AppState,
-        clock: Clock,
-        env: &ModeEnv,
-        restorer: TerminalRestorer,
-        store: Arc<SessionStore>,
-        runtime: Handle,
-        tx: Sender<LoopEvent>,
-        size: (u16, u16),
-        cleanup: SignalCleanup,
-    ) -> Self {
+    fn new(init: DriverInit<'_>) -> Self {
+        let DriverInit { app, clock, env, restorer, store, runtime, tx, size, cleanup } = init;
         // Windows builds that run this program all pass colour-support's truecolor threshold; the release string stands for that.
         let release = cfg!(windows).then(|| "10.0.19041".to_owned());
         let level = ColorEnvironment::from_process(stdout().is_terminal(), release).level();
@@ -734,7 +736,16 @@ pub fn run_tui(options: TuiOptions) -> ExitCode {
     let shared: SharedStore = Arc::new(Mutex::new(None));
     let cleanup = install_cleanup(&settings, &restorer, &shared);
     let code = match Builder::new_multi_thread().enable_all().build() {
-        Ok(runtime) => run_session(&options, &profile, &settings, &env, &restorer, &cleanup, &shared, &runtime),
+        Ok(runtime) => run_session(SessionRunEnv {
+            options: &options,
+            profile: &profile,
+            settings: &settings,
+            env: &env,
+            restorer: &restorer,
+            cleanup: &cleanup,
+            shared: &shared,
+            runtime: &runtime,
+        }),
         Err(error) => {
             restorer.restore();
             eprintln!("easyhub: {error}");
@@ -750,17 +761,19 @@ pub fn run_tui(options: TuiOptions) -> ExitCode {
     }
     ExitCode::from(u8::try_from(code).unwrap_or(1))
 }
-#[allow(clippy::too_many_arguments)]
-fn run_session(
-    options: &TuiOptions,
-    profile: &BootProfile,
-    settings: &ExitSettings,
-    env: &ModeEnv,
-    restorer: &TerminalRestorer,
-    cleanup: &SignalCleanup,
-    shared: &SharedStore,
-    runtime: &Runtime,
-) -> i32 {
+struct SessionRunEnv<'a> {
+    options: &'a TuiOptions,
+    profile: &'a BootProfile,
+    settings: &'a ExitSettings,
+    env: &'a ModeEnv,
+    restorer: &'a TerminalRestorer,
+    cleanup: &'a SignalCleanup,
+    shared: &'a SharedStore,
+    runtime: &'a Runtime,
+}
+
+fn run_session(run_env: SessionRunEnv<'_>) -> i32 {
+    let SessionRunEnv { options, profile, settings, env, restorer, cleanup, shared, runtime } = run_env;
     let started = Instant::now();
     let (columns, rows) = terminal_size().unwrap_or((80, 24));
     let cwd =
@@ -834,7 +847,17 @@ fn run_session(
     }
     profile.log("render:mounted", &[("ms", elapsed_ms(started))]);
 
-    let mut driver = Driver::new(app, clock, env, restorer.clone(), Arc::clone(&store), runtime.handle().clone(), tx, (columns, rows), cleanup.clone());
+    let mut driver = Driver::new(DriverInit {
+        app,
+        clock,
+        env,
+        restorer: restorer.clone(),
+        store: Arc::clone(&store),
+        runtime: runtime.handle().clone(),
+        tx,
+        size: (columns, rows),
+        cleanup: cleanup.clone(),
+    });
     // Mouse tracking comes on once the session is ready, unless the environment turned it off.
     let _ = restorer.write(&env.mouse_on());
     let code = driver.run(&rx);

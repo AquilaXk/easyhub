@@ -340,7 +340,10 @@ fn recorded_restore_id(body: &Value) -> String {
 async fn room_submit(directory: &SessionDirectory, thread: &ThreadId, prompt: &str, id: &str, exchange: &str) -> bool {
     let mut meta = serde_json::Map::new();
     meta.insert("roomExchange".into(), json!(exchange));
-    directory.submit_chained_turn(thread, &json!(prompt), id, 0, &[], &meta, "").await.is_some()
+    directory
+        .submit_chained_turn(thread, super::routine_turn::ChainedTurn { content: &json!(prompt), id, hop: 0, bot_chain: &[], meta: &meta, room_row: "" })
+        .await
+        .is_some()
 }
 
 /// A member stop that cannot be saved answers the storage failure, never success.

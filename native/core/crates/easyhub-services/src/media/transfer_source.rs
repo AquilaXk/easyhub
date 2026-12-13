@@ -114,7 +114,18 @@ mod tests {
     }
     async fn saved(store: &Arc<MediaStore>, bytes: &'static [u8]) -> String {
         let value = store
-            .run(move |s| s.save_asset("image", "gemini", "m", "p", serde_json::json!({}), "image/png", bytes, serde_json::Map::new()))
+            .run(move |s| {
+                s.save_asset(crate::media::SaveAsset {
+                    kind: "image",
+                    lane: "gemini",
+                    model: "m",
+                    prompt: "p",
+                    options: serde_json::json!({}),
+                    mime: "image/png",
+                    bytes,
+                    meta: serde_json::Map::new(),
+                })
+            })
             .await
             .unwrap()
             .unwrap();

@@ -257,6 +257,31 @@ fn check_clips(clips: &[MediaClip], resolved: &ResolvedMedia, options: &Value) -
     Ok(())
 }
 
+struct JobRunInput {
+    id: String,
+    resolved: ResolvedMedia,
+    prompt: String,
+    work: Work,
+    clips: Vec<MediaClip>,
+    board_id: String,
+    who: Who,
+    edit_name: Option<String>,
+    area_mask: Option<Vec<u8>>,
+}
+
+struct RunInnerInput {
+    id: String,
+    resolved: ResolvedMedia,
+    prompt: String,
+    work: Work,
+    clips: Vec<MediaClip>,
+    reference_count: usize,
+    clip_count: usize,
+    board_id: String,
+    who: Who,
+    resume: Option<dreamina::DreaminaSubmission>,
+}
+
 /// A validated request: the lane and model a generation will really use.
 #[derive(Debug, Clone)]
 pub struct ResolvedMedia {
@@ -749,7 +774,7 @@ impl MediaJobs {
                     let selection = json!({"kind": resolved.kind, "lane": resolved.lane, "model": resolved.model});
                     let _ = this.store.run(move |store| store.set_default(&selection)).await;
                 }
-                this.run(id, resolved, prompt, (work, clips), board_id, who, edit_name, area_mask, cancel).await;
+                this.run(JobRunInput { id, resolved, prompt, work, clips, board_id, who, edit_name, area_mask }, cancel).await;
             })
         };
         let ready = {
@@ -1045,32 +1070,25 @@ impl MediaJobs {
         let who = Who { account: record.account, session_id: record.session_id, source_type: record.source_type };
         let work = Work { ask: record.prompt.clone(), options: record.options, references: Vec::new(), finish, meta: record.edit_meta };
         self.run_inner(
-            record.id,
-            resolved,
-            record.prompt,
-            (work, Vec::new()),
-            (record.reference_count, record.clip_count),
-            record.board_id,
-            who,
-            Some(submission),
+            RunInnerInput {
+                id: record.id,
+                resolved,
+                prompt: record.prompt,
+                work,
+                clips: Vec::new(),
+                reference_count: record.reference_count,
+                clip_count: record.clip_count,
+                board_id: record.board_id,
+                who,
+                resume: Some(submission),
+            },
             cancel,
         )
         .await;
     }
 
-    #[allow(clippy::too_many_arguments, reason = "one job's whole input")]
-    async fn run(
-        self: Arc<Self>,
-        id: String,
-        resolved: ResolvedMedia,
-        prompt: String,
-        (work, clips): (Work, Vec<MediaClip>),
-        board_id: String,
-        who: Who,
-        edit_name: Option<String>,
-        area_mask: Option<Vec<u8>>,
-        cancel: CancellationToken,
-    ) {
+    async fn run(self: Arc<Self>, input: JobRunInput, cancel: CancellationToken) {
+        let JobRunInput { id, resolved, prompt, work, clips, board_id, who, edit_name, area_mask } = input;
         let reference_count = if work.meta.contains_key("edit") { 0 } else { work.references.len() };
         let clip_count = clips.len();
         if resolved.lane == dreamina::DREAMINA_LANE {
@@ -1111,22 +1129,11 @@ impl MediaJobs {
                 return;
             }
         }
-        self.run_inner(id, resolved, prompt, (work, clips), (reference_count, clip_count), board_id, who, None, cancel).await;
+        self.run_inner(RunInnerInput { id, resolved, prompt, work, clips, reference_count, clip_count, board_id, who, resume: None }, cancel).await;
     }
 
-    #[allow(clippy::too_many_arguments, reason = "one job's whole input")]
-    async fn run_inner(
-        self: Arc<Self>,
-        id: String,
-        resolved: ResolvedMedia,
-        prompt: String,
-        (work, clips): (Work, Vec<MediaClip>),
-        (reference_count, clip_count): (usize, usize),
-        board_id: String,
-        who: Who,
-        resume: Option<dreamina::DreaminaSubmission>,
-        cancel: CancellationToken,
-    ) {
+    async fn run_inner(self: Arc<Self>, input: RunInnerInput, cancel: CancellationToken) {
+        let RunInnerInput { id, resolved, prompt, work, clips, reference_count, clip_count, board_id, who, resume } = input;
         let Work { ask, options, references, finish, meta: edit_meta } = work;
         let tracked = resolved.lane == dreamina::DREAMINA_LANE || resume.is_some();
         let mut gen_options = options.clone();
@@ -1284,7 +1291,16 @@ impl MediaJobs {
                         let saved = self
                             .store
                             .run(move |store| {
-                                store.save_asset(&resolved.kind, &resolved.lane, &resolved.model, &prompt, options, &output.mime, &output.bytes, meta)
+                                store.save_asset(crate::media::SaveAsset {
+                                    kind: &resolved.kind,
+                                    lane: &resolved.lane,
+                                    model: &resolved.model,
+                                    prompt: &prompt,
+                                    options,
+                                    mime: &output.mime,
+                                    bytes: &output.bytes,
+                                    meta,
+                                })
                             })
                             .await
                             .and_then(|saved| saved)
@@ -1820,8 +1836,30 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(MediaStore::new(dir.path(), easyhub_rt::testing::tokens().durability_io));
         let store_io = store.with_proof(&easyhub_fsio::Unlaned);
-        let video = store_io.save_asset("video", "xai", "m", "p", json!({}), "video/mp4", b"source", Map::new()).unwrap();
-        let picture = store_io.save_asset("image", "xai", "m", "p", json!({}), "image/png", b"png", Map::new()).unwrap();
+        let video = store_io
+            .save_asset(crate::media::SaveAsset {
+                kind: "video",
+                lane: "xai",
+                model: "m",
+                prompt: "p",
+                options: json!({}),
+                mime: "video/mp4",
+                bytes: b"source",
+                meta: Map::new(),
+            })
+            .unwrap();
+        let picture = store_io
+            .save_asset(crate::media::SaveAsset {
+                kind: "image",
+                lane: "xai",
+                model: "m",
+                prompt: "p",
+                options: json!({}),
+                mime: "image/png",
+                bytes: b"png",
+                meta: Map::new(),
+            })
+            .unwrap();
         let run = |controls: Value| {
             let generator = Arc::new(Clipped { controls, got: Mutex::new(Vec::new()) });
             (MediaJobs::new(store.clone(), generator.clone(), Some(4)), generator)
@@ -1974,7 +2012,18 @@ mod tests {
         let jobs = MediaJobs::new(store.clone(), painter.clone(), Some(4));
         let red = png_of(64, 64, |_| [255, 0, 0, 255]);
         let store_io = store.with_proof(&easyhub_fsio::Unlaned);
-        let source = store_io.save_asset("image", "gemini", "m", "a red square", json!({}), "image/png", &red, Map::new()).unwrap();
+        let source = store_io
+            .save_asset(crate::media::SaveAsset {
+                kind: "image",
+                lane: "gemini",
+                model: "m",
+                prompt: "a red square",
+                options: json!({}),
+                mime: "image/png",
+                bytes: &red,
+                meta: Map::new(),
+            })
+            .unwrap();
         let left_half = png_of(64, 64, |x| if x < 32 { [255, 255, 255, 255] } else { [0, 0, 0, 0] });
         let edit = json!({
             "id": "area", "assetId": source["id"], "instruction": "make it blue",
@@ -2062,7 +2111,18 @@ mod tests {
         assert_eq!(saved["clipCount"], 2);
 
         // An image edit prepares synthetic reference pictures internally; it must not record referenceCount.
-        let source = store_io.save_asset("image", "gemini", "m", "red", json!({}), "image/png", &png_of(32, 32, |_| [255, 0, 0, 255]), Map::new()).unwrap();
+        let source = store_io
+            .save_asset(crate::media::SaveAsset {
+                kind: "image",
+                lane: "gemini",
+                model: "m",
+                prompt: "red",
+                options: json!({}),
+                mime: "image/png",
+                bytes: &png_of(32, 32, |_| [255, 0, 0, 255]),
+                meta: Map::new(),
+            })
+            .unwrap();
         let edited = jobs
             .start(&json!({
                 "lane": "gemini",

@@ -45,6 +45,14 @@ const IDLE: Duration = Duration::from_secs(30);
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
+struct StatusUpdate<'a> {
+    spec: Option<&'a Spec>,
+    status: &'a str,
+    detail: Option<&'a str>,
+    caps: Option<&'a Value>,
+    rel_path: Option<&'a str>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spec {
     pub id: String,
@@ -974,17 +982,9 @@ impl LspManager {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn emit_status_locked(
-        &self,
-        state: &mut ManagerState,
-        (project_path, root, language_id): (&str, &Path, &str),
-        spec: Option<&Spec>,
-        status: &str,
-        detail: Option<&str>,
-        caps: Option<&Value>,
-        rel_path: Option<&str>,
-    ) -> Value {
+    fn emit_status_locked(&self, state: &mut ManagerState, target: (&str, &Path, &str), update: StatusUpdate<'_>) -> Value {
+        let (project_path, root, language_id) = target;
+        let StatusUpdate { spec, status, detail, caps, rel_path } = update;
         let public = public_state(spec, status, detail, caps);
         if let Some(spec) = spec {
             state.states.insert(session_key(root, spec), public.clone());
@@ -1011,12 +1011,20 @@ impl LspManager {
         for (uri, language, rel) in docs {
             let caps = session.capabilities(&language, Some(&uri));
             emitted.insert(language.clone());
-            self.emit_status_locked(&mut state, (&session.project_path, &session.root, &language), Some(&session.spec), "ready", None, Some(&caps), Some(&rel));
+            self.emit_status_locked(
+                &mut state,
+                (&session.project_path, &session.root, &language),
+                StatusUpdate { spec: Some(&session.spec), status: "ready", detail: None, caps: Some(&caps), rel_path: Some(&rel) },
+            );
         }
         let languages: Vec<String> = session.language_ids.lock().expect("lsp languages").iter().cloned().collect();
         for language in languages.into_iter().filter(|l| !emitted.contains(l)) {
             let caps = session.capabilities(&language, None);
-            self.emit_status_locked(&mut state, (&session.project_path, &session.root, &language), Some(&session.spec), "ready", None, Some(&caps), None);
+            self.emit_status_locked(
+                &mut state,
+                (&session.project_path, &session.root, &language),
+                StatusUpdate { spec: Some(&session.spec), status: "ready", detail: None, caps: Some(&caps), rel_path: None },
+            );
         }
     }
 
@@ -1050,7 +1058,11 @@ impl LspManager {
         let delay = state.record_failure(&session.key);
         let tail = session.stderr.lock().expect("lsp stderr").trim().lines().last().map(|l| l.chars().take(200).collect::<String>());
         let detail = [tail, Some(format!("Retrying after {}s.", delay.div_ceil(1000)))].into_iter().flatten().collect::<Vec<_>>().join(" ");
-        self.emit_status_locked(state, (&session.project_path, &session.root, language_id), Some(&session.spec), "stopped", Some(&detail), None, None);
+        self.emit_status_locked(
+            state,
+            (&session.project_path, &session.root, language_id),
+            StatusUpdate { spec: Some(&session.spec), status: "stopped", detail: Some(&detail), caps: None, rel_path: None },
+        );
     }
 
     /// A live session of the key, or a started one.
@@ -1164,7 +1176,11 @@ impl LspManager {
                 flight.outcome.store(FLIGHT_CANCELLED, Ordering::SeqCst);
                 return;
             }
-            self.emit_status_locked(&mut state, (&project_path, &root, &language_id), Some(&spec), "starting", None, None, None);
+            self.emit_status_locked(
+                &mut state,
+                (&project_path, &root, &language_id),
+                StatusUpdate { spec: Some(&spec), status: "starting", detail: None, caps: None, rel_path: None },
+            );
         }
         let (probe_spec, probe_root) = (spec.clone(), root.clone());
         #[cfg(test)]
@@ -1195,7 +1211,11 @@ impl LspManager {
             }
             state.health.missing_until.insert(key, Instant::now() + Duration::from_secs(30));
             flight.outcome.store(FLIGHT_FAILED, Ordering::SeqCst);
-            self.emit_status_locked(&mut state, (&project_path, &root, &language_id), Some(&spec), "missing", None, None, None);
+            self.emit_status_locked(
+                &mut state,
+                (&project_path, &root, &language_id),
+                StatusUpdate { spec: Some(&spec), status: "missing", detail: None, caps: None, rel_path: None },
+            );
             return;
         };
         let session_id = self.next_handle.fetch_add(1, Ordering::SeqCst);
@@ -1288,7 +1308,11 @@ impl LspManager {
                         session.ready.store(true, Ordering::SeqCst);
                         flight.outcome.store(FLIGHT_READY, Ordering::SeqCst);
                         conn.notify("initialized", json!({}));
-                        self.emit_status_locked(&mut state, (&project_path, &root, &language_id), Some(&spec), "ready", None, Some(&caps), None);
+                        self.emit_status_locked(
+                            &mut state,
+                            (&project_path, &root, &language_id),
+                            StatusUpdate { spec: Some(&spec), status: "ready", detail: None, caps: Some(&caps), rel_path: None },
+                        );
                         self.schedule_idle_locked(&mut state, &session);
                         None
                     }
@@ -1395,7 +1419,11 @@ impl LspManager {
             let tail = session.stderr.lock().expect("lsp stderr").trim().lines().last().map(|l| l.chars().take(500).collect::<String>());
             let detail =
                 [Some(error.to_owned()), tail, Some(format!("Retrying after {}s.", delay.div_ceil(1000)))].into_iter().flatten().collect::<Vec<_>>().join(" ");
-            self.emit_status_locked(state, (&session.project_path, &session.root, language_id), Some(&session.spec), "error", Some(&detail), None, None);
+            self.emit_status_locked(
+                state,
+                (&session.project_path, &session.root, language_id),
+                StatusUpdate { spec: Some(&session.spec), status: "error", detail: Some(&detail), caps: None, rel_path: None },
+            );
         }
         done
     }
@@ -1556,7 +1584,11 @@ impl LspManager {
             self.clear_session_documents(session);
             let languages: Vec<String> = session.language_ids.lock().expect("lsp languages").iter().cloned().collect();
             for language in languages {
-                self.emit_status_locked(state, (&session.project_path, &session.root, &language), Some(&session.spec), "stopped", None, None, None);
+                self.emit_status_locked(
+                    state,
+                    (&session.project_path, &session.root, &language),
+                    StatusUpdate { spec: Some(&session.spec), status: "stopped", detail: None, caps: None, rel_path: None },
+                );
             }
         }
         spawn_stop_task(self.pm.clone(), self.state.clone(), session.clone(), graceful, done_tx);
@@ -1631,7 +1663,11 @@ impl LspManager {
                 if call.call.is_cancelled() || state.is_disposing(root) {
                     return Ok(public_state(None, "stopped", None, None));
                 }
-                return Ok(self.emit_status_locked(&mut state, (project_path, root, &input.language_id), None, "error", Some(&error.message), None, None));
+                return Ok(self.emit_status_locked(
+                    &mut state,
+                    (project_path, root, &input.language_id),
+                    StatusUpdate { spec: None, status: "error", detail: Some(&error.message), caps: None, rel_path: None },
+                ));
             }
         };
         if call.call.is_cancelled() {

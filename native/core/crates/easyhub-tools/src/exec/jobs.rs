@@ -2422,6 +2422,7 @@ impl Job {
         out.join("\n")
     }
 }
+
 impl ExecRuntime {
     pub fn new(config: ExecConfig) -> Arc<Self> {
         Self::with_admission(config, Arc::new(LocalShellAdmission::from_env(&|k| std::env::var(k).ok())))
@@ -2611,6 +2612,30 @@ fn request_target(command: &CommandSpec) -> (Option<String>, bool) {
     }
 }
 
+/// Inputs to [`ExecRuntime::start`] for launching or claiming a tracked shell job.
+pub struct StartJobSpec {
+    pub request: SpawnRequest,
+    pub standby: Option<ProcessHandle>,
+    pub task_id: String,
+    pub command: String,
+    pub owner: ThreadId,
+    pub time_limit_ms: u64,
+    pub review: Option<Arc<dyn TurnReviewApi>>,
+    pub notify: Option<ToolNotify>,
+    pub spawn_limit: Option<(Duration, u64)>,
+}
+
+/// Inputs to [`ExecRuntime::start_queued`] for registering a queued background shell task.
+pub(super) struct QueuedJobSpec {
+    pub task_id: String,
+    pub command: String,
+    pub cwd: String,
+    pub owner: ThreadId,
+    pub time_limit_ms: u64,
+    pub review: Option<Arc<dyn TurnReviewApi>>,
+    pub notify: Option<ToolNotify>,
+}
+
 impl ExecRuntime {
     pub fn now_ms(&self) -> u64 {
         (self.config.now_ms)()
@@ -2627,21 +2652,8 @@ impl ExecRuntime {
 
     /// Spawns the process, or claims the parked `standby` taken for it, registers the task and starts the collector on a
     /// lane. A standby that cannot be claimed is ended, unfed, and the process spawned.
-    #[allow(clippy::too_many_arguments, reason = "Preserve the existing process ownership and result-rendering boundary and its explicit call arguments.")]
-    pub async fn start(
-        self: &Arc<Self>,
-        processes: &Arc<dyn ProcessManager>,
-        request: SpawnRequest,
-        standby: Option<ProcessHandle>,
-        task_id: String,
-        command: String,
-        owner: ThreadId,
-        time_limit_ms: u64,
-        review: Option<Arc<dyn TurnReviewApi>>,
-        notify: Option<ToolNotify>,
-        cancel: &CancellationToken,
-        spawn_limit: Option<(Duration, u64)>,
-    ) -> Result<Arc<Job>, StartError> {
+    pub async fn start(self: &Arc<Self>, processes: &Arc<dyn ProcessManager>, spec: StartJobSpec, cancel: &CancellationToken) -> Result<Arc<Job>, StartError> {
+        let StartJobSpec { request, standby, task_id, command, owner, time_limit_ms, review, notify, spawn_limit } = spec;
         let cwd = request.cwd.as_path().to_string_lossy().into_owned();
         let [stdout_log, stderr_log] = spill::log_paths(&self.config.spill_dir, &task_id);
         let logs = spill::LogWriter::new(self.config.lanes.pty, &stdout_log, &stderr_log);
@@ -2700,17 +2712,8 @@ impl ExecRuntime {
     /// Registers a background shell task waiting for a foreground shell admission slot (`queueSaturatedAsTask`).
     /// No child process is spawned yet; once a slot frees, [`Self::attach_queued`] spawns and connects it,
     /// or [`Self::finish_queued_unstarted`] settles it if cancelled or spawn fails.
-    #[allow(clippy::too_many_arguments, reason = "Matches ExecRuntime::start's explicit job-creation boundary.")]
-    pub(super) fn start_queued(
-        self: &Arc<Self>,
-        task_id: String,
-        command: String,
-        cwd: String,
-        owner: ThreadId,
-        time_limit_ms: u64,
-        review: Option<Arc<dyn TurnReviewApi>>,
-        notify: Option<ToolNotify>,
-    ) -> (Arc<Job>, CancellationToken, spill::LogWriter) {
+    pub(super) fn start_queued(self: &Arc<Self>, spec: QueuedJobSpec) -> (Arc<Job>, CancellationToken, spill::LogWriter) {
+        let QueuedJobSpec { task_id, command, cwd, owner, time_limit_ms, review, notify } = spec;
         let [stdout_log, stderr_log] = spill::log_paths(&self.config.spill_dir, &task_id);
         let logs = spill::LogWriter::new(self.config.lanes.pty, &stdout_log, &stderr_log);
         self.ensure_log_sweep();

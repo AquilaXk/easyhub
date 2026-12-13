@@ -1049,27 +1049,40 @@ pub struct ScreenSources {
     parts: Arc<Parts>,
 }
 
+struct ScreenSourcesAssembly {
+    control: ScreenControl,
+    timers: Arc<dyn Timers>,
+    backend: Arc<dyn ComputerBackend>,
+    displays: Option<Arc<dyn DisplayLister>>,
+    input_host: Arc<dyn Fn() -> Arc<dyn ScreenInputHost> + Send + Sync>,
+    indicator: Arc<dyn Fn() -> Arc<dyn ScreenIndicatorPort> + Send + Sync>,
+    pc_access: Option<Arc<dyn ScreenPcAccessPort>>,
+    pixels: Option<Arc<dyn DisplayPixels>>,
+    sink: Arc<dyn ScreenSink>,
+    log: Arc<dyn Fn(Value) + Send + Sync>,
+}
+
 impl ScreenSources {
     /// Must be made inside the runtime.
     pub fn new(deps: ScreenSourcesDeps) -> Self {
         let timers: Arc<dyn Timers> = Arc::new(TokioTimers::new());
         let control = ScreenControl::new(Arc::new(LinkConnector::installed(timers.clone())), deps.installer, timers.clone());
-        Self::assemble(control, timers, deps.backend, deps.displays, deps.input_host, deps.indicator, deps.pc_access, deps.pixels, deps.sink, deps.log)
+        Self::assemble(ScreenSourcesAssembly {
+            control,
+            timers,
+            backend: deps.backend,
+            displays: deps.displays,
+            input_host: deps.input_host,
+            indicator: deps.indicator,
+            pc_access: deps.pc_access,
+            pixels: deps.pixels,
+            sink: deps.sink,
+            log: deps.log,
+        })
     }
 
-    #[allow(clippy::too_many_arguments, reason = "the parts of one composition, named at its two call sites")]
-    fn assemble(
-        control: ScreenControl,
-        timers: Arc<dyn Timers>,
-        backend: Arc<dyn ComputerBackend>,
-        displays: Option<Arc<dyn DisplayLister>>,
-        input_host: Arc<dyn Fn() -> Arc<dyn ScreenInputHost> + Send + Sync>,
-        indicator: Arc<dyn Fn() -> Arc<dyn ScreenIndicatorPort> + Send + Sync>,
-        pc_access: Option<Arc<dyn ScreenPcAccessPort>>,
-        pixels: Option<Arc<dyn DisplayPixels>>,
-        sink: Arc<dyn ScreenSink>,
-        log: Arc<dyn Fn(Value) + Send + Sync>,
-    ) -> Self {
+    fn assemble(assembly: ScreenSourcesAssembly) -> Self {
+        let ScreenSourcesAssembly { control, timers, backend, displays, input_host, indicator, pc_access, pixels, sink, log } = assembly;
         let parts = Parts {
             control,
             displays: Arc::new(DisplaySet::new(backend.clone(), displays)),
@@ -1522,18 +1535,18 @@ mod tests {
         let (events, received) = tokio::sync::mpsc::unbounded_channel();
         let timers: Arc<dyn Timers> = Arc::new(TokioTimers::new());
         let control = ScreenControl::new(Arc::new(NoHelper), Arc::new(NotInstalled), timers.clone());
-        let sources = ScreenSources::assemble(
+        let sources = ScreenSources::assemble(ScreenSourcesAssembly {
             control,
             timers,
             backend,
             displays,
-            Arc::new(|| Arc::new(Host) as Arc<dyn ScreenInputHost>),
-            Arc::new(|| Arc::new(Pill) as Arc<dyn ScreenIndicatorPort>),
-            None,
+            input_host: Arc::new(|| Arc::new(Host) as Arc<dyn ScreenInputHost>),
+            indicator: Arc::new(|| Arc::new(Pill) as Arc<dyn ScreenIndicatorPort>),
+            pc_access: None,
             pixels,
-            Arc::new(Sink(events)),
-            Arc::new(|_| {}),
-        );
+            sink: Arc::new(Sink(events)),
+            log: Arc::new(|_| {}),
+        });
         (sources, received)
     }
 

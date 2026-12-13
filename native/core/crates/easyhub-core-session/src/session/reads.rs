@@ -215,7 +215,7 @@ pub(super) async fn page(
     records: usize,
     ctl: &ReadCtl,
 ) -> Result<Option<Window>, CoreError> {
-    page_shown(store, transcript, lanes, id, at, records, false, false, ctl).await
+    page_shown(store, transcript, lanes, PageShownSpec { id, at, records, fold: false, occurrences: false }, ctl).await
 }
 
 /// The position of the record `iid`: the one position its occurrence has, whichever of its rows a reader holds.
@@ -289,7 +289,9 @@ pub(super) async fn transcript_units(
     records: usize,
     ctl: &ReadCtl,
 ) -> Result<Option<Units>, CoreError> {
-    let Some(mut read) = page_shown(store, transcript, lanes, id, at, records, true, true, ctl).await? else { return Ok(None) };
+    let Some(mut read) = page_shown(store, transcript, lanes, PageShownSpec { id, at, records, fold: true, occurrences: true }, ctl).await? else {
+        return Ok(None);
+    };
     // The calls the page shows without a result, each with the ordinal of the record that shows it.
     let open: Vec<(u64, String)> = read
         .units
@@ -349,18 +351,22 @@ pub(super) async fn transcript_units(
     Ok(Some(sized.await??))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn page_shown(
-    store: &Arc<dyn ThreadStore>,
-    transcript: &Arc<dyn Transcript>,
-    lanes: SessionLanes,
-    id: &ThreadId,
+struct PageShownSpec<'a> {
+    id: &'a ThreadId,
     at: PageAt,
     records: usize,
     fold: bool,
     occurrences: bool,
+}
+
+async fn page_shown(
+    store: &Arc<dyn ThreadStore>,
+    transcript: &Arc<dyn Transcript>,
+    lanes: SessionLanes,
+    spec: PageShownSpec<'_>,
     ctl: &ReadCtl,
 ) -> Result<Option<Window>, CoreError> {
+    let PageShownSpec { id, at, records, fold, occurrences } = spec;
     ctl.trace.fetch(records);
     // A wait off the lanes ends with the request too.
     let waited = |wait: futures::future::BoxFuture<'static, Result<(), CoreError>>| async move {

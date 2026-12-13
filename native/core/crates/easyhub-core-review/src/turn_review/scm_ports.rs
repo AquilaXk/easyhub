@@ -141,7 +141,11 @@ impl ReviewWorktrees for ScmWorktrees {
 
     async fn resume_file_patch(&self, worktree: &str, baseline_tree: &str, scope: &ResumeScope, path: &str, old_path: &str, max_bytes: usize) -> Option<Obj> {
         let (paths, files) = scope_paths(scope);
-        ShadowSnapshot::resume_file_patch(&self.shadow, worktree, baseline_tree, paths, files, path, old_path, max_bytes).await
+        ShadowSnapshot::resume_file_patch(
+            &self.shadow,
+            super::snapshot::ResumeFilePatch { worktree, baseline_tree, paths, baseline_files: files, path, old_path, max_bytes },
+        )
+        .await
     }
 
     async fn forget_root(&self, root: &str) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {

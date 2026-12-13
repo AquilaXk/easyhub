@@ -1734,7 +1734,7 @@ impl Run {
         let running = self.last_usage.clone();
         let decision = or_cancelled(&self.cancel, route.advance(error.clone(), running.as_ref())).await.ok_or(AgentError::Aborted)?;
         let switch = match decision {
-            RouteDecision::Switch(switch) => switch,
+            RouteDecision::Switch(switch) => *switch,
             RouteDecision::Outside(outside) => {
                 self.emit(RunEvent::Stage(Stage::Notice { message: outside.notice.clone(), tone: Tone::Info }));
                 return Err(AgentError::Outside(outside));
@@ -2649,16 +2649,16 @@ mod provisional_tool_call_tests {
             review: None,
         };
         let config = RunConfig::new(ThreadId::from("t-cut"), TurnId::from("r-cut"), "test-model");
-        let run = Run::new(
+        let run = Run::new(crate::RunInputs {
             env,
-            CancellationToken::new(),
-            provider.clone(),
-            ToolSet::with_builtins(Vec::new(), Vec::new()),
+            cancel: CancellationToken::new(),
+            provider: provider.clone(),
+            tools: ToolSet::with_builtins(Vec::new(), Vec::new()),
             tool_env,
             config,
-            vec![AgentMessage::user("go")],
-            RunCarry::default(),
-        );
+            messages: vec![AgentMessage::user("go")],
+            carry: RunCarry::default(),
+        });
 
         let output = run.run().await.expect("retry after tool-only stream cut succeeds");
         assert_eq!(output.response.content, "recovered");
@@ -3069,16 +3069,16 @@ mod provisional_tool_call_tests {
             review: None,
         };
         let config = RunConfig::new(ThreadId::from("t-prov"), TurnId::from("r-prov"), "test-model");
-        let run = Run::new(
+        let run = Run::new(crate::RunInputs {
             env,
-            CancellationToken::new(),
+            cancel: CancellationToken::new(),
             provider,
-            ToolSet::with_builtins(Vec::new(), Vec::new()),
+            tools: ToolSet::with_builtins(Vec::new(), Vec::new()),
             tool_env,
             config,
-            vec![AgentMessage::user("go")],
-            RunCarry::default(),
-        );
+            messages: vec![AgentMessage::user("go")],
+            carry: RunCarry::default(),
+        });
         run.run().await.expect("scripted run completes");
         (observer.events.lock().unwrap().clone(), sink.committed.lock().unwrap().clone())
     }
@@ -3375,16 +3375,16 @@ mod retry_escalation_tests {
             review: None,
         };
         let config = RunConfig::new(ThreadId::from("t-retry"), TurnId::from("r-retry"), "test-model");
-        let run = Run::new(
+        let run = Run::new(crate::RunInputs {
             env,
-            CancellationToken::new(),
-            provider.clone(),
-            ToolSet::with_builtins(Vec::new(), Vec::new()),
+            cancel: CancellationToken::new(),
+            provider: provider.clone(),
+            tools: ToolSet::with_builtins(Vec::new(), Vec::new()),
             tool_env,
             config,
-            vec![AgentMessage::user("go")],
-            RunCarry::default(),
-        );
+            messages: vec![AgentMessage::user("go")],
+            carry: RunCarry::default(),
+        });
         let failure = run.run().await.expect_err("failures should surface once exhausted");
         assert!(matches!(failure.error, AgentError::Provider(_)));
         let reconnecting = observer
@@ -3768,16 +3768,16 @@ mod retry_escalation_tests {
                 review: None,
             };
             let config = RunConfig::new(ThreadId::from("t-space"), TurnId::from("r-space"), requested_model);
-            let run = Run::new(
+            let run = Run::new(crate::RunInputs {
                 env,
-                CancellationToken::new(),
+                cancel: CancellationToken::new(),
                 provider,
-                ToolSet::with_builtins(vec![computer_tool, bridge_tool], Vec::new()),
+                tools: ToolSet::with_builtins(vec![computer_tool, bridge_tool], Vec::new()),
                 tool_env,
                 config,
-                vec![AgentMessage::user("capture")],
-                RunCarry::default(),
-            );
+                messages: vec![AgentMessage::user("capture")],
+                carry: RunCarry::default(),
+            });
             run.run().await.expect("run completes");
             spaces.lock().unwrap().clone()
         };

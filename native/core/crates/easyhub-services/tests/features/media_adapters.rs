@@ -215,7 +215,14 @@ fn gateway() -> Auth {
 }
 
 async fn image_api(http: &Http, public: &Public, lane: &str, options: Value, refs: &References) -> Result<image_api::GeneratedImage, AdapterError> {
-    image_api::generate_image(http, public, &gateway(), lane, "m", "a cat", &options, refs, &cancel()).await
+    let auth = gateway();
+    image_api::generate_image(
+        http,
+        public,
+        image_api::ImageApiRequest { auth: &auth, lane, model: "m", prompt: "a cat", options: &options, references: refs },
+        &cancel(),
+    )
+    .await
 }
 
 #[tokio::test]
@@ -317,12 +324,15 @@ async fn an_openrouter_video_sends_the_models_own_settings_and_frames_and_is_rea
         &http,
         &public,
         &pacer,
-        &gateway(),
-        "openrouter",
-        ("google/veo-3.1", &controls),
-        "a wave",
-        &options,
-        &frames,
+        gateway_video::GatewayVideoRequest {
+            auth: &gateway(),
+            lane: "openrouter",
+            model: "google/veo-3.1",
+            controls: &controls,
+            prompt: "a wave",
+            options: &options,
+            references: &frames,
+        },
         &cancel(),
         NOP,
     )
@@ -357,12 +367,15 @@ async fn an_openrouter_video_sends_the_models_own_settings_and_frames_and_is_rea
         &expired,
         &public,
         &Wait::new(1),
-        &gateway(),
-        "openrouter",
-        ("m", &json!({})),
-        "a wave",
-        &json!({}),
-        &none(),
+        gateway_video::GatewayVideoRequest {
+            auth: &gateway(),
+            lane: "openrouter",
+            model: "m",
+            controls: &json!({}),
+            prompt: "a wave",
+            options: &json!({}),
+            references: &none(),
+        },
         &cancel(),
         NOP,
     )
@@ -389,12 +402,15 @@ async fn a_nanogpt_video_is_followed_under_its_run_id_and_fetched_from_where_it_
         &http,
         &public,
         &Wait::new(4_000),
-        &gateway(),
-        "nano-gpt",
-        ("veo3", &controls),
-        "a wave",
-        &options,
-        &first,
+        gateway_video::GatewayVideoRequest {
+            auth: &gateway(),
+            lane: "nano-gpt",
+            model: "veo3",
+            controls: &controls,
+            prompt: "a wave",
+            options: &options,
+            references: &first,
+        },
         &cancel(),
         &progress,
     )
@@ -422,12 +438,15 @@ async fn a_nanogpt_video_is_followed_under_its_run_id_and_fetched_from_where_it_
         &failed,
         &public,
         &Wait::new(1),
-        &gateway(),
-        "nano-gpt",
-        ("veo3", &controls),
-        "a wave",
-        &json!({}),
-        &none(),
+        gateway_video::GatewayVideoRequest {
+            auth: &gateway(),
+            lane: "nano-gpt",
+            model: "veo3",
+            controls: &controls,
+            prompt: "a wave",
+            options: &json!({}),
+            references: &none(),
+        },
         &cancel(),
         NOP,
     )
@@ -445,12 +464,15 @@ async fn a_gateway_video_takes_only_the_pictures_its_model_names_and_sends_nothi
         &quiet,
         &Public::default(),
         &Wait::new(1),
-        &gateway(),
-        "openrouter",
-        ("m", &words_only),
-        "a wave",
-        &json!({}),
-        &list(vec![reference("AAAA")]),
+        gateway_video::GatewayVideoRequest {
+            auth: &gateway(),
+            lane: "openrouter",
+            model: "m",
+            controls: &words_only,
+            prompt: "a wave",
+            options: &json!({}),
+            references: &list(vec![reference("AAAA")]),
+        },
         &cancel(),
         NOP,
     )
@@ -465,12 +487,15 @@ async fn a_gateway_video_takes_only_the_pictures_its_model_names_and_sends_nothi
         &quiet,
         &Public::default(),
         &Wait::new(1),
-        &gateway(),
-        "nano-gpt",
-        ("m", &from_a_picture),
-        "a wave",
-        &json!({}),
-        &none(),
+        gateway_video::GatewayVideoRequest {
+            auth: &gateway(),
+            lane: "nano-gpt",
+            model: "m",
+            controls: &from_a_picture,
+            prompt: "a wave",
+            options: &json!({}),
+            references: &none(),
+        },
         &cancel(),
         NOP,
     )
@@ -565,7 +590,15 @@ async fn video(
     cancel: &CancellationToken,
     progress: &(dyn Fn(f64) + Send + Sync),
 ) -> Result<xai::GeneratedVideo, AdapterError> {
-    xai::generate_video(http, public, pacer, &xai_auth(), ("grok-vid", &Value::Null), "a wave", &options, refs, cancel, progress).await
+    xai::generate_video(
+        http,
+        public,
+        pacer,
+        xai::VideoRequest { auth: &xai_auth(), model: "grok-vid", controls: &Value::Null, prompt: "a wave", options: &options, references: refs },
+        cancel,
+        progress,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -637,7 +670,15 @@ async fn grok_video(
     options: Value,
     refs: &References,
 ) -> Result<xai::GeneratedVideo, AdapterError> {
-    xai::generate_video(http, public, &Wait::new(1), &xai_auth(), (model, controls), "a wave", &options, refs, &cancel(), NOP).await
+    xai::generate_video(
+        http,
+        public,
+        &Wait::new(1),
+        xai::VideoRequest { auth: &xai_auth(), model, controls, prompt: "a wave", options: &options, references: refs },
+        &cancel(),
+        NOP,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -747,7 +788,15 @@ fn clip(kind: &'static str, mime: &str, bytes: &[u8], seconds: Option<f64>) -> M
 
 async fn grok_transform(http: &Http, public: &Public, options: Value) -> Result<xai::GeneratedVideo, AdapterError> {
     let source = clip("video", "video/mp4", b"mp4", Some(5.0));
-    xai::transform_video(http, public, &Wait::new(1), &xai_auth(), "grok-imagine-video", "make it snow", &options, &source, &cancel(), NOP).await
+    xai::transform_video(
+        http,
+        public,
+        &Wait::new(1),
+        xai::TransformVideoRequest { auth: &xai_auth(), model: "grok-imagine-video", prompt: "make it snow", options: &options, source: &source },
+        &cancel(),
+        NOP,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -825,8 +874,16 @@ async fn a_reference_the_destination_cannot_take_names_every_blocker_and_sends_n
 async fn veo_takes_one_start_image_and_a_second_is_refused() {
     let http = Http::default();
     let two = list(vec![reference("AAAA"), reference("AAAB")]);
-    let error =
-        gemini_video::generate_video(&http, &Public::default(), &Wait::new(1), "gk", "veo-3", "p", &json!({}), &two, &[], &cancel(), NOP).await.unwrap_err();
+    let error = gemini_video::generate_video(
+        &http,
+        &Public::default(),
+        &Wait::new(1),
+        gemini_video::GeminiVideoRequest { key: "gk", model: "veo-3", prompt: "p", options: &json!({}), references: &two, clips: &[] },
+        &cancel(),
+        NOP,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.code.as_deref(), Some("MEDIA_TOO_MANY_REFERENCES"));
     assert_eq!(error.message, "Veo takes one start image; 2 were given. Remove 1 and try again.");
     assert!(http.sent().is_empty());
@@ -1017,12 +1074,14 @@ async fn gemini_omni_answers_in_one_call_with_the_video_inline() {
         &http,
         &public,
         &Wait::new(1),
-        "gk",
-        "gemini-omni-flash",
-        "a sea",
-        &json!({"aspectRatio": "auto"}),
-        &none(),
-        &[],
+        gemini_video::GeminiVideoRequest {
+            key: "gk",
+            model: "gemini-omni-flash",
+            prompt: "a sea",
+            options: &json!({"aspectRatio": "auto"}),
+            references: &none(),
+            clips: &[],
+        },
         &cancel(),
         NOP,
     )
@@ -1033,12 +1092,14 @@ async fn gemini_omni_answers_in_one_call_with_the_video_inline() {
         &http,
         &public,
         &Wait::new(1),
-        "gk",
-        "Omni-2",
-        "a sea",
-        &json!({"aspectRatio": "9:16"}),
-        &list(vec![reference("/9j/AA==")]),
-        &[],
+        gemini_video::GeminiVideoRequest {
+            key: "gk",
+            model: "Omni-2",
+            prompt: "a sea",
+            options: &json!({"aspectRatio": "9:16"}),
+            references: &list(vec![reference("/9j/AA==")]),
+            clips: &[],
+        },
         &cancel(),
         NOP,
     )
@@ -1063,7 +1124,15 @@ async fn omni(http: &Http, options: Value, refs: &References) -> Result<gemini_v
 }
 
 async fn omni_with(http: &Http, options: Value, refs: &References, clips: &[MediaClip]) -> Result<gemini_video::GeminiVideo, AdapterError> {
-    gemini_video::generate_video(http, &Public::default(), &Wait::new(1), "gk", "gemini-omni-1.2-flash", "a sea", &options, refs, clips, &cancel(), NOP).await
+    gemini_video::generate_video(
+        http,
+        &Public::default(),
+        &Wait::new(1),
+        gemini_video::GeminiVideoRequest { key: "gk", model: "gemini-omni-1.2-flash", prompt: "a sea", options: &options, references: refs, clips },
+        &cancel(),
+        NOP,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -1176,10 +1245,28 @@ async fn lyria_composes_from_words_and_pictures_and_keeps_the_lyrics_it_wrote() 
 async fn gemini_omni_without_a_video_or_with_an_error_fails_with_the_reason() {
     let public = Public::default();
     let empty = Http::with(vec![answer(200, json!({"steps": [{"content": [{"type": "text"}]}], "usage": {"total_input_tokens": 4}}))]);
-    let error = gemini_video::generate_video(&empty, &public, &Wait::new(1), "gk", "omni", "p", &json!({}), &none(), &[], &cancel(), NOP).await.unwrap_err();
+    let error = gemini_video::generate_video(
+        &empty,
+        &public,
+        &Wait::new(1),
+        gemini_video::GeminiVideoRequest { key: "gk", model: "omni", prompt: "p", options: &json!({}), references: &none(), clips: &[] },
+        &cancel(),
+        NOP,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(failure_of(&error), ("Gemini Omni returned no video data", Some("MEDIA_EMPTY_RESULT"), Some(502)));
     let refused = Http::with(vec![answer(500, "boom")]);
-    let error = gemini_video::generate_video(&refused, &public, &Wait::new(1), "gk", "omni", "p", &json!({}), &none(), &[], &cancel(), NOP).await.unwrap_err();
+    let error = gemini_video::generate_video(
+        &refused,
+        &public,
+        &Wait::new(1),
+        gemini_video::GeminiVideoRequest { key: "gk", model: "omni", prompt: "p", options: &json!({}), references: &none(), clips: &[] },
+        &cancel(),
+        NOP,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.message, upstream_error("Gemini Omni video", 500, "boom").message);
 }
 
@@ -1203,12 +1290,14 @@ async fn a_veo_video_is_submitted_polled_with_a_heartbeat_and_pulled_with_the_ke
         &http,
         &public,
         &pacer,
-        "gk",
-        "veo-3.1-generate-preview",
-        "a hill",
-        &options,
-        &list(vec![reference("AAAA")]),
-        &[],
+        gemini_video::GeminiVideoRequest {
+            key: "gk",
+            model: "veo-3.1-generate-preview",
+            prompt: "a hill",
+            options: &options,
+            references: &list(vec![reference("AAAA")]),
+            clips: &[],
+        },
         &cancel(),
         &progress,
     )
@@ -1235,12 +1324,14 @@ async fn a_veo_video_is_submitted_polled_with_a_heartbeat_and_pulled_with_the_ke
         &refused,
         &public,
         &Wait::new(1),
-        "gk",
-        "veo-3.1-generate-preview",
-        "a hill",
-        &json!({"aspectRatio": "auto", "resolution": "1080p", "duration": 6}),
-        &none(),
-        &[],
+        gemini_video::GeminiVideoRequest {
+            key: "gk",
+            model: "veo-3.1-generate-preview",
+            prompt: "a hill",
+            options: &json!({"aspectRatio": "auto", "resolution": "1080p", "duration": 6}),
+            references: &none(),
+            clips: &[],
+        },
         &cancel(),
         NOP,
     )
@@ -1259,12 +1350,14 @@ async fn veo_drops_a_resolution_or_length_it_does_not_take_and_bills_the_default
         &http,
         &public,
         &Wait::new(1),
-        "gk",
-        "veo-3",
-        "p",
-        &json!({"resolution": "480p", "duration": 5, "aspectRatio": "9:16"}),
-        &none(),
-        &[],
+        gemini_video::GeminiVideoRequest {
+            key: "gk",
+            model: "veo-3",
+            prompt: "p",
+            options: &json!({"resolution": "480p", "duration": 5, "aspectRatio": "9:16"}),
+            references: &none(),
+            clips: &[],
+        },
         &cancel(),
         NOP,
     )
@@ -1280,7 +1373,18 @@ async fn veo_failures_name_the_step_that_failed() {
     let run = |replies: Vec<Result<PostReply, HttpFailure>>| {
         let http = Http::with(replies);
         let public = &public;
-        async move { gemini_video::generate_video(&http, public, &Wait::new(1), "gk", "veo-3", "p", &json!({}), &none(), &[], &cancel(), NOP).await.unwrap_err() }
+        async move {
+            gemini_video::generate_video(
+                &http,
+                public,
+                &Wait::new(1),
+                gemini_video::GeminiVideoRequest { key: "gk", model: "veo-3", prompt: "p", options: &json!({}), references: &none(), clips: &[] },
+                &cancel(),
+                NOP,
+            )
+            .await
+            .unwrap_err()
+        }
     };
     let error = run(vec![answer(200, json!({}))]).await;
     assert_eq!(failure_of(&error), ("Veo returned no operation name", Some("MEDIA_UPSTREAM_FAILED"), Some(502)));
@@ -1303,7 +1407,16 @@ async fn a_veo_download_that_fails_still_bills_the_generated_seconds() {
     let http = Http::with(vec![answer(200, json!({"name": "op"})), veo_done(VEO_URI)]);
     let public = Public::default();
     public.serve(&gemini_media_download_url(&json!(VEO_URI)).unwrap(), 500, &[], vec![]);
-    let error = gemini_video::generate_video(&http, &public, &Wait::new(1), "gk", "veo-3", "p", &json!({}), &none(), &[], &cancel(), NOP).await.unwrap_err();
+    let error = gemini_video::generate_video(
+        &http,
+        &public,
+        &Wait::new(1),
+        gemini_video::GeminiVideoRequest { key: "gk", model: "veo-3", prompt: "p", options: &json!({}), references: &none(), clips: &[] },
+        &cancel(),
+        NOP,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(failure_of(&error), ("Veo video download failed (500)", Some("MEDIA_UPSTREAM_FAILED"), Some(500)));
     assert_eq!(error.usage, Some(Box::new(json!({"seconds": 8, "resolution": "720p"}))));
 }
@@ -1313,9 +1426,16 @@ async fn a_veo_operation_that_never_completes_runs_out_of_budget() {
     let mut replies = vec![answer(200, json!({"name": "op"}))];
     replies.extend((0..3).map(|_| answer(200, json!({"done": false}))));
     let http = Http::with(replies);
-    let error = gemini_video::generate_video(&http, &Public::default(), &Wait::new(400_000), "gk", "veo-3", "p", &json!({}), &none(), &[], &cancel(), NOP)
-        .await
-        .unwrap_err();
+    let error = gemini_video::generate_video(
+        &http,
+        &Public::default(),
+        &Wait::new(400_000),
+        gemini_video::GeminiVideoRequest { key: "gk", model: "veo-3", prompt: "p", options: &json!({}), references: &none(), clips: &[] },
+        &cancel(),
+        NOP,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(failure_of(&error), ("Veo poll budget exceeded", Some("MEDIA_TIMEOUT"), Some(504)));
 }
 
@@ -1333,7 +1453,16 @@ impl PublicFetch for Hang {
 async fn a_veo_download_that_hangs_runs_out_of_the_generation_budget_and_bills_the_seconds() {
     let http = Http::with(vec![answer(200, json!({"name": "op"})), veo_done(VEO_URI)]);
     let pacer = Wait::new(1);
-    let error = gemini_video::generate_video(&http, &Hang, &pacer, "gk", "veo-3", "p", &json!({}), &none(), &[], &cancel(), NOP).await.unwrap_err();
+    let error = gemini_video::generate_video(
+        &http,
+        &Hang,
+        &pacer,
+        gemini_video::GeminiVideoRequest { key: "gk", model: "veo-3", prompt: "p", options: &json!({}), references: &none(), clips: &[] },
+        &cancel(),
+        NOP,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.message, "The operation was aborted due to timeout");
     assert_eq!(error.usage, Some(Box::new(json!({"seconds": 8, "resolution": "720p"}))));
     assert_eq!(pacer.waits.lock().unwrap().last(), Some(&899_999));

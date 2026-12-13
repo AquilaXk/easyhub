@@ -210,8 +210,6 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
 
-    use tokio_util::sync::CancellationToken;
-
     use super::super::stdin::tests::Spawned;
     use super::*;
     use crate::tidy::process::{ProcessResult, Processes};
@@ -225,21 +223,12 @@ mod tests {
 
     #[async_trait]
     impl Spawn for Toolchain {
-        async fn run(
-            &self,
-            bin: &str,
-            args: &[String],
-            cwd: &Path,
-            timeout: std::time::Duration,
-            cancel: Option<&CancellationToken>,
-            env: Option<&HashMap<String, String>>,
-            input: Option<Vec<u8>>,
-        ) -> ProcessResult {
-            let Some(input) = input else {
-                return (self.1)(bin, SystemSpawn(Processes::for_tests()).run(bin, args, cwd, timeout, cancel, env, None).await);
+        async fn run(&self, bin: &str, args: &[String], mut options: crate::tidy::process::RunOptions<'_>) -> ProcessResult {
+            let Some(input) = options.input.take() else {
+                return (self.1)(bin, SystemSpawn(Processes::for_tests()).run(bin, args, options).await);
             };
             let source = String::from_utf8(input).unwrap();
-            self.0.lock().unwrap().push((args.to_vec(), cwd.to_owned(), source.clone()));
+            self.0.lock().unwrap().push((args.to_vec(), options.cwd.to_owned(), source.clone()));
             ProcessResult { stdout: source, ..Default::default() }
         }
     }
@@ -341,7 +330,9 @@ mod tests {
     async fn cargo_fmt_formats(dir: &Path) -> HashSet<PathBuf> {
         let manifest = dir.join("Cargo.toml").to_string_lossy().into_owned();
         let args = ["fmt", "--all", "--manifest-path", &manifest, "--", "--check", "-l", "-v"].map(str::to_owned);
-        let r = SystemSpawn(Processes::for_tests()).run("cargo", &args, dir, DEFAULT_ENGINE_TIMEOUT, None, None, None).await;
+        let mut options = crate::tidy::process::RunOptions::new(dir);
+        options.timeout = DEFAULT_ENGINE_TIMEOUT;
+        let r = SystemSpawn(Processes::for_tests()).run("cargo", &args, options).await;
         assert!(r.stderr.trim().is_empty(), "cargo fmt did not complete: {}", r.stderr);
         r.stdout.lines().filter_map(|line| line.strip_prefix("Formatting ")).map(|path| std::fs::canonicalize(path).unwrap()).collect()
     }

@@ -149,7 +149,18 @@ async fn call_group(hub: &easyhub_mcp::McpHub, server: &easyhub_mcp::McpServer, 
         .map_err(|error| easyhub_mcp::server::CallError::Recovery { message: error.to_string(), outcome_unknown: false })?
         .unwrap();
     let binding = easyhub_core_api::domain::tool::ConnectorAccountBinding { name: chosen.name, id: chosen.id };
-    server.call_tool_settled_bound("conversation", "fixture_0", args, &tokio_util::sync::CancellationToken::new(), None, Some(&binding)).await
+    server
+        .call_tool_settled_bound(
+            easyhub_mcp::server::ToolCall {
+                owner: "conversation",
+                tool: "fixture_0",
+                arguments: args,
+                cancel: &tokio_util::sync::CancellationToken::new(),
+                deadline: None,
+            },
+            Some(&binding),
+        )
+        .await
 }
 
 #[tokio::test(flavor = "multi_thread")]

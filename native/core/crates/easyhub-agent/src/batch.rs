@@ -411,9 +411,8 @@ fn trace_tool_kind(tools: &ToolSet, name: &str) -> &'static str {
     }
 }
 
-#[allow(clippy::large_enum_variant, reason = "a short-lived per-call decision; the skip message is moved out once")]
 enum Decision {
-    Skip(AgentMessage),
+    Skip(Box<AgentMessage>),
     Run,
 }
 
@@ -954,7 +953,7 @@ impl Run {
             return Decision::Run;
         }
         match self.with_repeat(|repeat| repeat.skip(&call.name, sig, shape_sig)) {
-            Some(text) => Decision::Skip(AgentMessage::tool_text(&call.id, text, ToolKind::Error)),
+            Some(text) => Decision::Skip(Box::new(AgentMessage::tool_text(&call.id, text, ToolKind::Error))),
             None => Decision::Run,
         }
     }
@@ -966,7 +965,7 @@ impl Run {
         let call = &step.calls[i];
         // A `call_tool` that names no tool answers its wire id with the bridge error; it never meets a guard.
         if let Some(text) = &step.unprojected[i] {
-            return Some(Decision::Skip(AgentMessage::tool_text(&call.id, text.clone(), ToolKind::Error)));
+            return Some(Decision::Skip(Box::new(AgentMessage::tool_text(&call.id, text.clone(), ToolKind::Error))));
         }
         // When the turn pauses for user input (`ask_user` / `handoff_user`),
         // reject non-interaction sibling calls so they wait for the user's
@@ -974,47 +973,47 @@ impl Run {
         if let Some((ask_id, ask_name)) = &step.user_interaction
             && !is_user_interaction(&call.name)
         {
-            return Some(Decision::Skip(AgentMessage::tool_text(
+            return Some(Decision::Skip(Box::new(AgentMessage::tool_text(
                 &call.id,
                 format!(
                     "[user-interaction-barrier] `{}` was not executed because this turn also calls `{ask_name}` (tool_use_id={ask_id}). Wait for the user's response first, then issue follow-up tool calls in the next turn.",
                     call.name
                 ),
                 ToolKind::Skipped,
-            )));
+            ))));
         }
         if let Some(reason) = step.agent_dag.errors.get(&i) {
-            return Some(Decision::Skip(AgentMessage::tool_text(&call.id, reason.clone(), ToolKind::Error)));
+            return Some(Decision::Skip(Box::new(AgentMessage::tool_text(&call.id, reason.clone(), ToolKind::Error))));
         }
         if crate::tools::is_invalid_args_marker(&call.arguments) {
             return Some(Decision::Run);
         }
         if let Some(text) = self.env.gate.pre_dispatch_deny(&GateCall::new(call.name.clone(), call.arguments.clone())) {
-            return Some(Decision::Skip(AgentMessage::tool_text(&call.id, text, ToolKind::Error)));
+            return Some(Decision::Skip(Box::new(AgentMessage::tool_text(&call.id, text, ToolKind::Error))));
         }
         if let Some(first) = &step.single_of[i] {
-            return Some(Decision::Skip(AgentMessage::tool_text(
+            return Some(Decision::Skip(Box::new(AgentMessage::tool_text(
                 &call.id,
                 format!(
                     "[computer-call-cardinality] Only the first Computer Use call in an assistant turn is executed (tool_use_id={first}). This call was not executed. Inspect the first call's fresh result, then issue at most one next computer call; use sequence only for a deterministic same-window focus chain."
                 ),
                 ToolKind::Error,
-            )));
+            ))));
         }
         if let Some(why) = self.dropped_tools.get(&call.name) {
-            return Some(Decision::Skip(AgentMessage::tool_text(&call.id, format!("Error: {why}"), ToolKind::Error)));
+            return Some(Decision::Skip(Box::new(AgentMessage::tool_text(&call.id, format!("Error: {why}"), ToolKind::Error))));
         }
         if let Some(first) = step.dups.get(&i)
             && !uses_result_cache(&call.name)
         {
-            return Some(Decision::Skip(AgentMessage::tool_text(
+            return Some(Decision::Skip(Box::new(AgentMessage::tool_text(
                 &call.id,
                 format!(
                     "[intra-turn-dedup] identical read-only `{}` call was already executed in this same assistant turn as tool_use_id={first}. The first call's tool_result is in context immediately above; skipping re-execution to save tokens. If you needed a different slice of the file, narrow the next call (different path / offset / limit / pattern) so it has a distinct signature.",
                     call.name
                 ),
                 ToolKind::Skipped,
-            )));
+            ))));
         }
         None
     }
@@ -1212,7 +1211,7 @@ impl Run {
             match self.decide(step, j, &sig, &shape_sig, settled).await {
                 Decision::Skip(message) => {
                     self.pass(&call.id, &message);
-                    state.staged[j] = Some(message);
+                    state.staged[j] = Some(*message);
                     state.finished[j] = true;
                     state.skipped[j] = true;
                     state.failed_or_unrun[j] = true;
@@ -1480,7 +1479,7 @@ impl Run {
     fn collect_call_completion(&mut self, calls: &[ToolCall], state: &mut BatchState, idx: usize, result: Executed) {
         if !state.streamed.contains(&idx) && !crate::tools::is_invalid_args_marker(&calls[idx].arguments) {
             self.trace("tool-finished", format_args!("call={} tool={} failed={} tool_ms={}", calls[idx].id, calls[idx].name, result.failed, result.tool_ms));
-            self.emit(RunEvent::EarlyResult(early_result(&calls[idx].id, &result)));
+            self.emit(RunEvent::EarlyResult(Box::new(early_result(&calls[idx].id, &result))));
         }
         state.failed_or_unrun[idx] = result.failed;
         state.executed[idx] = Some(result);

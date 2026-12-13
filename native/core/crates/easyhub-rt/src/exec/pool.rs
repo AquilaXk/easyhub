@@ -176,22 +176,22 @@ pub(crate) struct LaneExec {
     shape: Shape,
 }
 
+pub(crate) struct PoolSizing {
+    pub(crate) kind: LaneKind,
+    pub(crate) priority: Priority,
+    pub(crate) threads: usize,
+    pub(crate) max_threads: usize,
+    pub(crate) room: usize,
+    pub(crate) queue: usize,
+    pub(crate) lease: Duration,
+    pub(crate) idle_after: Duration,
+}
+
 impl LaneExec {
     /// Starts `threads` workers (all up front) over a queue of `queue` jobs. Fails when a
     /// worker cannot take `priority`: a lane must never serve at the wrong priority unseen.
-    #[allow(clippy::too_many_arguments, reason = "the lane's sizing, one value each")]
-    pub(crate) fn pooled(
-        kind: LaneKind,
-        priority: Priority,
-        threads: usize,
-        max_threads: usize,
-        room: usize,
-        queue: usize,
-        lease: Duration,
-        idle_after: Duration,
-        priority_failures: &Arc<AtomicU64>,
-    ) -> io::Result<Self> {
-        Self::elastic_with(kind, priority, threads, max_threads, room, queue, lease, idle_after, priority_failures, set_current_thread, start_worker)
+    pub(crate) fn pooled(sizing: PoolSizing, priority_failures: &Arc<AtomicU64>) -> io::Result<Self> {
+        Self::elastic_with(sizing, priority_failures, set_current_thread, start_worker)
     }
 
     /// A fixed lane: `threads` workers, never more.
@@ -207,23 +207,16 @@ impl LaneExec {
         priority_failures: &Arc<AtomicU64>,
         apply: ApplyPriority,
     ) -> io::Result<Self> {
-        Self::elastic_with(kind, priority, threads, threads, room, queue, lease, Duration::MAX, priority_failures, apply, start_worker)
+        Self::elastic_with(
+            PoolSizing { kind, priority, threads, max_threads: threads, room, queue, lease, idle_after: Duration::MAX },
+            priority_failures,
+            apply,
+            start_worker,
+        )
     }
 
-    #[allow(clippy::too_many_arguments, reason = "the lane's sizing, one value each")]
-    fn elastic_with(
-        kind: LaneKind,
-        priority: Priority,
-        threads: usize,
-        max_threads: usize,
-        room: usize,
-        queue: usize,
-        lease: Duration,
-        idle_after: Duration,
-        priority_failures: &Arc<AtomicU64>,
-        apply: ApplyPriority,
-        start: StartWorker,
-    ) -> io::Result<Self> {
+    fn elastic_with(sizing: PoolSizing, priority_failures: &Arc<AtomicU64>, apply: ApplyPriority, start: StartWorker) -> io::Result<Self> {
+        let PoolSizing { kind, priority, threads, max_threads, room, queue, lease, idle_after } = sizing;
         if threads == 0 || room == 0 || queue < room || max_threads < threads {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

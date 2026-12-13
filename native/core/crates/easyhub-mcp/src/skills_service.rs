@@ -188,19 +188,22 @@ fn deps_of(input: &Value, strict_null_clears: bool) -> Result<Deps, Failure> {
     }
 }
 
+/// Collaborators and storage lanes for [`SkillsService::new`].
+pub struct SkillsServiceDeps {
+    pub catalog: Arc<SkillCatalog>,
+    pub settings: Arc<dyn SkillSettingsSource>,
+    pub config: Arc<dyn ExtensionConfig>,
+    pub host: Arc<dyn ExtensionHost>,
+    pub projects: Arc<dyn ProjectWorkspaces>,
+    pub maintenance: MaintenanceIo,
+    pub durability: DurabilityIo,
+    pub data_dir: PathBuf,
+}
+
 impl SkillsService {
-    #[allow(clippy::too_many_arguments, reason = "Explicit composition dependencies retain the existing public service constructor")]
     #[allow(clippy::disallowed_types, reason = "see `list_lock`")]
-    pub fn new(
-        catalog: Arc<SkillCatalog>,
-        settings: Arc<dyn SkillSettingsSource>,
-        config: Arc<dyn ExtensionConfig>,
-        host: Arc<dyn ExtensionHost>,
-        projects: Arc<dyn ProjectWorkspaces>,
-        maintenance: MaintenanceIo,
-        durability: DurabilityIo,
-        data_dir: PathBuf,
-    ) -> Self {
+    pub fn new(deps: SkillsServiceDeps) -> Self {
+        let SkillsServiceDeps { catalog, settings, config, host, projects, maintenance, durability, data_dir } = deps;
         Self { catalog, settings, config, host, projects, maintenance, durability, data_dir, list_lock: tokio::sync::Mutex::new(()) }
     }
 

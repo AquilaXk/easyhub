@@ -348,14 +348,22 @@ impl<'a> Painter<'a> {
             let mut band = Canvas::new(image_width, y_size).map_err(raster)?;
             let mut j = rows;
             while j >= 0 {
-                band.draw_image_region(&image, 0.0, (y_size as i64 * j) as f32, image_width as f32, y_size as f32, 0.0, 0.0, image_width as f32, y_size as f32);
+                band.draw_image_region(
+                    &image,
+                    easyhub_raster::canvas::Region::new(0.0, (y_size as i64 * j) as f32, image_width as f32, y_size as f32),
+                    easyhub_raster::canvas::Region::new(0.0, 0.0, image_width as f32, y_size as f32),
+                );
                 j -= 1;
             }
             row_source = Bitmap::from_canvas(&band);
         }
         let mut i = columns;
         while i >= 0 {
-            second.draw_image_region(&row_source, (x_size as i64 * i) as f32, 0.0, x_size as f32, y_size as f32, 0.0, 0.0, x_size as f32, y_size as f32);
+            second.draw_image_region(
+                &row_source,
+                easyhub_raster::canvas::Region::new((x_size as i64 * i) as f32, 0.0, x_size as f32, y_size as f32),
+                easyhub_raster::canvas::Region::new(0.0, 0.0, x_size as f32, y_size as f32),
+            );
             i -= 1;
         }
         Ok(second)

@@ -63,6 +63,13 @@ type Stream = Box<dyn Io>;
 
 /// The ALPN list undici offers (`connect.js:98`, `['http/1.1', 'h2']`).
 pub const ALPN: [&[u8]; 2] = [b"http/1.1", b"h2"];
+
+struct H2Conn<'a> {
+    key: &'a str,
+    id: u64,
+    send: h2::client::SendRequest<Bytes>,
+    guard: pool::H2Guard,
+}
 /// `keepAliveTimeout` (`http-agent.mjs` `llmAgentOptions`), `keepAliveMaxTimeout`, and undici's
 /// `keepAliveTimeoutThreshold` (`client.js`, 2 s) taken off a server's `keep-alive: timeout=` hint.
 const KEEP_ALIVE: Duration = Duration::from_secs(60);
@@ -1579,7 +1586,7 @@ impl NodeClient {
                     conn.flight = Some(flight.clone());
                     self.exchange_h1(conn, &key, request, &url, writer, surface).await
                 }
-                Some(Taken::H2 { id, send, guard }) => self.exchange_h2(&key, id, send, guard, request, &url, writer, surface).await,
+                Some(Taken::H2 { id, send, guard }) => self.exchange_h2(H2Conn { key: &key, id, send, guard }, request, &url, writer, surface).await,
                 slot @ (None | Some(Taken::Vacant(_))) => {
                     // A client of the pool connects again in its own place; otherwise a new client is made.
                     let born = match slot {
@@ -1594,7 +1601,7 @@ impl NodeClient {
                     let (io, h2) = dialled;
                     if h2 {
                         let (id, send, guard) = self.open_h2(io, &key, &url, &proxy, generation, surface).await?;
-                        self.exchange_h2(&key, id, send, guard, request, &url, writer, surface).await
+                        self.exchange_h2(H2Conn { key: &key, id, send, guard }, request, &url, writer, surface).await
                     } else {
                         let mut conn = h1::Conn::open(io, born, generation).await.map_err(|e| chain_error(&e, DeliveryState::NotSent, surface))?;
                         conn.track(&self.pool, &key);
@@ -1664,19 +1671,8 @@ impl NodeClient {
         Ok(HttpResponse { status, headers, body: super::link::replay_counted(url, Box::new(H1Body::new(incoming, conn, decoder, reuse))) })
     }
 
-    #[allow(clippy::too_many_arguments, reason = "one exchange's connection, request and surface")]
-    async fn exchange_h2(
-        &self,
-        key: &str,
-        id: u64,
-        send: h2::client::SendRequest<Bytes>,
-        // The connection is idle again when this stream and every other has ended (`H2Body` holds the guard).
-        mut guard: pool::H2Guard,
-        request: &WireRequest,
-        url: &url::Url,
-        writer: Writer,
-        surface: Surface,
-    ) -> Result<HttpResponse, Failure> {
+    async fn exchange_h2(&self, conn_h2: H2Conn<'_>, request: &WireRequest, url: &url::Url, writer: Writer, surface: Surface) -> Result<HttpResponse, Failure> {
+        let H2Conn { key, id, send, mut guard } = conn_h2;
         super::model_driver::connected();
         let conn = self.pool.conn_state(id);
         // A connection that errs is no longer offered to the next request. `stream` is the failed stream's number once it has

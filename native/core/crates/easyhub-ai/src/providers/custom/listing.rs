@@ -302,17 +302,17 @@ mod tests {
     async fn a_model_list_that_is_not_json_is_a_request_error() {
         let page = b"<html>nope</html>".to_vec();
         let http = Arc::new(Replay::new(move |_| (200, page.clone())));
-        let listing = CustomListing::new(
-            "custom-listing",
-            Protocol::OpenaiChat,
-            "http://x.test/v1",
-            Vec::new(),
+        let listing = CustomListing::new(CustomListingInit {
+            id: "custom-listing",
+            protocol: Protocol::OpenaiChat,
+            base_url: "http://x.test/v1",
+            headers: Vec::new(),
             http,
-            Arc::new(StaticCredential(Some(("authorization".to_owned(), "Bearer fixture-list-key".to_owned())))),
-            false,
-            &json!({}),
-            ListingLookup::new(),
-        );
+            credential: Arc::new(StaticCredential(Some(("authorization".to_owned(), "Bearer fixture-list-key".to_owned())))),
+            keyless: false,
+            cfg: &json!({}),
+            lookup: ListingLookup::new(),
+        });
         let error = listing.list_models().await.expect_err("not a list");
         assert!(error.message.contains("Unexpected token '<', \"<html>nope</html>\" is not valid JSON"), "{}", error.message);
         assert!(error.user_can_act(), "the user is told: the endpoint is not a model list");
@@ -324,17 +324,17 @@ mod tests {
     async fn a_refused_model_list_is_told_unless_it_passes_by_itself() {
         for (status, told) in [(404_u16, true), (400, true), (405, true), (408, false), (503, false)] {
             let http = Arc::new(Replay::new(move |_| (status, b"{}".to_vec())));
-            let listing = CustomListing::new(
-                "custom-listing",
-                Protocol::OpenaiChat,
-                "http://x.test/v1",
-                Vec::new(),
+            let listing = CustomListing::new(CustomListingInit {
+                id: "custom-listing",
+                protocol: Protocol::OpenaiChat,
+                base_url: "http://x.test/v1",
+                headers: Vec::new(),
                 http,
-                Arc::new(StaticCredential(Some(("authorization".to_owned(), "Bearer k".to_owned())))),
-                false,
-                &json!({}),
-                ListingLookup::new(),
-            );
+                credential: Arc::new(StaticCredential(Some(("authorization".to_owned(), "Bearer k".to_owned())))),
+                keyless: false,
+                cfg: &json!({}),
+                lookup: ListingLookup::new(),
+            });
             let error = listing.list_models().await.expect_err("refused");
             assert_eq!((error.status, error.user_can_act()), (Some(status), told), "{status}");
         }
@@ -354,17 +354,17 @@ mod tests {
             [("customOpenaiChatListing", Protocol::OpenaiChat, "http://x.test/v1"), ("customAnthropicListing", Protocol::Anthropic, "http://x.test")]
         {
             let transport = TimingOut::new();
-            let listing = CustomListing::new(
-                "custom-listing",
+            let listing = CustomListing::new(CustomListingInit {
+                id: "custom-listing",
                 protocol,
-                base,
-                Vec::new(),
-                transport.clone(),
-                Arc::new(StaticCredential(Some(("authorization".to_owned(), "Bearer k".to_owned())))),
-                false,
-                &json!({}),
-                ListingLookup::new(),
-            );
+                base_url: base,
+                headers: Vec::new(),
+                http: transport.clone(),
+                credential: Arc::new(StaticCredential(Some(("authorization".to_owned(), "Bearer k".to_owned())))),
+                keyless: false,
+                cfg: &json!({}),
+                lookup: ListingLookup::new(),
+            });
             let error = listing.list_models().await.expect_err("nothing is listed");
             assert_transport(site, &transport);
             assert_thrown(site, &error.message);
@@ -383,21 +383,24 @@ impl crate::catalog::CachedModelInfo for CustomListing {
     }
 }
 
+/// Configuration and collaborators for [`CustomListing::new`].
+pub struct CustomListingInit<'a> {
+    pub id: &'a str,
+    pub protocol: Protocol,
+    pub base_url: &'a str,
+    pub headers: Vec<(String, String)>,
+    pub http: Arc<dyn HttpSend>,
+    pub credential: Arc<dyn Credential>,
+    pub keyless: bool,
+    pub cfg: &'a Value,
+    pub lookup: ListingLookup,
+}
+
 impl CustomListing {
     /// `credential` supplies the discovery header (`authorization: Bearer …` on
     /// the OpenAI protocols, `x-api-key` on `anthropic`).
-    #[allow(clippy::too_many_arguments, reason = "one value per input of Node's custom provider")]
-    pub fn new(
-        id: &str,
-        protocol: Protocol,
-        base_url: &str,
-        headers: Vec<(String, String)>,
-        http: Arc<dyn HttpSend>,
-        credential: Arc<dyn Credential>,
-        keyless: bool,
-        cfg: &Value,
-        lookup: ListingLookup,
-    ) -> Self {
+    pub fn new(init: CustomListingInit<'_>) -> Self {
+        let CustomListingInit { id, protocol, base_url, headers, http, credential, keyless, cfg, lookup } = init;
         Self {
             id: id.to_owned(),
             protocol,

@@ -166,18 +166,21 @@ pub struct AgentHomeDelivery {
     drain_calls: watch::Sender<u64>,
 }
 
+/// Dependencies for constructing [`AgentHomeDelivery`].
+pub struct HomeDeliveryDeps {
+    pub threads: Arc<dyn HomeThreads>,
+    pub directory: Arc<dyn HomeDirectory>,
+    pub live: Arc<LiveSlot>,
+    pub room_relay: Arc<dyn RoomRelay>,
+    pub queue: Arc<RoutineResultQueue>,
+    pub clock: Arc<dyn Clock>,
+    pub retry: Arc<dyn RetryTimer>,
+    pub config: DeliveryConfig,
+}
+
 impl AgentHomeDelivery {
-    #[allow(clippy::too_many_arguments)] // the Node options bag: one seam per field
-    pub fn new(
-        threads: Arc<dyn HomeThreads>,
-        directory: Arc<dyn HomeDirectory>,
-        live: Arc<LiveSlot>,
-        room_relay: Arc<dyn RoomRelay>,
-        queue: Arc<RoutineResultQueue>,
-        clock: Arc<dyn Clock>,
-        retry: Arc<dyn RetryTimer>,
-        config: DeliveryConfig,
-    ) -> Arc<Self> {
+    pub fn new(deps: HomeDeliveryDeps) -> Arc<Self> {
+        let HomeDeliveryDeps { threads, directory, live, room_relay, queue, clock, retry, config } = deps;
         Arc::new(Self {
             retry,
             threads,

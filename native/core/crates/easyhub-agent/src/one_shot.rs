@@ -256,16 +256,16 @@ impl OneShot {
         let mut config = RunConfig::new(self.tool_env.thread_id.clone(), self.tool_env.turn_id.clone(), call.model.clone());
         config.options = self.independent_options(call);
         config.retry_529 = call.shape.retry_529;
-        let mut run = Run::new(
-            self.env.clone(),
-            self.cancel.clone(),
-            Arc::clone(&self.provider),
-            ToolSet::new(Vec::new()),
-            self.tool_env.clone(),
+        let mut run = Run::new(crate::RunInputs {
+            env: self.env.clone(),
+            cancel: self.cancel.clone(),
+            provider: Arc::clone(&self.provider),
+            tools: ToolSet::new(Vec::new()),
+            tool_env: self.tool_env.clone(),
             config,
             messages,
-            RunCarry::default(),
-        );
+            carry: RunCarry::default(),
+        });
         run.unprojected = true;
         loop {
             // No route fallback or compaction is configured, so a round never

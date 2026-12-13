@@ -128,7 +128,15 @@ impl<P: WriteProof, H: Host> SessionCloser for Closer<'_, P, H> {
             let session = lock(handle);
             (session.id.clone(), session.active_signal.clone())
         };
-        crate::actions::finalize::session_save::close_session(self.proof, self.host, self.registry, self.env, handle, false, true, signal.as_ref()).await?;
+        crate::actions::finalize::session_save::close_session(
+            self.proof,
+            self.host,
+            self.registry,
+            self.env,
+            handle,
+            crate::actions::finalize::session_save::CloseSessionOptions { save: false, remove_unmodified: true, signal: signal.as_ref() },
+        )
+        .await?;
         self.reviews.forget(&id);
         Ok(())
     }
@@ -269,9 +277,16 @@ impl<P: Platform> Engine<P> {
             if let Some((data_dir, tx)) = transaction {
                 crate::transactions::clear_transaction_artifacts(&Unlaned, &data_dir, &tx.id, &tx.checkpoint, &tx.baseline_pdf);
             }
-            if crate::actions::finalize::session_save::close_session(&Unlaned, self.platform.office(), &self.registry, env, &handle, false, true, None)
-                .await
-                .is_err()
+            if crate::actions::finalize::session_save::close_session(
+                &Unlaned,
+                self.platform.office(),
+                &self.registry,
+                env,
+                &handle,
+                crate::actions::finalize::session_save::CloseSessionOptions { save: false, remove_unmodified: true, signal: None },
+            )
+            .await
+            .is_err()
             {
                 self.registry.release(env, &handle);
             }
@@ -325,7 +340,15 @@ impl<P: Platform> Engine<P> {
                 Some(ledger) => ledger,
                 None => Arc::new(NoWriteNote),
             };
-            let result = engine.run_call(&args, &cwd.to_string_lossy(), &data_dir, &note, &call_cancel, &runtime, started);
+            let result = engine.run_call(CallContext {
+                args: &args,
+                cwd: &cwd.to_string_lossy(),
+                data_dir: &data_dir,
+                note: &note,
+                cancel: &call_cancel,
+                runtime: &runtime,
+                started,
+            });
             let changes = call_ledger.map(|ledger| ledger.changes(&Unlaned)).unwrap_or_default();
             let _ = answer.send((result, changes));
         };
@@ -340,17 +363,8 @@ impl<P: Platform> Engine<P> {
 
     /// One call, on the call's own thread: the contexts of the call built from the platform and the engine's sessions, and the call
     /// run. `started` is when the call reached the engine, so the traced time includes the wait for its thread.
-    #[allow(clippy::too_many_arguments)]
-    fn run_call(
-        &self,
-        args: &Value,
-        cwd: &str,
-        data_dir: &Path,
-        note: &Arc<dyn WriteNote>,
-        cancel: &CancellationToken,
-        runtime: &tokio::runtime::Handle,
-        started: Instant,
-    ) -> Value {
+    fn run_call(&self, call: CallContext<'_>) -> Value {
+        let CallContext { args, cwd, data_dir, note, cancel, runtime, started } = call;
         let lane = &Unlaned;
         let platform = &self.platform;
         let lanes = platform.lanes();
@@ -404,4 +418,14 @@ impl<P: Platform> Engine<P> {
         trace(lane, args, started);
         result
     }
+}
+
+struct CallContext<'a> {
+    args: &'a Value,
+    cwd: &'a str,
+    data_dir: &'a Path,
+    note: &'a Arc<dyn WriteNote>,
+    cancel: &'a CancellationToken,
+    runtime: &'a tokio::runtime::Handle,
+    started: Instant,
 }

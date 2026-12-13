@@ -201,7 +201,22 @@ fn wedged_workers_are_replaced_then_the_lane_refuses_and_drops_its_queue() {
 #[test]
 fn an_elastic_lanes_wedged_worker_is_replaced_and_the_lane_keeps_serving() {
     let failures = Arc::new(AtomicU64::new(0));
-    let lane = LaneExec::elastic_with(LaneKind::InteractiveIo, Priority::Normal, 1, 2, 4, 4, LEASE, Duration::MAX, &failures, take, start_worker).unwrap();
+    let lane = LaneExec::elastic_with(
+        PoolSizing {
+            kind: LaneKind::InteractiveIo,
+            priority: Priority::Normal,
+            threads: 1,
+            max_threads: 2,
+            room: 4,
+            queue: 4,
+            lease: LEASE,
+            idle_after: Duration::MAX,
+        },
+        &failures,
+        take,
+        start_worker,
+    )
+    .unwrap();
     let (started_tx, started_rx) = mpsc::channel();
     let (release, gate) = mpsc::channel::<()>();
     let (stuck, stuck_done) = blocking_job(started_tx, gate);
@@ -251,7 +266,22 @@ fn ready_before_wait(watch: &Arc<Watch>, id: usize, ready: Option<mpsc::Sender<i
 #[test]
 fn an_elastic_lane_does_not_grow_for_one_job_while_its_warm_worker_is_entering_wait() {
     let failures = Arc::new(AtomicU64::new(0));
-    let lane = LaneExec::elastic_with(LaneKind::InteractiveIo, Priority::Normal, 1, 2, 4, 4, LEASE, Duration::MAX, &failures, take, ready_before_wait).unwrap();
+    let lane = LaneExec::elastic_with(
+        PoolSizing {
+            kind: LaneKind::InteractiveIo,
+            priority: Priority::Normal,
+            threads: 1,
+            max_threads: 2,
+            room: 4,
+            queue: 4,
+            lease: LEASE,
+            idle_after: Duration::MAX,
+        },
+        &failures,
+        take,
+        ready_before_wait,
+    )
+    .unwrap();
     let (queued, rx) = job(LaneKind::InteractiveIo);
     lane.submit(queued).unwrap();
     assert_eq!(lane.snapshot().threads, 1);
@@ -720,7 +750,22 @@ fn replacement_held_then_refused(watch: &Arc<Watch>, id: usize, ready: Option<mp
 fn a_replacement_refused_after_its_worker_came_back_leaves_that_worker_serving() {
     let failures = Arc::new(AtomicU64::new(0));
     let lane = Arc::new(
-        LaneExec::elastic_with(LaneKind::CpuBulk, Priority::Normal, 1, 1, 1, 2, LEASE, Duration::MAX, &failures, take, replacement_held_then_refused).unwrap(),
+        LaneExec::elastic_with(
+            PoolSizing {
+                kind: LaneKind::CpuBulk,
+                priority: Priority::Normal,
+                threads: 1,
+                max_threads: 1,
+                room: 1,
+                queue: 2,
+                lease: LEASE,
+                idle_after: Duration::MAX,
+            },
+            &failures,
+            take,
+            replacement_held_then_refused,
+        )
+        .unwrap(),
     );
     let gate = REPLACEMENT_GATE.get_or_init(|| std::sync::Barrier::new(2));
     let (release, held_done) = hold(&lane);

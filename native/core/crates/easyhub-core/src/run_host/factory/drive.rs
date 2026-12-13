@@ -166,7 +166,16 @@ pub(super) async fn arm_watchdog(watched: Watched<'_>, snapshot: impl Fn(i64) ->
     Watchdog::arm(true, policy, signal.clone(), clock.clone(), snapshot, move |snapshot: &Snapshot, message: &str, now: i64| {
         reaper.reap_turn_shells(&reaped_thread, asked_at);
         if let Some(log) = failures {
-            log.stall_abort(stall_abort_ctx(reaped_thread.as_str(), stall_agent.as_deref(), &site, &policy, anchor_ts, snapshot, message, now));
+            log.stall_abort(stall_abort_ctx(crate::run_host::watchdog::StallAbortInput {
+                session_id: reaped_thread.as_str(),
+                agent: stall_agent.as_deref(),
+                site: &site,
+                policy: &policy,
+                anchor_ts,
+                snapshot,
+                message,
+                now,
+            }));
         }
     })
 }
@@ -1134,7 +1143,8 @@ impl DriveContext {
             images,
             failures,
         };
-        let run = Run::new(env, self.cancel.clone(), provider, tools, tool_env, config, hydrated.messages, carry);
+        let run =
+            Run::new(easyhub_agent::RunInputs { env, cancel: self.cancel.clone(), provider, tools, tool_env, config, messages: hydrated.messages, carry });
         let runtime = LoopRuntime {
             sink,
             closing,

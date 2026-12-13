@@ -100,7 +100,17 @@ impl RoomApprovals for SessionRoomApprovals {
     async fn approve(&self, session_id: &str, answer: ApprovalAnswer) -> Result<bool, String> {
         let ApprovalAnswer { request, connection, device, connection_kind, origin, result } = answer;
         self.directory
-            .answer_member_approval(&ThreadId::from(session_id.to_owned()), request.as_str(), connection, device, connection_kind, origin, result)
+            .answer_member_approval(
+                &ThreadId::from(session_id.to_owned()),
+                easyhub_core_session::session::room_approval::MemberApprovalAnswer {
+                    approval_id: request.as_str(),
+                    connection,
+                    device,
+                    connection_kind,
+                    origin,
+                    decision: result,
+                },
+            )
             .await
             .map_err(|error| error.to_string())
     }

@@ -160,8 +160,16 @@ fn fixture(existing: &[(&str, &str)]) -> Fixture {
     let root = SkillRoot { dir: data.join("skills"), source: SkillSource::Global, plugin: None };
     let catalog =
         SkillCatalog::new(data.clone(), tokens.maintenance_io.clone(), Arc::new(move |_| vec![root.clone()]), Arc::clone(&settings), &SkillsWatch::new());
-    let service =
-        SkillsService::new(catalog, settings, config.clone(), host.clone(), Arc::new(Projects), tokens.maintenance_io, tokens.durability_io, data.clone());
+    let service = SkillsService::new(easyhub_mcp::skills_service::SkillsServiceDeps {
+        catalog,
+        settings,
+        config: config.clone(),
+        host: host.clone(),
+        projects: Arc::new(Projects),
+        maintenance: tokens.maintenance_io,
+        durability: tokens.durability_io,
+        data_dir: data.clone(),
+    });
     Fixture { _dir: dir, data, cwd, service, config, host }
 }
 
@@ -339,8 +347,16 @@ fn sources(own: &[(&str, &str)], plugin: &[(&str, &str)], builtin: &[(&str, &str
     ];
     let tokens = easyhub_rt::testing::tokens();
     let catalog = SkillCatalog::new(data.clone(), tokens.maintenance_io.clone(), Arc::new(move |_| roots.clone()), Arc::clone(&settings), &SkillsWatch::new());
-    let service =
-        SkillsService::new(Arc::clone(&catalog), settings, config.clone(), host, Arc::new(Projects), tokens.maintenance_io, tokens.durability_io, data);
+    let service = SkillsService::new(easyhub_mcp::skills_service::SkillsServiceDeps {
+        catalog: Arc::clone(&catalog),
+        settings,
+        config: config.clone(),
+        host,
+        projects: Arc::new(Projects),
+        maintenance: tokens.maintenance_io,
+        durability: tokens.durability_io,
+        data_dir: data,
+    });
     Sources { dir, cwd, config, catalog, service }
 }
 

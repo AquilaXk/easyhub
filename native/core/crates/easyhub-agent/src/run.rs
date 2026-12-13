@@ -724,18 +724,21 @@ pub(crate) fn add_usage(total: Option<Usage>, next: &Usage) -> Usage {
     total
 }
 
+/// Independent collaborators and starting state for [`Run::new`].
+pub struct RunInputs {
+    pub env: RunEnv,
+    pub cancel: CancellationToken,
+    pub provider: Arc<dyn ProviderAdapter>,
+    pub tools: ToolSet,
+    pub tool_env: ToolEnv,
+    pub config: RunConfig,
+    pub messages: Vec<AgentMessage>,
+    pub carry: RunCarry,
+}
+
 impl Run {
-    #[allow(clippy::too_many_arguments, reason = "the run's independent collaborators, each supplied by the caller")]
-    pub fn new(
-        env: RunEnv,
-        cancel: CancellationToken,
-        provider: Arc<dyn ProviderAdapter>,
-        tools: ToolSet,
-        tool_env: ToolEnv,
-        config: RunConfig,
-        messages: Vec<AgentMessage>,
-        carry: RunCarry,
-    ) -> Self {
+    pub fn new(inputs: RunInputs) -> Self {
+        let RunInputs { env, cancel, provider, tools, tool_env, config, messages, carry } = inputs;
         let model = config.model.clone();
         let retry = RetryStates::new(&model);
         let provider_state = config.options.provider_state.clone();

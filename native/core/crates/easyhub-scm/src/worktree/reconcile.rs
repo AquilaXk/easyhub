@@ -43,6 +43,12 @@ pub struct CleanupRules {
     pub cleanup_archived: bool,
 }
 
+struct RepoIdentity<'a> {
+    key: &'a str,
+    common: &'a str,
+    project: &'a str,
+}
+
 #[derive(Clone)]
 pub struct ReconcileOptions {
     pub live: HashSet<String>,
@@ -270,7 +276,10 @@ impl Worktrees {
                 report.errors.push(json!({ "repoCommonDir": common, "error": "repository missing" }));
                 continue;
             }
-            match self.reconcile_repository(options, &mut report, &mut budget_used, &key, &common, &project, cancel).await {
+            match self
+                .reconcile_repository(options, &mut report, &mut budget_used, RepoIdentity { key: &key, common: &common, project: &project }, cancel)
+                .await
+            {
                 Err(ScmFailure::Cancelled) => return Err(ScmFailure::Cancelled),
                 Err(error) => report.errors.push(json!({ "repoCommonDir": common, "error": describe(&error) })),
                 Ok(()) => {}
@@ -281,17 +290,15 @@ impl Worktrees {
 
     /// One repository of a reconcile: its records' bookkeeping under the lock, then the automatic
     /// removals outside it, then the registration prune.
-    #[expect(clippy::too_many_arguments, reason = "one repository's identity, the pass's options and its running totals")]
     async fn reconcile_repository(
         &self,
         options: &ReconcileOptions,
         report: &mut ReconcileReport,
         budget_used: &mut usize,
-        key: &str,
-        common: &str,
-        project: &str,
+        repo: RepoIdentity<'_>,
         cancel: &CancellationToken,
     ) -> Result<(), ScmFailure> {
+        let RepoIdentity { key, common, project } = repo;
         let opened = match self.scm().open(Path::new(project), cancel).await {
             Ok(opened) => opened,
             Err(_) => self.scm().open(Path::new(common), cancel).await?,

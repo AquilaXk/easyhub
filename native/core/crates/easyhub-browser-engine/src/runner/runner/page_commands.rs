@@ -689,7 +689,19 @@ impl PageCtx {
                 self.gesture_boxed(action, &command, &mut recovery, &mut baseline, &options).await
             }
             Action::Fill | Action::Type | Action::Select | Action::HandleDialog => {
-                self.form_boxed(action, &command, &mut recovery, &mut baseline, &expected, preexisting, &report_baseline).await
+                self.form_boxed(
+                    action,
+                    FormCtx {
+                        page: self,
+                        command: &command,
+                        recovery: &mut recovery,
+                        baseline: &mut baseline,
+                        expected: &expected,
+                        preexisting,
+                        report_baseline: &report_baseline,
+                    },
+                )
+                .await
             }
             Action::Upload => self.upload_boxed(&command, &facts, approved.as_ref(), &mut recovery, &mut baseline, &options).await,
             Action::ListTabs | Action::CloseTab | Action::Downloads | Action::Hide => {
@@ -837,19 +849,8 @@ impl PageCtx {
     }
 
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn form_boxed<'a>(
-        &'a self,
-        action: Action,
-        command: &'a Value,
-        recovery: &'a mut RefRecoveryContext,
-        baseline: &'a mut Option<RefSet>,
-        expected: &'a Option<Postcondition>,
-        preexisting: bool,
-        report_baseline: &'a Option<RefSet>,
-    ) -> BoxedFuture<'a, Result<ToolReply, RunError>> {
+    pub(super) fn form_boxed<'a>(&'a self, action: Action, mut form: FormCtx<'a>) -> BoxedFuture<'a, Result<ToolReply, RunError>> {
         Box::pin(async move {
-            let mut form = FormCtx { page: self, command, recovery, baseline, expected, preexisting, report_baseline };
             let reply = match action {
                 Action::Fill => forms::fill(&mut form).await,
                 Action::Type => forms::type_text(&mut form).await,

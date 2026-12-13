@@ -93,6 +93,18 @@ impl Default for Marks {
     }
 }
 
+/// Inputs to [`MediaStoreLane::save_asset`] for persisting a generated media artifact.
+pub struct SaveAsset<'a> {
+    pub kind: &'a str,
+    pub lane: &'a str,
+    pub model: &'a str,
+    pub prompt: &'a str,
+    pub options: Value,
+    pub mime: &'a str,
+    pub bytes: &'a [u8],
+    pub meta: Map<String, Value>,
+}
+
 pub struct MediaStore {
     dir: PathBuf,
     lock: Mutex<()>,
@@ -543,18 +555,8 @@ impl<P: WriteProof> MediaStoreLane<'_, P> {
     }
 
     /// Persists one generated artifact and returns its index entry.
-    #[allow(clippy::too_many_arguments, reason = "preserve the public media-store publication API and its ordered artifact metadata inputs")]
-    pub fn save_asset(
-        &self,
-        kind: &str,
-        lane: &str,
-        model: &str,
-        prompt: &str,
-        options: Value,
-        mime: &str,
-        bytes: &[u8],
-        meta: Map<String, Value>,
-    ) -> Result<Value, MediaError> {
+    pub fn save_asset(&self, asset: SaveAsset<'_>) -> Result<Value, MediaError> {
+        let SaveAsset { kind, lane, model, prompt, options, mime, bytes, meta } = asset;
         self.ensure_dirs()?;
         self.migrate_asset_layout()?;
         let now = self.now();
@@ -993,7 +995,16 @@ mod tests {
     fn save(store: &MediaStore, kind: &str) -> Value {
         store
             .with_proof(&easyhub_fsio::Unlaned)
-            .save_asset(kind, "gemini", "m/1", "p", json!({}), if kind == "video" { "video/mp4" } else { "image/png" }, b"bytes", Map::new())
+            .save_asset(SaveAsset {
+                kind,
+                lane: "gemini",
+                model: "m/1",
+                prompt: "p",
+                options: json!({}),
+                mime: if kind == "video" { "video/mp4" } else { "image/png" },
+                bytes: b"bytes",
+                meta: Map::new(),
+            })
             .unwrap()
     }
 
@@ -1021,7 +1032,8 @@ mod tests {
         let s = raw.with_proof(&easyhub_fsio::Unlaned);
         let saved = |index: u64| {
             let meta = Map::from_iter([("jobId".to_owned(), json!("job-1")), ("outputIndex".to_owned(), json!(index))]);
-            s.save_asset("image", "gemini", "m/1", "p", json!({}), "image/png", b"bytes", meta).unwrap()
+            s.save_asset(SaveAsset { kind: "image", lane: "gemini", model: "m/1", prompt: "p", options: json!({}), mime: "image/png", bytes: b"bytes", meta })
+                .unwrap()
         };
         let (second, first) = (saved(1), saved(0));
         save(&s, "image");
@@ -1256,7 +1268,16 @@ mod tests {
     fn save_child() {
         let Ok(dir) = std::env::var("EASYHUB_MEDIA_SAVE_DIR") else { return };
         let s = MediaStore::new(Path::new(&dir), easyhub_rt::testing::tokens().durability_io);
-        let saved = s.with_proof(&easyhub_fsio::Unlaned).save_asset("image", "gemini", "m/1", "p", json!({}), "image/png", b"bytes", Map::new());
+        let saved = s.with_proof(&easyhub_fsio::Unlaned).save_asset(SaveAsset {
+            kind: "image",
+            lane: "gemini",
+            model: "m/1",
+            prompt: "p",
+            options: json!({}),
+            mime: "image/png",
+            bytes: b"bytes",
+            meta: Map::new(),
+        });
         let outcome = match saved {
             Ok(entry) => json!({"id": entry["id"]}),
             Err(error) => json!({"error": error.to_string()}),

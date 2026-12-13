@@ -50,6 +50,15 @@ const PROBE_INTERVAL_MS: i64 = 5 * 60_000;
 const FALLBACK_READING_MAX_AGE_MS: i64 = 5 * 60_000;
 const SESSION_ACCOUNT_LIMIT: usize = 1000;
 
+struct JudgeRequest<'a> {
+    provider: &'a str,
+    row: &'a Account,
+    model: &'a str,
+    failed: &'a Failed,
+    plan_meters_apply: bool,
+    uses_credits: bool,
+}
+
 /// A provider's roster cooldowns (`accountCooldownPolicy`).
 #[derive(Clone, Debug, Default)]
 pub struct CooldownPolicy {
@@ -471,18 +480,8 @@ impl AccountRotation {
     /// delay, else the policy's or an inferred five minutes. A 429 that names
     /// no quota counts only on the account's own meters: its advised delay
     /// alone says nothing about the quota.
-    #[allow(clippy::too_many_arguments)]
-    async fn judge(
-        &self,
-        provider: &str,
-        row: &Account,
-        model: &str,
-        failed: &Failed,
-        policy: Option<&CooldownPolicy>,
-        plan_meters_apply: bool,
-        uses_credits: bool,
-        pool_policy: Policy,
-    ) -> Result<Verdict, AccountError> {
+    async fn judge(&self, req: JudgeRequest<'_>, policy: Option<&CooldownPolicy>, pool_policy: Policy) -> Result<Verdict, AccountError> {
+        let JudgeRequest { provider, row, model, failed, plan_meters_apply, uses_credits } = req;
         let error = &failed.error;
         let now = self.now();
         let delay = error.retry_after.map_or(0, |d| d.as_millis() as i64);
@@ -598,7 +597,8 @@ impl AccountRotation {
         let Some(row) = pool.account(account_id) else {
             return Ok(false);
         };
-        let verdict = self.judge(provider, row, model, failed, cooldown, plan_meters_apply, pool.uses_credits(), pool.policy()).await?;
+        let verdict =
+            self.judge(JudgeRequest { provider, row, model, failed, plan_meters_apply, uses_credits: pool.uses_credits() }, cooldown, pool.policy()).await?;
         if !verdict.exhausted {
             return Ok(false);
         }
@@ -1016,7 +1016,13 @@ impl AccountRotation {
                 return Err(PoolError::of(Cause::Provider(failed.error)));
             }
             let cooldown = sender.cooldown_policy(&row.id);
-            let verdict = self.judge(provider, &row, model, &failed, cooldown.as_ref(), ctx.plan_meters_apply, pool.uses_credits(), policy_now).await?;
+            let verdict = self
+                .judge(
+                    JudgeRequest { provider, row: &row, model, failed: &failed, plan_meters_apply: ctx.plan_meters_apply, uses_credits: pool.uses_credits() },
+                    cooldown.as_ref(),
+                    policy_now,
+                )
+                .await?;
             if !verdict.exhausted {
                 return Err(PoolError::of(Cause::Provider(failed.error)));
             }

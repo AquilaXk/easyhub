@@ -16,8 +16,8 @@ use super::computer_command::text;
 use super::computer_frames::Frame;
 use super::computer_frames::FrameStore;
 use super::computer_frames::OcrMark;
-use super::computer_frames::project_box_in_space;
 use super::computer_frames::project_point_in_space;
+use super::computer_frames::{BoxProjection, project_box_in_space};
 
 /// `DEFAULT_OCR_MAX_WORDS` and `MAX_OCR_WORDS` (`shared/common.ts`).
 const DEFAULT_MAX_WORDS: i64 = 300;
@@ -280,16 +280,7 @@ fn render(report: &Report, frame: &Frame, first_mark: Option<i64>, space: Coordi
         let [x, y, width, height] = match space {
             CoordinateSpace::FramePixels => [line.x, line.y, line.width, line.height],
             CoordinateSpace::Normalized1000 => project_box_in_space(
-                line.x as f64,
-                line.y as f64,
-                line.width as f64,
-                line.height as f64,
-                0,
-                0,
-                frame.capture_width,
-                frame.capture_height,
-                frame.capture_width,
-                frame.capture_height,
+                BoxProjection::in_frame([line.x as f64, line.y as f64, line.width as f64, line.height as f64], (frame.capture_width, frame.capture_height)),
                 space,
             )
             .unwrap_or_else(|| {

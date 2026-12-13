@@ -485,18 +485,8 @@ impl Host {
 
     // --- results -------------------------------------------------------------
 
-    #[allow(clippy::too_many_arguments)]
-    fn action_result(
-        &self,
-        action: &str,
-        path: &str,
-        effect: &str,
-        verified: bool,
-        message: &str,
-        code: Option<&str>,
-        delivery: &str,
-        window: Option<String>,
-    ) -> Obj {
+    fn action_result(&self, spec: ActionResult<'_>) -> Obj {
+        let ActionResult { action, path, effect, verified, message, code, delivery, window } = spec;
         let accepted = code.is_none() && path != "none" && effect != "suspected_noop";
         obj! {
             "text" => message,
@@ -513,7 +503,16 @@ impl Host {
     }
 
     fn background_unavailable(&self, action: &str, message: &str, window: Option<String>, code: &str, may_have_executed: bool) -> Obj {
-        let mut result = self.action_result(action, "none", "suspected_noop", false, message, Some(code), "background", window);
+        let mut result = self.action_result(ActionResult {
+            action,
+            path: "none",
+            effect: "suspected_noop",
+            verified: false,
+            message,
+            code: Some(code),
+            delivery: "background",
+            window,
+        });
         if may_have_executed {
             result.insert("delivery_accepted".into(), Value::Null);
             result.insert("effect".into(), json!("unverifiable"));
@@ -757,19 +756,20 @@ impl Host {
         }
         let level = self.desktop.integrity(holder).filter(|level| level.known() && level.higher())?;
         let title = self.desktop.info(holder).map(|info| info.title).unwrap_or_default();
-        Some(self.action_result(
+        let message = format!(
+            "the foreground belongs to '{title}', which runs at {} integrity above this host ({}); Windows lets a lower process neither take the foreground from it nor type into it, so no input was sent. Ask the user to switch away from that window.",
+            level.target_name, level.own_name
+        );
+        Some(self.action_result(ActionResult {
             action,
-            "foreground",
-            "suspected_noop",
-            false,
-            &format!(
-                "the foreground belongs to '{title}', which runs at {} integrity above this host ({}); Windows lets a lower process neither take the foreground from it nor type into it, so no input was sent. Ask the user to switch away from that window.",
-                level.target_name, level.own_name
-            ),
-            Some("foreground_unavailable"),
-            "foreground",
-            Some(window_id(target)),
-        ))
+            path: "foreground",
+            effect: "suspected_noop",
+            verified: false,
+            message: &message,
+            code: Some("foreground_unavailable"),
+            delivery: "foreground",
+            window: Some(window_id(target)),
+        }))
     }
 
     fn record_restore_point(&self, target: Wid, previous: Wid) -> Option<Value> {
@@ -821,16 +821,17 @@ impl Host {
     /// and report what can and cannot be known about the result.
     fn foreground_input(&self, target: Wid, action: &str, pointer_may_activate: bool, body: &mut dyn FnMut() -> Res<()>) -> Res<Obj> {
         if !self.is_window(target) {
-            return Ok(self.action_result(
+            let message = format!("{action} target window is invalid");
+            return Ok(self.action_result(ActionResult {
                 action,
-                "foreground",
-                "suspected_noop",
-                false,
-                &format!("{action} target window is invalid"),
-                Some("target_required"),
-                "foreground",
-                None,
-            ));
+                path: "foreground",
+                effect: "suspected_noop",
+                verified: false,
+                message: &message,
+                code: Some("target_required"),
+                delivery: "foreground",
+                window: None,
+            }));
         }
         if let Some(refusal) = self.foreground_refusal(action, target) {
             return Ok(refusal);
@@ -898,22 +899,31 @@ impl Host {
             } else {
                 "the target window could not be activated; no input was sent"
             };
-            return Ok(self.action_result(action, "foreground", "suspected_noop", false, refused, Some("foreground_unavailable"), "foreground", id));
+            return Ok(self.action_result(ActionResult {
+                action,
+                path: "foreground",
+                effect: "suspected_noop",
+                verified: false,
+                message: refused,
+                code: Some("foreground_unavailable"),
+                delivery: "foreground",
+                window: id,
+            }));
         }
         if focused && previous != target {
             sleep_ms(120);
         }
         if focused && !self.target_or_owned_in_front(target) {
-            return Ok(self.action_result(
+            return Ok(self.action_result(ActionResult {
                 action,
-                "foreground",
-                "suspected_noop",
-                false,
-                "foreground changed before input dispatch; no input was sent",
-                Some("foreground_changed"),
-                "foreground",
-                id,
-            ));
+                path: "foreground",
+                effect: "suspected_noop",
+                verified: false,
+                message: "foreground changed before input dispatch; no input was sent",
+                code: Some("foreground_changed"),
+                delivery: "foreground",
+                window: id,
+            }));
         }
         self.dispatch.set(Some(Dispatch { target, ready: focused, holder: (!focused).then(|| self.desktop.foreground()) }));
         mark("activation_ms", &mut phases);
@@ -948,21 +958,33 @@ impl Host {
             }
         });
         let path = if focused { "foreground_sendinput" } else { "foreground_pointer_activation" };
-        let mut result = self.action_result(
+        let message = format!("{action} input dispatched; inspect the fresh capture before treating it as complete");
+        let mut result = self.action_result(ActionResult {
             action,
             path,
-            "unverifiable",
-            false,
-            &format!("{action} input dispatched; inspect the fresh capture before treating it as complete"),
-            None,
-            "foreground",
-            id,
-        );
+            effect: "unverifiable",
+            verified: false,
+            message: &message,
+            code: None,
+            delivery: "foreground",
+            window: id,
+        });
         result.insert("injection_tick".into(), json!(self.observer.read().own_tick));
         result.insert("cursor_feedback".into(), Value::Object(cursor_feedback));
         result.insert("foreground_phase_ms".into(), Value::Object(phases));
         Ok(result)
     }
+}
+
+pub(in crate::host) struct ActionResult<'a> {
+    pub(in crate::host) action: &'a str,
+    pub(in crate::host) path: &'a str,
+    pub(in crate::host) effect: &'a str,
+    pub(in crate::host) verified: bool,
+    pub(in crate::host) message: &'a str,
+    pub(in crate::host) code: Option<&'a str>,
+    pub(in crate::host) delivery: &'a str,
+    pub(in crate::host) window: Option<String>,
 }
 
 fn parse_request(line: &str) -> (i64, Option<Req>) {

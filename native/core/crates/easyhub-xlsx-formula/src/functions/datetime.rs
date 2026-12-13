@@ -45,8 +45,25 @@ fn date(v: &V) -> Result<f64, E> {
         _ => unreachable!(),
     }
 }
-#[allow(clippy::too_many_arguments, reason = "mirrors JavaScript Date fields and constructor versus setter year behavior")]
-fn make(y: f64, m: f64, d: f64, h: f64, min: f64, s: f64, ms: f64, constructor: bool) -> f64 {
+#[derive(Clone, Copy)]
+struct JsDateFields {
+    y: f64,
+    m: f64,
+    d: f64,
+    h: f64,
+    min: f64,
+    s: f64,
+    ms: f64,
+}
+
+impl JsDateFields {
+    fn date(y: f64, m: f64, d: f64) -> Self {
+        Self { y, m, d, h: 0.0, min: 0.0, s: 0.0, ms: 0.0 }
+    }
+}
+
+fn make(fields: JsDateFields, constructor: bool) -> f64 {
+    let JsDateFields { y, m, d, h, min, s, ms } = fields;
     if [y, m, d, h, min, s, ms].iter().any(|x| !x.is_finite()) {
         return f64::NAN;
     }
@@ -82,18 +99,20 @@ fn make(y: f64, m: f64, d: f64, h: f64, min: f64, s: f64, ms: f64, constructor: 
     local_to_utc_ms(year, month, day, hour, minute, second, milli)
 }
 fn midnight(t: f64) -> f64 {
-    local_fields(t).map_or(f64::NAN, |f| make(f.year as f64, (f.month - 1) as f64, f.day as f64, 0.0, 0.0, 0.0, 0.0, false))
+    local_fields(t).map_or(f64::NAN, |f| make(JsDateFields::date(f.year as f64, (f.month - 1) as f64, f.day as f64), false))
 }
 fn change(t: f64, year: Option<f64>, month: Option<f64>, day: Option<f64>) -> f64 {
     local_fields(t).map_or(f64::NAN, |f| {
         make(
-            year.unwrap_or(f.year as f64),
-            month.unwrap_or((f.month - 1) as f64),
-            day.unwrap_or(f.day as f64),
-            f.hour as f64,
-            f.minute as f64,
-            f.second as f64,
-            f.millisecond as f64,
+            JsDateFields {
+                y: year.unwrap_or(f.year as f64),
+                m: month.unwrap_or((f.month - 1) as f64),
+                d: day.unwrap_or(f.day as f64),
+                h: f.hour as f64,
+                min: f.minute as f64,
+                s: f.second as f64,
+                ms: f.millisecond as f64,
+            },
             false,
         )
     })
@@ -125,7 +144,7 @@ fn iso_week(t: f64) -> f64 {
     let Some(f) = local_fields(d) else {
         return f64::NAN;
     };
-    let jan = make(f.year as f64, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, true);
+    let jan = make(JsDateFields::date(f.year as f64, 0.0, 1.0), true);
     (((d - jan) / DAY + 1.0) / 7.0).ceil()
 }
 fn yfrac(start: f64, end: f64, basis: &V) -> V {
@@ -152,14 +171,14 @@ fn yfrac(start: f64, end: f64, basis: &V) -> V {
         }
         V::Number(1.0) => {
             if s.year == e.year || (s.year + 1 == e.year && (s.month > e.month || (s.month == e.month && sd >= ed))) {
-                let march = |y| make(y as f64, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0, true);
+                let march = |y| make(JsDateFields::date(y as f64, 2.0, 1.0), true);
                 let feb = (leap(s.year) && start < march(s.year) && end >= march(s.year)) || (leap(e.year) && end >= march(e.year) && start < march(e.year));
                 // The original also uses getMonth()+1, then tests month==1:
                 // its January-29 quirk is intentional parity, not February.
                 days / if (s.year == e.year && leap(s.year)) || feb || (e.month == 1 && ed == 29.0) { 366.0 } else { 365.0 }
             } else {
-                let first = make(s.year as f64, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, true);
-                let last = make((e.year + 1) as f64, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, true);
+                let first = make(JsDateFields::date(s.year as f64, 0.0, 1.0), true);
+                let last = make(JsDateFields::date((e.year + 1) as f64, 0.0, 1.0), true);
                 days / (((last - first) / 1000.0 / 60.0 / 60.0 / 24.0) / (e.year - s.year + 1) as f64)
             }
         }
@@ -256,7 +275,7 @@ fn edate_eomonth(name: &str, y: &V, start: f64) -> Result<V, Failure> {
         return Ok(V::Date(f64::NAN));
     };
     let t = if name == "EOMONTH" {
-        make(f.year as f64, (f.month - 1) as f64 + months + 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, true)
+        make(JsDateFields::date(f.year as f64, (f.month - 1) as f64 + months + 1.0, 0.0), true)
     } else {
         let t = change(start, None, Some((f.month - 1) as f64 + months), Some(1.0));
         local_fields(t).map_or(f64::NAN, |target| change(t, None, None, Some(f.day.min(end_day(target.year, target.month)) as f64)))
@@ -290,7 +309,7 @@ fn weekday_weeknum(name: &str, a: &[V], start: f64) -> Result<V, Failure> {
         Some(v @ 12..=17) => (v - 11) as f64,
         _ => f64::NAN,
     };
-    let jan = make(f.year as f64, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, true);
+    let jan = make(JsDateFields::date(f.year as f64, 0.0, 1.0), true);
     let jd = local_fields(jan).map_or(f64::NAN, |f| f.weekday as f64);
     let inc = if jd < ws { 1.0 } else { 0.0 };
     Ok(V::Number(((start - (jan - (jd - ws).abs() * DAY)) / DAY / 7.0 + 1.0).floor() + inc))
@@ -403,7 +422,7 @@ fn run(name: &str, a: &[V]) -> Result<V, Failure> {
             let (Ok(y), Ok(m), Ok(d)) = (number(&x), number(&y), number(&z)) else {
                 return err(E::Value);
             };
-            let t = make(y, m - 1.0, d, 0.0, 0.0, 0.0, 0.0, true);
+            let t = make(JsDateFields::date(y, m - 1.0, d), true);
             return if local_fields(t).map(|f| f.year < 0).unwrap_or(t.is_finite() && t < 0.0) { err(E::Num) } else { Ok(V::Date(t)) };
         }
         "DATEVALUE" => {

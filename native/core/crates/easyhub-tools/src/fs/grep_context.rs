@@ -160,21 +160,21 @@ pub(super) struct Expanded {
     pub trimmed_to: Option<usize>,
 }
 
+pub(super) struct ExpandSpec<'a> {
+    pub pattern: &'a str,
+    pub case_insensitive: bool,
+    pub offset: usize,
+    pub limit: usize,
+    pub known: bool,
+    pub requested: u64,
+    pub char_budget: usize,
+    pub prefix: bool,
+}
+
 /// `expandGrepAnchorContextOutput`: the rendered text, empty when there is no anchor. `limit` `usize::MAX` is no limit;
 /// `requested` 0 is the automatic window.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn expand(
-    io: (&ToolContext, &mut SourceCache),
-    matches: Vec<Match<'_>>,
-    pattern: &str,
-    case_insensitive: bool,
-    offset: usize,
-    limit: usize,
-    known: bool,
-    requested: u64,
-    char_budget: usize,
-    prefix: bool,
-) -> Result<Expanded, ToolError> {
+pub(super) async fn expand(io: (&ToolContext, &mut SourceCache), matches: Vec<Match<'_>>, spec: ExpandSpec<'_>) -> Result<Expanded, ToolError> {
+    let ExpandSpec { pattern, case_insensitive, offset, limit, known, requested, char_budget, prefix } = spec;
     let mut anchors = distinct_anchors(matches);
     rank_anchors(&mut anchors, pattern, case_insensitive);
     let total = anchors.len();
@@ -197,7 +197,7 @@ pub(super) async fn expand(
     let budget = char_budget.max(512);
     let (ctx, sources) = io;
     sources.load(ctx, &selected, span).await?;
-    Ok(fit(selected, sources, span, explicit, budget, notice, total, known, offset, prefix))
+    Ok(fit(selected, sources, FitSpec { span, explicit, budget, notice, total, known, offset, prefix }))
 }
 
 fn distinct_anchors(matches: Vec<Match<'_>>) -> Vec<Anchor<'_>> {
@@ -836,7 +836,21 @@ mod tests {
         let total = anchors.len();
         let page = select_page(anchors, 0, usize::MAX);
         let notice = paging_notice(page.shown, total, true, page.omitted, 0, page.next);
-        let out = fit(page.anchors, &sources, Span { before: AUTO_BEFORE, after: AUTO_AFTER }, false, 16_000, notice, total, true, 0, false).text;
+        let out = fit(
+            page.anchors,
+            &sources,
+            FitSpec {
+                span: Span { before: AUTO_BEFORE, after: AUTO_AFTER },
+                explicit: false,
+                budget: 16_000,
+                notice,
+                total,
+                known: true,
+                offset: 0,
+                prefix: false,
+            },
+        )
+        .text;
         let allocated = alloc_count::allocated() - start;
 
         eprintln!("grep context: {} anchors, {} output bytes, {allocated} bytes allocated", hits.len(), out.len());
@@ -1022,21 +1036,21 @@ fn focused_length<'a>(blocks: &mut Vec<Block<'a>>, ordered: &[&'a Anchor<'a>], s
     length.0
 }
 
-/// `fitContextToBudget`: `selected` stays in file order so dropping anchors always drops a file-order suffix and the
-/// paging cursor points at the first match not shown. Within the kept prefix, blocks are prioritized by branch rarity.
-#[allow(clippy::too_many_arguments)]
-fn fit(
-    selected: Vec<Anchor<'_>>,
-    sources: &SourceCache,
+struct FitSpec {
     span: Span,
     explicit: bool,
     budget: usize,
-    mut notice: String,
+    notice: String,
     total: usize,
     known: bool,
     offset: usize,
     prefix: bool,
-) -> Expanded {
+}
+
+/// `fitContextToBudget`: `selected` stays in file order so dropping anchors always drops a file-order suffix and the
+/// paging cursor points at the first match not shown. Within the kept prefix, blocks are prioritized by branch rarity.
+fn fit(selected: Vec<Anchor<'_>>, sources: &SourceCache, spec: FitSpec) -> Expanded {
+    let FitSpec { span, explicit, budget, mut notice, total, known, offset, prefix } = spec;
     let selected_len = selected.len();
     let mut shown = selected_len;
     let mut ranked = Vec::with_capacity(shown);

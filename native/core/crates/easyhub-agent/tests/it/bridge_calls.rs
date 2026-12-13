@@ -1077,7 +1077,7 @@ impl RunObserver for Events {
             RunEvent::ToolCalls { calls, .. } => self.1.note(json!({ "ev": "toolCall", "ids": calls.iter().map(|call| call.id.as_str()).collect::<Vec<_>>() })),
             RunEvent::EarlyResult(message) => {
                 if !self.2.is_cancelled() {
-                    self.3.lock().expect("observed").push(message.clone());
+                    self.3.lock().expect("observed").push((**message).clone());
                 }
                 self.1.note(json!({ "ev": "toolResult", "id": message.tool_call_id(), "early": true }));
             }
@@ -1296,13 +1296,13 @@ fn build_harness(scenario: &Value, defined: &[Value]) -> (Run, Harness) {
         notify: None,
         review: None,
     };
-    let run = Run::new(
+    let run = Run::new(easyhub_agent::RunInputs {
         env,
-        token.clone(),
-        provider.clone(),
-        set,
+        cancel: token.clone(),
+        provider: provider.clone(),
+        tools: set,
         tool_env,
-        {
+        config: {
             // The model the recorder's session was created with (`createSession({ model: 'fake-model' })`): an input.
             let mut config = RunConfig::new(thread.clone(), TurnId::from("r"), "fake-model");
             config.signal = Some(signal.clone());
@@ -1310,9 +1310,9 @@ fn build_harness(scenario: &Value, defined: &[Value]) -> (Run, Harness) {
         },
         // The transcript the run is given is the recording's first request, whole: the host's system messages (the prompt is
         // assembled outside the loop, which must pass it on untouched) and the user's turn.
-        scenario["requests"][0].as_array().expect("first request").iter().map(input_message).collect(),
-        RunCarry::default(),
-    );
+        messages: scenario["requests"][0].as_array().expect("first request").iter().map(input_message).collect(),
+        carry: RunCarry::default(),
+    });
     (run, Harness { timeline, observer, approvals, grant_store, hook, post, executed, provider, signal, thread })
 }
 

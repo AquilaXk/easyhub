@@ -151,12 +151,11 @@ impl Mode {
 type Pipeline<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Resolved>, ToolError>> + Send + 'a>>;
 
 /// What a glob that names nothing real expands to.
-#[allow(clippy::large_enum_variant, reason = "private survey retains its full BEntry by value; avoid a new per-read heap allocation solely for lint")]
 enum Survey {
     /// Expanded files and any bounds on the selection.
     Many { results: Vec<Resolved>, capped: bool, partial: bool },
     /// One file: Node's one-element `path` array is a plain string, so it is read alone.
-    One(BEntry),
+    One(Box<BEntry>),
 }
 
 /// What a read makes of its request before any file is opened (`executeReadToolBody` after the
@@ -363,13 +362,12 @@ impl ReadTool {
             })
             .collect();
         if entries.len() == 1 && !partial {
-            return Ok(Some(Survey::One(entries.remove(0))));
+            return Ok(Some(Survey::One(Box::new(entries.remove(0)))));
         }
         let results = self.pipeline(ctx, entries, false, cap, record, base).await?;
         Ok(Some(Survey::Many { results, capped, partial }))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn pipeline<'a>(&'a self, ctx: &'a ToolContext, entries: Vec<BEntry>, object: bool, cap: usize, record: bool, base: u64) -> Pipeline<'a> {
         Box::pin(async move {
             let key = |p: &str| canonical_path_key(&ctx.cwd, p);
@@ -644,19 +642,19 @@ impl ReadTool {
             } else {
                 signature
             };
-            return self.document(ctx, &abs, &stat, document, &prefix, pages, mode).await;
+            return self.document(ctx, media::DocumentRead { abs: &abs, stat: &stat, document, bytes: &prefix, pages, mode }).await;
         }
         if stat.len > MAX_FILE_BYTES {
             // A document goes to its extractor whatever its size (`readMediaFile` comes before the size cap); the head of a
             // file with no extension tells whether it is a PDF.
             let head = read_range(ctx, &abs, &shown, 0, stat.len.min(64 * 1024)).await?;
             return match document_kind(&head, raw) {
-                Some(document) => self.document(ctx, &abs, &stat, document, &head, pages, mode).await,
+                Some(document) => self.document(ctx, media::DocumentRead { abs: &abs, stat: &stat, document, bytes: &head, pages, mode }).await,
                 None if e.tail.is_some() => {
                     let tail = e.tail.expect("tail branch");
                     self.large_tail(ctx, (&abs, &shown, raw), stat.len, tail, &head, mode.max_output()).await.map(Body::text)
                 }
-                None => self.read_huge(ctx, e, &abs, &shown, &stat, version, mode, head).await,
+                None => self.read_huge(ctx, window::HugeRead { entry: e, abs: &abs, shown: &shown, stat: &stat, version, mode, head }).await,
             };
         }
         let cache_key = version.filter(|_| e.tail.is_none()).map(|v| read_cache_key(&key_path, &v, e, mode));
@@ -676,7 +674,7 @@ impl ReadTool {
             state.invalidate(&[key_path.as_str()]);
         }
         if let Some(document) = document_kind(&bytes, raw) {
-            return self.document(ctx, &abs, &stat, document, &bytes, pages, mode).await;
+            return self.document(ctx, media::DocumentRead { abs: &abs, stat: &stat, document, bytes: &bytes, pages, mode }).await;
         }
         let observe = |meta: SnapshotMeta| version.map(|v| Observed { path: key_path.clone(), version: v, meta });
         let cache = |out: &str, meta: &SnapshotMeta| {

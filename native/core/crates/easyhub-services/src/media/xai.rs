@@ -98,7 +98,6 @@ fn size_params(options: &Value, body: &mut Map<String, Value>) {
 }
 
 /// `generateImage({ lane, model, prompt, options, references, signal })`.
-#[allow(clippy::too_many_arguments, reason = "the adapter's own parameters, one per field of Node's call")]
 pub async fn generate_image(
     http: &dyn JsonPost,
     auth: &Auth,
@@ -214,20 +213,26 @@ async fn submit(http: &dyn JsonPost, auth: &Auth, route: &str, body: Value, canc
     request_id.ok_or_else(|| media("xAI video start returned no request id".to_owned(), "MEDIA_UPSTREAM_FAILED", 502))
 }
 
+/// Request inputs for [`generate_video`].
+pub struct VideoRequest<'a> {
+    pub auth: &'a Auth,
+    pub model: &'a str,
+    pub controls: &'a Value,
+    pub prompt: &'a str,
+    pub options: &'a Value,
+    pub references: &'a References,
+}
+
 /// `generateVideo({ lane, model, prompt, options, references, signal, onProgress })`.
-#[allow(clippy::too_many_arguments, reason = "the adapter's own parameters, one per field of Node's call")]
 pub async fn generate_video(
     http: &dyn JsonPost,
     public: &dyn PublicFetch,
     pacer: &dyn Pacer,
-    auth: &Auth,
-    (model, controls): (&str, &Value),
-    prompt: &str,
-    options: &Value,
-    references: &References,
+    req: VideoRequest<'_>,
     cancel: &CancellationToken,
     on_progress: &(dyn Fn(f64) + Send + Sync),
 ) -> Result<GeneratedVideo, AdapterError> {
+    let VideoRequest { auth, model, controls, prompt, options, references } = req;
     // How the pictures are used is settled before any is read; how many the model takes is its own limit on them.
     let max_frames = controls["maxFrames"].as_u64().map_or(1, |frames| frames as usize);
     let guides = guided(options, references.len(), max_frames)?;
@@ -286,24 +291,29 @@ pub async fn generate_video(
         body.insert("generate_audio".into(), json!(false));
     }
     let request_id = submit(http, auth, "videos/generations", Value::Object(body), cancel).await?;
-    follow(http, public, pacer, auth, &request_id, (duration as f64, resolution), cancel, on_progress).await
+    follow(http, public, pacer, auth, (&request_id, duration as f64, resolution), cancel, on_progress).await
+}
+
+/// Request inputs for [`transform_video`].
+pub struct TransformVideoRequest<'a> {
+    pub auth: &'a Auth,
+    pub model: &'a str,
+    pub prompt: &'a str,
+    pub options: &'a Value,
+    pub source: &'a MediaClip,
 }
 
 /// Edits or extends one video (`options.videoOperation`): an edit keeps the clip's length and changes
 /// what the prompt names; an extension continues it from its last frame by `duration` seconds.
-#[allow(clippy::too_many_arguments, reason = "the adapter's own parameters, one per field of Node's call")]
 pub async fn transform_video(
     http: &dyn JsonPost,
     public: &dyn PublicFetch,
     pacer: &dyn Pacer,
-    auth: &Auth,
-    model: &str,
-    prompt: &str,
-    options: &Value,
-    source: &MediaClip,
+    req: TransformVideoRequest<'_>,
     cancel: &CancellationToken,
     on_progress: &(dyn Fn(f64) + Send + Sync),
 ) -> Result<GeneratedVideo, AdapterError> {
+    let TransformVideoRequest { auth, model, prompt, options, source } = req;
     let video = json!({ "url": format!("data:{};base64,{}", source.mime, base64::engine::general_purpose::STANDARD.encode(&source.bytes)) });
     let source_seconds = source.asset.as_ref().and_then(|asset| asset["durationSeconds"].as_f64()).unwrap_or(0.0);
     let (route, body, seconds) = match options.get("videoOperation").and_then(Value::as_str) {
@@ -316,19 +326,17 @@ pub async fn transform_video(
         other => return Err(media(format!("xAI cannot {} a video.", other.unwrap_or("rework")), "MEDIA_OPTION_UNSUPPORTED", 400)),
     };
     let request_id = submit(http, auth, route, body, cancel).await?;
-    follow(http, public, pacer, auth, &request_id, (seconds, "720p"), cancel, on_progress).await
+    follow(http, public, pacer, auth, (&request_id, seconds, "720p"), cancel, on_progress).await
 }
 
 /// Follows a video request to its end and downloads what it made; `expected` is the length and size
 /// asked for, billed when the answer does not report its own.
-#[allow(clippy::too_many_arguments, reason = "one poll loop's whole input")]
 async fn follow(
     http: &dyn JsonPost,
     public: &dyn PublicFetch,
     pacer: &dyn Pacer,
     auth: &Auth,
-    request_id: &str,
-    (duration, resolution): (f64, &str),
+    (request_id, duration, resolution): (&str, f64, &str),
     cancel: &CancellationToken,
     on_progress: &(dyn Fn(f64) + Send + Sync),
 ) -> Result<GeneratedVideo, AdapterError> {
@@ -495,11 +503,14 @@ mod tests {
             &http,
             &NoPublic,
             &NoPacer,
-            &auth(),
-            ("grok-imagine-video-1.5", &v15),
-            "wave",
-            &json!({"referenceMode": "references", "resolution": "1080p"}),
-            &two,
+            VideoRequest {
+                auth: &auth(),
+                model: "grok-imagine-video-1.5",
+                controls: &v15,
+                prompt: "wave",
+                options: &json!({"referenceMode": "references", "resolution": "1080p"}),
+                references: &two,
+            },
             &cancel,
             &|_| {},
         )
@@ -512,11 +523,14 @@ mod tests {
             &http,
             &NoPublic,
             &NoPacer,
-            &auth(),
-            ("grok-imagine-video", &orig),
-            "wave",
-            &json!({"duration": 15, "resolution": "720p"}),
-            &two,
+            VideoRequest {
+                auth: &auth(),
+                model: "grok-imagine-video",
+                controls: &orig,
+                prompt: "wave",
+                options: &json!({"duration": 15, "resolution": "720p"}),
+                references: &two,
+            },
             &cancel,
             &|_| {},
         )

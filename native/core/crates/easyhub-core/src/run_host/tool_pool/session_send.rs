@@ -155,7 +155,21 @@ pub struct DirectorySubmit(pub Arc<SessionDirectory>);
 impl TurnSubmit for DirectorySubmit {
     async fn submit(&self, session_id: &str, content: Value, id: &str, submission: Submission) -> Result<Option<oneshot::Receiver<TurnEnd>>, String> {
         let thread = ThreadId::from(session_id);
-        let Some(settled) = self.0.submit_chained_turn(&thread, &content, id, submission.hop, &submission.bot_chain, &submission.meta, "").await else {
+        let Some(settled) = self
+            .0
+            .submit_chained_turn(
+                &thread,
+                easyhub_core_session::session::ChainedTurn {
+                    content: &content,
+                    id,
+                    hop: submission.hop,
+                    bot_chain: &submission.bot_chain,
+                    meta: &submission.meta,
+                    room_row: "",
+                },
+            )
+            .await
+        else {
             return Ok(None);
         };
         let (tx, rx) = oneshot::channel();

@@ -395,47 +395,32 @@ pub async fn build_execution_tail(ctx: &TailContext<'_>, transcript: &[AgentMess
     let groups = execution_groups(&messages);
     let stale = stale_observations(&messages);
     let previous_recovery: Vec<AgentMessage> = messages.iter().filter(|m| m.source == Some(Source::CompactExecutionRecovery)).cloned().collect();
-    let mut kept: BTreeMap<usize, Group> = BTreeMap::new();
-    let mut tokens = 0u64;
-    let mut archive: Option<Artifact> = None;
-    // One reminder at most: the newest, which replaces any earlier ones.
-    let mut recovery: Vec<AgentMessage> = previous_recovery.last().cloned().into_iter().collect();
+    let books = TailBooks { transcript, previous_recovery: &previous_recovery, stale: &stale };
+    let mut state = TailState { tokens: 0, kept: BTreeMap::new(), archive: None, recovery: previous_recovery.last().cloned().into_iter().collect() };
 
     let latest_start = groups.last().map(|g| g.start);
     for group in groups.iter().rev() {
-        let kept_ok = keep_group(
-            ctx,
-            transcript,
-            &previous_recovery,
-            &stale,
-            group,
-            Some(group.start) == latest_start,
-            budget,
-            &mut tokens,
-            &mut kept,
-            &mut archive,
-            &mut recovery,
-        )
-        .await?;
+        let kept_ok = keep_group(ctx, &books, group, Some(group.start) == latest_start, budget, &mut state).await?;
         if !kept_ok {
             break;
         }
     }
     // Adding the archive reference may displace an older retained group.
-    while !kept.is_empty() && tokens + execution_tokens(ctx, &recovery) > budget {
-        let oldest = *kept.keys().next().expect("non-empty");
-        let removed = kept.remove(&oldest).expect("present");
-        tokens -= execution_tokens(ctx, &removed.messages);
+    while !state.kept.is_empty() && state.tokens + execution_tokens(ctx, &state.recovery) > budget {
+        let oldest = *state.kept.keys().next().expect("non-empty");
+        let removed = state.kept.remove(&oldest).expect("present");
+        state.tokens -= execution_tokens(ctx, &removed.messages);
     }
-    if execution_tokens(ctx, &recovery) > budget {
+    if execution_tokens(ctx, &state.recovery) > budget {
         return Err("compact: tool-history budget cannot hold its recovery reference; original context preserved".into());
     }
     // A displaced latest group is refit against the final reference.
     if let Some(latest) = groups.last()
-        && kept.is_empty()
+        && state.kept.is_empty()
     {
-        keep_group(ctx, transcript, &previous_recovery, &stale, latest, true, budget, &mut tokens, &mut kept, &mut archive, &mut recovery).await?;
+        keep_group(ctx, &books, latest, true, budget, &mut state).await?;
     }
+    let TailState { tokens, kept, recovery, .. } = state;
     if !groups.is_empty() && kept.is_empty() {
         return Err("compact: latest execution group cannot fit the tool-history budget; original context preserved".into());
     }
@@ -479,22 +464,24 @@ pub async fn build_execution_tail(ctx: &TailContext<'_>, transcript: &[AgentMess
     })
 }
 
+struct TailBooks<'a> {
+    transcript: &'a [AgentMessage],
+    previous_recovery: &'a [AgentMessage],
+    stale: &'a std::collections::HashMap<usize, super::observation::Found>,
+}
+
+struct TailState {
+    tokens: u64,
+    kept: BTreeMap<usize, Group>,
+    archive: Option<Artifact>,
+    recovery: Vec<AgentMessage>,
+}
+
 /// Retains `group` if it fits the tool-history budget, shedding evidence in
 /// levels when it does not.
-#[allow(clippy::too_many_arguments, reason = "the group and the tail's books it is judged against, each an independent input")]
-async fn keep_group(
-    ctx: &TailContext<'_>,
-    transcript: &[AgentMessage],
-    previous_recovery: &[AgentMessage],
-    stale: &std::collections::HashMap<usize, super::observation::Found>,
-    group: &Group,
-    is_latest: bool,
-    budget: u64,
-    tokens: &mut u64,
-    kept: &mut BTreeMap<usize, Group>,
-    archive: &mut Option<Artifact>,
-    recovery: &mut Vec<AgentMessage>,
-) -> Result<bool, String> {
+async fn keep_group(ctx: &TailContext<'_>, books: &TailBooks<'_>, group: &Group, is_latest: bool, budget: u64, state: &mut TailState) -> Result<bool, String> {
+    let TailBooks { transcript, previous_recovery, stale } = *books;
+    let TailState { tokens, kept, archive, recovery } = state;
     let ensure = ensure_archive;
     // An observation a later one of the same page or window replaced keeps
     // only its outcome and a reference to the archived original.

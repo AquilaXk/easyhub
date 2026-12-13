@@ -1176,19 +1176,17 @@ fn signature_of<'a>(files: impl Iterator<Item = (&'a str, Option<(u64, u64)>)>) 
     hasher.finish()
 }
 
-/// A record rebuilt from a streamed v9 disk record, keeping packed symbols, token counts, compact
-/// calls, and remapped word IDs directly without re-packing or per-token mutex locking.
-#[allow(clippy::too_many_arguments, reason = "rebuilds one decoded record with pre-interned words")]
-fn record_from_decoded(
-    rec: DecodedRecord,
+struct DecodedPayload {
     tokens: Box<[u32]>,
     token_counts: TokenCounts,
     calls: Option<CompactCalls>,
     read_at_ms: u64,
-    path: &Path,
-    lang: &'static str,
-    origin: &Origin,
-) -> (Record, Vec<String>) {
+}
+
+/// A record rebuilt from a streamed v9 disk record, keeping packed symbols, token counts, compact
+/// calls, and remapped word IDs directly without re-packing or per-token mutex locking.
+fn record_from_decoded(rec: DecodedRecord, payload: DecodedPayload, path: &Path, lang: &'static str, origin: &Origin) -> (Record, Vec<String>) {
+    let DecodedPayload { tokens, token_counts, calls, read_at_ms } = payload;
     let resolved_imports = rec.resolved_imports;
     let record = Record {
         rel: rec.rel,
@@ -1665,7 +1663,6 @@ impl Graph {
         Self::generation(&self.origin.root, key, entries, Some(self), hints, Some(cache), dir_snapshot)
     }
 
-    #[allow(clippy::too_many_arguments, reason = "central generation builder")]
     fn generation(
         root: &Path,
         key: &str,
@@ -1891,7 +1888,8 @@ impl Graph {
                         }
                     };
                     let read_at_ms = rec.read_at_ms;
-                    let (record, resolved_imports) = record_from_decoded(rec, tokens, token_counts, calls, read_at_ms, &entry.path, entry.lang, &origin);
+                    let (record, resolved_imports) =
+                        record_from_decoded(rec, DecodedPayload { tokens, token_counts, calls, read_at_ms }, &entry.path, entry.lang, &origin);
                     let mut node = Node::of(Arc::new(record), &origin);
                     node.resolved_imports = resolved_imports;
                     slots[idx] = Some(Slot::Node(node));
@@ -2680,7 +2678,6 @@ fn parse_file_unlocked(root: &Path, canonical_root: &Path, path: &Path, lang: &'
     Ok(Some(parsed_file_of(relative, path, bytes, digest, fingerprint, read_at_ms, lang)))
 }
 
-#[allow(clippy::too_many_arguments, reason = "one file's parsed fields before word-table interning")]
 fn parsed_file_of(relative: &Path, path: &Path, bytes: Vec<u8>, digest: [u8; 32], fingerprint: (u64, u64), read_at_ms: u64, lang: &'static str) -> ParsedFile {
     let rel = relative.to_string_lossy().replace('\\', "/");
     let (text, parse_error) = match String::from_utf8(bytes) {
@@ -2829,7 +2826,7 @@ fn verified_from_decoded(
             };
             (tokens, token_counts, calls)
         };
-        let (record, resolved_imports) = record_from_decoded(rec, tokens, token_counts, calls, read_at_ms, &entry.path, entry.lang, origin);
+        let (record, resolved_imports) = record_from_decoded(rec, DecodedPayload { tokens, token_counts, calls, read_at_ms }, &entry.path, entry.lang, origin);
         return Ok(Some((record, resolved_imports, true)));
     }
     #[cfg(test)]

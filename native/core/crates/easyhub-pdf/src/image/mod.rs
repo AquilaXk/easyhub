@@ -68,7 +68,8 @@ pub fn decode_image(xref: &Xref, resources: Option<&Dict>, image: &Arc<PdfStream
 /// A small inline image without a mask (`new PDFImage` and `createImageData(true)`): always RGBA, or the 1 bit and
 /// RGB layouts are widened to RGBA.
 pub fn decode_small_inline_image(xref: &Xref, resources: Option<&Dict>, image: &Arc<PdfStream>) -> Result<ImageData> {
-    PdfImage::new(xref, resources, image, true, None, None, false, None)?.create_image_data(xref, true)
+    PdfImage::new(xref, image, decode::PdfImageInit { res: resources, is_inline: true, smask: None, mask: None, is_mask: false, fallback_dims: None })?
+        .create_image_data(xref, true)
 }
 
 /// An image mask (`PDFImage.createMask`).
@@ -90,7 +91,8 @@ pub fn decode_image_mask(xref: &Xref, image: &Arc<PdfStream>) -> Result<StencilM
     let row_bytes = (((js_int(width) + 7) as i32) >> 3).max(0) as usize;
     let rows = if height.is_finite() && height > 0.0 { height as usize } else { 0 };
     let computed_length = buffer_length(&[row_bytes, rows])?;
-    let source = PdfImage::new(xref, None, image, false, None, None, false, None)?;
+    let source =
+        PdfImage::new(xref, image, decode::PdfImageInit { res: None, is_inline: false, smask: None, mask: None, is_mask: false, fallback_dims: None })?;
     let bytes = source.mask_bytes(xref, computed_length)?;
     if width == 1.0 && height == 1.0 && inverse_decode == (bytes.is_empty() || bytes[0] & 128 != 0) {
         return Ok(StencilMask::SingleOpaquePixel);

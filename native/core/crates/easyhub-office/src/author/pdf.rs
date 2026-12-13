@@ -63,18 +63,19 @@ fn html_failed_result(target: &str, error: Option<&Value>, elapsed: Option<&Valu
     Value::Object(result)
 }
 
+struct DesignedPagesInput<'a> {
+    html: &'a str,
+    target: &'a str,
+    deck: &'a Path,
+    brief: &'a Value,
+    args: &'a Value,
+    prior_audit: Option<Value>,
+}
+
 /// Designed pages through the deck's frame: measured on the sheet, gated, audited, and read into a receipt. A gate that holds
 /// is the answer to return; otherwise the audit and receipt ride on to the printed PDF.
-async fn frame_designed_pages_in<H: AuthorHost>(
-    host: &H,
-    html: &str,
-    target: &str,
-    deck: &Path,
-    brief: &Value,
-    args: &Value,
-    call: &AuthorCall<'_>,
-    prior_audit: Option<Value>,
-) -> Result<Frame, AuthorError> {
+async fn frame_designed_pages_in<H: AuthorHost>(host: &H, input: DesignedPagesInput<'_>, call: &AuthorCall<'_>) -> Result<Frame, AuthorError> {
+    let DesignedPagesInput { html, target, deck, brief, args, prior_audit } = input;
     let run = host.run_pptx_html(html, deck, Path::new(target), call.signal, true).await?;
     throw_if_authoring_cancelled(call.signal, None)?;
     if run.get("ok") != Some(&Value::Bool(true)) {
@@ -129,7 +130,7 @@ async fn frame_designed_pages<H: AuthorHost>(
     let folder = Path::new(target).parent().filter(|parent| !parent.as_os_str().is_empty()).map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let scratch = host.make_directory(&folder, ".easyhub-pdf-frame-").await?;
     let deck = scratch.join("frame.pptx");
-    let framed = frame_designed_pages_in(host, html, target, &deck, brief, args, call, prior_audit).await;
+    let framed = frame_designed_pages_in(host, DesignedPagesInput { html, target, deck: &deck, brief, args, prior_audit }, call).await;
     let _ = release_existing_session(host, &deck.to_string_lossy(), None).await;
     host.remove_dir_all(&scratch).await;
     framed
@@ -179,21 +180,25 @@ enum Printed {
     Landed { run: Value, session: SessionHandle },
 }
 
-#[allow(clippy::too_many_arguments)]
+struct PrintStageRequest<'a> {
+    args: &'a Value,
+    html: &'a str,
+    target: &'a str,
+    staging: &'a Path,
+    html_source: &'a Path,
+    brief: &'a Value,
+    frame: bool,
+    target_existed: bool,
+    prior_audit: Option<Value>,
+}
+
 async fn stage_print_and_land<H: AuthorHost>(
     host: &H,
     call: &AuthorCall<'_>,
-    args: &Value,
-    html: &str,
-    target: &str,
-    staging: &Path,
-    html_source: &Path,
-    brief: &Value,
-    frame: bool,
-    target_existed: bool,
+    req: PrintStageRequest<'_>,
     framed: &mut Option<Box<Framed>>,
-    prior_audit: Option<Value>,
 ) -> Result<Printed, AuthorError> {
+    let PrintStageRequest { args, html, target, staging, html_source, brief, frame, target_existed, prior_audit } = req;
     let signal = call.signal;
     throw_if_authoring_cancelled(signal, None)?;
     if frame {
@@ -360,7 +365,23 @@ pub async fn author_pdf<H: AuthorHost>(host: &H, args: &Value, call: &AuthorCall
     let frame = has_slide_sections(&html);
     let prior_audit = held.as_ref().and_then(|held| lock(held).caches.inline_audit.clone()).filter(easyhub_office_base::values::truthy);
     let mut framed: Option<Box<Framed>> = None;
-    let outcome = stage_print_and_land(host, call, args, &html, &target, &staging, &html_source, &brief, frame, target_existed, &mut framed, prior_audit).await;
+    let outcome = stage_print_and_land(
+        host,
+        call,
+        PrintStageRequest {
+            args,
+            html: &html,
+            target: &target,
+            staging: &staging,
+            html_source: &html_source,
+            brief: &brief,
+            frame,
+            target_existed,
+            prior_audit,
+        },
+        &mut framed,
+    )
+    .await;
     release_staging_target(host, &staging).await;
     let (run, session) = match outcome? {
         Printed::Refused(answer) => return Ok(answer),

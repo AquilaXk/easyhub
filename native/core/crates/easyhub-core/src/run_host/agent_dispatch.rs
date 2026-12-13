@@ -252,7 +252,16 @@ impl HiddenRoleRunner {
                 let anchor_ts = clock.now_ms();
                 move |snapshot: &Snapshot, message: &str, now: i64| {
                     let site = StallSite::Dispatch { iteration: sessions.last_iteration_index(&id).unwrap_or(Value::Null) };
-                    world.record_stall_abort(stall_abort_ctx(&id, Some(&agent), &site, &policy, anchor_ts, snapshot, message, now));
+                    world.record_stall_abort(stall_abort_ctx(crate::run_host::watchdog::StallAbortInput {
+                        session_id: &id,
+                        agent: Some(&agent),
+                        site: &site,
+                        policy: &policy,
+                        anchor_ts,
+                        snapshot,
+                        message,
+                        now,
+                    }));
                     sessions.arm_turn_timeout(&id);
                 }
             },

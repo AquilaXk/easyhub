@@ -176,8 +176,6 @@ impl Runner for PsScriptAnalyzer {
 mod tests {
     use std::sync::Arc;
 
-    use tokio_util::sync::CancellationToken;
-
     use super::*;
 
     #[test]
@@ -205,17 +203,8 @@ mod tests {
 
     #[async_trait]
     impl Spawn for Fake {
-        async fn run(
-            &self,
-            _: &str,
-            _: &[String],
-            _: &Path,
-            _: std::time::Duration,
-            _: Option<&CancellationToken>,
-            _: Option<&HashMap<String, String>>,
-            input: Option<Vec<u8>>,
-        ) -> ProcessResult {
-            (self.0)(&serde_json::from_slice::<Vec<String>>(&input.unwrap()).unwrap())
+        async fn run(&self, _: &str, _: &[String], options: crate::tidy::process::RunOptions<'_>) -> ProcessResult {
+            (self.0)(&serde_json::from_slice::<Vec<String>>(&options.input.unwrap()).unwrap())
         }
     }
 

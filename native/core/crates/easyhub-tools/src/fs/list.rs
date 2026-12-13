@@ -648,7 +648,10 @@ impl ListTool {
         }
         lines.extend(warnings);
         if lines.is_empty() {
-            return Ok(text_output(empty_message(ctx, &abs, raw, offset, total, hidden, kind, noise).await, complete && meta == Metadata::None));
+            return Ok(text_output(
+                empty_message(ctx, &abs, raw, EmptyListing { offset, total, hidden, kind, noise }).await,
+                complete && meta == Metadata::None,
+            ));
         }
         if noise > 0 {
             lines.push(noise_note(noise));
@@ -665,8 +668,16 @@ impl ListTool {
     }
 }
 
-#[allow(clippy::too_many_arguments, reason = "the listing's independent filters and counts")]
-async fn empty_message(ctx: &ToolContext, abs: &AbsPath, raw: &str, offset: usize, total: usize, hidden: bool, kind: TypeFilter, noise: usize) -> String {
+struct EmptyListing {
+    offset: usize,
+    total: usize,
+    hidden: bool,
+    kind: TypeFilter,
+    noise: usize,
+}
+
+async fn empty_message(ctx: &ToolContext, abs: &AbsPath, raw: &str, listing: EmptyListing) -> String {
+    let EmptyListing { offset, total, hidden, kind, noise } = listing;
     if offset > 0 && total > 0 {
         return format!("(no entries after offset={offset}; total={total}) path={raw}");
     }

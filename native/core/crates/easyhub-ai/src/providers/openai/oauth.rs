@@ -55,6 +55,13 @@ pub(super) const AUTH_CLAIM: &str = "https://api.openai.com/auth";
 /// The failure of an exchange whose new pair could not be written: the rotated refresh token is lost.
 const UNSTORED: &str = "the refreshed ChatGPT login could not be stored";
 
+struct RefreshRefusal<'a> {
+    status: Option<u16>,
+    body: &'a [u8],
+    unanswered: Option<&'a ProviderError>,
+    unusable: Option<String>,
+}
+
 #[derive(Deserialize, Clone, Debug)]
 #[serde(from = "StoredDocument")]
 struct Stored {
@@ -462,7 +469,7 @@ impl Inner {
             {
                 return Ok(Refreshed::Replaced(latest.attempt()));
             }
-            return self.failed(&stored, &refresh_token, rejected.is_some(), status, &body, unanswered.as_ref(), unusable);
+            return self.failed(&stored, &refresh_token, rejected.is_some(), RefreshRefusal { status, body: &body, unanswered: unanswered.as_ref(), unusable });
         };
         let (json, access_token) = tokens;
         let granted = |key: &str| json.get(key).and_then(Value::as_str).unwrap_or_default();
@@ -504,17 +511,8 @@ impl Inner {
     /// A refresh that did not produce tokens. A dead grant needs a new login;
     /// anything else coasts on the current token while it still has life, unless `force` (the token was just rejected:
     /// `reusableCurrentTokens`, `openai-oauth-tokens.mjs:306`).
-    #[allow(clippy::too_many_arguments, reason = "the refusal's whole account: the pair read, the token spent and the answer")]
-    fn failed(
-        &self,
-        stored: &Stored,
-        spent: &str,
-        force: bool,
-        status: Option<u16>,
-        body: &[u8],
-        unanswered: Option<&ProviderError>,
-        unusable: Option<String>,
-    ) -> Result<Refreshed, ProviderError> {
+    fn failed(&self, stored: &Stored, spent: &str, force: bool, refusal: RefreshRefusal<'_>) -> Result<Refreshed, ProviderError> {
+        let RefreshRefusal { status, body, unanswered, unusable } = refusal;
         // Node's rule alone decides what is permanent here; the shared classifier only tells a transient fault from an
         // unstated refusal for the error's kind.
         let verdict = if permanent_refusal(status, body) {

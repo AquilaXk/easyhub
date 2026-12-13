@@ -2092,7 +2092,16 @@ async fn submitted_flag_and_cancel_already_submitted_apply_to_generate_rework_an
     draft_meta.insert("durationSeconds".into(), json!(5));
     let draft_asset = store
         .with_proof(&easyhub_fsio::Unlaned)
-        .save_asset("video", DREAMINA_LANE, "seedance_2.5_draft", "draft", json!({}), "video/mp4", b"video-bytes", draft_meta)
+        .save_asset(crate::media::SaveAsset {
+            kind: "video",
+            lane: DREAMINA_LANE,
+            model: "seedance_2.5_draft",
+            prompt: "draft",
+            options: json!({}),
+            mime: "video/mp4",
+            bytes: b"video-bytes",
+            meta: draft_meta,
+        })
         .unwrap();
     let draft_id = draft_asset["id"].as_str().unwrap().to_owned();
 
@@ -2955,7 +2964,16 @@ async fn restarted_area_edit_reapplies_persisted_mask_and_missing_source_or_mask
     let store1 = Arc::new(MediaStore::new(dir1.path(), io));
     let src1 = store1
         .with_proof(&easyhub_fsio::Unlaned)
-        .save_asset("image", DREAMINA_LANE, "seedream_4.5", "blue", json!({}), "image/png", &source_blue, Default::default())
+        .save_asset(crate::media::SaveAsset {
+            kind: "image",
+            lane: DREAMINA_LANE,
+            model: "seedream_4.5",
+            prompt: "blue",
+            options: json!({}),
+            mime: "image/png",
+            bytes: &source_blue,
+            meta: Default::default(),
+        })
         .unwrap();
     let src1_id = src1["id"].as_str().unwrap().to_owned();
     let wait1 = Arc::new(tokio::sync::Notify::new());
@@ -2996,7 +3014,16 @@ async fn restarted_area_edit_reapplies_persisted_mask_and_missing_source_or_mask
     let store2 = Arc::new(MediaStore::new(dir2.path(), io));
     let src2 = store2
         .with_proof(&easyhub_fsio::Unlaned)
-        .save_asset("image", DREAMINA_LANE, "seedream_4.5", "blue", json!({}), "image/png", &source_blue, Default::default())
+        .save_asset(crate::media::SaveAsset {
+            kind: "image",
+            lane: DREAMINA_LANE,
+            model: "seedream_4.5",
+            prompt: "blue",
+            options: json!({}),
+            mime: "image/png",
+            bytes: &source_blue,
+            meta: Default::default(),
+        })
         .unwrap();
     let src2_id = src2["id"].as_str().unwrap().to_owned();
     let wait2 = Arc::new(tokio::sync::Notify::new());
@@ -3031,7 +3058,16 @@ async fn restarted_area_edit_reapplies_persisted_mask_and_missing_source_or_mask
     let store3 = Arc::new(MediaStore::new(dir3.path(), io));
     let src3 = store3
         .with_proof(&easyhub_fsio::Unlaned)
-        .save_asset("image", DREAMINA_LANE, "seedream_4.5", "blue", json!({}), "image/png", &source_blue, Default::default())
+        .save_asset(crate::media::SaveAsset {
+            kind: "image",
+            lane: DREAMINA_LANE,
+            model: "seedream_4.5",
+            prompt: "blue",
+            options: json!({}),
+            mime: "image/png",
+            bytes: &source_blue,
+            meta: Default::default(),
+        })
         .unwrap();
     let src3_id = src3["id"].as_str().unwrap().to_owned();
     let wait3 = Arc::new(tokio::sync::Notify::new());

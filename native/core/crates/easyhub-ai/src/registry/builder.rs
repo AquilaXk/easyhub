@@ -1468,17 +1468,17 @@ impl DefaultProviderBuilder {
             return Err("[custom-provider] the protocol wire is not served".into());
         }
         let header = if protocol_wire == Wire::Messages { key("x-api-key", false) } else { key("authorization", true) };
-        let handle = Arc::new(CustomListing::new(
-            name,
-            protocol.clone(),
-            &base_url,
-            request.headers.clone(),
-            self.env.http.clone(),
-            header,
+        let handle = Arc::new(CustomListing::new(crate::providers::custom::listing::CustomListingInit {
+            id: name,
+            protocol: protocol.clone(),
+            base_url: &base_url,
+            headers: request.headers.clone(),
+            http: self.env.http.clone(),
+            credential: header,
             keyless,
-            entry,
-            self.env.listing.clone(),
-        ));
+            cfg: entry,
+            lookup: self.env.listing.clone(),
+        }));
         // Every wire's reasoning follows the model's own row (`getCachedModelInfo`) at the turn's effort, else the
         // provider's `reasoningEffort`; the Chat wire also replays the model's reasoning as the row says.
         let reasoning =

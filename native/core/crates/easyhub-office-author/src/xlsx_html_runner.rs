@@ -220,7 +220,12 @@ pub async fn run_xlsx_html_authoring(
     clear_output(&tokens, output).await?;
     lanes.write_file(&artifacts.source(), html.as_bytes().to_vec()).await?;
     let scratch = lanes.make_scratch_dir("easyhub-xlsx-captures-").await?;
-    let outcome = run(endpoint, tokens, &lanes, registry, &*note, output, &artifacts, &scratch, timeout, &cancel).await;
+    let outcome = run(
+        endpoint,
+        XlsxAuthorCtx { tokens, lanes: &lanes, registry, note: &*note },
+        XlsxAuthorJob { output, artifacts: &artifacts, scratch: &scratch, timeout, cancel: &cancel },
+    )
+    .await;
     lanes.remove_dir_all(&scratch).await;
     match outcome {
         Err(RunError::Cancelled) => Err(RunError::Cancelled),
@@ -233,20 +238,25 @@ pub async fn run_xlsx_html_authoring(
     }
 }
 
-/// The browser half and the build: the outer error is the browser's (a failure or the cancellation), the inner the build's.
-#[allow(clippy::too_many_arguments)]
-async fn run(
-    endpoint: &dyn BrowserEndpoint,
+struct XlsxAuthorCtx<'a> {
     tokens: LaneTokens,
-    lanes: &AuthorLanes,
+    lanes: &'a AuthorLanes,
     registry: Arc<Registry>,
-    note: &dyn WriteNote,
-    output: &Path,
-    artifacts: &XlsxHtmlArtifacts,
-    scratch: &Path,
+    note: &'a dyn WriteNote,
+}
+
+struct XlsxAuthorJob<'a> {
+    output: &'a Path,
+    artifacts: &'a XlsxHtmlArtifacts,
+    scratch: &'a Path,
     timeout: Duration,
-    cancel: &CancellationToken,
-) -> Result<Result<Value, String>, RunError> {
+    cancel: &'a CancellationToken,
+}
+
+/// The browser half and the build: the outer error is the browser's (a failure or the cancellation), the inner the build's.
+async fn run(endpoint: &dyn BrowserEndpoint, ctx: XlsxAuthorCtx<'_>, job: XlsxAuthorJob<'_>) -> Result<Result<Value, String>, RunError> {
+    let XlsxAuthorCtx { tokens, lanes, registry, note } = ctx;
+    let XlsxAuthorJob { output, artifacts, scratch, timeout, cancel } = job;
     let browser = HtmlBrowser::launch(endpoint).await?;
     let work = |browser: Arc<HtmlBrowser>| async move {
         let page = browser.new_page().await?;

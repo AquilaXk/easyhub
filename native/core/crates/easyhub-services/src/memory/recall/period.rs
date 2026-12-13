@@ -2,7 +2,7 @@
 //! `09:00~12:00`, `last`), the period a query's own words imply, and the local
 //! clock used to turn them into time windows and render stamps.
 
-use easyhub_js::time::{LocalFields, date_parse_in, local_fields_in, local_to_utc_ms_in};
+use easyhub_js::time::{LocalDateTime, LocalFields, date_parse_in, local_fields_in, local_to_utc_ms_in};
 use easyhub_js::{JsRegex, js_words};
 use std::sync::LazyLock;
 
@@ -31,7 +31,7 @@ impl Clock {
     /// `new Date(y, m, d, h, mi, s, ms)` in the clock's zone, through the JavaScript local-time conversion; the day
     /// may leave its month (`d - 1` is the day before). `None` where the Date is invalid.
     fn wall(&self, (year, month, day): (i64, i64, i64), (hour, minute, second, ms): (i64, i64, i64, i64)) -> Option<i64> {
-        finite(local_to_utc_ms_in(self.zone, year, month, day, hour, minute, second, ms))
+        finite(local_to_utc_ms_in(self.zone, LocalDateTime { year, month, day, hour, minute, second, ms }))
     }
 
     /// Local midnight of the day `back` days before `day`'s date.

@@ -1282,7 +1282,7 @@ fn archive_rows(
     let range = archive_range(header);
     let mut entries = Vec::new();
     let segment_seqs = segment_entries(archive, range, replaced, damage, &mut entries)?;
-    let superseded = pending_entries(id, header, pending, range, &segment_seqs, replaced, damage, &mut entries)?;
+    let superseded = pending_entries(PendingInput { id, header, pending, range, segment_seqs: &segment_seqs }, replaced, damage, &mut entries)?;
     entries.sort_by_key(|(seq, kind, _)| (*seq, *kind));
     Ok((entries.into_iter().flat_map(|(_, _, rows)| rows).collect(), superseded))
 }
@@ -1315,17 +1315,16 @@ fn segment_entries(
     Ok(segment_seqs)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn pending_entries(
-    id: &str,
-    header: &Header,
-    pending: Option<&[u8]>,
+struct PendingInput<'a> {
+    id: &'a str,
+    header: &'a Header,
+    pending: Option<&'a [u8]>,
     range: Option<(f64, f64)>,
-    segment_seqs: &BTreeSet<u64>,
-    replaced: &mut u64,
-    damage: &mut Vec<Value>,
-    entries: &mut ArchiveEntries,
-) -> R<Vec<u64>> {
+    segment_seqs: &'a BTreeSet<u64>,
+}
+
+fn pending_entries(input: PendingInput<'_>, replaced: &mut u64, damage: &mut Vec<Value>, entries: &mut ArchiveEntries) -> R<Vec<u64>> {
+    let PendingInput { id, header, pending, range, segment_seqs } = input;
     let mut superseded = Vec::new();
     let Some(text) = pending else { return Ok(superseded) };
     match parse(text, QuarantineCode::ArchiveParseError, "pending jobs", replaced) {

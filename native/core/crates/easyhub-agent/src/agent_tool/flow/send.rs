@@ -54,6 +54,18 @@ use crate::agent_tool::views::JobViews;
 /// `AGENT_ROUTE_KEYS` (`agent-profile-changes.mjs`).
 const AGENT_ROUTE_KEYS: [&str; 8] = ["provider", "model", "effort", "fast", "effortAuto", "modelParameters", "contextPercent", "contextTokens"];
 
+struct SendJobSpec<'a> {
+    prepared: &'a Prepared,
+    session: &'a Value,
+    tag: Option<String>,
+    notify: &'a SpawnContext,
+    reused: bool,
+    resumed: bool,
+    continues_task_id: Option<String>,
+    depends_on: Vec<String>,
+    kind: TurnKind,
+}
+
 fn text(session: &Value, key: &str) -> Option<String> {
     session.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned)
 }
@@ -551,29 +563,30 @@ impl SendFlowImpl {
             }
         }
         drop(queued_watch);
-        let job = self.start_send_job(prepared, &session, tag, notify, options.reused, options.resumed, None, depends_on, TurnKind::Send, None)?;
+        let job = self.start_send_job(
+            SendJobSpec {
+                prepared,
+                session: &session,
+                tag,
+                notify,
+                reused: options.reused,
+                resumed: options.resumed,
+                continues_task_id: None,
+                depends_on,
+                kind: TurnKind::Send,
+            },
+            None,
+        )?;
         let mut card = self.views.card(job.task_id(), &Scope::default(), false).await.ok_or_else(|| "agent job did not start".to_owned())?;
         card.view.reused = options.reused || card.view.reused;
         card.view.resumed = options.resumed || card.view.resumed;
-        Ok(AgentReply::Task { view: card.view, diagnostics: false })
+        Ok(AgentReply::Task { view: Box::new(card.view), diagnostics: false })
     }
 
     /// The background send job that runs one turn of `kind` on the worker `prepared` names; `held` lives as long as the job's
     /// work, or until the job ends without it.
-    #[allow(clippy::too_many_arguments, reason = "One job start, its pieces as both dispatches have them")]
-    fn start_send_job(
-        self: &Arc<Self>,
-        prepared: &Prepared,
-        session: &Value,
-        tag: Option<String>,
-        notify: &SpawnContext,
-        reused: bool,
-        resumed: bool,
-        continues_task_id: Option<String>,
-        depends_on: Vec<String>,
-        kind: TurnKind,
-        held: Option<Box<dyn Send>>,
-    ) -> Result<Arc<JobHandle>, String> {
+    fn start_send_job(self: &Arc<Self>, spec: SendJobSpec<'_>, held: Option<Box<dyn Send>>) -> Result<Arc<JobHandle>, String> {
+        let SendJobSpec { prepared, session, tag, notify, reused, resumed, continues_task_id, depends_on, kind } = spec;
         let meta = send_job_meta(session, &prepared.session_id, tag, reused, resumed, continues_task_id, depends_on);
         let (flow, prepared) = (self.clone(), prepared.clone());
         self.starter.start_job("send", meta, send_start_context(notify), move |job, owner_context| async move {
@@ -636,7 +649,21 @@ impl SendFlowImpl {
         let session = self.settle_route(&prepared, session).await?;
         let tag = self.registry.tag_for_session(&prepared.session_id).await;
         let continues_task_id = self.starter.board().latest_failed_for_session(&prepared.session_id);
-        self.start_send_job(&prepared, &session, tag, &notify, false, false, continues_task_id, Vec::new(), TurnKind::Wake, Some(handoff)).map(drop)
+        self.start_send_job(
+            SendJobSpec {
+                prepared: &prepared,
+                session: &session,
+                tag,
+                notify: &notify,
+                reused: false,
+                resumed: false,
+                continues_task_id,
+                depends_on: Vec::new(),
+                kind: TurnKind::Wake,
+            },
+            Some(handoff),
+        )
+        .map(drop)
     }
 }
 

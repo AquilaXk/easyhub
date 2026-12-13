@@ -435,13 +435,13 @@ impl Observer {
 impl RunObserver for Observer {
     fn event(&self, event: RunEvent) {
         if let RunEvent::EarlyResult(message) = &event {
-            self.kept.lock().unwrap().push(message.clone());
+            self.kept.lock().unwrap().push((**message).clone());
         }
         self.record(event);
     }
     fn early_result_superseded(&self, _generation: u64, message: AgentMessage) {
         self.superseded.lock().unwrap().extend(message.tool_call_id().map(str::to_owned));
-        self.record(RunEvent::EarlyResult(message));
+        self.record(RunEvent::EarlyResult(Box::new(message)));
     }
     fn early_result_replaced(&self, _generation: u64, call_id: &str, result: Option<AgentMessage>) {
         self.replaced.lock().unwrap().push((call_id.to_owned(), result.as_ref().map(AgentMessage::text)));
@@ -1667,16 +1667,16 @@ async fn the_turns_notify_hook_reaches_each_tool_call_s_options() {
                 true
             })));
         }
-        let run = Run::new(
-            h.run_env(),
-            h.cancel.clone(),
-            h.provider.clone(),
-            ToolSet::with_builtins(vec![Arc::new(Notifying)], vec!["echo".to_owned()]),
+        let run = Run::new(easyhub_agent::RunInputs {
+            env: h.run_env(),
+            cancel: h.cancel.clone(),
+            provider: h.provider.clone(),
+            tools: ToolSet::with_builtins(vec![Arc::new(Notifying)], vec!["echo".to_owned()]),
             tool_env,
-            config(),
-            vec![AgentMessage::user("go")],
-            RunCarry::default(),
-        );
+            config: config(),
+            messages: vec![AgentMessage::user("go")],
+            carry: RunCarry::default(),
+        });
         let output = finish(run).await;
         let want = if hook { "tool#c1(Normal):Some(true)" } else { "tool#c1(Normal):None" };
         assert_eq!(dump(&output.transcript)[2], want);
@@ -3070,16 +3070,16 @@ async fn each_request_leaves_after_the_mark_of_its_send_is_stored() {
     let sink = Arc::new(OrderedSink { provider: h.provider.clone(), tickets: AtomicU64::new(0), log: Mutex::new(Vec::new()) });
     let mut env = h.run_env();
     env.sink = sink.clone();
-    let run = Run::new(
+    let run = Run::new(easyhub_agent::RunInputs {
         env,
-        h.cancel.clone(),
-        h.provider.clone(),
-        ToolSet::with_builtins(vec![Echo::tool()], vec!["echo".into()]),
-        h.tool_env(),
-        config(),
-        vec![AgentMessage::user("go")],
-        RunCarry::default(),
-    );
+        cancel: h.cancel.clone(),
+        provider: h.provider.clone(),
+        tools: ToolSet::with_builtins(vec![Echo::tool()], vec!["echo".into()]),
+        tool_env: h.tool_env(),
+        config: config(),
+        messages: vec![AgentMessage::user("go")],
+        carry: RunCarry::default(),
+    });
     finish(run).await;
     assert_eq!(h.provider.requests().len(), 2);
     let log = sink.log.lock().unwrap().clone();
@@ -3094,16 +3094,16 @@ async fn the_request_after_a_tool_batch_waits_until_its_tool_result_is_durable()
     let sink = Arc::new(OrderedSink { provider: h.provider.clone(), tickets: AtomicU64::new(0), log: Mutex::new(Vec::new()) });
     let mut env = h.run_env();
     env.sink = sink.clone();
-    let run = Run::new(
+    let run = Run::new(easyhub_agent::RunInputs {
         env,
-        h.cancel.clone(),
-        h.provider.clone(),
-        ToolSet::with_builtins(vec![Echo::tool()], vec!["echo".into()]),
-        h.tool_env(),
-        config(),
-        vec![AgentMessage::user("go")],
-        RunCarry::default(),
-    );
+        cancel: h.cancel.clone(),
+        provider: h.provider.clone(),
+        tools: ToolSet::with_builtins(vec![Echo::tool()], vec!["echo".into()]),
+        tool_env: h.tool_env(),
+        config: config(),
+        messages: vec![AgentMessage::user("go")],
+        carry: RunCarry::default(),
+    });
     finish(run).await;
     assert_eq!(h.provider.requests().len(), 2);
     let log = sink.log.lock().unwrap().clone();
@@ -4210,8 +4210,16 @@ async fn an_attachment_referenced_after_it_was_sent_inline_is_sent() {
     messages.push(AgentMessage::assistant("seen", Vec::new()));
     messages.push(AgentMessage::user("another"));
     let carry = RunCarry { prefix_guard: settled.carry.prefix_guard, ..RunCarry::default() };
-    let run =
-        Run::new(h.run_env(), h.cancel.clone(), h.provider.clone(), ToolSet::with_builtins(Vec::new(), Vec::new()), h.tool_env(), config(), messages, carry);
+    let run = Run::new(easyhub_agent::RunInputs {
+        env: h.run_env(),
+        cancel: h.cancel.clone(),
+        provider: h.provider.clone(),
+        tools: ToolSet::with_builtins(Vec::new(), Vec::new()),
+        tool_env: h.tool_env(),
+        config: config(),
+        messages,
+        carry,
+    });
     let output = finish(run).await;
     assert_eq!(output.response.content, "ok");
     assert_eq!(wire_dump(&h.provider.requests()[0]), ["User:referenced", "Assistant:seen", "User:another"]);
@@ -4429,14 +4437,14 @@ async fn a_switch_drops_the_left_providers_state_and_renews_its_one_shot_recover
     state.rest.insert("slot".into(), json!({ "id": "resp_1" }));
     let next = Scripted::new(vec![turn(vec![text("ok"), done(StopReason::EndTurn)])]);
     let route = PlayRoute::new(
-        RouteDecision::Switch(RouteSwitch {
+        RouteDecision::Switch(Box::new(RouteSwitch {
             provider: next.clone(),
             model: "m2".into(),
             notice: "m1 refused — switched to m2.".into(),
             request: Default::default(),
             effort: None,
             text_only: None,
-        }),
+        })),
         Vec::new(),
     );
     let mut h = Harness::new(vec![turn(vec![
@@ -5962,16 +5970,16 @@ impl Harness {
     fn run_with_builtins(&self, config: RunConfig, tools: Vec<Arc<dyn Tool>>, builtins: Vec<String>, messages: Vec<AgentMessage>) -> Run {
         let env = self.run_env();
         let tool_env = self.tool_env();
-        Run::new(
+        Run::new(easyhub_agent::RunInputs {
             env,
-            self.cancel.clone(),
-            self.real.as_ref().map_or_else(|| self.provider.clone() as Arc<dyn ProviderAdapter>, |(provider, _)| provider.clone()),
-            ToolSet::with_builtins(tools, builtins),
+            cancel: self.cancel.clone(),
+            provider: self.real.as_ref().map_or_else(|| self.provider.clone() as Arc<dyn ProviderAdapter>, |(provider, _)| provider.clone()),
+            tools: ToolSet::with_builtins(tools, builtins),
             tool_env,
             config,
             messages,
-            RunCarry::default(),
-        )
+            carry: RunCarry::default(),
+        })
     }
 }
 #[tokio::test(start_paused = true)]
@@ -6043,7 +6051,7 @@ async fn a_quota_hop_sends_the_destination_tuning_and_keeps_prior_work() {
     let next = Scripted::new(vec![turn(vec![text("ok"), done(StopReason::EndTurn)])]);
     let segments = vec![UsageSegment { provider: "a".into(), model: "m1".into(), usage: Default::default() }];
     let route = PlayRoute::new(
-        RouteDecision::Switch(RouteSwitch {
+        RouteDecision::Switch(Box::new(RouteSwitch {
             provider: next.clone(),
             model: "gpt-6.2-sol".into(),
             notice: "m1 refused — switched to m2.".into(),
@@ -6058,7 +6066,7 @@ async fn a_quota_hop_sends_the_destination_tuning_and_keeps_prior_work() {
             },
             effort: None,
             text_only: None,
-        }),
+        })),
         segments.clone(),
     );
     let refused = Attempt::Reject(ProviderError::new(ErrorKind::QuotaExhausted, DeliveryState::NotSent));
@@ -6101,7 +6109,7 @@ async fn a_hop_sends_the_destination_the_system_messages_the_hop_wrote() {
     for rewritten in [true, false] {
         let next = Scripted::new(vec![turn(vec![text("ok"), done(StopReason::EndTurn)])]);
         let route = PlayRoute::new(
-            RouteDecision::Switch(RouteSwitch {
+            RouteDecision::Switch(Box::new(RouteSwitch {
                 provider: next.clone(),
                 model: "m2".into(),
                 notice: "m1 refused — switched to m2.".into(),
@@ -6111,7 +6119,7 @@ async fn a_hop_sends_the_destination_the_system_messages_the_hop_wrote() {
                 },
                 effort: None,
                 text_only: None,
-            }),
+            })),
             Vec::new(),
         );
         let mut h = Harness::new(vec![Attempt::Reject(ProviderError::new(ErrorKind::QuotaExhausted, DeliveryState::NotSent))]);
@@ -6320,7 +6328,7 @@ async fn a_quota_hop_moves_the_request_capture_and_the_compactor_to_the_destinat
     let seated = Arc::new(Mutex::new(Vec::new()));
     let next = Scripted::new(vec![turn(vec![text("ok"), done(StopReason::EndTurn)])]);
     let route = PlayRoute::new(
-        RouteDecision::Switch(RouteSwitch {
+        RouteDecision::Switch(Box::new(RouteSwitch {
             provider: next.clone(),
             model: "gpt-6.2-sol".into(),
             notice: "m refused — switched to gpt-6.2-sol.".into(),
@@ -6336,7 +6344,7 @@ async fn a_quota_hop_moves_the_request_capture_and_the_compactor_to_the_destinat
             },
             effort: None,
             text_only: None,
-        }),
+        })),
         Vec::new(),
     );
     let mut h = Harness::new(vec![Attempt::Reject(ProviderError::new(ErrorKind::QuotaExhausted, DeliveryState::NotSent))]);

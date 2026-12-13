@@ -391,16 +391,16 @@ impl Attachments for Stored {
         let result = self
             .media
             .run(move |store| {
-                let saved = store.save_asset(
-                    "image",
-                    &image.provider,
-                    &image.model,
-                    &image.prompt,
-                    image.options,
-                    &image.mime,
-                    &image.bytes,
-                    serde_json::Map::new(),
-                )?;
+                let saved = store.save_asset(easyhub_services::media::SaveAsset {
+                    kind: "image",
+                    lane: &image.provider,
+                    model: &image.model,
+                    prompt: &image.prompt,
+                    options: image.options,
+                    mime: &image.mime,
+                    bytes: &image.bytes,
+                    meta: serde_json::Map::new(),
+                })?;
                 let asset_id = saved.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
                 let path = store.asset_path(&asset_id)?.map(|path| path.to_string_lossy().into_owned());
                 Ok::<_, easyhub_services::media::MediaError>(easyhub_acp::runs::KeptImage { asset_id, path })

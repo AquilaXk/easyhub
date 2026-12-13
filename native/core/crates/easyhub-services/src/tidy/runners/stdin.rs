@@ -110,7 +110,11 @@ async fn one(req: &RunRequest, id: &str, index: usize, write: bool, endings: Lin
         Err(why) => return One::Unprocessed(why),
     };
     let args: Vec<String> = req.args.iter().cloned().chain(for_file).collect();
-    let r = req.spawn.run(&req.bin, &args, &req.cwd, req.timeout, req.cancel.as_ref(), None, Some(text.to_vec())).await;
+    let mut options = crate::tidy::process::RunOptions::new(&req.cwd);
+    options.timeout = req.timeout;
+    options.cancel = req.cancel.as_ref();
+    options.input = Some(text.to_vec());
+    let r = req.spawn.run(&req.bin, &args, options).await;
     if let Some(why) = stopped(req, id, &r) {
         return One::Stopped(why);
     }
@@ -187,7 +191,6 @@ fn fold_outcomes(req: &RunRequest, write: bool, outcomes: Vec<One>) -> RunnerRes
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
@@ -205,18 +208,9 @@ pub(super) mod tests {
 
     #[async_trait]
     impl Spawn for Fake {
-        async fn run(
-            &self,
-            _: &str,
-            args: &[String],
-            cwd: &Path,
-            _: std::time::Duration,
-            _: Option<&CancellationToken>,
-            _: Option<&HashMap<String, String>>,
-            input: Option<Vec<u8>>,
-        ) -> ProcessResult {
-            let source = String::from_utf8(input.unwrap_or_default()).unwrap();
-            self.0.lock().unwrap().push((args.to_vec(), cwd.to_owned(), source.clone()));
+        async fn run(&self, _: &str, args: &[String], options: crate::tidy::process::RunOptions<'_>) -> ProcessResult {
+            let source = String::from_utf8(options.input.unwrap_or_default()).unwrap();
+            self.0.lock().unwrap().push((args.to_vec(), options.cwd.to_owned(), source.clone()));
             (self.1)(args, &source)
         }
     }

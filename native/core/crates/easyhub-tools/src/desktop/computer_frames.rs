@@ -184,22 +184,28 @@ pub(super) fn normalized_to_pixel(coord: i64, size: i64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
+/// Source rectangle and surface/frame dimensions for [`project_box_in_space`].
+#[derive(Clone, Copy)]
+pub(super) struct BoxProjection {
+    pub(super) rect: [f64; 4],
+    pub(super) origin: (i64, i64),
+    pub(super) source: (i64, i64),
+    pub(super) frame: (i64, i64),
+}
+
+impl BoxProjection {
+    pub(super) fn in_frame(rect: [f64; 4], frame: (i64, i64)) -> Self {
+        Self { rect, origin: (0, 0), source: frame, frame }
+    }
+}
+
 /// Projects a rectangle `(x, y, width, height)` in a source surface (`origin_x, origin_y, source_w x source_h`)
 /// into `space` for a `frame_w x frame_h` frame, clipped to the frame; returns `None` when completely outside.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn project_box_in_space(
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-    origin_x: i64,
-    origin_y: i64,
-    source_w: i64,
-    source_h: i64,
-    frame_w: i64,
-    frame_h: i64,
-    space: CoordinateSpace,
-) -> Option<[i64; 4]> {
+pub(super) fn project_box_in_space(box_proj: BoxProjection, space: CoordinateSpace) -> Option<[i64; 4]> {
+    let [x, y, w, h] = box_proj.rect;
+    let (origin_x, origin_y) = box_proj.origin;
+    let (source_w, source_h) = box_proj.source;
+    let (frame_w, frame_h) = box_proj.frame;
     match space {
         CoordinateSpace::FramePixels => {
             let scale =

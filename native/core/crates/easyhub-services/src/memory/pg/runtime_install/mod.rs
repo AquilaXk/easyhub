@@ -143,7 +143,7 @@ async fn install(
 
     let (lock_staging, now) = (staging.clone(), (options.now)());
     let lock = job(lane, move |proof| stage::acquire_lock(proof, &lock_staging, now)).await?.map_err(io_error)?;
-    let published = fetch_and_publish(options, base, &staging, &tar_path, asset, version, &key, cancel).await;
+    let published = fetch_and_publish(options, PublishPaths { base, staging: &staging, tar_path: &tar_path }, asset, version, &key, cancel).await;
     // The lock is held for the whole download, extract and publish.
     job(lane, move |proof| stage::release_lock(proof, lock)).await?;
     match published {
@@ -160,17 +160,21 @@ async fn install(
     }
 }
 
-#[allow(clippy::too_many_arguments, reason = "the body of `install`: one install's paths and asset")]
+struct PublishPaths<'a> {
+    base: &'a Path,
+    staging: &'a Path,
+    tar_path: &'a Path,
+}
+
 async fn fetch_and_publish(
     options: &InstallOptions,
-    base: &Path,
-    staging: &Path,
-    tar_path: &Path,
+    paths: PublishPaths<'_>,
     asset: &Asset,
     version: &str,
     key: &str,
     cancel: &CancellationToken,
 ) -> Result<(), RuntimeInstallError> {
+    let PublishPaths { base, staging, tar_path } = paths;
     let lane = options.durability;
     let fetched = async {
         download_verified(options, asset, tar_path, version, cancel).await?;

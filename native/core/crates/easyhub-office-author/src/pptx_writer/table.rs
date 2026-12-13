@@ -36,7 +36,7 @@ pub enum RowHeights {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TableCell {
     Plain(String),
-    Cell { text: TextContent, options: Option<TextOptions> },
+    Cell { text: TextContent, options: Option<Box<TextOptions>> },
 }
 
 /// What `addTable` is given as options: the frame and the cell defaults are text options, the sizes of the columns
@@ -121,7 +121,7 @@ impl TableObject {
             cell.give_links(link);
         }
         let column_count = first_row_columns;
-        let mut grid: Vec<Vec<Slot>> = cells.into_iter().map(|row| row.into_iter().map(Slot::Cell).collect()).collect();
+        let mut grid: Vec<Vec<Slot>> = cells.into_iter().map(|row| row.into_iter().map(|cell| Slot::Cell(Box::new(cell))).collect()).collect();
         expand_column_spans(&mut grid);
         expand_row_spans(&mut grid);
         let cx = width.map_or_else(|| smart_parse(Dim::Percent(75.0), Axis::X, layout), |dim| smart_parse(dim, Axis::X, layout));
@@ -229,7 +229,7 @@ impl Cell {
     fn from_input(input: TableCell, table_border: &Option<Borders>) -> Self {
         let (text, mut options) = match input {
             TableCell::Plain(text) => (TextContent::Plain(text), TextOptions::default()),
-            TableCell::Cell { text, options } => (text, options.unwrap_or_default()),
+            TableCell::Cell { text, options } => (text, options.map(|o| *o).unwrap_or_default()),
         };
         let own = options.border.take();
         let aliased = own.is_none() && matches!(table_border, Some(Borders::Each(_)));
@@ -310,7 +310,7 @@ fn mentions_hyperlink(cells: &[Vec<Cell>]) -> bool {
 /// An entry of the grid: a cell, or what a span reserves.
 #[derive(Debug, Clone)]
 enum Slot {
-    Cell(Cell),
+    Cell(Box<Cell>),
     Merge { colspan: Option<usize>, rowspan: Option<usize>, row_continue: Option<usize>, vmerge: bool, hmerge: bool },
 }
 
@@ -520,7 +520,7 @@ fn slot_xml(slot: &Slot, table: &TextOptions) -> Result<String, String> {
     let attributes = if attributes.is_empty() { String::new() } else { format!(" {}", attributes.join(" ")) };
     let cell = match slot {
         Slot::Merge { .. } => return Ok(format!("<a:tc{attributes}><a:tcPr/></a:tc>")),
-        Slot::Cell(cell) => cell,
+        Slot::Cell(cell) => cell.as_ref(),
     };
     let mut options = cell.options.clone();
     inherit_table_options(&mut options, table);
@@ -600,7 +600,7 @@ mod tests {
     }
 
     fn cell(text: &str, options: TextOptions) -> TableCell {
-        TableCell::Cell { text: TextContent::Plain(text.to_owned()), options: Some(options) }
+        TableCell::Cell { text: TextContent::Plain(text.to_owned()), options: Some(Box::new(options)) }
     }
 
     fn framed(x: f64, y: f64, w: f64, h: f64) -> TableOptions {

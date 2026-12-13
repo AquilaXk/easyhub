@@ -122,16 +122,16 @@ fn delivery(dir: &std::path::Path) -> (Arc<RoutineResultQueue>, Arc<AgentHomeDel
     let state = StateJson::new(dir.join("routine-results.json"), easyhub_rt::testing::tokens().durability_io);
     let queue = Arc::new(RoutineResultQueue::new(state, 50, QUEUE_CAPS, Arc::new(SystemClock), Arc::new(NoHomeYet)));
     let world = Arc::new(NoHomeYet);
-    let home = AgentHomeDelivery::new(
-        world.clone(),
-        world.clone(),
-        LiveSlot::new(),
-        world.clone(),
-        queue.clone(),
-        Arc::new(SystemClock),
-        world,
-        DeliveryConfig::node(),
-    );
+    let home = AgentHomeDelivery::new(easyhub_services::bots::delivery::home::HomeDeliveryDeps {
+        threads: world.clone(),
+        directory: world.clone(),
+        live: LiveSlot::new(),
+        room_relay: world.clone(),
+        queue: queue.clone(),
+        clock: Arc::new(SystemClock),
+        retry: world,
+        config: DeliveryConfig::node(),
+    });
     (queue, home)
 }
 

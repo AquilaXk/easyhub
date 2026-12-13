@@ -92,8 +92,7 @@ fn extremum(p: [f64; 8], a: f64, b: f64, c: f64, min_max: &mut [f32; 4]) {
 }
 
 /// `Util.bezierBoundingBox` of the curve from `(x0, y0)` through the control points to `(x3, y3)`.
-#[allow(clippy::too_many_arguments)]
-pub fn bezier_bounding_box(x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64, min_max: &mut [f32; 4]) {
+pub fn bezier_bounding_box((x0, y0): (f64, f64), (x1, y1): (f64, f64), (x2, y2): (f64, f64), (x3, y3): (f64, f64), min_max: &mut [f32; 4]) {
     min_max[0] = js_min(js_min(f64::from(min_max[0]), x0), x3) as f32;
     min_max[1] = js_min(js_min(f64::from(min_max[1]), y0), y3) as f32;
     min_max[2] = js_max(js_max(f64::from(min_max[2]), x0), x3) as f32;
@@ -259,7 +258,7 @@ mod tests {
     #[test]
     fn bezier_box_includes_the_extremum() {
         let mut b = BBOX_INIT;
-        bezier_bounding_box(0.0, 0.0, 0.0, 10.0, 10.0, 10.0, 10.0, 0.0, &mut b);
+        bezier_bounding_box((0.0, 0.0), (0.0, 10.0), (10.0, 10.0), (10.0, 0.0), &mut b);
         assert_eq!(b, [0.0, 0.0, 10.0, 7.5]);
     }
 

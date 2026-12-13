@@ -677,7 +677,10 @@ macro_rules! client_request_definitions {
         /// Request from a client to the core.
         #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
         #[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
-        #[allow(clippy::large_enum_variant)]
+        #[allow(
+            clippy::large_enum_variant,
+            reason = "Macro-generated RPC request DTO decoded transiently per frame; keep public variant constructors by value for serde/TS/JsonSchema"
+        )]
         #[serde(tag = "method")]
         pub enum ClientRequest {
             $(
@@ -798,7 +801,10 @@ macro_rules! notification_definitions {
     ) => {
         #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
         #[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
-        #[allow(clippy::large_enum_variant)]
+        #[allow(
+            clippy::large_enum_variant,
+            reason = "Macro-generated RPC notification DTO decoded transiently per frame; keep public variant constructors by value for serde/TS/JsonSchema"
+        )]
         #[serde(tag = "method", content = "params")]
         pub enum $enum_name {
             $(
@@ -846,7 +852,10 @@ macro_rules! server_request_definitions {
         /// Request from the core to a client.
         #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
         #[cfg_attr(feature = "codegen", derive(schemars::JsonSchema, ts_rs::TS))]
-        #[allow(clippy::large_enum_variant)]
+        #[allow(
+            clippy::large_enum_variant,
+            reason = "Macro-generated server-request DTO decoded transiently per frame; keep public variant constructors by value for serde/TS/JsonSchema"
+        )]
         #[serde(tag = "method")]
         pub enum ServerRequest {
             $(

@@ -279,7 +279,7 @@ impl SearchHost {
     fn open<T: Yield>(&self, open: Open) -> Box<dyn EventSource<Result<T, FsError>>> {
         let id = self.streams.fetch_add(1, Ordering::Relaxed) + 1;
         let (sink, events) = mpsc::unbounded_channel();
-        if let Err(mpsc::error::SendError(Command::Open { sink, .. })) = self.commands.send(Command::Open { id, open, sink }) {
+        if let Err(mpsc::error::SendError(Command::Open { sink, .. })) = self.commands.send(Command::Open { id, open: Box::new(open), sink }) {
             settle_lost(&sink, false, None);
         }
         Box::new(HostStream::new(id, self.commands.clone(), events))
@@ -296,11 +296,10 @@ impl Searches for SearchHost {
     }
 }
 
-#[allow(clippy::large_enum_variant, reason = "one command per search carries its request, moved once into the actor")]
 pub(crate) enum Command {
     Open {
         id: StreamId,
-        open: Open,
+        open: Box<Open>,
         sink: mpsc::UnboundedSender<Event>,
     },
     /// The stream's consumer took its next item.
@@ -491,7 +490,7 @@ impl Actor {
 
     fn command(&mut self, command: Command) {
         match command {
-            Command::Open { id, open, sink } => self.open(id, open, sink),
+            Command::Open { id, open, sink } => self.open(id, *open, sink),
             Command::Taken { id } => self.taken(id),
             Command::Close { id } => self.close_stream(id),
             Command::Release { id } => self.release(id),

@@ -299,12 +299,11 @@ impl Waiting {
 }
 
 /// Where [`Migrator::front`] left the migration.
-#[allow(clippy::large_enum_variant, reason = "Keep the public migration result and ownership of pending work without an extra allocation")]
 pub enum Front {
     /// Complete, now or by an earlier run.
     Complete(Complete),
     /// Everything a core waits for is settled; the sessions, their index, disposal and the marker are left.
-    Pending(Back),
+    Pending(Box<Back>),
 }
 
 /// The rest of a migration whose front is settled: the sessions (one by one, each usable as soon as it is verified), the
@@ -709,7 +708,7 @@ impl Migrator {
             on_converting();
         }
         back.migrator.convert(&back.shared(), Wave::before_serving)?;
-        Ok(Front::Pending(back))
+        Ok(Front::Pending(Box::new(back)))
     }
 
     fn late_profile(&self, complete: &Complete) -> Result<Option<PathBuf>> {

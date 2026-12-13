@@ -68,4 +68,5 @@ pub use run::Run;
 pub use run::RunCarry;
 pub use run::RunConfig;
 pub use run::RunFailure;
+pub use run::RunInputs;
 pub use run::RunOutput;

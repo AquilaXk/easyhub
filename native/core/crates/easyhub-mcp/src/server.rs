@@ -100,6 +100,21 @@ pub struct Ready {
     pub(crate) calls: Calls,
 }
 
+/// Inputs for one tool invocation on [`McpServer`].
+pub struct ToolCall<'a> {
+    pub owner: &'a str,
+    pub tool: &'a str,
+    pub arguments: Value,
+    pub cancel: &'a CancellationToken,
+    pub deadline: Option<Instant>,
+}
+
+struct CallFailure {
+    failed: Option<Arc<RpcClient>>,
+    sent: Option<String>,
+    tail: String,
+}
+
 /// The calls running on one connection: a connection a reconnect replaced is closed once they ended.
 #[derive(Clone)]
 pub(crate) struct Calls(Arc<watch::Sender<usize>>);
@@ -1559,23 +1574,23 @@ impl McpServer {
                 () = cancel.cancelled() => return Err(RpcError::Cancelled.into()),
             }
         }
-        self.call_raw_through(&self.gate, owner, tool, arguments, cancel, None, &CallDelivery { progress: forward, unlisted: true, ..Default::default() }).await
+        self.call_raw_through(
+            &self.gate,
+            ToolCall { owner, tool, arguments, cancel, deadline: None },
+            &CallDelivery { progress: forward, unlisted: true, ..Default::default() },
+        )
+        .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn call_tool_bound_in(
         self: &Arc<Self>,
         scope: Option<&str>,
-        owner: &str,
-        tool: &str,
-        arguments: Value,
-        cancel: &CancellationToken,
-        deadline: Option<Instant>,
+        call: ToolCall<'_>,
         account: Option<&easyhub_core_api::domain::tool::ConnectorAccountBinding>,
     ) -> Result<ToolOutput, CallError> {
         let gate = scope.map_or_else(|| self.gate.clone(), |scope| self.gate_in(scope));
         let delivery = CallDelivery { account: account.cloned(), ..Default::default() };
-        let result = self.call_raw_through(&gate, owner, tool, arguments, cancel, deadline, &delivery).await?;
+        let result = self.call_raw_through(&gate, call, &delivery).await?;
         self.map_output(&result).await
     }
 
@@ -1641,35 +1656,26 @@ impl McpServer {
         cancel: &CancellationToken,
         deadline: Option<Instant>,
     ) -> Result<ToolOutput, CallError> {
-        let result = self.call_raw_through(gate, owner, tool, arguments, cancel, deadline, &CallDelivery::default()).await?;
+        let result = self.call_raw_through(gate, ToolCall { owner, tool, arguments, cancel, deadline }, &CallDelivery::default()).await?;
         self.map_output(&result).await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn call_raw_through(
-        self: &Arc<Self>,
-        gate: &Arc<AdmissionGate>,
-        owner: &str,
-        tool: &str,
-        arguments: Value,
-        cancel: &CancellationToken,
-        deadline: Option<Instant>,
-        delivery: &CallDelivery,
-    ) -> Result<Value, CallError> {
+    async fn call_raw_through(self: &Arc<Self>, gate: &Arc<AdmissionGate>, call: ToolCall<'_>, delivery: &CallDelivery) -> Result<Value, CallError> {
         let ready = match self.ready() {
             Ok(ready) if !ready.client.is_closed() => ready,
             // The connection ended before the call: nothing to send on (the SDK's `Not connected`).
             Ok(ready) => {
                 let tail = ready.client.transport().stderr_tail();
-                return self.recover_call(gate, Some(Arc::clone(&ready.client)), None, tail, owner, tool, arguments, cancel, deadline, delivery).await;
+                return self.recover_call(gate, CallFailure { failed: Some(Arc::clone(&ready.client)), sent: None, tail }, call, delivery).await;
             }
             Err(_) if self.is_dead() && !self.shutdown.is_cancelled() => {
-                return self.recover_call(gate, None, None, String::new(), owner, tool, arguments, cancel, deadline, delivery).await;
+                return self.recover_call(gate, CallFailure { failed: None, sent: None, tail: String::new() }, call, delivery).await;
             }
             Err(not_ready) => return Err(not_ready),
         };
-        let request = self.request_of(&ready, tool, delivery)?;
-        let first = match self.settle(gate, &ready, owner, request, arguments.clone(), cancel, deadline, delivery).await {
+        let request = self.request_of(&ready, call.tool, delivery)?;
+        let settled_call = ToolCall { owner: call.owner, tool: call.tool, arguments: call.arguments.clone(), cancel: call.cancel, deadline: call.deadline };
+        let first = match self.settle(gate, &ready, request, settled_call, delivery).await {
             Ok(output) => return Ok(output),
             Err(error) => error,
         };
@@ -1678,7 +1684,7 @@ impl McpServer {
             CallError::Rpc(RpcError::Transport(..)) => Some(String::new()),
             _ => None,
         };
-        let Some(tail) = tail.filter(|_| !cancel.is_cancelled()) else {
+        let Some(tail) = tail.filter(|_| !call.cancel.is_cancelled()) else {
             return Err(first);
         };
         if self.restarted.load().as_ref().is_some_and(|ended| Arc::ptr_eq(ended, &ready.client)) {
@@ -1688,26 +1694,21 @@ impl McpServer {
             );
             return Err(self.recovery_error(&message, true));
         }
-        self.recover_call(gate, Some(Arc::clone(&ready.client)), Some(first.to_string()), tail, owner, tool, arguments, cancel, deadline, delivery).await
+        self.recover_call(gate, CallFailure { failed: Some(Arc::clone(&ready.client)), sent: Some(first.to_string()), tail }, call, delivery).await
     }
 
     /// The reconnect after a call's connection failed, and what follows it. `sent`: the failure of a call that was
     /// handed to the connection (it may have reached the server, so it is never replayed); `None`: the call found no
     /// connection and is replayed once on the new one. `tail`: what the dead server wrote to stderr.
-    #[allow(clippy::too_many_arguments)]
     async fn recover_call(
         self: &Arc<Self>,
         gate: &Arc<AdmissionGate>,
-        failed: Option<Arc<RpcClient>>,
-        sent: Option<String>,
-        tail: String,
-        owner: &str,
-        tool: &str,
-        arguments: Value,
-        cancel: &CancellationToken,
-        deadline: Option<Instant>,
+        failure: CallFailure,
+        call: ToolCall<'_>,
         delivery: &CallDelivery,
     ) -> Result<Value, CallError> {
+        let CallFailure { failed, sent, tail } = failure;
+        let cancel = call.cancel;
         let undelivered = sent.is_none();
         let first = sent.unwrap_or_else(|| "Not connected".to_owned());
         crate::config::mcp_log("[mcp-client] Tool call failed, attempting shared reconnect...");
@@ -1740,8 +1741,8 @@ impl McpServer {
             return Err(RpcError::Cancelled.into());
         }
         let ready = self.ready()?;
-        let request = self.request_of(&ready, tool, delivery)?;
-        match self.settle(gate, &ready, owner, request, arguments, cancel, deadline, delivery).await {
+        let request = self.request_of(&ready, call.tool, delivery)?;
+        match self.settle(gate, &ready, request, call, delivery).await {
             Err(retry @ (CallError::Rpc(_) | CallError::TimedOut(_))) if !matches!(retry, CallError::Rpc(RpcError::Cancelled)) && !cancel.is_cancelled() => {
                 // The SDK's text of a JSON-RPC error (`McpError`); a timed-out replay is wrapped too (`retryMsg`).
                 let (text, answered) = match &retry {
@@ -1799,22 +1800,17 @@ impl McpServer {
         cancel: &CancellationToken,
         deadline: Option<Instant>,
     ) -> Result<ToolOutput, CallError> {
-        self.call_tool_unlisted_bound(owner, tool, arguments, cancel, deadline, None).await
+        self.call_tool_unlisted_bound(ToolCall { owner, tool, arguments, cancel, deadline }, None).await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn call_tool_unlisted_bound(
         &self,
-        owner: &str,
-        tool: &str,
-        arguments: Value,
-        cancel: &CancellationToken,
-        deadline: Option<Instant>,
+        call: ToolCall<'_>,
         account: Option<&easyhub_core_api::domain::tool::ConnectorAccountBinding>,
     ) -> Result<ToolOutput, CallError> {
         let ready = self.ready()?;
         let delivery = CallDelivery { account: account.cloned(), ..Default::default() };
-        let result = self.settle(&self.gate, &ready, owner, Request::Tool(tool), arguments, cancel, deadline, &delivery).await?;
+        let result = self.settle(&self.gate, &ready, Request::Tool(call.tool), call, &delivery).await?;
         self.map_output(&result).await
     }
 
@@ -1828,22 +1824,17 @@ impl McpServer {
         cancel: &CancellationToken,
         deadline: Option<Instant>,
     ) -> Result<Value, CallError> {
-        self.call_tool_settled_bound(owner, tool, arguments, cancel, deadline, None).await
+        self.call_tool_settled_bound(ToolCall { owner, tool, arguments, cancel, deadline }, None).await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn call_tool_settled_bound(
         &self,
-        owner: &str,
-        tool: &str,
-        arguments: Value,
-        cancel: &CancellationToken,
-        deadline: Option<Instant>,
+        call: ToolCall<'_>,
         account: Option<&easyhub_core_api::domain::tool::ConnectorAccountBinding>,
     ) -> Result<Value, CallError> {
         let ready = self.ready()?;
         let delivery = CallDelivery { account: account.cloned(), ..Default::default() };
-        self.settle(&self.gate, &ready, owner, Request::Tool(tool), arguments, cancel, deadline, &delivery).await
+        self.settle(&self.gate, &ready, Request::Tool(call.tool), call, &delivery).await
     }
 
     async fn map_output(&self, result: &Value) -> Result<ToolOutput, CallError> {
@@ -1855,18 +1846,15 @@ impl McpServer {
 
     /// `request` sent as the SDK's `Client.callTool` settles it (a feature's as `_callMcpFeatureWithTimeout` does): the
     /// result once its output schema passed, or the error.
-    #[allow(clippy::too_many_arguments)]
     async fn settle(
         &self,
         gate: &Arc<AdmissionGate>,
         ready: &Ready,
-        owner: &str,
         request: Request<'_>,
-        arguments: Value,
-        cancel: &CancellationToken,
-        deadline: Option<Instant>,
+        call: ToolCall<'_>,
         delivery: &CallDelivery,
     ) -> Result<Value, CallError> {
+        let ToolCall { owner, arguments, cancel, deadline, .. } = call;
         if delivery.account.is_some() && self.accounts.get().is_none() {
             return Err(CallError::Recovery { message: "The approved connector account is no longer available.".into(), outcome_unknown: false });
         }

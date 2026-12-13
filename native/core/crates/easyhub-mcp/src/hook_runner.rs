@@ -56,7 +56,13 @@ pub async fn run_mcp_tool_handler(
             .await
             .map_err(|error| CallError::Recovery { message: error.to_string(), outcome_unknown: false })?
             .map(|account| easyhub_core_api::domain::tool::ConnectorAccountBinding { name: account.name, id: account.id });
-        server.call_tool_bound_in(Some(&scope), &owner, &entry.tool, payload, &call_cancel, None, account.as_ref()).await
+        server
+            .call_tool_bound_in(
+                Some(&scope),
+                crate::server::ToolCall { owner: &owner, tool: &entry.tool, arguments: payload, cancel: &call_cancel, deadline: None },
+                account.as_ref(),
+            )
+            .await
     };
     let outcome = tokio::select! {
         () = cancel.cancelled() => {

@@ -141,12 +141,14 @@ impl DirectorySpawnWorld {
     /// run its creator gives it (`session-record.mjs:112-118`).
     async fn child_header(&self, spec: &Obj, parent: &str, owner: &str, tag: &str) -> Result<Header, String> {
         build_child_header(
-            &self.config,
-            &self.providers,
-            self.agents.as_deref(),
-            self.windows.as_ref(),
-            &self.directory,
-            self.runs.as_ref(),
+            ChildHeaderDeps {
+                config_store: &self.config,
+                providers: &self.providers,
+                agents: self.agents.as_deref(),
+                windows: self.windows.as_ref(),
+                directory: &self.directory,
+                runs: self.runs.as_ref(),
+            },
             spec,
             parent,
             owner,
@@ -156,19 +158,17 @@ impl DirectorySpawnWorld {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn build_child_header(
-    config_store: &Config,
-    providers: &ProviderRegistry,
-    agents: Option<&dyn AgentRoutes>,
-    windows: &dyn RouteWindows,
-    directory: &SessionDirectory,
-    runs: &dyn SessionRuns,
-    spec: &Obj,
-    parent: &str,
-    owner: &str,
-    tag: &str,
-) -> Result<Header, String> {
+struct ChildHeaderDeps<'a> {
+    config_store: &'a Config,
+    providers: &'a ProviderRegistry,
+    agents: Option<&'a dyn AgentRoutes>,
+    windows: &'a dyn RouteWindows,
+    directory: &'a SessionDirectory,
+    runs: &'a dyn SessionRuns,
+}
+
+async fn build_child_header(deps: ChildHeaderDeps<'_>, spec: &Obj, parent: &str, owner: &str, tag: &str) -> Result<Header, String> {
+    let ChildHeaderDeps { config_store, providers, agents, windows, directory, runs } = deps;
     let preset = spec.get("preset").filter(|p| p.is_object()).cloned().unwrap_or_else(|| json!({}));
     let (provider, model) = (text(preset.get("provider")).to_owned(), text(preset.get("model")));
     let provider = if provider.is_empty() { text(spec.get("provider")) } else { provider };
@@ -488,9 +488,22 @@ mod tests {
         .unwrap()
         .clone();
 
-        let header = build_child_header(&config, &providers, None, &CatalogPrimaryWindows, &directory, &NoRuns, &spec, "parent-1", "owner-1", "worker-1")
-            .await
-            .expect("child header should fall back to anthropic");
+        let header = build_child_header(
+            ChildHeaderDeps {
+                config_store: &config,
+                providers: &providers,
+                agents: None,
+                windows: &CatalogPrimaryWindows,
+                directory: &directory,
+                runs: &NoRuns,
+            },
+            &spec,
+            "parent-1",
+            "owner-1",
+            "worker-1",
+        )
+        .await
+        .expect("child header should fall back to anthropic");
         assert_eq!(header["provider"], json!("anthropic"));
         assert_eq!(header["model"], json!("sonnet-4"));
         assert_eq!(header["routeFallbackPrimary"]["provider"], json!("acme-catalog"));

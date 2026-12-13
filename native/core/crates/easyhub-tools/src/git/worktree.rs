@@ -663,17 +663,16 @@ fn parse_add_args(args: &[String]) -> Result<AddArgs, Failure> {
     Ok(AddArgs { branch, reset, detach, path, commitish })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn add_snapshot(
-    env: &Env<'_>,
-    services: &Arc<WorktreeServices>,
-    plan: &Plan,
-    wanted: &str,
-    tx_id: &str,
+struct SnapshotRequest<'a> {
+    wanted: &'a str,
+    tx_id: &'a str,
     repo_common_dir: String,
     is_lead: bool,
     mapped: Object,
-) -> Result<String, Failure> {
+}
+
+async fn add_snapshot(env: &Env<'_>, services: &Arc<WorktreeServices>, plan: &Plan, req: SnapshotRequest<'_>) -> Result<String, Failure> {
+    let SnapshotRequest { wanted, tx_id, repo_common_dir, is_lead, mapped } = req;
     let Some(commit) = commit_in(env, &plan.cwd, wanted).await else {
         return Err(plain(format!("git worktree add: {wanted} is not a commit")));
     };
@@ -760,7 +759,7 @@ async fn raw_add(plan: &Plan, env: &Env<'_>) -> Result<String, Failure> {
         return Err(plain("git worktree add: managed worktrees are unavailable in this runtime"));
     };
     if let Some(wanted) = snapshot_commit {
-        return add_snapshot(env, services, plan, &wanted, &tx_id, repo, is_lead, mapped).await;
+        return add_snapshot(env, services, plan, SnapshotRequest { wanted: &wanted, tx_id: &tx_id, repo_common_dir: repo, is_lead, mapped }).await;
     }
     let (target_branch, create, start_point) = branch_to_check_out(env, plan, args).await?;
     let added = services

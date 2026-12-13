@@ -27,9 +27,8 @@ pub enum HaltOutcome {
 
 /// What the wait for a member's answer ended with.
 #[derive(Debug, PartialEq)]
-#[allow(clippy::large_enum_variant, reason = "Retain the public by-value session answer and snapshot without adding per-answer allocation")]
 pub enum Polled {
-    Answered { answer: SessionAnswer, snapshot: Value },
+    Answered { answer: Box<SessionAnswer>, snapshot: Value },
     Halted(HaltOutcome),
 }
 
@@ -82,7 +81,7 @@ pub async fn poll_for_answer(host: &dyn RoomTurnHost, state: &TurnState, session
         }
         let started = json!(started_at);
         if let Some(answer) = session_final_answer(&snapshot, &started).or_else(|| empty_finished_turn(&snapshot, &started)) {
-            return Ok(Polled::Answered { answer, snapshot });
+            return Ok(Polled::Answered { answer: Box::new(answer), snapshot });
         }
     }
 }

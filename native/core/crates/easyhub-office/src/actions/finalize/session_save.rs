@@ -44,6 +44,14 @@ pub async fn save_session<H: ComHost>(host: &H, handle: &SessionHandle) -> Resul
     Ok(json!({ "ok": true, "session": id, "saved": true, "path": target }))
 }
 
+/// Options controlling [`close_session`].
+#[derive(Clone, Copy)]
+pub struct CloseSessionOptions<'a> {
+    pub save: bool,
+    pub remove_unmodified: bool,
+    pub signal: Option<&'a CancellationToken>,
+}
+
 /// `closeSession(session, { save, signal })`: the session saved when asked, its Office document closed, and the session released.
 /// When `remove_unmodified` is true and the session holds an unmodified working copy it created, that copy is removed from disk.
 pub async fn close_session<P: WriteProof, H: Host>(
@@ -52,10 +60,9 @@ pub async fn close_session<P: WriteProof, H: Host>(
     registry: &Registry,
     env: &Environment,
     handle: &SessionHandle,
-    save: bool,
-    remove_unmodified: bool,
-    signal: Option<&CancellationToken>,
+    options: CloseSessionOptions<'_>,
 ) -> Result<Value, String> {
+    let CloseSessionOptions { save, remove_unmodified, signal } = options;
     let (id, microsoft_office) = {
         let session = lock(handle);
         if session.state.transaction().is_some() {

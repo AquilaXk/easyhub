@@ -781,7 +781,7 @@ impl AgentRuntime {
     }
 
     fn spawn_result(job: Job) -> AgentReply {
-        AgentReply::Task { view: job.view, diagnostics: false }
+        AgentReply::Task { view: Box::new(job.view), diagnostics: false }
     }
 
     /// One request. A failure is the tool's answer, as text, not an error of the call.
@@ -811,7 +811,7 @@ impl AgentRuntime {
                 if kind == "status" && !(clean(args.get("task_id")).is_empty() && clean(args.get("tag")).is_empty() && clean(args.get("sessionId")).is_empty())
                 {
                     let job = views.get_job_or_worker(args, &scope, false).await?;
-                    return Ok(AgentReply::Task { view: job.view, diagnostics: true });
+                    return Ok(AgentReply::Task { view: Box::new(job.view), diagnostics: true });
                 }
                 // Targetless status is the same compact overview as list. Idle workers stay
                 // open for follow-ups; the roster counts them and lists a bounded tail.
@@ -843,7 +843,7 @@ impl AgentRuntime {
         {
             *text = self.deps.sessions.redact_text(job.session_id.as_deref().unwrap_or_default(), std::mem::take(text));
         }
-        Ok(AgentReply::Task { view: job.view, diagnostics: true })
+        Ok(AgentReply::Task { view: Box::new(job.view), diagnostics: true })
     }
 
     // ---- close / cleanup -------------------------------------------------------------------

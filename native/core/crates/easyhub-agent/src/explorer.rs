@@ -297,7 +297,18 @@ impl ExploreRunner for AgentExplorer {
                 token.cancel();
             }
         });
-        let outcome = Run::new(env, token, route.provider, self.host.tools(), tool_env, config, messages, RunCarry::default()).run().await;
+        let outcome = Run::new(crate::RunInputs {
+            env,
+            cancel: token,
+            provider: route.provider,
+            tools: self.host.tools(),
+            tool_env,
+            config,
+            messages,
+            carry: RunCarry::default(),
+        })
+        .run()
+        .await;
         timer.cancel();
         let late = fired.load(Ordering::SeqCst);
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);

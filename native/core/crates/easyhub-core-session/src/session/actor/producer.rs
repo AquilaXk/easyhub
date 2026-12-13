@@ -23,6 +23,18 @@ fn steer_row_body(input: &SteerInput, stage: DrainStage, now_ms: i64) -> Option<
     Some(easyhub_agent::message_row::row_of(&message))
 }
 
+type PreparedSteers = Result<(Option<Box<(ItemCommit, RowFacts)>>, Vec<(Vec<QueuedId>, Value, RowFacts)>), CoreError>;
+
+struct ConsumeSteersReq {
+    turn: TurnId,
+    request: DrainRequest,
+    qids: Vec<QueuedId>,
+    now_ms: i64,
+    cancel: CancellationToken,
+    gate: Arc<super::super::run::SteerConsumeGate>,
+    reply: super::super::run::SteerConsumeReply,
+}
+
 impl SessionActor {
     /// Answers `tx` once everything accepted so far is on disk (`Ok`; a write a failed save held goes again with it), or
     /// once that write fails (`Err`).
@@ -61,7 +73,7 @@ impl SessionActor {
                 let items = move |lane: &easyhub_rt::InLane<easyhub_rt::CpuInteractive>| (deps.transcript.items_as(lane, &record, end), record);
                 // A live preview, bounded by its turn: a stopped turn's answer is an error, which still fills the place.
                 easyhub_core_base::support::lane_job(self.deps.lanes.cpu, "early-result", &token, items, move |shown| {
-                    let _ = jobs.send(JobDone::EarlyShown { place, turn, shown: shown.ok() });
+                    let _ = jobs.send(JobDone::EarlyShown { place, turn, shown: shown.ok().map(Box::new) });
                 });
             }
             ProducerMsg::Commit { turn, mut item, turn_final, ack } => {
@@ -316,10 +328,10 @@ impl SessionActor {
                 self.peek_steers(turn, request, reply);
             }
             ProducerMsg::ConsumeSteers { turn, request, qids, now_ms, before, cancel, gate, reply } => {
-                self.prepare_consume_steers(turn, request, qids, now_ms, before, cancel, gate, reply);
+                self.prepare_consume_steers(ConsumeSteersReq { turn, request, qids, now_ms, cancel, gate, reply }, before);
             }
             ProducerMsg::FinishConsumeSteers { turn, request, qids, now_ms, cancel, gate, prepared, reply } => {
-                self.finish_consume_steers(turn, request, qids, now_ms, cancel, gate, prepared, reply);
+                self.finish_consume_steers(ConsumeSteersReq { turn, request, qids, now_ms, cancel, gate, reply }, prepared);
             }
         }
     }
@@ -529,18 +541,8 @@ impl SessionActor {
         let _ = reply.send(preview);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn prepare_consume_steers(
-        &mut self,
-        turn: TurnId,
-        request: DrainRequest,
-        qids: Vec<QueuedId>,
-        now_ms: i64,
-        before: Option<Box<ItemCommit>>,
-        cancel: CancellationToken,
-        gate: Arc<super::super::run::SteerConsumeGate>,
-        reply: super::super::run::SteerConsumeReply,
-    ) {
+    fn prepare_consume_steers(&mut self, req: ConsumeSteersReq, before: Option<Box<ItemCommit>>) {
+        let ConsumeSteersReq { turn, request, qids, now_ms, cancel, gate, reply } = req;
         if !self.active(&turn) {
             let _ = reply.send(Ok((Vec::new(), None)));
             return;
@@ -582,7 +584,7 @@ impl SessionActor {
             (*item, unseen_card)
         });
         if work.is_empty() && before_work.is_none() {
-            self.finish_consume_steers(turn, request, qids, now_ms, cancel, gate, Ok((None, Vec::new())), reply);
+            self.finish_consume_steers(ConsumeSteersReq { turn, request, qids, now_ms, cancel, gate, reply }, Ok((None, Vec::new())));
             return;
         }
         let (store, records, thread, prod_tx) = (self.deps.attachments.clone(), self.deps.store.clone(), self.id.clone(), self.ch.prod_tx.clone());
@@ -630,18 +632,8 @@ impl SessionActor {
         );
     }
 
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn finish_consume_steers(
-        &mut self,
-        turn: TurnId,
-        request: DrainRequest,
-        qids: Vec<QueuedId>,
-        now_ms: i64,
-        cancel: CancellationToken,
-        gate: Arc<super::super::run::SteerConsumeGate>,
-        prepared: Result<(Option<Box<(ItemCommit, RowFacts)>>, Vec<(Vec<QueuedId>, Value, RowFacts)>), CoreError>,
-        reply: super::super::run::SteerConsumeReply,
-    ) {
+    fn finish_consume_steers(&mut self, req: ConsumeSteersReq, prepared: PreparedSteers) {
+        let ConsumeSteersReq { turn, request, qids, now_ms, cancel, gate, reply } = req;
         if !self.active(&turn) {
             let _ = reply.send(Ok((Vec::new(), None)));
             return;
@@ -656,9 +648,8 @@ impl SessionActor {
             let _ = reply.send(Err(RunError::Cancelled));
             return;
         }
-        let (prepared_before, mut prepared): (Option<Box<(ItemCommit, RowFacts)>>, std::collections::HashMap<Vec<QueuedId>, (Value, RowFacts)>) = match prepared
-        {
-            Ok((before, rows)) => (before, rows.into_iter().map(|(ids, body, facts)| (ids, (body, facts))).collect()),
+        let (prepared_before, mut prepared) = match prepared {
+            Ok((before, rows)) => (before, rows.into_iter().map(|(ids, body, facts)| (ids, (body, facts))).collect::<std::collections::HashMap<_, _>>()),
             Err(error) => {
                 tracing::warn!(thread = %self.id, "steered rows were not committed: facts could not be read ({error:?})");
                 let _ = reply.send(Err(RunError::NotApplied));

@@ -455,7 +455,7 @@ impl SessionActor {
         for waiting in after.waiting {
             match waiting {
                 super::Waiting::Request(req, tx) => {
-                    if let Err((error, tx)) = self.mutation(req, tx) {
+                    if let Err((error, tx)) = self.mutation(*req, tx) {
                         let _ = tx.send(Err(error));
                     }
                 }
@@ -466,8 +466,8 @@ impl SessionActor {
                 }
                 super::Waiting::Retry(retry) if self.deleting => drop(retry),
                 // A turn released ahead of it runs: the retry is the next turn.
-                super::Waiting::Retry(retry) if self.turn_busy() => self.pending_retry = Some(retry),
-                super::Waiting::Retry(retry) => self.begin_retry(retry),
+                super::Waiting::Retry(retry) if self.turn_busy() => self.pending_retry = Some(*retry),
+                super::Waiting::Retry(retry) => self.begin_retry(*retry),
             }
         }
         if self.deleting {
@@ -555,7 +555,7 @@ impl SessionActor {
     /// the gate (`ask: afterCompaction(runner.ask)`), in arrival order with the requests it holds.
     pub(super) fn begin_retry(&mut self, retry: super::super::quota_lane::RetryTurn) {
         if let Some(after) = &mut self.after_compaction {
-            after.waiting.push(super::Waiting::Retry(retry));
+            after.waiting.push(super::Waiting::Retry(Box::new(retry)));
             #[cfg(any(test, feature = "test-support"))]
             self.cell.gate_holds.fetch_add(1, SeqCst);
             return;

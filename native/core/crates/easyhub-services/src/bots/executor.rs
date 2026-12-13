@@ -55,6 +55,17 @@ pub fn normalize_executor_agent_id(value: &str) -> Option<String> {
     Some(if valid { id } else { text.to_lowercase() })
 }
 
+pub(super) struct ExecutorFire<'a> {
+    pub agent_id: &'a str,
+    pub kind: RoutineKind,
+    pub name: &'a str,
+    pub owner_agent_id: &'a str,
+    pub prompt: &'a str,
+    pub skill_selection: &'a str,
+    pub attachments: &'a Value,
+    pub cwd: Option<&'a str>,
+}
+
 impl RoutineRuntime {
     /// Why `id` (normalized) cannot execute a routine; None when it can.
     pub async fn executor_problem(&self, id: &str) -> Result<Option<ExecutorProblem>, String> {
@@ -91,19 +102,8 @@ impl RoutineRuntime {
     /// Carries out one fire of routine `name` with sub-agent `agent_id` and resolves its final
     /// report (trimmed). Rejects when the executor is no longer valid, fails, is cancelled, or
     /// `cancel` fires.
-    #[allow(clippy::too_many_arguments, reason = "one fire's whole input")]
-    pub(super) async fn run_executor_fire(
-        &self,
-        agent_id: &str,
-        kind: RoutineKind,
-        name: &str,
-        owner_agent_id: &str,
-        prompt: &str,
-        skill_selection: &str,
-        attachments: &Value,
-        cwd: Option<&str>,
-        cancel: &CancelView,
-    ) -> Result<String, String> {
+    pub(super) async fn run_executor_fire(&self, fire: ExecutorFire<'_>, cancel: &CancelView) -> Result<String, String> {
+        let ExecutorFire { agent_id, kind, name, owner_agent_id, prompt, skill_selection, attachments, cwd } = fire;
         if let Some(problem) = self.executor_problem(agent_id).await? {
             return Err(format!("{} \"{name}\" cannot run: {}", kind.word(), problem.message(agent_id)));
         }

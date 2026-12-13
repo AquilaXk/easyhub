@@ -27,7 +27,7 @@ use super::computer_desktop_host::element_line;
 use super::computer_frames::Frame;
 use super::computer_frames::InputIdle;
 use super::computer_frames::USER_INPUT_DURING_CAPTURE;
-use super::computer_frames::project_box_in_space;
+use super::computer_frames::{BoxProjection, project_box_in_space};
 use super::computer_marks_draw::Mark;
 use super::computer_marks_draw::MarkSource;
 use super::computer_marks_draw::paint_marks_or_input;
@@ -73,6 +73,19 @@ const TIMEOUT_CODE: &str = "computer_command_timeout";
 /// A cache hit asked no provider, so it never repeats the stored timeout's account of that earlier read.
 const CACHED_TIMEOUT_ERROR: &str =
     "computer_command_timeout: cached result of an earlier accessibility timeout on this window; the provider was not asked again for this read";
+
+struct ObserveCapture<'a> {
+    command: &'a Map<String, Value>,
+    mode: &'a str,
+    window_id: &'a str,
+    related: &'a [String],
+    read: &'a Accessibility,
+    resolved: &'a Resolved,
+    budget: i64,
+    ocr_content: bool,
+    frame: Option<&'a Frame>,
+    space: CoordinateSpace,
+}
 
 impl ProcessComputerBackend {
     /// `capture`: the accessibility snapshot, plus the window's pixels unless the mode is `ax`.
@@ -196,7 +209,21 @@ impl ProcessComputerBackend {
             self.frames.remember_idle(window_id.clone(), related.clone(), idle);
         }
         let capture = computer_ocr::Capture { command, mode, ask: ocr.as_ref(), accessibility: read.result.as_ref().filter(|_| read.error.is_empty()), budget };
-        self.observe(&mut parts, command, mode, &window_id, &related, &read, &resolved, budget, ocr_content, frame.as_ref(), space);
+        self.observe(
+            &mut parts,
+            ObserveCapture {
+                command,
+                mode,
+                window_id: &window_id,
+                related: &related,
+                read: &read,
+                resolved: &resolved,
+                budget,
+                ocr_content,
+                frame: frame.as_ref(),
+                space,
+            },
+        );
         if let Some(pixels) = pixels {
             let marked = frame.clone().filter(|_| mode == "som");
             let from = parts.len();
@@ -214,21 +241,8 @@ impl ProcessComputerBackend {
         Ok(Some(parts))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn observe(
-        &self,
-        parts: &mut [ToolPart],
-        command: &Map<String, Value>,
-        mode: &str,
-        window_id: &str,
-        related: &[String],
-        read: &Accessibility,
-        resolved: &Resolved,
-        budget: i64,
-        ocr_content: bool,
-        frame: Option<&Frame>,
-        space: CoordinateSpace,
-    ) {
+    fn observe(&self, parts: &mut [ToolPart], req: ObserveCapture<'_>) {
+        let ObserveCapture { command, mode, window_id, related, read, resolved, budget, ocr_content, frame, space } = req;
         let Some(snapshot) = read.result.as_ref().filter(|_| mode != "vision" && read.error.is_empty() && !resolved.hit) else {
             // A read that is no baseline (`recordable: false` in `finishCapture`) ends the list the model holds: the next one is full.
             self.shared.delta.forget_delta(&self.config.session_id);
@@ -460,16 +474,12 @@ fn frame_element_row(row: &Value, frame: Option<&Frame>, space: CoordinateSpace)
         let number = |key: &str| fields.get(key).and_then(Value::as_f64).filter(|value| value.is_finite());
         if let (Some(rx), Some(ry), Some(rw), Some(rh)) = (number("x"), number("y"), number("width"), number("height")) {
             let bounds = project_box_in_space(
-                rx,
-                ry,
-                rw,
-                rh,
-                frame.origin_x,
-                frame.origin_y,
-                frame.physical_width,
-                frame.physical_height,
-                frame.capture_width,
-                frame.capture_height,
+                BoxProjection {
+                    rect: [rx, ry, rw, rh],
+                    origin: (frame.origin_x, frame.origin_y),
+                    source: (frame.physical_width, frame.physical_height),
+                    frame: (frame.capture_width, frame.capture_height),
+                },
                 space,
             )?;
             projected.insert("bounds".into(), json!(bounds));

@@ -421,19 +421,19 @@ pub(crate) fn fit_demand(
     Ok(())
 }
 
+pub(crate) struct DemandContext<'a> {
+    pub held: &'a Grant,
+    pub params: &'a ThreadWindowSetParams,
+    pub feed_id: &'a FeedId,
+    pub calls: &'a Calls,
+    pub budget: usize,
+    pub ctl: &'a ReadCtl,
+}
+
 /// The ranges `want` asks for, with the contents of those `held` does not hold, all from this one read. `calls`: the
 /// running turns' calls as they stood when the read began; the units are fitted as they show them.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn demand(
-    deps: &SessionDeps,
-    id: &ThreadId,
-    held: &Grant,
-    params: &ThreadWindowSetParams,
-    feed_id: &FeedId,
-    calls: &Calls,
-    budget: usize,
-    ctl: &ReadCtl,
-) -> Result<Demand, CoreError> {
+pub(crate) async fn demand(deps: &SessionDeps, id: &ThreadId, ctx: DemandContext<'_>) -> Result<Demand, CoreError> {
+    let DemandContext { held, params, feed_id, calls, budget, ctl } = ctx;
     let lineage = held.lineage;
     let request = params.request_id.as_str();
     let want = &params.want;

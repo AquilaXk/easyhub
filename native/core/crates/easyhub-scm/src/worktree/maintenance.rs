@@ -55,6 +55,15 @@ pub struct Selected {
     pub last_active_at: i64,
 }
 
+struct LimitCleanupCtx<'a> {
+    settings: &'a WorktreeSettings,
+    jobs: &'a [ShellJob],
+    retained: &'a HashSet<String>,
+    now: i64,
+    inspect: bool,
+    repo_common_dir: Option<&'a str>,
+}
+
 pub struct SelectOptions<'a> {
     pub now: i64,
     /// Session id → last conversation turn.
@@ -355,19 +364,14 @@ impl Worktrees {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn select_limit_cleanup(
         &self,
         sessions: &Arc<dyn SessionSource>,
-        settings: &WorktreeSettings,
+        ctx: LimitCleanupCtx<'_>,
         live: &mut HashSet<String>,
-        jobs: &[ShellJob],
-        retained: &HashSet<String>,
-        now: i64,
-        inspect: bool,
-        repo_common_dir: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<Limits, ScmFailure> {
+        let LimitCleanupCtx { settings, jobs, retained, now, inspect, repo_common_dir } = ctx;
         if !settings.auto_cleanup {
             return Ok(Limits { selected: Vec::new(), favorites: HashSet::new(), state: "off" });
         }
@@ -462,8 +466,21 @@ impl Worktrees {
         let mut live = options.live.clone();
         let jobs = sessions.running_jobs().await?;
         live.extend(jobs.iter().filter_map(|job| job.owner_session_id.clone()));
-        let limits =
-            self.select_limit_cleanup(sessions, &settings, &mut live, &jobs, &retained, options.now, false, options.repo_common_dir.as_deref(), cancel).await?;
+        let limits = self
+            .select_limit_cleanup(
+                sessions,
+                LimitCleanupCtx {
+                    settings: &settings,
+                    jobs: &jobs,
+                    retained: &retained,
+                    now: options.now,
+                    inspect: false,
+                    repo_common_dir: options.repo_common_dir.as_deref(),
+                },
+                &mut live,
+                cancel,
+            )
+            .await?;
         let reconcile = self.reconcile_options(&live, &retained, &settings, &limits, options);
         self.preview_cleanup(&reconcile, cancel).await
     }
@@ -495,8 +512,21 @@ impl Worktrees {
         let mut live = options.live.clone();
         let jobs = sessions.running_jobs().await?;
         live.extend(jobs.iter().filter_map(|job| job.owner_session_id.clone()));
-        let limits =
-            self.select_limit_cleanup(sessions, &settings, &mut live, &jobs, &retained, options.now, true, options.repo_common_dir.as_deref(), cancel).await?;
+        let limits = self
+            .select_limit_cleanup(
+                sessions,
+                LimitCleanupCtx {
+                    settings: &settings,
+                    jobs: &jobs,
+                    retained: &retained,
+                    now: options.now,
+                    inspect: true,
+                    repo_common_dir: options.repo_common_dir.as_deref(),
+                },
+                &mut live,
+                cancel,
+            )
+            .await?;
         let mut reconcile = self.reconcile_options(&live, &retained, &settings, &limits, options);
         reconcile.remove_orphans = true;
         reconcile.preserve_branch = !settings.delete_branch;

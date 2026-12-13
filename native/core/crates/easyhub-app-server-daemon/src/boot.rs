@@ -613,7 +613,7 @@ fn migrate_data(
                             }
                         };
                         let listed = easyhub_migrate::session::listed::rows(&data);
-                        Ok(Some(Behind { back, legacy_homes, pool, runtime: runtime.clone(), projector, retention, stopped, listed, data }))
+                        Ok(Some(Behind { back: *back, legacy_homes, pool, runtime: runtime.clone(), projector, retention, stopped, listed, data }))
                     }
                     Ok(Front::Complete(_)) => {
                         runtime.block_on(pool.close());
@@ -989,7 +989,7 @@ mod tests {
             let office = OfficeExtractor { docs: Arc::new(NoDocuments), runtime: runtime.handle().clone() };
             let options = MigrateOptions { workers: 1, fault, verified: Some(Arc::new(|_| {})), retention };
             match easyhub_migrate::run::cli::front(self.roots(&[]), Arc::new(StoreProjector), office, options).unwrap() {
-                Front::Pending(back) => back,
+                Front::Pending(back) => *back,
                 Front::Complete(_) => panic!("the sessions are left"),
             }
         }

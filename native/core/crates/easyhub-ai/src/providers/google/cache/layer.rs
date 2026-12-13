@@ -189,7 +189,7 @@ impl ExplicitCache {
             }
             Claim::Own { done, wait } => {
                 let prior = state.map(|s| s.cache_name.clone());
-                let made = self.own_create(&key, ask.model, &ask.request, count, hash, prior, done, wait).await;
+                let made = self.own_create(CreateRequest { key: &key, model: ask.model, request: &ask.request, count, hash, prior }, done, wait).await;
                 // A failed refresh must not silently keep a cache that may have expired.
                 made.map_or_else(none, |entry| adopted(&entry))
             }
@@ -198,18 +198,8 @@ impl ExplicitCache {
 
     /// Starts the create the registry granted this caller, then waits for it.
     /// The create outlives this caller: the task itself releases the key.
-    #[allow(clippy::too_many_arguments)]
-    async fn own_create(
-        &self,
-        key: &str,
-        model: &str,
-        request: &CacheRequest<'_>,
-        count: usize,
-        hash: String,
-        prior: Option<String>,
-        done: oneshot::Sender<Option<CacheEntry>>,
-        wait: Create,
-    ) -> Option<CacheEntry> {
+    async fn own_create(&self, req: CreateRequest<'_>, done: oneshot::Sender<Option<CacheEntry>>, wait: Create) -> Option<CacheEntry> {
+        let CreateRequest { key, model, request, count, hash, prior } = req;
         let body = policy::create_body(model, &self.tuning, request, count);
         let job = CreateJob {
             http: self.http.clone(),
@@ -230,6 +220,15 @@ impl ExplicitCache {
         self.runtime.spawn(job.run(done).boxed());
         wait.await.ok().flatten()
     }
+}
+
+struct CreateRequest<'a> {
+    key: &'a str,
+    model: &'a str,
+    request: &'a CacheRequest<'a>,
+    count: usize,
+    hash: String,
+    prior: Option<String>,
 }
 
 /// `withRetry`'s defaults (`stall-policy.mjs`): five attempts, the step at

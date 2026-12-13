@@ -100,6 +100,15 @@ fn partial_warning(partial: &PartialCatalog, kept: bool) -> String {
     format!("{subject}{shown} {}", catalog_diagnostic(&partial.error).1)
 }
 
+struct ResolveInput<'a> {
+    lane: &'a str,
+    key: &'a str,
+    revision: String,
+    cached: bool,
+    changed: bool,
+    retry: Option<Retry>,
+}
+
 impl ModelLoader {
     pub fn new(source: Arc<dyn CatalogSource>, cache: Arc<dyn CatalogCache>, now: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
         Self { source, cache, now, state: Arc::default() }
@@ -118,8 +127,11 @@ impl ModelLoader {
                 let retry = state.retry_after.get(&key).filter(|retry| retry.revision == revision).cloned();
                 let (source, cache, now, shared) = (self.source.clone(), self.cache.clone(), self.now.clone(), self.state.clone());
                 let (lane, key_owned) = (lane.to_owned(), key.clone());
-                let flight: Flight =
-                    async move { Self::resolve(&source, &cache, &now, &shared, &lane, &key_owned, revision, cached, changed, retry).await }.boxed().shared();
+                let flight: Flight = async move {
+                    Self::resolve(&source, &cache, &now, &shared, ResolveInput { lane: &lane, key: &key_owned, revision, cached, changed, retry }).await
+                }
+                .boxed()
+                .shared();
                 state.pending.insert(key.clone(), flight.clone());
                 (flight, Some(Pending { state: self.state.clone(), key }))
             }
@@ -127,19 +139,14 @@ impl ModelLoader {
         flight.await
     }
 
-    #[allow(clippy::too_many_arguments, reason = "one load's whole input")]
     async fn resolve(
         source: &Arc<dyn CatalogSource>,
         cache: &Arc<dyn CatalogCache>,
         now: &Arc<dyn Fn() -> i64 + Send + Sync>,
         shared: &Arc<Mutex<State>>,
-        lane: &str,
-        key: &str,
-        revision: String,
-        cached: bool,
-        changed: bool,
-        retry: Option<Retry>,
+        input: ResolveInput<'_>,
     ) -> Result<CatalogRows, CatalogFailure> {
+        let ResolveInput { lane, key, revision, cached, changed, retry } = input;
         if cached {
             // A lane that fell back is not asked again until its window ends, and answers as it did then.
             if let Some(retry) = retry.filter(|retry| now() < retry.at) {

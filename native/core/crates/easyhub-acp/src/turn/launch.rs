@@ -350,7 +350,13 @@ impl Launch {
                 } else {
                     (None, None)
                 };
-                let task = keep(&handover, &cwd, &ask.name, (calls, id.clone(), pending), (image_output, fit.clone()), attachments, artifacts, running);
+                let task = keep(
+                    &handover,
+                    &cwd,
+                    &ask.name,
+                    KeptCall { calls, id: id.clone(), pending, running },
+                    KeptStores { image_output, fit: fit.clone(), attachments, artifacts },
+                );
                 session.keep_call(ask.name.clone(), ask.arguments.clone(), task.clone());
                 let text = crate::mcp::kept(&ask.name, &task);
                 let row = if committed_tx.is_some() {
@@ -368,21 +374,27 @@ impl Launch {
 /// The provisional result row of a call gone on in the background, and the signal that it is stored.
 type PendingRow = (ItemId, tokio::sync::oneshot::Receiver<()>);
 
+struct KeptCall {
+    calls: Arc<HandedCalls>,
+    id: String,
+    pending: Option<PendingRow>,
+    running: Running,
+}
+
+struct KeptStores<'a> {
+    image_output: crate::mcp::ImageOutput<'a>,
+    fit: Arc<dyn easyhub_core_api::domain::ext::ToolImageFitter>,
+    attachments: Option<Arc<dyn crate::runs::Attachments>>,
+    artifacts: Option<Arc<dyn easyhub_agent::offload::ArtifactStore>>,
+}
+
 /// Lets `running`, a call of the EasyHub tool `tool` that the turn's `calls` let go of under its id, go on as a
 /// background task of the session on its table of tool calls, which its `task` tool reads: the task ends with the call
 /// and keeps its result whole, images included, its end is delivered to the session, and a cancel of the task stops
 /// the call. However the call ends, what it still asks the person is closed. The task's id.
-#[allow(clippy::too_many_arguments)]
-fn keep(
-    handed: &Handover,
-    cwd: &str,
-    tool: &str,
-    (calls, id, pending): (Arc<HandedCalls>, String, Option<PendingRow>),
-    (image_output, fit): (crate::mcp::ImageOutput<'_>, Arc<dyn easyhub_core_api::domain::ext::ToolImageFitter>),
-    attachments: Option<Arc<dyn crate::runs::Attachments>>,
-    artifacts: Option<Arc<dyn easyhub_agent::offload::ArtifactStore>>,
-    running: Running,
-) -> String {
+fn keep(handed: &Handover, cwd: &str, tool: &str, call: KeptCall, stores: KeptStores<'_>) -> String {
+    let KeptCall { calls, id, pending, running } = call;
+    let KeptStores { image_output, fit, attachments, artifacts } = stores;
     let (supports_images, max_raw_bytes, max_inline_text_bytes) =
         (image_output.supports_images, image_output.max_raw_bytes, image_output.max_inline_text_bytes);
     let call = easyhub_rt::spawn("acp.kept-call", TaskClass::Work, easyhub_rt::carry_task_locals(running));

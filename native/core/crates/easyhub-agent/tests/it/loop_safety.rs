@@ -1640,9 +1640,17 @@ async fn durable_context_disabled_unchanged_and_enabled_multiturn_restart_consol
     let h2 = Harness::new(vec![turn(vec![text("Ack turn 2"), done(StopReason::EndTurn)])]);
     // Carry in-memory prefix guard snapshot from turn 1 too so PrefixGuard verifies 0 prefix mutation!
     reloaded_carry.prefix_guard = out1.carry.prefix_guard.clone();
-    let out2 =
-        finish(Run::new(h2.run_env(), h2.cancel.clone(), h2.provider.clone(), ToolSet::new(Vec::new()), h2.tool_env(), cfg1.clone(), t2_msgs, reloaded_carry))
-            .await;
+    let out2 = finish(Run::new(easyhub_agent::RunInputs {
+        env: h2.run_env(),
+        cancel: h2.cancel.clone(),
+        provider: h2.provider.clone(),
+        tools: ToolSet::new(Vec::new()),
+        tool_env: h2.tool_env(),
+        config: cfg1.clone(),
+        messages: t2_msgs,
+        carry: reloaded_carry,
+    }))
+    .await;
     assert!(out2.carry.guard_events.is_empty(), "turn 2 delta update must cause ZERO prefix mutation events: {:?}", out2.carry.guard_events);
     let r2 = &h2.provider.requests()[0];
     assert_eq!(wire_text(&r2.messages[0]), r1_prefix_texts[0], "frozen contract prefix must stay byte-identical");
@@ -1664,16 +1672,16 @@ async fn durable_context_disabled_unchanged_and_enabled_multiturn_restart_consol
         transcript.push(AgentMessage::user(format!("Prompt #{step}")));
         let reply = format!("Reply #{step}");
         let h_step = Harness::new(vec![turn(vec![text(&reply), done(StopReason::EndTurn)])]);
-        let run = Run::new(
-            h_step.run_env(),
-            h_step.cancel.clone(),
-            h_step.provider.clone(),
-            ToolSet::new(Vec::new()),
-            h_step.tool_env(),
-            cfg1.clone(),
-            transcript,
+        let run = Run::new(easyhub_agent::RunInputs {
+            env: h_step.run_env(),
+            cancel: h_step.cancel.clone(),
+            provider: h_step.provider.clone(),
+            tools: ToolSet::new(Vec::new()),
+            tool_env: h_step.tool_env(),
+            config: cfg1.clone(),
+            messages: transcript,
             carry,
-        );
+        });
         let out_step = finish(run).await;
         assert!(out_step.carry.guard_events.is_empty(), "step {step} must never trigger PrefixGuard break: {:?}", out_step.carry.guard_events);
         if step >= UPDATE_CONSOLIDATION_LIMIT + 1 {
@@ -1704,16 +1712,16 @@ async fn durable_context_disabled_unchanged_and_enabled_multiturn_restart_consol
     let mut late_msgs = out_empty.transcript.clone();
     late_msgs.push(AgentMessage::user("Second prompt"));
     let h_pop = Harness::new(vec![turn(vec![text("Populated turn"), done(StopReason::EndTurn)])]);
-    let run_pop = Run::new(
-        h_pop.run_env(),
-        h_pop.cancel.clone(),
-        h_pop.provider.clone(),
-        ToolSet::new(Vec::new()),
-        h_pop.tool_env(),
-        cfg_late.clone(),
-        late_msgs,
-        out_empty.carry.clone(),
-    );
+    let run_pop = Run::new(easyhub_agent::RunInputs {
+        env: h_pop.run_env(),
+        cancel: h_pop.cancel.clone(),
+        provider: h_pop.provider.clone(),
+        tools: ToolSet::new(Vec::new()),
+        tool_env: h_pop.tool_env(),
+        config: cfg_late.clone(),
+        messages: late_msgs,
+        carry: out_empty.carry.clone(),
+    });
     let out_pop = finish(run_pop).await;
     assert!(out_pop.carry.guard_events.is_empty(), "empty-to-populated transition must never trigger PrefixMutation");
     let pop_wire = h_pop.provider.requests()[0].messages.iter().map(wire_text).collect::<Vec<_>>().join("\n");
@@ -1959,16 +1967,16 @@ async fn durable_context_compaction_rescues_active_blocks_drops_superseded_and_r
         ),
         AgentMessage::user("Continue after compaction"),
     ];
-    let out_restart = finish(Run::new(
-        h_restart.run_env(),
-        h_restart.cancel.clone(),
-        h_restart.provider.clone(),
-        ToolSet::new(Vec::new()),
-        h_restart.tool_env(),
-        cfg_restart,
-        rescued_msgs,
-        stale_carry,
-    ))
+    let out_restart = finish(Run::new(easyhub_agent::RunInputs {
+        env: h_restart.run_env(),
+        cancel: h_restart.cancel.clone(),
+        provider: h_restart.provider.clone(),
+        tools: ToolSet::new(Vec::new()),
+        tool_env: h_restart.tool_env(),
+        config: cfg_restart,
+        messages: rescued_msgs,
+        carry: stale_carry,
+    }))
     .await;
     let restart_wire = h_restart.provider.requests()[0].messages.iter().map(wire_text).collect::<Vec<_>>().join("\n");
     let rescued_pos = restart_wire.rfind("Stale rescued goal").expect("rescued block present");

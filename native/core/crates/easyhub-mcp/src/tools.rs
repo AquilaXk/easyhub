@@ -141,7 +141,11 @@ impl Tool for McpTool {
         let owner = ctx.thread_id.to_string();
         let called = self
             .server
-            .call_tool_bound_in(self.scope.as_deref(), &owner, &self.entry.tool, args, &ctx.cancel, ctx.deadline, ctx.options.connector_account.as_ref())
+            .call_tool_bound_in(
+                self.scope.as_deref(),
+                crate::server::ToolCall { owner: &owner, tool: &self.entry.tool, arguments: args, cancel: &ctx.cancel, deadline: ctx.deadline },
+                ctx.options.connector_account.as_ref(),
+            )
             .await;
         let output = called.map_err(|error| tool_error(&self.server, error))?;
         // The links of a mail the core's own Gmail connector read, for the session that read it: Browser Use may open them.

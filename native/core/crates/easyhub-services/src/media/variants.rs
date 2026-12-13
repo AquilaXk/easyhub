@@ -273,7 +273,23 @@ mod tests {
     }
     async fn save(rig: &Rig, kind: &str) -> String {
         let (kind, mime) = (kind.to_owned(), if kind == "video" { "video/mp4" } else { "image/png" });
-        let saved = rig.store.run(move |s| s.save_asset(&kind, "gemini", "m", "p", json!({}), mime, b"original bytes", Map::new())).await.unwrap().unwrap();
+        let saved = rig
+            .store
+            .run(move |s| {
+                s.save_asset(crate::media::SaveAsset {
+                    kind: &kind,
+                    lane: "gemini",
+                    model: "m",
+                    prompt: "p",
+                    options: json!({}),
+                    mime,
+                    bytes: b"original bytes",
+                    meta: Map::new(),
+                })
+            })
+            .await
+            .unwrap()
+            .unwrap();
         saved["id"].as_str().unwrap().to_owned()
     }
     async fn resolve(rig: &Rig, id: &str, options: Value) -> Result<Value, MediaError> {

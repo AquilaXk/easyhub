@@ -117,19 +117,20 @@ fn provider_entry(provider: &str, base: Option<&Value>) -> Value {
     Value::Object(entry)
 }
 
+struct MinimalRoute<'a> {
+    provider: &'a str,
+    model: &'a str,
+    effort: &'a str,
+    fast: bool,
+    custom: Option<&'a Value>,
+    profile: &'a RouteProfile,
+    on_agent: bool,
+}
+
 /// `on_agent`: the Lead's route is an ACP agent's, which is no provider of the registry: the run's config switches the
 /// agents on instead.
-#[allow(clippy::too_many_arguments, reason = "the route's parts, each one field of the config")]
-fn minimal_config(
-    contract: &Value,
-    provider: &str,
-    model: &str,
-    effort: &str,
-    fast: bool,
-    custom: Option<&Value>,
-    profile: &RouteProfile,
-    on_agent: bool,
-) -> Value {
+fn minimal_config(contract: &Value, spec: MinimalRoute<'_>) -> Value {
+    let MinimalRoute { provider, model, effort, fast, custom, profile, on_agent } = spec;
     let agent_defaults = contract["agentDefaults"].as_object().expect("agentDefaults");
     let mut route = Map::new();
     route.insert("provider".into(), json!(provider));
@@ -425,7 +426,10 @@ impl Boundary {
         {
             return Err(format!("route \"lead\" provider \"{provider}\" is the ACP agent {}: {}", agent.label, Refusal::Off.message(agent)));
         }
-        let config = minimal_config(contract, provider, model, effort, request.fast, custom.as_ref(), &profile, agent.is_some());
+        let config = minimal_config(
+            contract,
+            MinimalRoute { provider, model, effort, fast: request.fast, custom: custom.as_ref(), profile: &profile, on_agent: agent.is_some() },
+        );
 
         // Every route, the Lead's first, runs on a provider the core knows on the run's own config (`CatalogFacts::is_known`:
         // its config load drops a route on any other, the retired local `ollama` and `lmstudio` among them, and a provider
@@ -551,21 +555,33 @@ mod auto_effort_tests {
         let contract = contract();
         let profile = RouteProfile::default();
 
-        let default_on = minimal_config(&contract, "openai", "gpt-5", "", false, None, &profile, false);
+        let default_on = minimal_config(
+            &contract,
+            MinimalRoute { provider: "openai", model: "gpt-5", effort: "", fast: false, custom: None, profile: &profile, on_agent: false },
+        );
         assert!(default_on["agent"]["presets"][0].get("effort").is_none());
         assert!(default_on["agent"]["presets"][0].get("effortAuto").is_none());
         assert!(default_on["agent"]["presets"][0].get("autoEffort").is_none());
 
-        let default_fast = minimal_config(&contract, "openai", "gpt-5", "", true, None, &profile, false);
+        let default_fast = minimal_config(
+            &contract,
+            MinimalRoute { provider: "openai", model: "gpt-5", effort: "", fast: true, custom: None, profile: &profile, on_agent: false },
+        );
         assert!(default_fast["agent"]["presets"][0].get("effortAuto").is_none());
         assert!(default_fast["agent"]["modelSettings"]["openai/gpt-5"].get("effortAuto").is_none());
 
-        let explicit = minimal_config(&contract, "openai", "gpt-5", "high", false, None, &profile, false);
+        let explicit = minimal_config(
+            &contract,
+            MinimalRoute { provider: "openai", model: "gpt-5", effort: "high", fast: false, custom: None, profile: &profile, on_agent: false },
+        );
         assert_eq!(explicit["agent"]["presets"][0]["effort"], json!("high"));
         assert_eq!(explicit["agent"]["presets"][0]["effortAuto"], json!(false));
         assert_eq!(explicit["agent"]["modelSettings"]["openai/gpt-5"]["effortAuto"], json!(false));
 
-        let auto = minimal_config(&contract, "openai", "gpt-5", "auto", false, None, &profile, false);
+        let auto = minimal_config(
+            &contract,
+            MinimalRoute { provider: "openai", model: "gpt-5", effort: "auto", fast: false, custom: None, profile: &profile, on_agent: false },
+        );
         assert!(auto["agent"]["presets"][0].get("effort").is_none());
         assert_eq!(auto["agent"]["presets"][0]["effortAuto"], json!(true));
         assert_eq!(auto["agent"]["modelSettings"]["openai/gpt-5"]["effortAuto"], json!(true));

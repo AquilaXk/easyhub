@@ -388,17 +388,17 @@ fn bind_providers(catalog: &CatalogService, providers: &Value, records: &[ModelR
     let mut custom: HashMap<String, Arc<easyhub_ai::providers::custom::listing::CustomListing>> = HashMap::new();
     for (name, cfg) in providers.as_object().into_iter().flatten().filter(|(name, _)| name.starts_with("custom-")) {
         let Ok(protocol) = serde_json::from_value(cfg["protocol"].clone()) else { continue };
-        let listing = easyhub_ai::providers::custom::listing::CustomListing::new(
-            name,
+        let listing = easyhub_ai::providers::custom::listing::CustomListing::new(easyhub_ai::providers::custom::listing::CustomListingInit {
+            id: name,
             protocol,
-            cfg["baseURL"].as_str().unwrap_or_default(),
-            Vec::new(),
-            Arc::new(Offline),
-            Arc::new(easyhub_ai::providers::connect::rewrite::StaticCredential(None)),
-            true,
+            base_url: cfg["baseURL"].as_str().unwrap_or_default(),
+            headers: Vec::new(),
+            http: Arc::new(Offline),
+            credential: Arc::new(easyhub_ai::providers::connect::rewrite::StaticCredential(None)),
+            keyless: true,
             cfg,
-            ListingLookup::new(),
-        );
+            lookup: ListingLookup::new(),
+        });
         custom.insert(name.clone(), Arc::new(listing));
     }
     catalog.bind_providers(Arc::new(move |name| {

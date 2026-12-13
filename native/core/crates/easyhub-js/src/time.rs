@@ -126,16 +126,28 @@ pub fn utc_to_ms(year: i64, month: i64, day: i64, hour: i64, minute: i64, second
     ((days * DAY_MS) + ((hour * 60 + minute) * 60 + second) * 1000 + ms) as f64
 }
 
+/// Local calendar components passed to [`local_to_utc_ms_in`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalDateTime {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+    pub hour: i64,
+    pub minute: i64,
+    pub second: i64,
+    pub ms: i64,
+}
+
 /// The time value of the fields read as local time (`new Date(y, m, d, h, mi, s, ms)`): an
 /// hour skipped by a DST change takes the offset from before the change (shifting forward),
 /// a repeated hour takes its first occurrence. `NaN` when out of range.
 pub fn local_to_utc_ms(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64, ms: i64) -> f64 {
-    local_to_utc_ms_in(local_zone(), year, month, day, hour, minute, second, ms)
+    local_to_utc_ms_in(local_zone(), LocalDateTime { year, month, day, hour, minute, second, ms })
 }
 
 /// `local_to_utc_ms` in an explicit zone.
-#[allow(clippy::too_many_arguments)]
-pub fn local_to_utc_ms_in(zone: Tz, year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64, ms: i64) -> f64 {
+pub fn local_to_utc_ms_in(zone: Tz, dt: LocalDateTime) -> f64 {
+    let LocalDateTime { year, month, day, hour, minute, second, ms } = dt;
     let wall = utc_to_ms(year, month, day, hour, minute, second, ms) as i64;
     let Some(naive) = DateTime::from_timestamp_millis(wall).map(|t| t.naive_utc()) else {
         // Beyond the calendar chrono represents (the last ~270k years): the rules repeat every
@@ -189,7 +201,7 @@ fn parsed_date_time(zone: Tz, parsed: Option<date_parser::Parsed>) -> f64 {
     let (hour, minute, second, milli) = (i64::from(p.hour), i64::from(p.minute), i64::from(p.second), i64::from(p.millisecond));
     match p.utc_offset_secs {
         Some(offset) => time_clip(utc_to_ms(year, month, day, hour, minute, second, milli) - f64::from(offset) * 1000.0),
-        None => local_to_utc_ms_in(zone, year, month, day, hour, minute, second, milli),
+        None => local_to_utc_ms_in(zone, LocalDateTime { year, month, day, hour, minute, second, ms: milli }),
     }
 }
 

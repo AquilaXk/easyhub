@@ -536,20 +536,35 @@ impl ColorSpace {
         }
         Ok(())
     }
+}
 
+/// Indexing and pixel-stride options for [`ColorSpace::get_rgb_buffer`].
+#[derive(Clone, Copy, Debug)]
+pub struct RgbBufferSpec {
+    pub src_offset: usize,
+    pub count: usize,
+    pub dest_offset: usize,
+    pub bits: u32,
+    pub alpha01: usize,
+}
+
+/// Dimensions and layout options for [`ColorSpace::fill_rgb`].
+#[derive(Clone, Copy, Debug)]
+pub struct FillRgbSpec {
+    pub original_width: usize,
+    pub original_height: usize,
+    pub width: usize,
+    pub height: usize,
+    pub actual_height: usize,
+    pub bpc: u32,
+    pub alpha01: usize,
+}
+
+impl ColorSpace {
     /// `getRgbBuffer`: `count` colours of `bits`-bit components (`src` holds the integer components) into `dest`,
     /// `3 + alpha01` bytes apart.
-    #[allow(clippy::too_many_arguments)]
-    pub fn get_rgb_buffer<T: Copy + Into<f64>>(
-        &self,
-        src: &[T],
-        src_offset: usize,
-        count: usize,
-        dest: &mut [u8],
-        dest_offset: usize,
-        bits: u32,
-        alpha01: usize,
-    ) -> Result<()> {
+    pub fn get_rgb_buffer<T: Copy + Into<f64>>(&self, src: &[T], dest: &mut [u8], spec: RgbBufferSpec) -> Result<()> {
+        let RgbBufferSpec { src_offset, count, dest_offset, bits, alpha01 } = spec;
         let max_value = ((1u64 << bits.min(31)) - 1) as f64;
         let scale = 1.0 / max_value;
         match &self.kind {
@@ -635,7 +650,7 @@ impl ColorSpace {
                 }
             }
             Kind::Alternate(a) => {
-                return alternate_rgb_buffer(a, src, src_offset, count, dest, dest_offset, alpha01, scale);
+                return alternate_rgb_buffer(a, src, dest, spec, scale);
             }
         }
         Ok(())
@@ -643,19 +658,8 @@ impl ColorSpace {
 
     /// `fillRgb`: the colours of an image's components (`comps`, `bpc` bits each) as RGB(A) bytes in `dest`, resized
     /// from `original_width x original_height` to `width x height` when they differ.
-    #[allow(clippy::too_many_arguments)]
-    pub fn fill_rgb<T: Copy + Into<f64> + Into<u32>>(
-        &self,
-        dest: &mut [u8],
-        original_width: usize,
-        original_height: usize,
-        width: usize,
-        height: usize,
-        actual_height: usize,
-        bpc: u32,
-        comps: &[T],
-        alpha01: usize,
-    ) -> Result<()> {
+    pub fn fill_rgb<T: Copy + Into<f64> + Into<u32>>(&self, dest: &mut [u8], comps: &[T], spec: FillRgbSpec) -> Result<()> {
+        let FillRgbSpec { original_width, original_height, width, height, actual_height, bpc, alpha01 } = spec;
         if matches!(self.kind, Kind::Rgba) {
             if original_height != height || original_width != width {
                 resize_rgba_image(&to_bytes(comps), dest, original_width, original_height, width, height, alpha01);
@@ -673,7 +677,7 @@ impl ColorSpace {
         } else if self.num_comps() == 1 && count > number_of_colors && self.name() != "DeviceGray" && self.name() != "DeviceRGB" {
             let all_colors: Vec<u32> = (0..number_of_colors as u32).collect();
             let mut color_map = vec![0u8; number_of_colors * 3];
-            self.get_rgb_buffer(&all_colors, 0, number_of_colors, &mut color_map, 0, bpc, 0)?;
+            self.get_rgb_buffer(&all_colors, &mut color_map, RgbBufferSpec { src_offset: 0, count: number_of_colors, dest_offset: 0, bits: bpc, alpha01: 0 })?;
             if !needs_resizing {
                 let mut dest_pos = 0;
                 for i in 0..count {
@@ -698,10 +702,10 @@ impl ColorSpace {
                 rgb_buf = Some(buffer);
             }
         } else if !needs_resizing {
-            self.get_rgb_buffer(comps, 0, width * actual_height, dest, 0, bpc, alpha01)?;
+            self.get_rgb_buffer(comps, dest, RgbBufferSpec { src_offset: 0, count: width * actual_height, dest_offset: 0, bits: bpc, alpha01 })?;
         } else {
             let mut buffer = vec![0u8; count * 3];
-            self.get_rgb_buffer(comps, 0, count, &mut buffer, 0, bpc, 0)?;
+            self.get_rgb_buffer(comps, &mut buffer, RgbBufferSpec { src_offset: 0, count, dest_offset: 0, bits: bpc, alpha01: 0 })?;
             rgb_buf = Some(buffer);
         }
         if let Some(rgb_buf) = rgb_buf {
@@ -757,17 +761,8 @@ fn is_default_decode(decode: Option<&[f64]>, num_comps: usize) -> bool {
 }
 
 /// `AlternateCS.getRgbBuffer`.
-#[allow(clippy::too_many_arguments)]
-fn alternate_rgb_buffer<T: Copy + Into<f64>>(
-    a: &Alternate,
-    src: &[T],
-    src_offset: usize,
-    count: usize,
-    dest: &mut [u8],
-    dest_offset: usize,
-    alpha01: usize,
-    scale: f64,
-) -> Result<()> {
+fn alternate_rgb_buffer<T: Copy + Into<f64>>(a: &Alternate, src: &[T], dest: &mut [u8], spec: RgbBufferSpec, scale: f64) -> Result<()> {
+    let RgbBufferSpec { src_offset, count, dest_offset, alpha01, .. } = spec;
     let base = &a.base;
     let base_num = base.num_comps();
     let uses_zero_to_one = base.uses_zero_to_one_range();
@@ -797,7 +792,7 @@ fn alternate_rgb_buffer<T: Copy + Into<f64>>(
         }
     }
     if !passthrough {
-        base.get_rgb_buffer(&staging, 0, count, dest, dest_offset, 8, alpha01)?;
+        base.get_rgb_buffer(&staging, dest, RgbBufferSpec { src_offset: 0, count, dest_offset, bits: 8, alpha01 })?;
     }
     Ok(())
 }
@@ -1043,7 +1038,7 @@ fn parse_indexed(cs: &[Obj], xref: &Xref, resources: Option<&Dict>, depth: usize
         _ => return Err(format_error("IndexedCS - unrecognized lookup table")),
     }
     let mut rgb_lookup = vec![0u8; count * 3];
-    base.get_rgb_buffer(&palette, 0, count, &mut rgb_lookup, 0, 8, 0)?;
+    base.get_rgb_buffer(&palette, &mut rgb_lookup, RgbBufferSpec { src_offset: 0, count, dest_offset: 0, bits: 8, alpha01: 0 })?;
     Ok(ColorSpace { kind: Kind::Indexed(Indexed { high_val, rgb_lookup }) })
 }
 
@@ -1218,10 +1213,11 @@ mod tests {
     fn rgb_buffer_passthrough_and_scaling() {
         let rgb = ColorSpace::rgb();
         let mut dest = [0u8; 6];
-        rgb.get_rgb_buffer(&[10u8, 20, 30, 40, 50, 60], 0, 2, &mut dest, 0, 8, 0).expect("converts");
+        rgb.get_rgb_buffer(&[10u8, 20, 30, 40, 50, 60], &mut dest, RgbBufferSpec { src_offset: 0, count: 2, dest_offset: 0, bits: 8, alpha01: 0 })
+            .expect("converts");
         assert_eq!(dest, [10, 20, 30, 40, 50, 60]);
         let mut with_alpha = [9u8; 8];
-        rgb.get_rgb_buffer(&[15u8, 0, 7], 0, 1, &mut with_alpha, 0, 4, 1).expect("converts");
+        rgb.get_rgb_buffer(&[15u8, 0, 7], &mut with_alpha, RgbBufferSpec { src_offset: 0, count: 1, dest_offset: 0, bits: 4, alpha01: 1 }).expect("converts");
         assert_eq!(with_alpha, [255, 0, 119, 9, 9, 9, 9, 9]);
     }
 
@@ -1229,7 +1225,7 @@ mod tests {
     fn gray_buffer_scales_by_bit_depth() {
         let gray = ColorSpace::gray();
         let mut dest = [0u8; 6];
-        gray.get_rgb_buffer(&[1u8, 0], 0, 2, &mut dest, 0, 1, 0).expect("converts");
+        gray.get_rgb_buffer(&[1u8, 0], &mut dest, RgbBufferSpec { src_offset: 0, count: 2, dest_offset: 0, bits: 1, alpha01: 0 }).expect("converts");
         assert_eq!(dest, [255, 255, 255, 0, 0, 0]);
     }
 
@@ -1324,7 +1320,9 @@ mod tests {
         let space = indexed();
         let comps: Vec<u8> = vec![0, 1, 2, 2, 1, 0];
         let mut dest = vec![0u8; 6 * 3];
-        space.fill_rgb(&mut dest, 3, 2, 3, 2, 2, 2, &comps, 0).expect("fills");
+        space
+            .fill_rgb(&mut dest, &comps, FillRgbSpec { original_width: 3, original_height: 2, width: 3, height: 2, actual_height: 2, bpc: 2, alpha01: 0 })
+            .expect("fills");
         assert_eq!(&dest[..9], &[10, 11, 12, 20, 21, 22, 30, 31, 32]);
         assert_eq!(&dest[9..], &[30, 31, 32, 20, 21, 22, 10, 11, 12]);
     }
@@ -1335,7 +1333,8 @@ mod tests {
         let comps: Vec<u8> = vec![1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4];
         let mut dest = vec![0u8; 3 * 2];
         // a 2x2 image shown as 2x1: the first row's two pixels... the second output row does not exist
-        rgb.fill_rgb(&mut dest, 2, 2, 2, 1, 1, 8, &comps, 0).expect("fills");
+        rgb.fill_rgb(&mut dest, &comps, FillRgbSpec { original_width: 2, original_height: 2, width: 2, height: 1, actual_height: 1, bpc: 8, alpha01: 0 })
+            .expect("fills");
         assert_eq!(dest, vec![1, 1, 1, 2, 2, 2]);
     }
 }

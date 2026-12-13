@@ -51,7 +51,7 @@ pub(crate) enum SlideObject {
     Text(TextObject),
     Table(TableObject),
     Image(ImageObject),
-    Chart(Chart),
+    Chart(Box<Chart>),
     Notes(String),
 }
 
@@ -107,7 +107,7 @@ impl Slide {
     /// The charts of the slide in the order they were added (`slide._relsChart`).
     pub(crate) fn charts(&self) -> impl Iterator<Item = &Chart> {
         self.objects.iter().filter_map(|object| match object {
-            SlideObject::Chart(chart) => Some(chart),
+            SlideObject::Chart(chart) => Some(chart.as_ref()),
             _ => None,
         })
     }
@@ -116,7 +116,7 @@ impl Slide {
     pub(crate) fn add_chart(&mut self, kind: ChartKind, data: Vec<ChartData>, options: ChartOptions, id: usize) -> Result<(), String> {
         let before = self.charts().count();
         let chart = Chart::new(kind, data, options, id, self.next_rel_id(), before)?;
-        self.objects.push(SlideObject::Chart(chart));
+        self.objects.push(SlideObject::Chart(Box::new(chart)));
         Ok(())
     }
 

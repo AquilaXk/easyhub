@@ -507,7 +507,7 @@ impl RunObserver for PortObserver {
                 self.open_task_waits(&calls);
             }
             RunEvent::ToolResult { call_id, .. } => self.settle_task_wait(&call_id, None),
-            RunEvent::EarlyResult(message) => self.early_notice(None, message, true),
+            RunEvent::EarlyResult(message) => self.early_notice(None, *message, true),
             _ => {}
         }
     }

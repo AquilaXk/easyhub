@@ -293,12 +293,11 @@ pub fn authorize_url(redirect_uri: &str, challenge: &str, state: &str) -> String
 
 /// How the token endpoint failed.
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant, reason = "Forward canonical ProviderError from the token endpoint without a second allocation for this private classifier")]
 enum TokenFailure {
     /// The grant is dead: the user must sign in again. Carries the message the sign-in prompt shows.
     Dead(String, u16),
     /// Try again later, or a rejection that states no reason.
-    Failed(ProviderError),
+    Failed(Box<ProviderError>),
 }
 
 /// Which flow a token response belongs to; Node reads the two differently.
@@ -418,7 +417,7 @@ fn token_failure(status: u16, body: &[u8]) -> TokenFailure {
     let mut err = ProviderError::new(kind, DeliveryState::Accepted);
     err.status = Some(status);
     err.message = format!("Anthropic OAuth token endpoint {status}");
-    TokenFailure::Failed(err)
+    TokenFailure::Failed(Box::new(err))
 }
 
 /// A refused refresh (`_refreshOAuthCredentialsUnlocked`): a dead grant by `isDefinitiveOAuthFailure` carries the
@@ -432,7 +431,7 @@ fn refresh_failure(status: u16, body: &[u8], previous: &StoredOAuth, cli_version
     let mut err = ProviderError::new(kind, DeliveryState::Accepted);
     err.status = Some(status);
     err.message = message;
-    TokenFailure::Failed(err)
+    TokenFailure::Failed(Box::new(err))
 }
 
 /// One POST to the token endpoint and its parse into the credential that
@@ -456,9 +455,9 @@ async fn token_call(
         if flow == TokenFlow::Refresh && error.timed_out {
             error.message = "Anthropic OAuth token refresh timed out after 30000ms".to_owned();
         }
-        TokenFailure::Failed(error)
+        TokenFailure::Failed(Box::new(error))
     })?;
-    let reply = response.read_all().await.map_err(TokenFailure::Failed)?;
+    let reply = response.read_all().await.map_err(|err| TokenFailure::Failed(Box::new(err)))?;
     let status = reply.status.unwrap_or(0);
     if !(200..300).contains(&status) {
         return Err(match flow {
@@ -467,7 +466,7 @@ async fn token_call(
         });
     }
     let parsed: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
-    apply_token_response(previous, &parsed, now, flow).map_err(TokenFailure::Failed)
+    apply_token_response(previous, &parsed, now, flow).map_err(|err| TokenFailure::Failed(Box::new(err)))
 }
 
 // Session
@@ -544,7 +543,7 @@ impl RefreshParts {
                 mark_reauth_required(&self.file, &stored, status).await?;
                 Err(auth_error(&message, true))
             }
-            Err(TokenFailure::Failed(err)) => Err(err),
+            Err(TokenFailure::Failed(err)) => Err(*err),
         }
     }
 }

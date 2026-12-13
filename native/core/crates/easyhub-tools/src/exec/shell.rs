@@ -75,13 +75,13 @@ use super::invocation::filter_rescue_note;
 use super::invocation::frame_powershell_with_setup;
 use super::invocation::render_powershell_skill_function;
 use super::invocation::wrap_with_snapshot;
-use super::jobs::ExecRuntime;
 use super::jobs::ExitFacts;
 use super::jobs::Job;
 use super::jobs::ReadOptions;
 use super::jobs::StartError;
 use super::jobs::shown_path;
 use super::jobs::signal_name;
+use super::jobs::{ExecRuntime, QueuedJobSpec, StartJobSpec};
 use super::normalize_string_list_args;
 use super::psfix::powershell_bashism_hint;
 use super::psfix::rewrite_wmic_process;
@@ -694,18 +694,17 @@ async fn compaction_of(runtime: &ExecRuntime, ctx: &ToolContext, command: &str, 
     still_worthwhile(out, err, &plan, &hint).then_some(Compaction { plan, recovery })
 }
 
-/// Result of a finished foreground command (`renderCompletedResult`).
-#[allow(clippy::too_many_arguments, reason = "Preserve the existing process ownership and result-rendering boundary and its explicit call arguments.")]
-async fn completed(
-    runtime: &Arc<ExecRuntime>,
-    ctx: &ToolContext,
-    job: &Arc<Job>,
-    command: &str,
-    analysis_command: &str,
-    tee_path: Option<&Path>,
-    rewrite_note: &str,
+struct CompletedCommand<'a> {
+    command: &'a str,
+    analysis_command: &'a str,
+    tee_path: Option<&'a Path>,
+    rewrite_note: &'a str,
     timeout_ms: u64,
-) -> ToolOutcome {
+}
+
+/// Result of a finished foreground command (`renderCompletedResult`).
+async fn completed(runtime: &Arc<ExecRuntime>, ctx: &ToolContext, job: &Arc<Job>, info: CompletedCommand<'_>) -> ToolOutcome {
+    let CompletedCommand { command, analysis_command, tee_path, rewrite_note, timeout_ms } = info;
     let (compaction, cached) = match job.exit() {
         Some(ProcessExit { killed: None, status: ExitStatus::Code(0) }) => try_compaction(runtime, ctx, job, command).await,
         _ => (None, None),
@@ -1043,21 +1042,25 @@ struct FedScript {
     body: String,
 }
 
+struct ShellSpecInput<'a> {
+    thread_id: &'a ThreadId,
+    call_id: &'a ToolCallId,
+    command: &'a str,
+    shell_program: String,
+    cwd: &'a AbsPath,
+    launcher_dir: Option<&'a Path>,
+}
+
 /// The spec, the filter-rescue tee file and the PowerShell script fed on stdin to `POWERSHELL_BOOTSTRAP` (Node's fresh
 /// pwsh spawn, `shell-run-spawn.mjs`).
-#[allow(clippy::too_many_arguments, reason = "Shared by foreground and queued background shell spawns without coupling to ToolContext.")]
 async fn shell_command_spec(
     runtime: &ExecRuntime,
     processes: &Arc<dyn ProcessManager>,
     cancel: &CancellationToken,
-    thread_id: &ThreadId,
-    call_id: &ToolCallId,
-    command: &str,
-    shell_program: String,
-    cwd: &AbsPath,
-    launcher_dir: Option<&Path>,
+    input: ShellSpecInput<'_>,
     env: &mut EnvSpec,
 ) -> (CommandSpec, Option<PathBuf>, Option<FedScript>) {
+    let ShellSpecInput { thread_id, call_id, command, shell_program, cwd, launcher_dir } = input;
     let skill = runtime.config.skill_runtime.as_ref();
     if runtime.config.windows && runtime.config.powershell {
         // Filter-swallow rescue: tee the unfiltered producer stream of an exactly-recognised filter pipeline, so a
@@ -1163,20 +1166,24 @@ struct SpawnPlan {
     fed_script: Option<FedScript>,
 }
 
-#[allow(clippy::too_many_arguments, reason = "Shared by foreground and queued background shell spawns without coupling to ToolContext.")]
+struct PrepareSpawnInput<'a> {
+    thread_id: &'a ThreadId,
+    call_id: &'a ToolCallId,
+    command: &'a str,
+    shell_program: String,
+    cwd: &'a AbsPath,
+    vars: &'a [(String, String)],
+    scratch: Option<&'a Path>,
+    launcher_dir: Option<&'a Path>,
+}
+
 async fn prepare_shell_spawn(
     runtime: &ExecRuntime,
     processes: &Arc<dyn ProcessManager>,
     cancel: &CancellationToken,
-    thread_id: &ThreadId,
-    call_id: &ToolCallId,
-    command: &str,
-    shell_program: String,
-    cwd: &AbsPath,
-    vars: &[(String, String)],
-    scratch: Option<&Path>,
-    launcher_dir: Option<&Path>,
+    input: PrepareSpawnInput<'_>,
 ) -> SpawnPlan {
+    let PrepareSpawnInput { thread_id, call_id, command, shell_program, cwd, vars, scratch, launcher_dir } = input;
     let mut env = shell_env(
         vars,
         &ShellEnv { cwd: &cwd.as_path().to_string_lossy(), windows: runtime.config.windows, scratch_dir: scratch, skill_launcher_dir: launcher_dir },
@@ -1187,7 +1194,9 @@ async fn prepare_shell_spawn(
         plan_direct_exe(runtime.config.lanes.spawn, cancel, command, runtime.config.windows, runtime.config.powershell, cwd.as_path(), &path_value).await;
     let (spec, tee_path, fed_script) = match direct {
         Some(direct) => (CommandSpec::Argv { program: direct.exe.to_string_lossy().into_owned(), args: direct.argv }, None, None),
-        None => shell_command_spec(runtime, processes, cancel, thread_id, call_id, command, shell_program, cwd, launcher_dir, &mut env).await,
+        None => {
+            shell_command_spec(runtime, processes, cancel, ShellSpecInput { thread_id, call_id, command, shell_program, cwd, launcher_dir }, &mut env).await
+        }
     };
     SpawnPlan { spec, env, tee_path, fed_script }
 }
@@ -1237,14 +1246,16 @@ async fn run_queued_shell(q: QueuedShell) {
         &q.runtime,
         &q.processes,
         &q.queued_cancel,
-        &q.thread_id,
-        &q.call_id,
-        &q.command,
-        q.shell_program,
-        &q.cwd,
-        &q.vars,
-        q.scratch.as_deref(),
-        q.launcher_dir.as_deref(),
+        PrepareSpawnInput {
+            thread_id: &q.thread_id,
+            call_id: &q.call_id,
+            command: &q.command,
+            shell_program: q.shell_program,
+            cwd: &q.cwd,
+            vars: &q.vars,
+            scratch: q.scratch.as_deref(),
+            launcher_dir: q.launcher_dir.as_deref(),
+        },
     )
     .await;
     if q.queued_cancel.is_cancelled() {
@@ -1546,15 +1557,15 @@ impl ShellTool {
                         ),
                     ));
                 }
-                let (job, queued_cancel, logs) = runtime.start_queued(
-                    task_id.clone(),
-                    command.clone(),
-                    cwd.as_path().to_string_lossy().into_owned(),
-                    ctx.thread_id.clone(),
-                    time_limit.max(background_limit),
-                    ctx.review.clone(),
-                    ctx.options.notify.clone(),
-                );
+                let (job, queued_cancel, logs) = runtime.start_queued(QueuedJobSpec {
+                    task_id: task_id.clone(),
+                    command: command.clone(),
+                    cwd: cwd.as_path().to_string_lossy().into_owned(),
+                    owner: ctx.thread_id.clone(),
+                    time_limit_ms: time_limit.max(background_limit),
+                    review: ctx.review.clone(),
+                    notify: ctx.options.notify.clone(),
+                });
                 drop(easyhub_rt::spawn(
                     "shell-queued",
                     easyhub_rt::TaskClass::Work,
@@ -1593,14 +1604,16 @@ impl ShellTool {
             runtime,
             &ctx.processes,
             &ctx.cancel,
-            &ctx.thread_id,
-            &ctx.call_id,
-            &command,
-            shell_program,
-            &cwd,
-            &vars,
-            scratch.as_deref(),
-            launcher_dir.as_deref(),
+            PrepareSpawnInput {
+                thread_id: &ctx.thread_id,
+                call_id: &ctx.call_id,
+                command: &command,
+                shell_program,
+                cwd: &cwd,
+                vars: &vars,
+                scratch: scratch.as_deref(),
+                launcher_dir: launcher_dir.as_deref(),
+            },
         )
         .await;
         if ctx.cancel.is_cancelled() {
@@ -1637,16 +1650,18 @@ impl ShellTool {
         let started = runtime
             .start(
                 &ctx.processes,
-                request,
-                standby,
-                task_id,
-                command.clone(),
-                ctx.thread_id.clone(),
-                time_limit.max(background_limit),
-                ctx.review.clone(),
-                ctx.options.notify.clone(),
+                StartJobSpec {
+                    request,
+                    standby,
+                    task_id,
+                    command: command.clone(),
+                    owner: ctx.thread_id.clone(),
+                    time_limit_ms: time_limit.max(background_limit),
+                    review: ctx.review.clone(),
+                    notify: ctx.options.notify.clone(),
+                    spawn_limit: start_limit,
+                },
                 &ctx.cancel,
-                start_limit,
             )
             .await;
         let job = match started {
@@ -1707,7 +1722,19 @@ impl ShellTool {
                     drop(lease);
                     runtime.release(&job.id);
                     if ended_by_run_limit(&job) {
-                        return completed(runtime, ctx, &job, &command, &analysis_command, tee_path.as_deref(), &rewrite_note, time_limit).await;
+                        return completed(
+                            runtime,
+                            ctx,
+                            &job,
+                            CompletedCommand {
+                                command: &command,
+                                analysis_command: &analysis_command,
+                                tee_path: tee_path.as_deref(),
+                                rewrite_note: &rewrite_note,
+                                timeout_ms: time_limit,
+                            },
+                        )
+                        .await;
                     }
                     if let Some(tee) = tee_path.clone() {
                         runtime.remove_when_settled(&job, tee).await;
@@ -1717,14 +1744,38 @@ impl ShellTool {
                 () = job.settled() => {
                     drop(lease);
                     runtime.release(&job.id);
-                    return completed(runtime, ctx, &job, &command, &analysis_command, tee_path.as_deref(), &rewrite_note, time_limit).await;
+                    return completed(
+                            runtime,
+                            ctx,
+                            &job,
+                            CompletedCommand {
+                                command: &command,
+                                analysis_command: &analysis_command,
+                                tee_path: tee_path.as_deref(),
+                                rewrite_note: &rewrite_note,
+                                timeout_ms: time_limit,
+                            },
+                        )
+                        .await;
                 }
                 // Ahead of the two promotions below: a cancelled call that is also due for the background is killed, never left
                 // running behind a call that was cancelled.
                 () = ctx.cancel.cancelled() => {
                     cancel_foreground(runtime, ctx, &job).await;
                     drop(lease);
-                    return completed(runtime, ctx, &job, &command, &analysis_command, tee_path.as_deref(), &rewrite_note, time_limit).await;
+                    return completed(
+                            runtime,
+                            ctx,
+                            &job,
+                            CompletedCommand {
+                                command: &command,
+                                analysis_command: &analysis_command,
+                                tee_path: tee_path.as_deref(),
+                                rewrite_note: &rewrite_note,
+                                timeout_ms: time_limit,
+                            },
+                        )
+                        .await;
                 }
                 () = hold_timer => {
                     reason = ends.map_or(PromotionReason::Threshold, |(_, reason)| reason);
@@ -1759,7 +1810,19 @@ impl ShellTool {
                     drop(lease);
                 }
             }
-            return completed(runtime, ctx, &job, &command, &analysis_command, tee_path.as_deref(), &rewrite_note, time_limit).await;
+            return completed(
+                runtime,
+                ctx,
+                &job,
+                CompletedCommand {
+                    command: &command,
+                    analysis_command: &analysis_command,
+                    tee_path: tee_path.as_deref(),
+                    rewrite_note: &rewrite_note,
+                    timeout_ms: time_limit,
+                },
+            )
+            .await;
         }
         let promoted = runtime.now_ms();
         if job.detach(promoted) {
@@ -1783,7 +1846,19 @@ impl ShellTool {
         } else {
             drop(lease);
             runtime.release(&job.id);
-            completed(runtime, ctx, &job, &command, &analysis_command, tee_path.as_deref(), &rewrite_note, time_limit).await
+            completed(
+                runtime,
+                ctx,
+                &job,
+                CompletedCommand {
+                    command: &command,
+                    analysis_command: &analysis_command,
+                    tee_path: tee_path.as_deref(),
+                    rewrite_note: &rewrite_note,
+                    timeout_ms: time_limit,
+                },
+            )
+            .await
         }
     }
 }

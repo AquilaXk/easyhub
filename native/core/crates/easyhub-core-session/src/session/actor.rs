@@ -334,12 +334,11 @@ pub(super) struct AfterCompaction {
 
 /// One thing the scheduled compaction holds: a request, or an admitted retry turn (Node's
 /// `retryFailedTurn` enqueues it and its `runtime.ask` waits on the gate like any ask).
-#[allow(clippy::large_enum_variant, reason = "Retain the existing queued request/retry ownership without adding a separate allocation for each retry")]
 pub(super) enum Waiting {
-    Request(CoreRequest, Waiter),
+    Request(Box<CoreRequest>, Waiter),
     /// The idle plan of a person's clear ([`Inbox::ForkPlan`]).
     Plan(oneshot::Sender<Result<ForkSource, CoreError>>),
-    Retry(super::quota_lane::RetryTurn),
+    Retry(Box<super::quota_lane::RetryTurn>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -412,21 +411,22 @@ pub(crate) struct RetryWait {
     work: WorkRef,
 }
 
+pub(crate) struct InitCreate {
+    pub session: Record,
+    pub tx: Option<Waiter>,
+    pub value: Value,
+    /// What the tool seed opened; kept once the `session` record is durable, abandoned if it fails.
+    pub seed: Option<super::seams::SeededThread>,
+    /// The settings counter followed from when the creation began (`CreateSpec::settings`).
+    pub settings: Option<SettingsFollow>,
+    /// A heir Node creates in memory whatever its save does (`inheritSession`): answered and held on a failed barrier.
+    pub kept: bool,
+}
+
 /// What the actor does first.
-#[allow(clippy::large_enum_variant, reason = "Preserve the session-create state and its record ownership without a new allocation at the actor boundary")]
 pub(crate) enum Init {
     /// A new thread: its `session` record, answered with `value` once durable.
-    Create {
-        session: Record,
-        tx: Option<Waiter>,
-        value: Value,
-        /// What the tool seed opened; kept once the `session` record is durable, abandoned if it fails.
-        seed: Option<super::seams::SeededThread>,
-        /// The settings counter followed from when the creation began (`CreateSpec::settings`).
-        settings: Option<SettingsFollow>,
-        /// A heir Node creates in memory whatever its save does (`inheritSession`): answered and held on a failed barrier.
-        kept: bool,
-    },
+    Create(Box<InitCreate>),
     /// An opened log: interrupted runs and their approvals are recovered (P §5.2, §8.2); the
     /// ops its scope fenced are refused from the start (P §9.4).
     /// `ready` is told once the recovery is saved (or failed): the opener returns the thread only then.
@@ -830,11 +830,10 @@ struct Plan {
     prompt: Option<String>,
 }
 
-#[allow(clippy::large_enum_variant, reason = "Retain the existing run-plan state by value without boxing each TurnInput")]
 enum PlanKind {
     /// The input as the message is built from it, how many of its images went without their original, the op, and whether a
     /// person typed it.
-    StartRun(TurnInput, u32, Option<OpRef>, bool),
+    StartRun(Box<TurnInput>, u32, Option<OpRef>, bool),
     /// A worker's wake: the queued completions its turn takes as its input, the op, and the wake's submission.
     StartWake(Vec<super::state::Queued>, Option<OpRef>, String),
     /// Records with their class, display and accept-time notes, then view-only changes.
@@ -1153,10 +1152,6 @@ impl Drop for DecisionEnd {
 pub(crate) type RecoveredRun = (String, super::seams::CrashedRows, Option<serde_json::Map<String, Value>>);
 
 /// Results of lane jobs the actor submitted.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "Keep the established actor completion message and encoded record by value; boxing changes the mailbox representation and allocates on every encoded result"
-)]
 pub(crate) enum JobDone {
     /// A clear whose plan the gate held has ended ([`ClearHold`]): turns may start again.
     ClearSettled,
@@ -1194,13 +1189,13 @@ pub(crate) enum JobDone {
     Encoded {
         id: u64,
         /// The encoding, the live items, and the record as the log stores it when that differs.
-        result: Result<EncodedBundle, CoreError>,
+        result: Result<Box<EncodedBundle>, CoreError>,
     },
     /// The items of a call's early result row, and the row (`None`: the cpu lane could not run it).
     EarlyShown {
         place: u64,
         turn: TurnId,
-        shown: Option<(Vec<Shown>, ItemRecord)>,
+        shown: Option<Box<(Vec<Shown>, ItemRecord)>>,
     },
     PromptSession {
         session: Vec<String>,
@@ -2153,21 +2148,35 @@ impl SaveRisk {
 #[cfg(test)]
 mod save_risk_tests;
 
+/// Construction inputs for [`SessionActor::new`].
+pub struct ActorInit {
+    pub id: ThreadId,
+    pub deps: Arc<SessionDeps>,
+    pub cell: Arc<ControlCell>,
+    pub feed: Arc<dyn Feed>,
+    pub epoch: FeedEpoch,
+    pub lineage: Lineage,
+    pub log_id: String,
+    pub acked_end: u64,
+    pub state: SessionState,
+    pub surface: watch::Sender<Arc<SessionSurface>>,
+    pub ch: ActorChannels,
+}
+
+struct TaskNotificationInput<'a> {
+    surface: &'a str,
+    task_id: String,
+    status: String,
+    text: String,
+    origin: Option<&'static str>,
+    hop: u32,
+    live: bool,
+    durable: Option<oneshot::Sender<Result<(), RunError>>>,
+}
+
 impl SessionActor {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        id: ThreadId,
-        deps: Arc<SessionDeps>,
-        cell: Arc<ControlCell>,
-        feed: Arc<dyn Feed>,
-        epoch: FeedEpoch,
-        lineage: Lineage,
-        log_id: String,
-        acked_end: u64,
-        state: SessionState,
-        surface: watch::Sender<Arc<SessionSurface>>,
-        ch: ActorChannels,
-    ) -> Self {
+    pub fn new(init: ActorInit) -> Self {
+        let ActorInit { id, deps, cell, feed, epoch, lineage, log_id, acked_end, state, surface, ch } = init;
         // The owner's start is stamped by the first session of the process (`PENDING_PROCESS_START_MS`).
         pending::owner_started_ms(deps.clock.now_ms());
         let (jobs_tx, jobs_rx) = mpsc::unbounded_channel();
@@ -2481,7 +2490,8 @@ impl SessionActor {
         let mut created_at = None;
         self.restored_queue = matches!(init, Init::Open { .. });
         match init {
-            Init::Create { session, tx, value, seed, settings, kept } => {
+            Init::Create(create) => {
+                let InitCreate { session, tx, value, seed, settings, kept } = *create;
                 self.seed = seed;
                 self.uncreated = true;
                 created_at = settings;
@@ -3058,7 +3068,7 @@ impl SessionActor {
         };
         // Never cancelled: the record is the actor's to commit whatever becomes of its turn.
         easyhub_core_base::support::lane_job(self.deps.lanes.cpu, "record-encode", &CancellationToken::new(), encode, move |result| {
-            let _ = jobs.send(JobDone::Encoded { id: entry, result: result.and_then(|encoded| encoded) });
+            let _ = jobs.send(JobDone::Encoded { id: entry, result: result.and_then(|encoded| encoded).map(Box::new) });
         });
     }
 
@@ -3083,7 +3093,7 @@ impl SessionActor {
             JobDone::StoredLooked { req, tx, attempt, found } => self.stored_looked(req, tx, attempt, found),
             // An encode is pure and its entry's id is never reused: a result whose entry a failed barrier dropped finds
             // none, and one whose entry was kept through a held barrier still lands.
-            JobDone::Encoded { id, result } => self.encode_done(id, result),
+            JobDone::Encoded { id, result } => self.encode_done(id, result.map(|bundle| *bundle)),
             // A list computed off the actor can land after a mark that its rows predate: it takes the marks here.
             JobDone::PromptSession { session, publish } => {
                 let session = self.redacted_session_prompts(&session);
@@ -3157,7 +3167,8 @@ impl SessionActor {
             JobDone::GoalSettled(goal) => self.goal_turn_settled(goal),
             JobDone::GoalSeen(None) => {}
             JobDone::EarlyShown { turn, shown, .. } => {
-                if let Some((shown, record)) = shown {
+                if let Some(boxed) = shown {
+                    let (shown, record) = *boxed;
                     self.early_shown(&turn, &record, shown);
                 }
             }
@@ -5537,7 +5548,7 @@ impl SessionActor {
             Inbox::SetupUiRequest { id, window } => self.setup_ui_request(id, window),
             Inbox::SetupUiSettled { id } => self.setup_ui_settled(&id),
             Inbox::TaskNotification { surface, task_id, status, text, origin, hop, live, durable } => {
-                self.task_notification(&surface, task_id, status, text, origin, hop, live, durable)
+                self.task_notification(TaskNotificationInput { surface: &surface, task_id, status, text, origin, hop, live, durable })
             }
             Inbox::AgentActivity { named } => self.agent_activity(named),
             Inbox::CompletionsHeld(held) => self.receipts_listed(held),
@@ -5761,18 +5772,8 @@ impl SessionActor {
         body.pointer(CARD_ID).is_some_and(Value::is_string)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn task_notification(
-        &mut self,
-        surface: &str,
-        task_id: String,
-        status: String,
-        text: String,
-        origin: Option<&'static str>,
-        hop: u32,
-        live: bool,
-        durable: Option<oneshot::Sender<Result<(), RunError>>>,
-    ) {
+    fn task_notification(&mut self, input: TaskNotificationInput<'_>) {
+        let TaskNotificationInput { surface, task_id, status, text, origin, hop, live, durable } = input;
         // The listener's card for this completion is this notification's to use, whether or not it queues anything.
         let listened = self.listened.remove(&task_id);
         // A closing or closed owner never queues a completion (`notification-bus.mjs` `notifySessionCompletion`: `if

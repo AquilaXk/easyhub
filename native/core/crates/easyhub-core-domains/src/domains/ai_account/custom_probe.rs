@@ -73,10 +73,9 @@ pub struct CustomProbes {
 }
 
 /// What stops a bounded step: its own failure, or the clock (`EPROVIDERTIMEOUT`).
-#[allow(clippy::large_enum_variant, reason = "retain the canonical ProviderError payload and existing private stop layout without a new per-error allocation")]
 enum Stopped {
     Timeout(String),
-    Failed(ProviderError),
+    Failed(Box<ProviderError>),
 }
 
 /// `withTimeout(run, ms, label)`; the run is dropped when the time is up (its abort). The clock is armed before the
@@ -88,7 +87,7 @@ async fn bounded<T>(run: impl std::future::Future<Output = Result<T, ProviderErr
         () = easyhub_rt::time::sleep(limit) => {
             Err(Stopped::Timeout(format!("{label} timed out after {}s", (limit.as_millis() as f64 / 1000.0).round())))
         }
-        done = run => done.map_err(Stopped::Failed),
+        done = run => done.map_err(|err| Stopped::Failed(Box::new(err))),
     }
 }
 

@@ -5,6 +5,16 @@
 
 use super::*;
 
+struct AddBranchWorktree<'a> {
+    caller: &'a str,
+    branch: &'a str,
+    create: bool,
+    start_point: Option<&'a str>,
+    confirm_large: bool,
+    tx_id: &'a str,
+    repo_common_dir: Option<&'a str>,
+}
+
 impl Inner {
     /// `assertWorktreeMutationAllowed`: only a conversation session changes worktrees.
     async fn assert_mutation_allowed(&self, caller: &str, what: &str) -> Result<(), ScmFailure> {
@@ -89,18 +99,8 @@ impl Inner {
     }
 
     /// `git worktree add` for a branch without moving the session (`side-checkouts.mjs:21-58`).
-    #[allow(clippy::too_many_arguments)]
-    async fn add_branch_worktree(
-        self: &Arc<Self>,
-        caller: &str,
-        branch: &str,
-        create: bool,
-        start_point: Option<&str>,
-        confirm_large: bool,
-        tx_id: &str,
-        repo_common_dir: Option<&str>,
-        cancel: &CancellationToken,
-    ) -> Result<JsonValue, ScmFailure> {
+    async fn add_branch_worktree(self: &Arc<Self>, req: AddBranchWorktree<'_>, cancel: &CancellationToken) -> Result<JsonValue, ScmFailure> {
+        let AddBranchWorktree { caller, branch, create, start_point, confirm_large, tx_id, repo_common_dir } = req;
         let (workspace, _) = self.session_project(caller, repo_common_dir, cancel).await?;
         let menu = self.ops.wt.branch_occupancy(std::path::Path::new(&workspace.project_path), Some(caller), cancel).await?;
         let held =
@@ -124,7 +124,17 @@ impl Inner {
         };
         let resolved = self
             .ops
-            .resolve_branch(&workspace.project_path, branch, create, start_point, TxScope { session: caller, tx_id: &tx }, confirm_large, cancel)
+            .resolve_branch(
+                super::worktree_ops::BranchResolve {
+                    project_path: &workspace.project_path,
+                    branch,
+                    create,
+                    start_point,
+                    scope: TxScope { session: caller, tx_id: &tx },
+                    confirm_large,
+                },
+                cancel,
+            )
             .await?;
         Ok(json!({
             "path": resolved.path,
@@ -274,7 +284,20 @@ impl SessionWorktrees for SessionWorkspaces {
             SessionOp::Remove { branch, force, .. } => inner.remove(&target, caller, branch, force, cancel).await,
             SessionOp::RemovePath { path, force } => inner.remove_path(&path, force, caller, cancel).await,
             SessionOp::Add { branch, create, start_point, confirm_large, repo_common_dir, .. } => {
-                inner.add_branch_worktree(caller, &branch, create, start_point.as_deref(), confirm_large, &tx_id, repo_common_dir.as_deref(), cancel).await
+                inner
+                    .add_branch_worktree(
+                        AddBranchWorktree {
+                            caller,
+                            branch: &branch,
+                            create,
+                            start_point: start_point.as_deref(),
+                            confirm_large,
+                            tx_id: &tx_id,
+                            repo_common_dir: repo_common_dir.as_deref(),
+                        },
+                        cancel,
+                    )
+                    .await
             }
             SessionOp::Snapshot { commit, confirm_large, repo_common_dir, .. } => {
                 inner.create_snapshot(caller, &commit, confirm_large, &tx_id, repo_common_dir.as_deref(), cancel).await

@@ -82,6 +82,16 @@ async fn enqueue(
     }
 }
 
+/// Inputs to [`SessionDirectory::submit_chained_turn`].
+pub struct ChainedTurn<'a> {
+    pub content: &'a Value,
+    pub id: &'a str,
+    pub hop: u32,
+    pub bot_chain: &'a [String],
+    pub meta: &'a Map<String, Value>,
+    pub room_row: &'a str,
+}
+
 impl SessionDirectory {
     /// Starts one hidden turn of the thread with `prompt` (a task session's result, which the
     /// agent relays in one turn; `daemon.mjs` live surface `wake`). The receiver answers with
@@ -125,7 +135,8 @@ impl SessionDirectory {
     /// an idle thread, else rides the queue; false when the thread did not accept it. The turn's
     /// end is read from the session, not awaited.
     pub async fn submit_member_turn(&self, thread: &ThreadId, content: &Value, id: &str, hop: u32, room_row: &str) -> bool {
-        self.submit_chained_turn(thread, content, id, hop, &[], &Map::new(), room_row).await.is_some()
+        let empty = Map::new();
+        self.submit_chained_turn(thread, ChainedTurn { content, id, hop, bot_chain: &[], meta: &empty, room_row }).await.is_some()
     }
 
     /// [`Self::submit_member_turn`] for a send that also carries its bot chain and the sender's
@@ -133,40 +144,21 @@ impl SessionDirectory {
     /// `daemon-session-control.mjs:186-195`, `sendTranscriptMeta`): the turn it starts, or the
     /// steering it joins, is in that chain (`bot-hops.mjs:52,70`). The receiver answers the turn's
     /// end as `onSettled` hands it; `None` when the thread did not accept it.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn submit_chained_turn(
-        &self,
-        thread: &ThreadId,
-        content: &Value,
-        id: &str,
-        hop: u32,
-        bot_chain: &[String],
-        meta: &Map<String, Value>,
-        room_row: &str,
-    ) -> Option<oneshot::Receiver<SendSettle>> {
-        self.submit_message(thread, content, id, hop, bot_chain, meta, room_row, None).await
+    pub async fn submit_chained_turn(&self, thread: &ThreadId, turn: ChainedTurn<'_>) -> Option<oneshot::Receiver<SendSettle>> {
+        self.submit_message(thread, turn, None).await
     }
 
     /// A `session` tool's send (`sendToSession`, `daemon-session-control.mjs`): `content` submitted under `id` with
     /// `transcriptMeta: { sender: 'lead', fromAgent?, hop?, botChain? }` (`from_agent`: the bot writing into another's chat).
     /// It runs at once on an idle thread, else rides the queue; false when the thread did not accept it.
     pub async fn submit_session_message(&self, thread: &ThreadId, content: &Value, id: &str, hop: u32, bot_chain: &[String], from_agent: Option<&str>) -> bool {
-        self.submit_message(thread, content, id, hop, bot_chain, &Map::new(), "", Some(from_agent)).await.is_some()
+        let empty = Map::new();
+        self.submit_message(thread, ChainedTurn { content, id, hop, bot_chain, meta: &empty, room_row: "" }, Some(from_agent)).await.is_some()
     }
 
     /// `sender`: `Some(from_agent)` stamps `sender: 'lead'` (and `fromAgent`); `None` stamps neither.
-    #[allow(clippy::too_many_arguments)]
-    async fn submit_message(
-        &self,
-        thread: &ThreadId,
-        content: &Value,
-        id: &str,
-        hop: u32,
-        bot_chain: &[String],
-        meta: &Map<String, Value>,
-        room_row: &str,
-        sender: Option<Option<&str>>,
-    ) -> Option<oneshot::Receiver<SendSettle>> {
+    async fn submit_message(&self, thread: &ThreadId, turn: ChainedTurn<'_>, sender: Option<Option<&str>>) -> Option<oneshot::Receiver<SendSettle>> {
+        let ChainedTurn { content, id, hop, bot_chain, meta, room_row } = turn;
         let ctx = CallContext::internal("room-turn");
         let handle = self.open_handle(thread, &ctx).await.ok()?;
         let (done, outcome) = oneshot::channel();

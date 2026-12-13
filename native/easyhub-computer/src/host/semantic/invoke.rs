@@ -30,7 +30,16 @@ impl Host {
         // Each action of the walk is authorized on its own; the platform's port arbitrates each against the scope.
         let authorize = || self.authorize(req, info.handle);
         let outcome = a11y.invoke_menu(&info, &path, &authorize)?;
-        Ok(self.action_result("invoke_menu", outcome.path, effect(outcome.verified), outcome.verified, &outcome.message, None, "background", Some(info.id())))
+        Ok(self.action_result(crate::host::ActionResult {
+            action: "invoke_menu",
+            path: outcome.path,
+            effect: effect(outcome.verified),
+            verified: outcome.verified,
+            message: &outcome.message,
+            code: None,
+            delivery: "background",
+            window: Some(info.id()),
+        }))
     }
 
     /// The element's own semantic action: toggle, expand/collapse, press, or
@@ -59,7 +68,17 @@ impl Host {
             let after = wait_for_change(&before, || element.toggle_state());
             let verified = after != before;
             let message = format!("activated {reference} through {tree} toggle from {before} to {after}");
-            return Ok(Some(self.action_result("invoke", &format!("{prefix}_toggle"), effect(verified), verified, &message, None, "background", id)));
+            let path = format!("{prefix}_toggle");
+            return Ok(Some(self.action_result(crate::host::ActionResult {
+                action: "invoke",
+                path: &path,
+                effect: effect(verified),
+                verified,
+                message: &message,
+                code: None,
+                delivery: "background",
+                window: id,
+            })));
         }
         // A leaf node has nothing to expand: it is invoked, else selected
         // (Do-Invoke's ExpandCollapse branch).
@@ -71,35 +90,49 @@ impl Host {
             let after = wait_for_change(&before, || element.expand_state());
             let verified = after == expected;
             let message = format!("activated {reference} through {tree} expand/collapse from {before} to {after}");
-            return Ok(Some(self.action_result("invoke", &format!("{prefix}_expand_collapse"), effect(verified), verified, &message, None, "background", id)));
+            let path = format!("{prefix}_expand_collapse");
+            return Ok(Some(self.action_result(crate::host::ActionResult {
+                action: "invoke",
+                path: &path,
+                effect: effect(verified),
+                verified,
+                message: &message,
+                code: None,
+                delivery: "background",
+                window: id,
+            })));
         }
         if element.can_press() {
             self.authorize_current(0)?;
             element.press()?;
-            return Ok(Some(self.action_result(
-                "invoke",
-                &format!("{prefix}_invoke"),
-                "unverifiable",
-                false,
-                &format!("invoked {reference} through {tree}"),
-                None,
-                "background",
-                id,
-            )));
+            let path = format!("{prefix}_invoke");
+            let message = format!("invoked {reference} through {tree}");
+            return Ok(Some(self.action_result(crate::host::ActionResult {
+                action: "invoke",
+                path: &path,
+                effect: "unverifiable",
+                verified: false,
+                message: &message,
+                code: None,
+                delivery: "background",
+                window: id,
+            })));
         }
         if element.can_select() {
             self.authorize_current(0)?;
             element.select()?;
-            return Ok(Some(self.action_result(
-                "invoke",
-                &format!("{prefix}_selection"),
-                "unverifiable",
-                false,
-                &format!("selected {reference} through {tree}"),
-                None,
-                "background",
-                id,
-            )));
+            let path = format!("{prefix}_selection");
+            let message = format!("selected {reference} through {tree}");
+            return Ok(Some(self.action_result(crate::host::ActionResult {
+                action: "invoke",
+                path: &path,
+                effect: "unverifiable",
+                verified: false,
+                message: &message,
+                code: None,
+                delivery: "background",
+                window: id,
+            })));
         }
         if allow_native_click {
             return Ok(None);
@@ -127,16 +160,19 @@ impl Host {
         }
         self.authorize_current(0)?;
         Ok(Some(match element.press() {
-            Ok(()) => self.action_result(
-                "invoke",
-                "msaa_default_action",
-                "unverifiable",
-                false,
-                &format!("invoked {reference} through MSAA default action: {action}"),
-                None,
-                "background",
-                id,
-            ),
+            Ok(()) => {
+                let message = format!("invoked {reference} through MSAA default action: {action}");
+                self.action_result(crate::host::ActionResult {
+                    action: "invoke",
+                    path: "msaa_default_action",
+                    effect: "unverifiable",
+                    verified: false,
+                    message: &message,
+                    code: None,
+                    delivery: "background",
+                    window: id,
+                })
+            }
             Err(error) => {
                 self.background_unavailable("invoke", &format!("MSAA default action failed for {reference}: {error}"), id, "msaa_action_failed", true)
             }
@@ -152,16 +188,17 @@ impl Host {
             let after = wait_for_change(&before, || element.toggle_state());
             let verified = after != before;
             let message = format!("toggled {reference} from {before} to {after}");
-            return Ok(self.action_result(
-                "toggle",
-                &format!("{}_toggle", self.semantic_words().0),
-                effect(verified),
+            let path = format!("{}_toggle", self.semantic_words().0);
+            return Ok(self.action_result(crate::host::ActionResult {
+                action: "toggle",
+                path: &path,
+                effect: effect(verified),
                 verified,
-                &message,
-                None,
-                "background",
-                Some(window),
-            ));
+                message: &message,
+                code: None,
+                delivery: "background",
+                window: Some(window),
+            }));
         }
         let mut result = self.do_invoke(req, false)?.unwrap_or_default();
         result.insert("action".into(), json!("toggle"));

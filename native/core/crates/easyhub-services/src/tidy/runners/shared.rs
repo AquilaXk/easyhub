@@ -122,41 +122,14 @@ impl RunnerResult {
 /// Process spawning behind a seam, so chunking behaviour is testable without real engines.
 #[async_trait]
 pub trait Spawn: Send + Sync {
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Preserve the public process-runner port and its independent timeout, cancellation, environment and input arguments for existing implementers"
-    )]
-    async fn run(
-        &self,
-        bin: &str,
-        args: &[String],
-        cwd: &Path,
-        timeout: Duration,
-        cancel: Option<&CancellationToken>,
-        env: Option<&HashMap<String, String>>,
-        input: Option<Vec<u8>>,
-    ) -> ProcessResult;
+    async fn run(&self, bin: &str, args: &[String], options: RunOptions<'_>) -> ProcessResult;
 }
 
 pub struct SystemSpawn(pub Processes);
 
 #[async_trait]
 impl Spawn for SystemSpawn {
-    async fn run(
-        &self,
-        bin: &str,
-        args: &[String],
-        cwd: &Path,
-        timeout: Duration,
-        cancel: Option<&CancellationToken>,
-        env: Option<&HashMap<String, String>>,
-        input: Option<Vec<u8>>,
-    ) -> ProcessResult {
-        let mut options = RunOptions::new(cwd);
-        options.timeout = timeout;
-        options.cancel = cancel;
-        options.env = env;
-        options.input = input;
+    async fn run(&self, bin: &str, args: &[String], options: RunOptions<'_>) -> ProcessResult {
         self.0.run(bin, args, options).await
     }
 }
@@ -574,7 +547,12 @@ enum Attempt {
 impl Batches<'_> {
     async fn attempt(&self, group: &[String]) -> Attempt {
         let call = (self.plan)(group);
-        let r = self.req.spawn.run(&self.req.bin, &call.args, &self.req.cwd, self.req.timeout, self.req.cancel.as_ref(), call.env.as_ref(), call.input).await;
+        let mut options = RunOptions::new(&self.req.cwd);
+        options.timeout = self.req.timeout;
+        options.cancel = self.req.cancel.as_ref();
+        options.env = call.env.as_ref();
+        options.input = call.input;
+        let r = self.req.spawn.run(&self.req.bin, &call.args, options).await;
         if let Some(why) = stopped(self.req, self.id, &r) {
             return Attempt::Stopped(why);
         }
@@ -691,7 +669,10 @@ pub async fn selected_files(req: &RunRequest, id: &str, flags: &[&str], listed: 
     let mut named = std::collections::HashSet::new();
     for group in req.files.chunks(req.files_per_spawn.max(1)) {
         let call = Invocation::over(req, flags, group);
-        let r = req.spawn.run(&req.bin, &call.args, &req.cwd, req.timeout, req.cancel.as_ref(), None, None).await;
+        let mut options = RunOptions::new(&req.cwd);
+        options.timeout = req.timeout;
+        options.cancel = req.cancel.as_ref();
+        let r = req.spawn.run(&req.bin, &call.args, options).await;
         if let Some(why) = stopped(req, id, &r) {
             return Err(why);
         }
@@ -818,16 +799,7 @@ mod tests {
 
     #[async_trait]
     impl Spawn for Scripted {
-        async fn run(
-            &self,
-            _: &str,
-            args: &[String],
-            _: &Path,
-            _: Duration,
-            _: Option<&CancellationToken>,
-            _: Option<&HashMap<String, String>>,
-            _: Option<Vec<u8>>,
-        ) -> ProcessResult {
+        async fn run(&self, _: &str, args: &[String], _: RunOptions<'_>) -> ProcessResult {
             self.0.lock().unwrap().push(args.to_vec());
             self.1.clone()
         }
@@ -877,16 +849,7 @@ mod tests {
         struct Cut;
         #[async_trait]
         impl Spawn for Cut {
-            async fn run(
-                &self,
-                _: &str,
-                args: &[String],
-                _: &Path,
-                _: Duration,
-                _: Option<&CancellationToken>,
-                _: Option<&HashMap<String, String>>,
-                _: Option<Vec<u8>>,
-            ) -> ProcessResult {
+            async fn run(&self, _: &str, args: &[String], _: RunOptions<'_>) -> ProcessResult {
                 let files = &args[1..];
                 ProcessResult { stdout: files.iter().map(|f| format!("{f}\n")).collect(), truncated: files.len() > 1, ..Default::default() }
             }

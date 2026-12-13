@@ -93,8 +93,16 @@ pub(crate) fn usage_change(
     let provider = provider_of(header);
     let delta = &with_loop_ids(header, delta);
     let patch = match books {
-        Some(books) => with_books(books, provider, |books| pressure::usage_change(header, delta, outgoing, send_tools, Some(books), excludes, sent_at, now)),
-        None => pressure::usage_change(header, delta, outgoing, send_tools, None, excludes, sent_at, now),
+        Some(books) => with_books(books, provider, |books| {
+            pressure::usage_change(
+                header,
+                pressure::UsageChangeInput { delta, outgoing, send_tools, books: Some(books), input_excludes_cache: excludes, sent_at, now },
+            )
+        }),
+        None => pressure::usage_change(
+            header,
+            pressure::UsageChangeInput { delta, outgoing, send_tools, books: None, input_excludes_cache: excludes, sent_at, now },
+        ),
     };
     change(patch)
 }

@@ -40,16 +40,16 @@ impl Host {
             let owned_allowed =
                 target != info.handle && self.desktop.is_owned_by(target, info.handle) && self.allowed_point_target(target, info.handle, &allowed);
             if !self.allowed_point_target(target, info.handle, &allowed) && !foreground {
-                return Ok(self.action_result(
-                    &action,
-                    "none",
-                    "suspected_noop",
-                    false,
-                    "frame point is covered by or belongs to a different window",
-                    Some("target_mismatch"),
-                    "background",
-                    Some(info.id()),
-                ));
+                return Ok(self.action_result(crate::host::ActionResult {
+                    action: &action,
+                    path: "none",
+                    effect: "suspected_noop",
+                    verified: false,
+                    message: "frame point is covered by or belongs to a different window",
+                    code: Some("target_mismatch"),
+                    delivery: "background",
+                    window: Some(info.id()),
+                }));
             }
             if !owned_allowed {
                 target = info.handle;
@@ -65,7 +65,10 @@ impl Host {
                     false,
                 ));
             }
-            return self.click_background(req, &action, kind, &point, target, &modifiers, element.as_ref(), before);
+            return self.click_background(
+                req,
+                BackgroundClick { action: &action, kind, point: &point, target, modifiers: &modifiers, element: element.as_ref(), before },
+            );
         }
         let reference = req.str("ref");
         let mut body = || -> Res<()> {
@@ -103,18 +106,8 @@ impl Host {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn click_background(
-        &self,
-        req: &Req,
-        action: &str,
-        kind: &str,
-        point: &Point,
-        target: Wid,
-        modifiers: &[Mod],
-        element: Option<&Rc<dyn Element>>,
-        before: Option<String>,
-    ) -> Res<Obj> {
+    fn click_background(&self, req: &Req, click: BackgroundClick<'_>) -> Res<Obj> {
+        let BackgroundClick { action, kind, point, target, modifiers, element, before } = click;
         let id = Some(window_id(target));
         let background = match self.background_or_unsupported(action, id.clone()) {
             Ok(background) => background,
@@ -222,16 +215,16 @@ impl Host {
         let a = self.el_point(&reference, false)?;
         let b = self.el_point(&to, false)?;
         if a.target != b.target {
-            return Ok(self.action_result(
-                "drag",
-                "none",
-                "suspected_noop",
-                false,
-                "drag endpoints belong to different windows",
-                Some("target_mismatch"),
-                if req.delivery_foreground() { "foreground" } else { "background" },
-                None,
-            ));
+            return Ok(self.action_result(crate::host::ActionResult {
+                action: "drag",
+                path: "none",
+                effect: "suspected_noop",
+                verified: false,
+                message: "drag endpoints belong to different windows",
+                code: Some("target_mismatch"),
+                delivery: if req.delivery_foreground() { "foreground" } else { "background" },
+                window: None,
+            }));
         }
         if !req.delivery_foreground() {
             let points = [(a.x, a.y), (b.x, b.y)];
@@ -362,7 +355,10 @@ impl Host {
                 return Ok(self.background_unavailable("scroll", "coordinate scroll requires an exact window_id-bound frame", None, "target_required", false));
             }
             let info = self.resolve_window(req)?;
-            return self.scroll_at(req, info.handle, x as i32, y as i32, clicks, horizontal, &modifiers, &direction, None);
+            return self.scroll_at(
+                req,
+                ScrollAt { target: info.handle, x: x as i32, y: y as i32, clicks, horizontal, modifiers: &modifiers, direction: &direction, element: None },
+            );
         }
         if let Some(reference) = req.str("ref") {
             return self.scroll_ref(req, &reference, clicks, horizontal, &modifiers, &direction);
@@ -373,7 +369,7 @@ impl Host {
         let info = self.resolve_window(req)?;
         let x = info.x + info.width / 2;
         let y = info.y + info.height / 2;
-        self.scroll_at(req, info.handle, x, y, clicks, horizontal, &modifiers, &direction, None)
+        self.scroll_at(req, ScrollAt { target: info.handle, x, y, clicks, horizontal, modifiers: &modifiers, direction: &direction, element: None })
     }
 
     fn scroll_ref(&self, req: &Req, reference: &str, clicks: i32, horizontal: bool, modifiers: &[Mod], direction: &str) -> Res<Obj> {
@@ -387,21 +383,23 @@ impl Host {
                 // uia_scroll / "through UIA" on Windows (input-pointer.ps1).
                 let (prefix, tree) = self.semantic_words();
                 let message = format!("scrolled {reference} {direction} {} increments through {tree}", increments.abs());
-                return Ok(self.action_result(
-                    "scroll",
-                    &format!("{prefix}_scroll"),
-                    crate::host::windows::effect(verified),
+                let path = format!("{prefix}_scroll");
+                return Ok(self.action_result(crate::host::ActionResult {
+                    action: "scroll",
+                    path: &path,
+                    effect: crate::host::windows::effect(verified),
                     verified,
-                    &message,
-                    None,
-                    "background",
-                    Some(window_id(element.window())),
-                ));
+                    message: &message,
+                    code: None,
+                    delivery: "background",
+                    window: Some(window_id(element.window())),
+                }));
             }
         }
         let point = self.el_point(reference, false)?;
         if !foreground {
-            return self.scroll_at(req, point.target, point.x, point.y, clicks, horizontal, modifiers, direction, Some(&element));
+            return self
+                .scroll_at(req, ScrollAt { target: point.target, x: point.x, y: point.y, clicks, horizontal, modifiers, direction, element: Some(&element) });
         }
         let target = point.target;
         let mut body = || -> Res<()> {
@@ -421,19 +419,8 @@ impl Host {
         step_scroll(increments, || self.authorize_current(element.window()), |step| element.scroll(horizontal, step))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn scroll_at(
-        &self,
-        req: &Req,
-        target: Wid,
-        x: i32,
-        y: i32,
-        clicks: i32,
-        horizontal: bool,
-        modifiers: &[Mod],
-        direction: &str,
-        element: Option<&Rc<dyn Element>>,
-    ) -> Res<Obj> {
+    fn scroll_at(&self, req: &Req, input: ScrollAt<'_>) -> Res<Obj> {
+        let ScrollAt { target, x, y, clicks, horizontal, modifiers, direction, element } = input;
         let id = Some(window_id(target));
         if !req.delivery_foreground() {
             let background = match self.background_or_unsupported("scroll", id.clone()) {
@@ -491,16 +478,17 @@ impl Host {
                 let (prefix, tree) = self.semantic_words();
                 let message = format!("scrolled {direction} {} increments through {tree} at the point", increments.abs());
                 self.report_pointer(x, y, false, "scroll");
-                return Ok(Some(self.action_result(
-                    "scroll",
-                    &format!("{prefix}_scroll"),
-                    crate::host::windows::effect(verified),
+                let path = format!("{prefix}_scroll");
+                return Ok(Some(self.action_result(crate::host::ActionResult {
+                    action: "scroll",
+                    path: &path,
+                    effect: crate::host::windows::effect(verified),
                     verified,
-                    &message,
-                    None,
-                    "background",
-                    Some(window_id(target)),
-                )));
+                    message: &message,
+                    code: None,
+                    delivery: "background",
+                    window: Some(window_id(target)),
+                })));
             }
         }
         Ok(None)
@@ -548,6 +536,27 @@ fn step_scroll(
         });
     }
     Ok(seen)
+}
+
+struct BackgroundClick<'a> {
+    action: &'a str,
+    kind: &'a str,
+    point: &'a Point,
+    target: Wid,
+    modifiers: &'a [Mod],
+    element: Option<&'a Rc<dyn Element>>,
+    before: Option<String>,
+}
+
+struct ScrollAt<'a> {
+    target: Wid,
+    x: i32,
+    y: i32,
+    clicks: i32,
+    horizontal: bool,
+    modifiers: &'a [Mod],
+    direction: &'a str,
+    element: Option<&'a Rc<dyn Element>>,
 }
 
 #[cfg(test)]

@@ -80,9 +80,8 @@ pub fn serve(input: impl Read + Send + 'static, output: impl Write + Send + 'sta
     code
 }
 
-#[allow(clippy::large_enum_variant, reason = "one frame decoded and matched at once")]
 enum Inbound {
-    Message(ToWorker),
+    Message(Box<ToWorker>),
     Malformed,
 }
 
@@ -90,7 +89,7 @@ fn read(input: impl Read, inbound: &UnboundedSender<Inbound>) {
     let mut reader = FrameReader::new(BufReader::with_capacity(64 * 1024, input));
     loop {
         let message = match reader.read::<ToWorker>() {
-            Ok(Some(message)) => Inbound::Message(message),
+            Ok(Some(message)) => Inbound::Message(Box::new(message)),
             Ok(None) => return,
             Err(_) => Inbound::Malformed,
         };
@@ -112,7 +111,7 @@ async fn dispatch(mut inbound: UnboundedReceiver<Inbound>, out: Output) -> i32 {
     let mut streams: HashMap<StreamId, UnboundedSender<Said>> = HashMap::new();
     while let Some(message) = inbound.recv().await {
         let message = match message {
-            Inbound::Message(message) => message,
+            Inbound::Message(message) => *message,
             Inbound::Malformed => return EXIT_MALFORMED,
         };
         match message {

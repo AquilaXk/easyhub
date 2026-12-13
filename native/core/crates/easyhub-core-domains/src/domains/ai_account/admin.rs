@@ -378,38 +378,28 @@ mod vertex_tests {
 fn vault_failure(error: easyhub_ai::registry::keys::VaultError) -> Failure {
     Failure::error(error.message)
 }
+/// Dependencies for constructing [`ProviderAdmin`].
+pub struct ProviderAdminDeps {
+    pub providers: Vec<Arc<dyn OAuthProvider>>,
+    pub builder: Arc<dyn ProviderBuilder>,
+    pub accounts: AccountStore,
+    pub vault: Arc<dyn SecretVault>,
+    pub config: Config,
+    pub refresh: Arc<dyn AuthRefresh>,
+    pub vertex_adc: Arc<dyn VertexAdc>,
+    pub registry: Arc<ProviderRegistry>,
+    pub oauth_usage: Arc<OAuthUsage>,
+    pub credential_io: CredentialIo,
+}
+
 impl ProviderAdmin {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        providers: Vec<Arc<dyn OAuthProvider>>,
-        builder: Arc<dyn ProviderBuilder>,
-        accounts: AccountStore,
-        vault: Arc<dyn SecretVault>,
-        config: Config,
-        refresh: Arc<dyn AuthRefresh>,
-        vertex_adc: Arc<dyn VertexAdc>,
-        registry: Arc<ProviderRegistry>,
-        oauth_usage: Arc<OAuthUsage>,
-        credential_io: CredentialIo,
-    ) -> Arc<Self> {
-        Self::with_browser(providers, builder, accounts, vault, config, refresh, vertex_adc, registry, oauth_usage, credential_io, Arc::new(NoBrowser))
+    pub fn new(deps: ProviderAdminDeps) -> Arc<Self> {
+        Self::with_browser(deps, Arc::new(NoBrowser))
     }
 
     /// [`Self::new`] for a host with a browser: a sign-in opens its page there unless it asks for none.
-    #[allow(clippy::too_many_arguments)]
-    pub fn with_browser(
-        providers: Vec<Arc<dyn OAuthProvider>>,
-        builder: Arc<dyn ProviderBuilder>,
-        accounts: AccountStore,
-        vault: Arc<dyn SecretVault>,
-        config: Config,
-        refresh: Arc<dyn AuthRefresh>,
-        vertex_adc: Arc<dyn VertexAdc>,
-        registry: Arc<ProviderRegistry>,
-        oauth_usage: Arc<OAuthUsage>,
-        credential_io: CredentialIo,
-        browser: Arc<dyn LoginBrowser>,
-    ) -> Arc<Self> {
+    pub fn with_browser(deps: ProviderAdminDeps, browser: Arc<dyn LoginBrowser>) -> Arc<Self> {
+        let ProviderAdminDeps { providers, builder, accounts, vault, config, refresh, vertex_adc, registry, oauth_usage, credential_io } = deps;
         Arc::new(Self {
             providers,
             builder,

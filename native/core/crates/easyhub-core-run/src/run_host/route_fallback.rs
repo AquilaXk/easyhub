@@ -1052,6 +1052,17 @@ impl RouteFallback for RouteHop {
     }
 }
 
+struct ReconsiderInput<'a> {
+    order: &'a [Value],
+    current: usize,
+    failed_here: &'a [Value],
+    recorded_failures: &'a [Value],
+    standing: &'a [Value],
+    primary_recovery: PrimaryRecovery,
+    only_intermediate_auth: bool,
+    allow_outside: bool,
+}
+
 impl RouteHop {
     /// `advanceAgentRoute`: after a provider error survived every retry, the next model of the
     /// session's chain, the error to surface, or the failure of the hop itself. `last_usage` is
@@ -1123,7 +1134,7 @@ impl RouteHop {
                     self.book_usage(&session, last_usage.cloned());
                     self.failed_here.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(session.clone());
                     self.emit_route_switch(&session, next, "fallback", kind, "loop", &notice);
-                    Ok(RouteDecision::Switch(switch))
+                    Ok(RouteDecision::Switch(Box::new(switch)))
                 }
                 Err(err) => Err(self.rollback_if_diverged(&session, err).await),
             },
@@ -1509,18 +1520,8 @@ impl RouteHop {
     /// move is a diversion): the first usable eligible route above `current`, else, while `current` is exhausted, the
     /// first one below it. Respects persisted `standing` failures (auth, quota, and unexpired transient cooldowns) in
     /// addition to turn-local `failed_here`. Supports cross-runner recovery (HTTP↔ACP) when `allow_outside` is true.
-    #[allow(clippy::too_many_arguments)]
-    async fn reconsider_target(
-        &self,
-        order: &[Value],
-        current: usize,
-        failed_here: &[Value],
-        recorded_failures: &[Value],
-        standing: &[Value],
-        primary_recovery: PrimaryRecovery,
-        only_intermediate_auth: bool,
-        allow_outside: bool,
-    ) -> Result<(Option<(usize, Runner)>, bool), ()> {
+    async fn reconsider_target(&self, input: ReconsiderInput<'_>) -> Result<(Option<(usize, Runner)>, bool), ()> {
+        let ReconsiderInput { order, current, failed_here, recorded_failures, standing, primary_recovery, only_intermediate_auth, allow_outside } = input;
         let usable = |route: &Value| !failed_here.iter().any(|failed| same_route_model(Some(failed), Some(route)));
         // Any failure that survived `standing_failures_cancellable` (auth, quota_exhausted, unexpired transient
         // cooldown, provider_unavailable, context_overflow, etc.) still holds and blocks recovery.
@@ -1672,8 +1673,18 @@ impl RouteHop {
                 return Ok(ReconsiderOutcome::None);
             }
         }
-        let Ok((target, diverted_on)) =
-            self.reconsider_target(&order, current, &failed_here, &failures, &standing, primary_recovery, only_intermediate_auth, allow_outside).await
+        let Ok((target, diverted_on)) = self
+            .reconsider_target(ReconsiderInput {
+                order: &order,
+                current,
+                failed_here: &failed_here,
+                recorded_failures: &failures,
+                standing: &standing,
+                primary_recovery,
+                only_intermediate_auth,
+                allow_outside,
+            })
+            .await
         else {
             return Ok(ReconsiderOutcome::Cancelled);
         };

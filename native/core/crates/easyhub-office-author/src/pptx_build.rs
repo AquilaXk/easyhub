@@ -578,7 +578,7 @@ fn table_cell(u: &Units, cell: &Value) -> TableCell {
             ),
             None => TextContent::Plain(text(cell, "text").to_owned()),
         },
-        options: Some(TextOptions {
+        options: Some(Box::new(TextOptions {
             frame: ShapeOptions { fill: Some(Fill::color(&fill)), ..ShapeOptions::default() },
             font_face: Some(text(cell, "font").to_owned()),
             font_size: Some(number(cell, "size") * u.pt),
@@ -595,7 +595,7 @@ fn table_cell(u: &Units, cell: &Value) -> TableCell {
             ])),
             colspan: (span > 1.0).then_some(span as usize),
             ..TextOptions::default()
-        }),
+        })),
     }
 }
 

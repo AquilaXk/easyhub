@@ -67,19 +67,24 @@ fn media(message: String, code: &'static str, status: u16) -> AdapterError {
     LaneError { message, code, status }.into()
 }
 
+/// Request inputs for [`generate_image`].
+pub struct ImageApiRequest<'a> {
+    pub auth: &'a Auth,
+    pub lane: &'a str,
+    pub model: &'a str,
+    pub prompt: &'a str,
+    pub options: &'a Value,
+    pub references: &'a References,
+}
+
 /// `generateImage({ lane, model, prompt, options, references, signal })`.
-#[allow(clippy::too_many_arguments, reason = "the adapter's own parameters, one per field of Node's call")]
 pub async fn generate_image(
     http: &dyn JsonPost,
     public: &dyn PublicFetch,
-    auth: &Auth,
-    lane: &str,
-    model: &str,
-    prompt: &str,
-    options: &Value,
-    references: &References,
+    req: ImageApiRequest<'_>,
     cancel: &CancellationToken,
 ) -> Result<GeneratedImage, AdapterError> {
+    let ImageApiRequest { auth, lane, model, prompt, options, references } = req;
     let label = label_of(lane);
     let url = format!("{}/images", auth.base_url);
     let account = account_of(auth);

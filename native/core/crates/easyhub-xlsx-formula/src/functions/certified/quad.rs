@@ -238,7 +238,7 @@ pub fn flank_log<F: Family>(fam: &F, v0: &B, dir: i64, len: Option<&Fl>) -> Opti
                 return Some(B::whole());
             }
             let area_lo = with_prec(64, || exp(&B::exact(dl.hi().neg())).abs_lo()).mul(len);
-            return Some(ln(&integrate(fam, v0, dir, &dfun, &Fl::zero(), len, &area_lo, Mag::ZERO)));
+            return Some(ln(&integrate(&QuadFamily { fam, v0, dir, dfun: &dfun }, &Fl::zero(), len, &area_lo, Mag::ZERO)));
         }
     }
     // initial scale from the slope and the curvature at the cut
@@ -266,13 +266,20 @@ pub fn flank_log<F: Family>(fam: &F, v0: &B, dir: i64, len: Option<&Fl>) -> Opti
         end = len.clone();
         tail = Mag::ZERO;
     }
-    Some(ln(&integrate(fam, v0, dir, &dfun, &Fl::zero(), &end, &area_lo, tail)))
+    Some(ln(&integrate(&QuadFamily { fam, v0, dir, dfun: &dfun }, &Fl::zero(), &end, &area_lo, tail)))
+}
+
+struct QuadFamily<'a, F> {
+    fam: &'a F,
+    v0: &'a B,
+    dir: i64,
+    dfun: &'a dyn Fn(&Fl) -> B,
 }
 
 /// The integral of `exp(-D(s))` over [s0, s1] (D increasing), to an absolute budget of 2^-budget_bits() of `area_lo`,
 /// plus `extra` (a truncated tail) in the radius.
-#[allow(clippy::too_many_arguments)]
-fn integrate<F: Family>(fam: &F, v0: &B, dir: i64, dfun: &dyn Fn(&Fl) -> B, s0: &Fl, s1: &Fl, area_lo: &Fl, extra: Mag) -> B {
+fn integrate<F: Family>(quad: &QuadFamily<'_, F>, s0: &Fl, s1: &Fl, area_lo: &Fl, extra: Mag) -> B {
+    let QuadFamily { fam, v0, dir, dfun } = *quad;
     let total_w = s1.sub(s0);
     let budget = Mag::of(area_lo).mul_2exp(-budget_bits());
     let inv_w = super::ball::recip_up(&total_w);
@@ -438,7 +445,7 @@ pub fn lattice_log<F: Family>(fam: &F, v0: &B, dir: i64, len: &Fl) -> B {
                 // the next doubling passes the end: the whole sum, untruncated; the terms 0..=2^e are each at least
                 // e^-D(2^e) > e^-2
                 let area_lo = with_prec(64, || exp(&B::exact(dh.hi().neg())).abs_lo()).mul(&Fl::pow2(e).add(&Fl::from_i64(1)));
-                return ln(&lattice_sum(fam, v0, dir, &dfun, &last, &area_lo, Mag::ZERO));
+                return ln(&lattice_sum(&QuadFamily { fam, v0, dir, dfun: &dfun }, &last, &area_lo, Mag::ZERO));
             }
             e += 1;
             let d = dfun(&Fl::pow2(e));
@@ -470,7 +477,7 @@ pub fn lattice_log<F: Family>(fam: &F, v0: &B, dir: i64, len: &Fl) -> B {
     } else {
         (last, Mag::ZERO)
     };
-    ln(&lattice_sum(fam, v0, dir, &dfun, &stop, &area_lo, tail))
+    ln(&lattice_sum(&QuadFamily { fam, v0, dir, dfun: &dfun }, &stop, &area_lo, tail))
 }
 
 /// `sum_{j=0}^{last} exp(-D(j))` to an absolute budget of 2^-budget_bits() of `area_lo`, plus `extra` in the radius. Integer
@@ -478,8 +485,8 @@ pub fn lattice_log<F: Family>(fam: &F, v0: &B, dir: i64, len: &Fl) -> B {
 /// integers (power sums), the remainder `M sum |j - c|^(deg+1)` with M the next coefficient over the whole panel;
 /// a panel whose monotone bound `count f(A)` fits its share is that bound; failing panels split at c; a singleton
 /// is its term. At most `last + 1` leaves.
-#[allow(clippy::too_many_arguments)]
-fn lattice_sum<F: Family>(fam: &F, v0: &B, dir: i64, dfun: &dyn Fn(&Fl) -> B, last: &Fl, area_lo: &Fl, extra: Mag) -> B {
+fn lattice_sum<F: Family>(quad: &QuadFamily<'_, F>, last: &Fl, area_lo: &Fl, extra: Mag) -> B {
+    let QuadFamily { fam, v0, dir, dfun } = *quad;
     let one = Fl::from_i64(1);
     let total = last.add(&one);
     let budget = Mag::of(area_lo).mul_2exp(-budget_bits());

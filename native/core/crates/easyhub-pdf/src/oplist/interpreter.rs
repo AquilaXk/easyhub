@@ -505,7 +505,16 @@ impl<'a> Evaluator<'a> {
     pub fn into_fonts(self) -> Vec<FontHandle> {
         self.font_cache.into_values().collect()
     }
+}
 
+struct EvalTarget<'a> {
+    resources: &'a Arc<Dict>,
+    op_list: &'a mut OperatorList,
+    scope: &'a mut Scope,
+    seen: &'a [String],
+}
+
+impl<'a> Evaluator<'a> {
     /// `PartialEvaluator.getOperatorList`: reads `content` and adds what it draws to `op_list`. `stream_id` is the
     /// reference the stream was fetched as (a form met again through itself is an error), `prev_refs` the forms that
     /// are being read around it. With `ignore_errors` a failure in the stream ends the stream and keeps the
@@ -534,7 +543,8 @@ impl<'a> Evaluator<'a> {
         let mut pre = Preprocessor { parser, non_processed: Vec::new(), is_path_op: false, num_invalid_path_ops: 0 };
         let mut scope = Scope::default();
         let mut marked = 0usize;
-        let outcome = self.run(&mut pre, &mut sm, resources, op_list, &mut scope, &seen, &mut marked);
+        let mut target = EvalTarget { resources, op_list, scope: &mut scope, seen: &seen };
+        let outcome = self.run(&mut pre, &mut sm, &mut target, &mut marked);
         match outcome {
             Ok(()) => {}
             Err(e) if e.is_fatal() => return Err(e),
@@ -564,17 +574,8 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn run(
-        &mut self,
-        pre: &mut Preprocessor<'_>,
-        sm: &mut StateManager,
-        resources: &Arc<Dict>,
-        op_list: &mut OperatorList,
-        scope: &mut Scope,
-        seen: &[String],
-        marked: &mut usize,
-    ) -> Result<()> {
+    fn run(&mut self, pre: &mut Preprocessor<'_>, sm: &mut StateManager, target: &mut EvalTarget<'_>, marked: &mut usize) -> Result<()> {
+        let EvalTarget { resources, op_list, scope, seen } = target;
         let xref = self.xref;
         loop {
             xref.guard().tick()?;
@@ -663,7 +664,7 @@ impl<'a> Evaluator<'a> {
                     op_list.add_op(Self::rgb_op(fill, hex));
                 }
                 Code::SetFillColorN | Code::SetStrokeColorN => {
-                    self.set_color_n(code == Code::SetFillColorN, args, &sm.state, resources, op_list, scope, seen)?;
+                    self.set_color_n(code == Code::SetFillColorN, args, &sm.state, &mut EvalTarget { resources, op_list, scope, seen })?;
                 }
                 Code::ShadingFill => {
                     let outcome = self.shading_operand(&args[0], resources, scope);
@@ -795,24 +796,14 @@ impl<'a> Evaluator<'a> {
         if fill { Op::SetFillRgbColor(hex) } else { Op::SetStrokeRgbColor(hex) }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn set_color_n(
-        &mut self,
-        fill: bool,
-        args: Vec<Obj>,
-        state: &EvalState,
-        resources: &Arc<Dict>,
-        op_list: &mut OperatorList,
-        scope: &mut Scope,
-        seen: &[String],
-    ) -> Result<()> {
+    fn set_color_n(&mut self, fill: bool, args: Vec<Obj>, state: &EvalState, target: &mut EvalTarget<'_>) -> Result<()> {
         let current = if fill { state.pattern_fill_color_space.clone() } else { state.pattern_stroke_color_space.clone() };
         let Some(space) = current else {
             if let Some(values) = all_numbers(&args) {
                 let hex = ColorSpace::gray().get_rgb_hex(&values, 0)?;
-                op_list.add_op(Self::rgb_op(fill, hex));
+                target.op_list.add_op(Self::rgb_op(fill, hex));
             } else {
-                op_list.add_op(if fill { Op::SetFillTransparent } else { Op::SetStrokeTransparent });
+                target.op_list.add_op(if fill { Op::SetFillTransparent } else { Op::SetStrokeTransparent });
             }
             return Ok(());
         };
@@ -820,8 +811,9 @@ impl<'a> Evaluator<'a> {
             if args.is_empty() {
                 return Ok(());
             }
-            return self.handle_color_n(fill, args, &space, resources, op_list, scope, seen);
+            return self.handle_color_n(fill, args, &space, target);
         }
+        let op_list = &mut *target.op_list;
         let Some(values) = all_numbers(&args) else {
             return Ok(());
         };
@@ -969,21 +961,21 @@ impl<'a> Evaluator<'a> {
                 let (x1, y1, x2, y2, x, y) = (n(0), n(1), n(2), n(3), n(4), n(5));
                 state.current_point = (x, y);
                 buffer.extend_from_slice(&[cv, x1, y1, x2, y2, x, y]);
-                gstate::bezier_bounding_box(sx, sy, x1, y1, x2, y2, x, y, min_max);
+                gstate::bezier_bounding_box((sx, sy), (x1, y1), (x2, y2), (x, y), min_max);
             }
             Code::CurveTo2 => {
                 let (sx, sy) = state.current_point;
                 let (x1, y1, x, y) = (n(0), n(1), n(2), n(3));
                 state.current_point = (x, y);
                 buffer.extend_from_slice(&[cv, sx, sy, x1, y1, x, y]);
-                gstate::bezier_bounding_box(sx, sy, sx, sy, x1, y1, x, y, min_max);
+                gstate::bezier_bounding_box((sx, sy), (sx, sy), (x1, y1), (x, y), min_max);
             }
             Code::CurveTo3 => {
                 let (sx, sy) = state.current_point;
                 let (x1, y1, x, y) = (n(0), n(1), n(2), n(3));
                 state.current_point = (x, y);
                 buffer.extend_from_slice(&[cv, x1, y1, x, y, x, y]);
-                gstate::bezier_bounding_box(sx, sy, x1, y1, x, y, x, y, min_max);
+                gstate::bezier_bounding_box((sx, sy), (x1, y1), (x, y), (x, y), min_max);
             }
             _ => buffer.push(cl),
         }
@@ -1540,17 +1532,8 @@ impl<'a> Evaluator<'a> {
     }
 
     /// `handleColorN` for a Pattern colour space: the pattern operand is the last one.
-    #[allow(clippy::too_many_arguments)]
-    fn handle_color_n(
-        &mut self,
-        fill: bool,
-        mut args: Vec<Obj>,
-        space: &Arc<ColorSpace>,
-        resources: &Arc<Dict>,
-        op_list: &mut OperatorList,
-        scope: &mut Scope,
-        seen: &[String],
-    ) -> Result<()> {
+    fn handle_color_n(&mut self, fill: bool, mut args: Vec<Obj>, space: &Arc<ColorSpace>, target: &mut EvalTarget<'_>) -> Result<()> {
+        let EvalTarget { resources, op_list, scope, seen } = target;
         let xref = self.xref;
         let name = args.pop().unwrap_or(Obj::Null);
         let Obj::Name(name) = name else {
@@ -1577,7 +1560,7 @@ impl<'a> Evaluator<'a> {
                     Some(base) => Some(base.get_rgb_hex(&args.iter().map(|a| a.as_num().unwrap_or(f64::NAN)).collect::<Vec<_>>(), 0)?),
                     None => None,
                 };
-                let outcome = self.handle_tiling_type(fill, color, resources, &pattern, &dict, op_list, seen);
+                let outcome = self.handle_tiling_type(fill, color, &pattern, &dict, &mut EvalTarget { resources, op_list, scope, seen });
                 self.swallow("pattern", outcome)
             }
             Some(t) if t == 2.0 => {
@@ -1593,17 +1576,8 @@ impl<'a> Evaluator<'a> {
     }
 
     /// `handleTilingType` and `getTilingPatternIR`.
-    #[allow(clippy::too_many_arguments)]
-    fn handle_tiling_type(
-        &mut self,
-        fill: bool,
-        color: Option<String>,
-        resources: &Arc<Dict>,
-        pattern: &Obj,
-        pattern_dict: &Arc<Dict>,
-        op_list: &mut OperatorList,
-        seen: &[String],
-    ) -> Result<()> {
+    fn handle_tiling_type(&mut self, fill: bool, color: Option<String>, pattern: &Obj, pattern_dict: &Arc<Dict>, target: &mut EvalTarget<'_>) -> Result<()> {
+        let EvalTarget { resources, op_list, seen, .. } = target;
         let xref = self.xref;
         let Obj::Stream(stream) = pattern else {
             return Err(format_error("Tiling pattern is not a stream"));

@@ -69,7 +69,23 @@ pub use self::paint::Repetition;
 pub use self::paint::SmoothingQuality;
 pub use self::paint::Style;
 pub use self::paint::parse_color;
+pub use self::path::Ellipse;
 pub use self::path::Path2D;
+
+/// Axis-aligned rectangle `(x, y, w, h)` for [`Canvas::draw_image_region`].
+#[derive(Clone, Copy, Debug)]
+pub struct Region {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Region {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+}
 pub use self::text::TextAlign;
 pub use self::text::TextBaseline;
 pub use tiny_skia::FillRule;
@@ -789,9 +805,8 @@ impl Canvas {
         self.path_mut().arc_to(x1, y1, x2, y2, radius)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn ellipse(&mut self, x: f32, y: f32, rx: f32, ry: f32, rotation: f32, start: f32, end: f32, counterclockwise: bool) -> Result<(), RasterError> {
-        self.path_mut().ellipse(x, y, rx, ry, rotation, start, end, counterclockwise)
+    pub fn ellipse(&mut self, spec: Ellipse) -> Result<(), RasterError> {
+        self.path_mut().ellipse(spec)
     }
 
     /// Adds the sub-paths of a [`Path2D`] to the current path, mapped by `transform` and the current matrix.
@@ -914,18 +929,23 @@ impl Canvas {
 
     /// `drawImage(image, dx, dy)`.
     pub fn draw_image(&mut self, image: &Bitmap, dx: f32, dy: f32) {
-        self.draw_image_region(image, 0.0, 0.0, image.width() as f32, image.height() as f32, dx, dy, image.width() as f32, image.height() as f32);
+        self.draw_image_region(
+            image,
+            Region::new(0.0, 0.0, image.width() as f32, image.height() as f32),
+            Region::new(dx, dy, image.width() as f32, image.height() as f32),
+        );
     }
 
     /// `drawImage(image, dx, dy, dw, dh)`.
     pub fn draw_image_scaled(&mut self, image: &Bitmap, dx: f32, dy: f32, dw: f32, dh: f32) {
-        self.draw_image_region(image, 0.0, 0.0, image.width() as f32, image.height() as f32, dx, dy, dw, dh);
+        self.draw_image_region(image, Region::new(0.0, 0.0, image.width() as f32, image.height() as f32), Region::new(dx, dy, dw, dh));
     }
 
     /// `drawImage(image, sx, sy, sw, sh, dx, dy, dw, dh)`: the part of the image outside its bounds is cut away
     /// together with the matching part of the destination; a rectangle without area draws nothing.
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_image_region(&mut self, image: &Bitmap, sx: f32, sy: f32, sw: f32, sh: f32, dx: f32, dy: f32, dw: f32, dh: f32) {
+    pub fn draw_image_region(&mut self, image: &Bitmap, src: Region, dst: Region) {
+        let Region { x: sx, y: sy, w: sw, h: sh } = src;
+        let Region { x: dx, y: dy, w: dw, h: dh } = dst;
         if !finite(&[sx, sy, sw, sh, dx, dy, dw, dh]) || sw == 0.0 || sh == 0.0 || dw == 0.0 || dh == 0.0 {
             return;
         }
@@ -1551,7 +1571,7 @@ mod tests {
         assert_eq!(px(&canvas, 6, 6), [255, 255, 255, 255]);
         let mut cut = self::canvas(8, 8);
         cut.set_image_smoothing_enabled(false);
-        cut.draw_image_region(&picture, 1.0, 0.0, 1.0, 1.0, 2.0, 2.0, 4.0, 4.0);
+        cut.draw_image_region(&picture, Region::new(1.0, 0.0, 1.0, 1.0), Region::new(2.0, 2.0, 4.0, 4.0));
         assert_eq!(px(&cut, 3, 3), [0, 255, 0, 255]);
         assert_eq!(px(&cut, 1, 1)[3], 0);
         assert_eq!(px(&cut, 6, 6)[3], 0);
@@ -1561,7 +1581,7 @@ mod tests {
         assert_eq!(px(&plain, 2, 2), [255, 255, 255, 255]);
         let mut overhang = self::canvas(8, 8);
         overhang.set_image_smoothing_enabled(false);
-        overhang.draw_image_region(&picture, -2.0, 0.0, 4.0, 2.0, 0.0, 0.0, 8.0, 4.0);
+        overhang.draw_image_region(&picture, Region::new(-2.0, 0.0, 4.0, 2.0), Region::new(0.0, 0.0, 8.0, 4.0));
         assert_eq!(px(&overhang, 1, 1)[3], 0, "the part of the source outside the image is cut with its destination");
         assert_eq!(px(&overhang, 5, 1), [255, 0, 0, 255]);
     }

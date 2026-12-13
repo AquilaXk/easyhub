@@ -199,10 +199,34 @@ impl MediaGenerator for StudioGenerator {
                     "video" => {
                         let pacer = parts.pacer.as_ref();
                         let out = match clips.first().filter(|_| options.get("videoOperation").is_some_and(|operation| !operation.is_null())) {
-                            Some(source) => xai::transform_video(http, public, pacer, &auth, model, &prompt, &options, source, &cancel, on_progress).await,
+                            Some(source) => {
+                                xai::transform_video(
+                                    http,
+                                    public,
+                                    pacer,
+                                    xai::TransformVideoRequest { auth: &auth, model, prompt: &prompt, options: &options, source },
+                                    &cancel,
+                                    on_progress,
+                                )
+                                .await
+                            }
                             None => {
-                                xai::generate_video(http, public, pacer, &auth, (model, &resolved.controls), &prompt, &options, &refs, &cancel, on_progress)
-                                    .await
+                                xai::generate_video(
+                                    http,
+                                    public,
+                                    pacer,
+                                    xai::VideoRequest {
+                                        auth: &auth,
+                                        model,
+                                        controls: &resolved.controls,
+                                        prompt: &prompt,
+                                        options: &options,
+                                        references: &refs,
+                                    },
+                                    &cancel,
+                                    on_progress,
+                                )
+                                .await
                             }
                         }
                         .map_err(adapter_failure)?;
@@ -242,12 +266,15 @@ impl MediaGenerator for StudioGenerator {
                         http,
                         public,
                         pacer,
-                        &auth,
-                        lane,
-                        (model, &resolved.controls),
-                        &prompt,
-                        &options,
-                        &refs,
+                        gateway_video::GatewayVideoRequest {
+                            auth: &auth,
+                            lane,
+                            model,
+                            controls: &resolved.controls,
+                            prompt: &prompt,
+                            options: &options,
+                            references: &refs,
+                        },
                         &cancel,
                         on_progress,
                     )
@@ -255,7 +282,14 @@ impl MediaGenerator for StudioGenerator {
                     .map_err(adapter_failure)?;
                     return Ok(GeneratedMedia::single(out.bytes, out.mime, None, out.duration_seconds.as_f64(), Some(out.usage)));
                 }
-                let out = image_api::generate_image(http, public, &auth, lane, model, &prompt, &options, &refs, &cancel).await.map_err(adapter_failure)?;
+                let out = image_api::generate_image(
+                    http,
+                    public,
+                    image_api::ImageApiRequest { auth: &auth, lane, model, prompt: &prompt, options: &options, references: &refs },
+                    &cancel,
+                )
+                .await
+                .map_err(adapter_failure)?;
                 Ok(image_result(out))
             }
             ACP_ANTIGRAVITY_LANE => {
@@ -301,9 +335,16 @@ impl MediaGenerator for StudioGenerator {
                 match resolved.kind.as_str() {
                     "video" => {
                         let pacer = parts.pacer.as_ref();
-                        let out = gemini_video::generate_video(http, public, pacer, &key, model, &prompt, &options, &refs, &clips, &cancel, on_progress)
-                            .await
-                            .map_err(adapter_failure)?;
+                        let out = gemini_video::generate_video(
+                            http,
+                            public,
+                            pacer,
+                            gemini_video::GeminiVideoRequest { key: &key, model, prompt: &prompt, options: &options, references: &refs, clips: &clips },
+                            &cancel,
+                            on_progress,
+                        )
+                        .await
+                        .map_err(adapter_failure)?;
                         Ok(GeneratedMedia::single(out.bytes, out.mime, None, None, out.usage))
                     }
                     "audio" => {

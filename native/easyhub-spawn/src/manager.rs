@@ -1273,16 +1273,27 @@ async fn node_pty_end(proc: &Proc, drain: &Drain) {
 
 type LaunchedProcess = (SpawnedProcess, Arc<Proc>, Arc<Feed>, Option<crate::feed::Subscription>);
 
+struct LaunchCancel<'a> {
+    gone: &'a CancellationToken,
+    abandoned: &'a (dyn Fn() -> bool + Sync),
+}
+
+struct ScopedLaunch<'a> {
+    launch: &'a Launch,
+    request: &'a SpawnRequest,
+    env: &'a [(std::ffi::OsString, std::ffi::OsString)],
+    containment: &'a Containment,
+    sandbox: &'a crate::sandbox::PreparedSandbox,
+}
+
 /// Creates the process and its threads; runs on io-spawn.
-#[allow(clippy::too_many_arguments, reason = "Internal launch path threading cancellation state without extra allocation.")]
 fn launch_process(
     inner: &Arc<Inner>,
     mut admission: Admission,
     request: SpawnRequest,
     options: SpawnOptions,
     subscribe: bool,
-    gone: &CancellationToken,
-    abandoned: &(dyn Fn() -> bool + Sync),
+    cancel: LaunchCancel<'_>,
 ) -> Result<LaunchedProcess, ProcessError> {
     let launch = Launch::of(&request.command, &inner.config.default_shell);
     let env = environment(&request.env);
@@ -1307,15 +1318,10 @@ fn launch_process(
     };
     let (started, mut commit) = start_under_scope(
         inner,
-        &launch,
-        &request,
-        &env,
-        &containment,
-        &prepared_sandbox,
+        ScopedLaunch { launch: &launch, request: &request, env: &env, containment: &containment, sandbox: &prepared_sandbox },
         scope.as_deref(),
         options.detached_worker.as_ref(),
-        gone,
-        abandoned,
+        cancel,
     )?;
 
     let Started { root, pty, readers, writer } = started;
@@ -1423,19 +1429,15 @@ fn launch_process(
     Ok((SpawnedProcess { handle, pid }, proc, feed, first))
 }
 
-#[allow(clippy::too_many_arguments, reason = "Internal launch helper threading cancellation state across retries.")]
 fn start_under_scope<'a>(
     inner: &Inner,
-    launch: &Launch,
-    request: &SpawnRequest,
-    env: &[(std::ffi::OsString, std::ffi::OsString)],
-    containment: &Containment,
-    sandbox: &crate::sandbox::PreparedSandbox,
+    spec: ScopedLaunch<'_>,
     scope: Option<&'a dyn LaunchAuthority>,
     detached_worker: Option<&DetachedWorkerMode>,
-    gone: &CancellationToken,
-    abandoned: &(dyn Fn() -> bool + Sync),
+    cancel: LaunchCancel<'_>,
 ) -> Result<(Started, Option<Box<dyn LaunchCommit + 'a>>), ProcessError> {
+    let ScopedLaunch { launch, request, env, containment, sandbox } = spec;
+    let LaunchCancel { gone, abandoned } = cancel;
     let mut attempt = 0;
     loop {
         if abandoned() {
@@ -1715,7 +1717,8 @@ impl LocalProcessManager {
                 if abandoned() {
                     return Err(ProcessError::Revoked);
                 }
-                let (spawned, proc, feed, first) = launch_process(&inner, admission, request, options, subscribe, &gone, &abandoned)?;
+                let (spawned, proc, feed, first) =
+                    launch_process(&inner, admission, request, options, subscribe, LaunchCancel { gone: &gone, abandoned: &abandoned })?;
                 // Bind abandonment/cancellation to this launched `Proc` incarnation,
                 // never looking up by handle (which a later launch may reuse).
                 let cancelled = {

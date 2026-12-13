@@ -52,6 +52,15 @@ pub struct RepoFacts {
     pub current_branch: Option<String>,
 }
 
+struct PopulateCheckout<'a> {
+    request: &'a CreateRequest,
+    facts: &'a RepoFacts,
+    plan: &'a include::IncludePlan,
+    pending: &'a [String],
+    path: &'a Path,
+    base_commit: &'a str,
+}
+
 /// One line of `git worktree list`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitWorktree {
@@ -524,8 +533,19 @@ impl Worktrees {
         let entries = self.read_include_entries(&facts.top_level, cancel).await?;
         let env_files = self.untracked_env_files(&facts.top_level, cancel).await?;
         let plan = self.plan_includes(&facts.top_level, &entries, env_files, cancel).await?;
-        let (tracked, _needed) =
-            self.assert_checkout_fits(&facts.top_level, &base_commit, plan.copy_bytes, &root, settings.size_warn_bytes, request.confirm_large, cancel).await?;
+        let (tracked, _needed) = self
+            .assert_checkout_fits(
+                super::disk::CheckoutAdmission {
+                    cwd: &facts.top_level,
+                    commit: &base_commit,
+                    extra_bytes: plan.copy_bytes,
+                    root: &root,
+                    size_warn_bytes: settings.size_warn_bytes,
+                    confirm_large: request.confirm_large,
+                },
+                cancel,
+            )
+            .await?;
         let mut branches = self.local_branches(&facts.top_level, cancel).await?;
         let prefix = settings.branch_prefix.clone();
         // Reserve a name, then add the checkout; when another process took the branch or the folder
@@ -603,7 +623,13 @@ impl Worktrees {
                 }
             }
         };
-        let populated = self.populate_checkout(&mut record, &request, &facts, &plan, &pending, &path, &base_commit, cancel).await;
+        let populated = self
+            .populate_checkout(
+                &mut record,
+                PopulateCheckout { request: &request, facts: &facts, plan: &plan, pending: &pending, path: &path, base_commit: &base_commit },
+                cancel,
+            )
+            .await;
         match populated {
             Ok((prepared, changes, _carried)) => {
                 repo.touched();
@@ -746,18 +772,13 @@ impl Worktrees {
     /// Locks the fresh checkout, binds its owner lease, moves or leaves the project folder's
     /// changes and applies the includes. On failure the carried recovery ref (if any) comes
     /// back with the error so the caller can put the changes back.
-    #[allow(clippy::too_many_arguments)]
     async fn populate_checkout(
         &self,
         record: &mut WorktreeRecord,
-        request: &CreateRequest,
-        facts: &RepoFacts,
-        plan: &include::IncludePlan,
-        pending: &[String],
-        path: &Path,
-        base_commit: &str,
+        input: PopulateCheckout<'_>,
         cancel: &CancellationToken,
     ) -> Result<(Value, Option<Value>, Option<String>), (ScmFailure, Option<String>)> {
+        let PopulateCheckout { request, facts, plan, pending, path, base_commit } = input;
         let plain = |failure: ScmFailure| (failure, None);
         let subdir = project_subdir(facts);
         self.lock_checkout_for_session(record, request, facts, path, cancel).await.map_err(plain)?;
@@ -868,7 +889,18 @@ impl Worktrees {
         let root = names::managed_root(&self.data_dir, &facts.common_dir);
         // The same size preflight as a branch worktree, before anything is made.
         let settings = self.current_settings().await;
-        self.assert_checkout_fits(&facts.top_level, commit, 0, &root, settings.size_warn_bytes, confirm_large, cancel).await?;
+        self.assert_checkout_fits(
+            super::disk::CheckoutAdmission {
+                cwd: &facts.top_level,
+                commit,
+                extra_bytes: 0,
+                root: &root,
+                size_warn_bytes: settings.size_warn_bytes,
+                confirm_large,
+            },
+            cancel,
+        )
+        .await?;
         let slug = in_lane(self.scm.lane, cancel, {
             let root = root.clone();
             move |lane| names::unique_slug("snapshot", |c| ids.contains(&c.to_lowercase()) || easyhub_fsio::exists(lane, root.join(c)).unwrap_or(false))

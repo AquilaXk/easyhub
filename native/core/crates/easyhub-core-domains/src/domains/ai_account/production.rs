@@ -309,7 +309,10 @@ impl ProviderAdmin {
         let providers = oauth_providers(&oauth);
         let vertex_adc = Arc::new(AdcLogin(Arc::clone(&builder)));
         let accounts = oauth.accounts.clone();
-        Self::with_browser(providers, builder, accounts, vault, config, refresh, vertex_adc, registry, oauth_usage, io, browser)
+        Self::with_browser(
+            super::admin::ProviderAdminDeps { providers, builder, accounts, vault, config, refresh, vertex_adc, registry, oauth_usage, credential_io: io },
+            browser,
+        )
     }
 }
 

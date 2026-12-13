@@ -141,12 +141,14 @@ async fn a_room_reads_and_answers_the_members_approval() {
             directory
                 .answer_member_approval(
                     thread,
-                    &approval,
-                    ConnectionId(1),
-                    "desktop".into(),
-                    ConnectionKind::Desktop,
-                    easyhub_protocol::Origin::Local,
-                    json!({ "approved": true }),
+                    super::MemberApprovalAnswer {
+                        approval_id: &approval,
+                        connection: ConnectionId(1),
+                        device: "desktop".into(),
+                        connection_kind: ConnectionKind::Desktop,
+                        origin: easyhub_protocol::Origin::Local,
+                        decision: json!({ "approved": true }),
+                    },
                 )
                 .await
         }

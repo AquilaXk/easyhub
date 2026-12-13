@@ -204,11 +204,37 @@ impl Path2D {
             );
         }
     }
+}
 
+/// Elliptical arc geometry for [`Path2D::ellipse`] and [`Canvas::ellipse`].
+#[derive(Clone, Copy, Debug)]
+pub struct Ellipse {
+    pub x: f32,
+    pub y: f32,
+    pub rx: f32,
+    pub ry: f32,
+    pub rotation: f32,
+    pub start: f32,
+    pub end: f32,
+    pub counterclockwise: bool,
+}
+
+#[derive(Clone, Copy)]
+struct EllipseArc {
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    rotation: f32,
+    start: f32,
+    sweep: f32,
+}
+
+impl Path2D {
     /// Cubic segments for the elliptical arc about `(cx, cy)` from `start` sweeping `sweep` radians; the caller has
     /// joined the current point to the arc's first point.
-    #[allow(clippy::too_many_arguments)]
-    fn arc_segments(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, rotation: f32, start: f32, sweep: f32) {
+    fn arc_segments(&mut self, arc: EllipseArc) {
+        let EllipseArc { cx, cy, rx, ry, rotation, start, sweep } = arc;
         let pieces = ((sweep.abs() / FRAC_PI_2).ceil() as usize).max(1);
         let step = sweep / pieces as f32;
         let k = 4.0 / 3.0 * (step / 4.0).tan();
@@ -231,8 +257,8 @@ impl Path2D {
     }
 
     /// `ellipse(x, y, rx, ry, rotation, start, end, counterclockwise)`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn ellipse(&mut self, x: f32, y: f32, rx: f32, ry: f32, rotation: f32, start: f32, end: f32, counterclockwise: bool) -> Result<(), RasterError> {
+    pub fn ellipse(&mut self, spec: Ellipse) -> Result<(), RasterError> {
+        let Ellipse { x, y, rx, ry, rotation, start, end, counterclockwise } = spec;
         if rx < 0.0 || ry < 0.0 {
             return Err(RasterError::new("the radius of an ellipse is negative"));
         }
@@ -245,7 +271,7 @@ impl Path2D {
         let (px, py) = (rx * cos_s, ry * sin_s);
         self.line_to(x + px * cos_r - py * sin_r, y + px * sin_r + py * cos_r);
         if sweep != 0.0 {
-            self.arc_segments(x, y, rx, ry, rotation, start, sweep);
+            self.arc_segments(EllipseArc { cx: x, cy: y, rx, ry, rotation, start, sweep });
         }
         Ok(())
     }
@@ -255,7 +281,7 @@ impl Path2D {
         if radius < 0.0 {
             return Err(RasterError::new("the radius of an arc is negative"));
         }
-        self.ellipse(x, y, radius, radius, 0.0, start, end, counterclockwise)
+        self.ellipse(Ellipse { x, y, rx: radius, ry: radius, rotation: 0.0, start, end, counterclockwise })
     }
 
     /// `arcTo(x1, y1, x2, y2, radius)`: the arc of `radius` tangent to the lines from the current point to `(x1, y1)`
@@ -295,7 +321,7 @@ impl Path2D {
         let end = (t1y - cy).atan2(t1x - cx);
         self.line_to(t0x, t0y);
         let sweep = arc_sweep(start, end, cross > 0.0);
-        self.arc_segments(cx, cy, radius, radius, 0.0, start, sweep);
+        self.arc_segments(EllipseArc { cx, cy, rx: radius, ry: radius, rotation: 0.0, start, sweep });
         Ok(())
     }
 

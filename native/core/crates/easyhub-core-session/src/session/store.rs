@@ -1476,6 +1476,23 @@ pub struct StoreThreads {
     #[cfg(any(test, feature = "test-support"))]
     page_checked: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
+struct RowRead<'a, C> {
+    id: &'a ThreadId,
+    lineage: &'a [LineageLevel],
+    cut: Option<u64>,
+    cursor: Option<C>,
+    want: usize,
+}
+
+struct PageDecorSpec<'a> {
+    lineage: &'a [LineageLevel],
+    cut: Option<u64>,
+    rows: &'a [HistoryRow],
+    complete: bool,
+    trailing: bool,
+    dividers: bool,
+}
+
 impl super::thread_list::ListFence for StoreThreads {
     fn pending(&self) -> Option<futures::future::BoxFuture<'static, ()>> {
         self.projector.settle()
@@ -2345,24 +2362,20 @@ impl StoreThreads {
         cursor: Option<easyhub_store::sqlite::PageCursor>,
         want: usize,
     ) -> Result<Option<(Vec<ItemRecord>, bool)>, CoreError> {
-        Ok(self.read_rows_marked(lane, id, lineage, cut, cursor, want, None, None)?.map(|(rows, _, complete)| (rows, complete)))
+        Ok(self.read_rows_marked(lane, RowRead { id, lineage, cut, cursor, want }, None, None)?.map(|(rows, _, complete)| (rows, complete)))
     }
 
     /// [`read_rows`](Self::read_rows) with the index rows the records were read from (the same order). With
     /// `boundaries`, the page is of occurrences: each compaction boundary among the rows counts for `want` as a row
     /// does and is added to `boundaries`, in the order read.
-    #[allow(clippy::too_many_arguments)]
     fn read_rows_marked(
         &self,
         lane: &InLane<InteractiveIo>,
-        id: &ThreadId,
-        lineage: &[LineageLevel],
-        cut: Option<u64>,
-        mut cursor: Option<easyhub_store::sqlite::PageCursor>,
-        want: usize,
+        req: RowRead<'_, easyhub_store::sqlite::PageCursor>,
         ctl: Option<&super::read_trace::ReadCtl>,
         mut boundaries: Option<&mut Vec<Divider>>,
     ) -> Result<Option<StoredHistoryPage>, CoreError> {
+        let RowRead { id, lineage, cut, mut cursor, want } = req;
         let mut rows = Vec::new();
         let mut marks = Vec::new();
         let mut read = 0;
@@ -2414,18 +2427,14 @@ impl StoreThreads {
 
     /// [`read_rows_marked`](Self::read_rows_marked) the other way: the `want` rows from `cursor` on (the lineage's oldest
     /// row when none), oldest first, with their index rows, and whether they reach the newest row.
-    #[allow(clippy::too_many_arguments)]
     fn read_rows_after(
         &self,
         lane: &InLane<InteractiveIo>,
-        id: &ThreadId,
-        lineage: &[LineageLevel],
-        cut: Option<u64>,
-        mut cursor: Option<easyhub_store::sqlite::AfterCursor>,
-        want: usize,
+        req: RowRead<'_, easyhub_store::sqlite::AfterCursor>,
         ctl: &super::read_trace::ReadCtl,
         mut boundaries: Option<&mut Vec<Divider>>,
     ) -> Result<Option<StoredHistoryPage>, CoreError> {
+        let RowRead { id, lineage, cut, mut cursor, want } = req;
         let mut rows = Vec::new();
         let mut marks = Vec::new();
         let mut read = 0;
@@ -2485,13 +2494,16 @@ impl StoreThreads {
                 check_turn_read_cancel(cancel)?;
             }
             let shape = self.shape(lane, id)?;
-            let Some((mut rows, marks, complete)) = self.read_rows_marked(lane, id, &shape.lineage, shape.base_cut, None, want, ctl.as_ref(), None)? else {
+            let Some((mut rows, marks, complete)) =
+                self.read_rows_marked(lane, RowRead { id, lineage: &shape.lineage, cut: shape.base_cut, cursor: None, want }, ctl.as_ref(), None)?
+            else {
                 continue;
             };
             if let Some(cancel) = cancel {
                 check_turn_read_cancel(cancel)?;
             }
-            let decor = self.page_decor(lane, &shape.lineage, shape.base_cut, &marks, complete, true, true)?;
+            let decor =
+                self.page_decor(lane, PageDecorSpec { lineage: &shape.lineage, cut: shape.base_cut, rows: &marks, complete, trailing: true, dividers: true })?;
             rows.reverse();
             return Ok((shape.history_rev, rows, decor, complete));
         }
@@ -2499,17 +2511,8 @@ impl StoreThreads {
 
     /// What a page shows of each of `rows` (newest first) beyond its own rows, oldest first. `dividers`: the compaction
     /// dividers ride the record they follow; not so on a page of occurrences, where each is a boundary of its own.
-    #[allow(clippy::too_many_arguments)]
-    fn page_decor(
-        &self,
-        lane: &InLane<InteractiveIo>,
-        lineage: &[LineageLevel],
-        cut: Option<u64>,
-        rows: &[HistoryRow],
-        complete: bool,
-        trailing: bool,
-        dividers: bool,
-    ) -> Result<Vec<super::seams::RowDecor>, CoreError> {
+    fn page_decor(&self, lane: &InLane<InteractiveIo>, spec: PageDecorSpec<'_>) -> Result<Vec<super::seams::RowDecor>, CoreError> {
+        let PageDecorSpec { lineage, cut, rows, complete, trailing, dividers } = spec;
         let archived = if complete && trailing { archived_ordinals(rows) } else { self.archived_among(lane, lineage, cut, rows)? };
         let mut decor: Vec<super::seams::RowDecor> = rows
             .iter()
@@ -2786,18 +2789,18 @@ impl StoreThreads {
         let mut found: Vec<Divider> = Vec::new();
         let boundaries = occurrences.then_some(&mut found);
         let (read, named) = match &ask.at {
-            PageAt::Newest => (self.read_rows_marked(lane, id, lineage, cut, Some(newest), ask.records, Some(ctl), boundaries)?, 1),
-            PageAt::Oldest => (self.read_rows_after(lane, id, lineage, cut, Some(oldest), ask.records, ctl, boundaries)?, 1),
+            PageAt::Newest => (self.read_rows_marked(lane, RowRead { id, lineage, cut, cursor: Some(newest), want: ask.records }, Some(ctl), boundaries)?, 1),
+            PageAt::Oldest => (self.read_rows_after(lane, RowRead { id, lineage, cut, cursor: Some(oldest), want: ask.records }, ctl, boundaries)?, 1),
             PageAt::Before(shown) | PageAt::After(shown) => {
                 let Some(named) = anchor(shown)? else { return Ok(PageRead::Unplaced) };
                 if named.cursor.history_rev != rev {
                     return again();
                 }
                 let read = if matches!(ask.at, PageAt::Before(_)) {
-                    self.read_rows_marked(lane, id, lineage, cut, Some(named.cursor), beside, Some(ctl), boundaries)?
+                    self.read_rows_marked(lane, RowRead { id, lineage, cut, cursor: Some(named.cursor), want: beside }, Some(ctl), boundaries)?
                 } else {
                     let from = easyhub_store::sqlite::AfterCursor { history_rev: rev, level: named.cursor.level, from: named.cursor.before - 1 };
-                    self.read_rows_after(lane, id, lineage, cut, Some(from), beside, ctl, boundaries)?
+                    self.read_rows_after(lane, RowRead { id, lineage, cut, cursor: Some(from), want: beside }, ctl, boundaries)?
                 };
                 (read, named.named)
             }
@@ -2820,7 +2823,8 @@ impl StoreThreads {
             marks.reverse();
         }
         // What follows the newest record belongs to the page that shows the row after it.
-        let decor = self.page_decor(lane, lineage, cut, &marks, reaches_start, reaches_end, !occurrences)?;
+        let decor =
+            self.page_decor(lane, PageDecorSpec { lineage, cut, rows: &marks, complete: reaches_start, trailing: reaches_end, dividers: !occurrences })?;
         if let Some(held) = moved()? {
             return Ok(held);
         }
