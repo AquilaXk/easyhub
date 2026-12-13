@@ -15,9 +15,10 @@
 # Windows on Arm has no leg: the x64 programs run there (scripts/npm-platforms.mjs).
 # Linux is built inside manylinux_2_28 (glibc 2.28) like the other Linux native tools, so the package's glibc floor does not
 # follow the runner's. EasyHub's Google OAuth client is embedded by the crate's build script from the two secrets (both or
-# neither). The release profile (native/core/Cargo.toml) strips the symbols and does not LTO link. Compiled crates are not cached:
-# sccache on the GitHub cache wrote an entry per crate and target (3.4 GB in the first half hour of run 46008650381, 395
-# refused writes on one leg) into the 10 GB the repository shares, which evicted the gate's dependency entries and its own.
+# neither). The release profile (native/core/Cargo.toml) strips the symbols and does not LTO link. On GitHub-hosted runners each
+# target restores and (on non-rehearsal main runs) saves one pruned third-party target cache (scripts/ci/prune-core-target.mjs)
+# under its own `easyhubd-build-deps-<target>-*` family, avoiding per-crate sccache churn (run 46008650381 wrote 3.4 GB in 30 min
+# into the shared 10 GB repository cache limit and evicted the gate's entries).
 # Each program starts once on its own OS before it is uploaded (the x86_64 macOS leg builds on an arm64 Mac and starts its
 # programs through Rosetta 2).
 # Called once per run: the artifact names are unique per run.
@@ -125,10 +126,20 @@ jobs:
         with:
           toolchain: "1.99.1"
           targets: ${{ matrix.target }}
-      # Deploy rewrites the workspace crates' version in Cargo.lock on every release; the digest ignores it.
-      - name: Resolve the version-neutral Cargo.lock key
-        id: cargo-lock
-        run: echo "key=$(node scripts/cargo-cache-key.mjs native/core/Cargo.lock)" >> "$GITHUB_OUTPUT"
+      - name: Read the repository Rust toolchain
+        id: rust-pin
+        run: |
+          version=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^" ]*\)".*/\1/p' rust-toolchain.toml | head -n 1)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      # Deploy rewrites the workspace crates' version in Cargo.toml and Cargo.lock on every release; the digest ignores it.
+      - name: Resolve the version-neutral Cargo cache key
+        id: cargo-key
+        if: ${{ runner.environment == 'github-hosted' }}
+        run: |
+          key=$(node scripts/cargo-cache-key.mjs native/core/Cargo.toml native/core/Cargo.lock)
+          test -n "$key"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
       # The project's own machine keeps the build folder outside the checkout, one per target: another workflow's checkout of this
       # repository in the same runner folder (clean: true) removes every ignored file there, and the build after it compiled every
       # third-party package again. Both manifests build into it; the stamp and the removal below act on it.
@@ -156,27 +167,32 @@ jobs:
         run: >-
           node scripts/ci/forget-kept-programs.mjs
           --manifest-path native/core/Cargo.toml --manifest-path scripts/rust-core/tree-helper/Cargo.toml
-      # A hosted runner's: the project's own machine keeps its registry.
-      - name: Cache cargo registry
+      # A hosted runner's pruned third-party release cache: the project's own machine keeps its registry and build folder on disk.
+      # Restored by every hosted run (including rehearsals); saved below on non-rehearsal main runs only.
+      - name: Restore the compiled release dependencies
+        id: deps
         if: ${{ !matrix.image && runner.environment == 'github-hosted' }}
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: easyhubd-cargo-${{ matrix.target }}-${{ steps.cargo-lock.outputs.key }}
-          restore-keys: easyhubd-cargo-${{ matrix.target }}-
-      # The container's CARGO_HOME registry and git directories live on the runner, so the container can be thrown away.
+            native/core/target
+          key: easyhubd-build-deps-${{ matrix.target }}-${{ runner.arch }}-${{ steps.rust-pin.outputs.version }}-${{ steps.cargo-key.outputs.key }}-${{ hashFiles('rust-toolchain.toml', 'native/core/crates/**/Cargo.toml', 'native/core/.cargo/config.toml', 'src/runtime/**/data/*manifest.json', 'src/runtime/effort-judge/model-manifest.json') }}
+          restore-keys: easyhubd-build-deps-${{ matrix.target }}-${{ runner.arch }}-${{ steps.rust-pin.outputs.version }}-
+      # The container's CARGO_HOME registry, git, and target directories live on the runner, so the container can be thrown away.
       # A hosted runner's: the project's own machine keeps them, and the build folder, in its home.
-      - name: Cache cargo registry (container)
+      - name: Restore the compiled release dependencies (container)
+        id: deps-container
         if: ${{ matrix.image && runner.environment == 'github-hosted' }}
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/cargo-registry
             ${{ runner.temp }}/cargo-git
-          key: easyhubd-cargo-${{ matrix.target }}-${{ steps.cargo-lock.outputs.key }}
-          restore-keys: easyhubd-cargo-${{ matrix.target }}-
+            native/core/target
+          key: easyhubd-build-deps-${{ matrix.target }}-${{ runner.arch }}-${{ steps.rust-pin.outputs.version }}-${{ steps.cargo-key.outputs.key }}-${{ hashFiles('rust-toolchain.toml', 'native/core/crates/**/Cargo.toml', 'native/core/.cargo/config.toml', 'src/runtime/**/data/*manifest.json', 'src/runtime/effort-judge/model-manifest.json', 'apps/desktop/scripts/linux-build-core-old-glibc.sh') }}
+          restore-keys: easyhubd-build-deps-${{ matrix.target }}-${{ runner.arch }}-${{ steps.rust-pin.outputs.version }}-
       # The x86_64 programs of this leg start on an arm64 Mac through Rosetta 2 ("Every program starts ..."). The hosted image
       # may not have it; the project's own M4 does, and then nothing is installed.
       - name: Install Rosetta 2 (x86_64 programs on an arm64 machine)
@@ -278,6 +294,10 @@ jobs:
             keep="$HOME/easyhub-release-build"
             mkdir -p "$keep/target-${{ matrix.target }}"
             target=(-v "$keep/target-${{ matrix.target }}:/tmp/target" -e "EASYHUB_BUILD_STAMP=$IMAGE")
+          else
+            # Hosted runners bind-mount the restored workspace target directory; the script empties it if the image or rustc changed.
+            mkdir -p "$PWD/native/core/target"
+            target=(-v "$PWD/native/core/target:/tmp/target" -e "EASYHUB_BUILD_STAMP=$IMAGE")
           fi
           mkdir -p out "$keep/cargo-registry" "$keep/cargo-git"
           docker run --rm -e EASYHUB_GOOGLE_OAUTH_CLIENT_ID -e EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET \
@@ -396,3 +416,32 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: ${{ github.event.inputs.rehearsal == 'true' && 1 || 7 }}
+      # Save pruned third-party release dependencies on non-rehearsal main runs only so rehearsals and branches never pollute the cache.
+      - name: Keep only the third-party release dependencies in the cache
+        if: ${{ !matrix.image && runner.environment == 'github-hosted' && github.ref == 'refs/heads/main' && github.event.inputs.rehearsal != 'true' && steps.deps.outputs.cache-hit != 'true' }}
+        run: node scripts/ci/prune-core-target.mjs --target native/core/target --profile release --triple ${{ matrix.target }} --manifest-path native/core/Cargo.toml
+      - name: Save the compiled release dependencies
+        if: ${{ !matrix.image && runner.environment == 'github-hosted' && github.ref == 'refs/heads/main' && github.event.inputs.rehearsal != 'true' && steps.deps.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/core/target
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+      - name: Keep only the third-party release dependencies in the cache (container)
+        if: ${{ matrix.image && runner.environment == 'github-hosted' && github.ref == 'refs/heads/main' && github.event.inputs.rehearsal != 'true' && steps.deps-container.outputs.cache-hit != 'true' }}
+        run: |
+          node scripts/ci/prune-core-target.mjs --target native/core/target --profile release --manifest-path native/core/Cargo.toml --extra-packages treerun
+          if [ -n "${{ matrix.relay }}" ]; then
+            node scripts/ci/prune-core-target.mjs --target native/core/target --profile release-relay --manifest-path native/core/Cargo.toml
+          fi
+      - name: Save the compiled release dependencies (container)
+        if: ${{ matrix.image && runner.environment == 'github-hosted' && github.ref == 'refs/heads/main' && github.event.inputs.rehearsal != 'true' && steps.deps-container.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/cargo-registry
+            ${{ runner.temp }}/cargo-git
+            native/core/target
+          key: ${{ steps.deps-container.outputs.cache-primary-key }}

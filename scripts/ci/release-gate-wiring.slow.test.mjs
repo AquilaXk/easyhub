@@ -2339,3 +2339,69 @@ test('macOS arm64 waves in release-gate.yml and release.yml are paced against ho
     assert.ok(!ancestors(release.jobs, name).has(name), `release.yml ${name} is in a needs cycle`);
   }
 });
+
+test('easyhubd-build.yml caches pruned third-party release targets safely and core-tests-windows preserves its build cache on test failure', () => {
+  const easyhubdBuild = parse(read('.github/workflows/easyhubd-build.yml'));
+  const buildSteps = stepsOf(easyhubdBuild.jobs.build);
+
+  // Every third-party action in easyhubd-build.yml is pinned by a 40-char commit SHA.
+  for (const step of buildSteps) {
+    if (!step.uses || step.uses.startsWith('./')) continue;
+    assert.match(step.uses, /@[0-9a-f]{40}\b/, `easyhubd-build.yml: ${step.uses} is not pinned by a commit hash`);
+  }
+  assert.equal(
+    buildSteps.filter((step) => step.uses?.startsWith('actions/cache@')).length,
+    0,
+    'easyhubd-build.yml uses split restore/save instead of actions/cache@'
+  );
+
+  const keyStep = buildSteps.find((step) => step.id === 'cargo-key');
+  assert.ok(keyStep, 'easyhubd-build.yml resolves a version-neutral Cargo cache key');
+  assert.ok(
+    keyStep.run.includes('key=$(node scripts/cargo-cache-key.mjs native/core/Cargo.toml native/core/Cargo.lock)'),
+    'easyhubd-build.yml assigns cargo-key directly so a digest failure aborts the step'
+  );
+  assert.match(keyStep.run, /\btest -n "\$key"/);
+
+  for (const [id, pruneName, saveName] of [
+    ['deps', 'Keep only the third-party release dependencies in the cache', 'Save the compiled release dependencies'],
+    [
+      'deps-container',
+      'Keep only the third-party release dependencies in the cache (container)',
+      'Save the compiled release dependencies (container)',
+    ],
+  ]) {
+    const restore = buildSteps.find((step) => step.id === id);
+    const prune = buildSteps.find((step) => step.name === pruneName);
+    const save = buildSteps.find((step) => step.name === saveName);
+    assert.ok(restore && prune && save, `easyhubd-build.yml has restore/prune/save for ${id}`);
+    assert.match(restore.uses, /^actions\/cache\/restore@[0-9a-f]{40}$/);
+    assert.match(save.uses, /^actions\/cache\/save@[0-9a-f]{40}$/);
+    assert.ok(restore.with.key.startsWith('easyhubd-build-deps-'), `${id} uses its own non-colliding key family`);
+    assert.match(restore.with.path, /\bnative\/core\/target\b/, `${id} restores native/core/target`);
+    assert.equal(save.with.path, restore.with.path, `${id} saves the exact same paths it restores`);
+    assert.equal(save.with.key, `\${{ steps.${id}.outputs.cache-primary-key }}`);
+    assert.equal(prune.if, save.if, `${id} prunes under the exact save condition`);
+    assert.match(save.if, /runner\.environment == 'github-hosted'/);
+    assert.match(save.if, /github\.ref == 'refs\/heads\/main'/);
+    assert.match(save.if, /github\.event\.inputs\.rehearsal != 'true'/);
+    assert.match(save.if, new RegExp(`steps\\.${id}\\.outputs\\.cache-hit != 'true'`));
+    assert.ok(buildSteps.indexOf(restore) < buildSteps.indexOf(prune) && buildSteps.indexOf(prune) < buildSteps.indexOf(save));
+  }
+
+  // Container build bind-mounts native/core/target on hosted runners too, and linux-build-core-old-glibc.sh chmods /tmp/target.
+  const containerBuild = buildSteps.find((step) => step.name === 'Build the programs (glibc 2.28)');
+  assert.match(containerBuild.run, /-v "\$PWD\/native\/core\/target:\/tmp\/target" -e "EASYHUB_BUILD_STAMP=\$IMAGE"/);
+  assert.match(read('apps/desktop/scripts/linux-build-core-old-glibc.sh'), /chmod -R a\+rwX .*\/tmp\/target/);
+
+  // core-tests-windows preserves its pruned third-party cache after a test failure once the build and listing succeed, matching macOS.
+  for (const os of ['macos', 'windows']) {
+    const steps = stepsOf(gate.jobs[`core-tests-${os}`]);
+    const prune = steps.find((step) => step.name === 'Keep only the third-party dependencies in the cache');
+    const save = steps.find((step) => step.name === 'Save the compiled dependencies');
+    for (const step of [prune, save]) {
+      assert.match(step.if, /^always\(\) && !cancelled\(\) && steps\.ignored-audit\.outcome == 'success'/, `core-tests-${os}: ${step.name}`);
+      assert.match(step.if, /inputs\.gate != 'release'/, `core-tests-${os}: ${step.name}`);
+    }
+  }
+});

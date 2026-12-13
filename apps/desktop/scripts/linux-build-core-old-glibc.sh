@@ -86,6 +86,6 @@ if [ "${EASYHUB_BUILD_RELAY:-}" = "1" ]; then
 		cargo build --locked --profile release-relay --manifest-path "$manifest" -p easyhub-relay --bin easyhub-relay
 	cp "${release%/release}/release-relay/easyhub-relay" "$out/"
 fi
-# The cache directories belong to root here; the runner user saves them.
-chmod -R a+rwX /root/.cargo/registry /root/.cargo/git 2>/dev/null || true
+# The cache directories belong to root here; the runner user prunes and saves them.
+chmod -R a+rwX /root/.cargo/registry /root/.cargo/git /tmp/target 2>/dev/null || true
 ls -l "$out"

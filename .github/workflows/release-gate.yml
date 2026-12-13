@@ -3236,12 +3236,13 @@ jobs:
         uses: ./.github/actions/upload-evidence
         with:
           name: windows-core-tests-1of1
-      # Only a build of every crate writes the entry, once the tests have run the programs the pruning removes.
+      # Only a build of every crate writes the entry, once the tests have run the programs the pruning removes. Also runs after a
+      # test failure (once the build and listing succeeded) so later runs reuse the compiled third-party dependencies.
       - name: Keep only the third-party dependencies in the cache
-        if: runner.environment == 'github-hosted' && github.ref == 'refs/heads/main' && inputs.gate != 'release' && steps.deps.outputs.cache-hit != 'true' && needs.changes.outputs.core_scope == 'all'
+        if: always() && !cancelled() && steps.ignored-audit.outcome == 'success' && runner.environment == 'github-hosted' && github.ref == 'refs/heads/main' && inputs.gate != 'release' && steps.deps.outputs.cache-hit != 'true' && needs.changes.outputs.core_scope == 'all'
         run: node scripts/ci/prune-core-target.mjs --target native/core/target --profile debug --manifest-path native/core/Cargo.toml
       - name: Save the compiled dependencies
-        if: runner.environment == 'github-hosted' && github.ref == 'refs/heads/main' && inputs.gate != 'release' && steps.deps.outputs.cache-hit != 'true' && needs.changes.outputs.core_scope == 'all'
+        if: always() && !cancelled() && steps.ignored-audit.outcome == 'success' && runner.environment == 'github-hosted' && github.ref == 'refs/heads/main' && inputs.gate != 'release' && steps.deps.outputs.cache-hit != 'true' && needs.changes.outputs.core_scope == 'all'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |

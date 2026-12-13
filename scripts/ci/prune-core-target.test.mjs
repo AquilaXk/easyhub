@@ -12,8 +12,9 @@ import {
 import { tmpdir } from 'node:os';
 import { join, dirname, relative } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
-import { pruneTarget, packageNames } from './prune-core-target.mjs';
+import { pruneTarget, packageNames, workspaceMemberNames } from './prune-core-target.mjs';
 
 const H = '0123456789abcdef';
 const target = realpathSync(mkdtempSync(join(tmpdir(), 'prune-core-target-')));
@@ -101,4 +102,60 @@ test('the CLI splits package names on whitespace, never on the letter s', () => 
     'easyhub-spawn',
     'easyhub-core',
   ]);
+});
+
+test('target-triple and release-relay pruning keep third-party deps and reject invalid triples', () => {
+  const triple = 'aarch64-apple-darwin';
+  const kept = [
+    `${triple}/release/deps/libserde-${H}.rlib`,
+    `release/deps/libserde_derive-${H}.dylib`,
+    `release-relay/deps/libtokio-${H}.rlib`,
+    '.build-stamp',
+  ];
+  const removedTriple = [
+    `${triple}/release/deps/libeasyhub_core-${H}.rlib`,
+    `${triple}/release/.fingerprint/easyhub-cli-${H}/bin-easyhubd.json`,
+    `${triple}/release/easyhubd`,
+    `release/deps/libeasyhub_core-${H}.rlib`,
+  ];
+  const removedRelay = [
+    `release-relay/deps/libeasyhub_relay-${H}.rlib`,
+    `release-relay/easyhub-relay`,
+  ];
+  for (const path of [...kept, ...removedTriple, ...removedRelay]) put(path);
+
+  const tripleResult = pruneTarget({
+    target,
+    cacheRoot: target,
+    profile: 'release',
+    triple,
+    packages: ['easyhub-core', 'easyhub-cli'],
+  });
+  assert.equal(tripleResult.bytes, 10 * removedTriple.length);
+  for (const path of removedTriple) assert.ok(!existsSync(join(target, path)), `${path} must go`);
+
+  const relayResult = pruneTarget({
+    target,
+    cacheRoot: target,
+    profile: 'release-relay',
+    packages: ['easyhub-relay'],
+  });
+  assert.equal(relayResult.bytes, 10 * removedRelay.length);
+  for (const path of removedRelay) assert.ok(!existsSync(join(target, path)), `${path} must go`);
+  for (const path of kept) assert.ok(existsSync(join(target, path)), `${path} must stay`);
+
+  for (const bad of ['../outside', 'a/b-c', 'X86_64-pc-windows-msvc', '']) {
+    assert.throws(
+      () => pruneTarget({ target, cacheRoot: target, profile: 'release', triple: bad, packages: [] }),
+      /invalid target triple/
+    );
+  }
+});
+
+test('workspaceMemberNames reads all native/core workspace members without invoking cargo', () => {
+  const names = workspaceMemberNames(fileURLToPath(new URL('../../native/core/Cargo.toml', import.meta.url)));
+  assert.ok(Array.isArray(names) && names.length >= 80);
+  for (const required of ['easyhub-cli', 'easyhub-core', 'easyhub-entry', 'easyhub-askpass', 'easyhub-relay']) {
+    assert.ok(names.includes(required), `missing ${required}`);
+  }
 });

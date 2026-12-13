@@ -5,7 +5,6 @@
 - Run a Deploy rehearsal (`rehearsal=true`) before each release that changes the release workflows or native assets; it publishes nothing.
 - Resolve SonarCloud `new_coverage=0.0%` on the Quality Gate (upload coverage reports in `.github/workflows/sonarcloud.yml` or adjust the Quality Gate condition in SonarCloud), then enable `-Dsonar.qualitygate.wait=true` in `.github/workflows/sonarcloud.yml`.
 - Compile-verify `EasyHubDownloadHandler` in `apps/mobile/ios/App/App/EasyHubNativeBridge.swift` in Xcode once Apple signing is set up.
-- Cache Rust builds in CI (for example a separated cargo target cache or external sccache) for `core-build`, `core-tests`, and `easyhubd` legs; `release-gate.yml` skips saving cache when `inputs.gate == 'release'` and `easyhubd-build.yml` has no compiled `target` cache.
 - Give the darwin-x64 lanes a new runner before GitHub retires `macos-15-intel` (`release.yml:781,796`, `build-runtime.yml:109`, and `smoke-runtime.yml:51`).
 - Add the Apple (`MAC_CERTIFICATE_*`, `APPLE_API_*`, `IOS_DIST_*`) and Firebase secrets, then ship the mobile apps with Deploy `mobile=auto`; the first release skips mobile and packages macOS unsigned.
 - Add `NPM_TOKEN` to publish the npm package.
