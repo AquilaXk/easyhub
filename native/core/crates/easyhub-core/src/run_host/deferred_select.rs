@@ -20,6 +20,8 @@ use super::session_catalog::deferred_available;
 use super::session_catalog::mcp_server_selection;
 use super::session_catalog::pending_mcp_instructions;
 use super::session_catalog::strings;
+use super::tool_exposure::CODEMODE_TOOL_NAME;
+use super::tool_exposure::is_codemode_permitted;
 use super::tool_surface::ToolSurface;
 use super::tool_surface::clean;
 use super::tool_surface::expand_selection_names;
@@ -108,9 +110,13 @@ pub(super) fn resolvable(surface: &ToolSurface<'_>, session: &Value) -> Vec<Valu
     if tools.is_empty() {
         tools = session.get("tools").and_then(Value::as_array).cloned().unwrap_or_default();
     }
+    let allow_codemode = is_codemode_permitted(session);
     filter_disallowed_tools(&tools, &strings(session, "disallowedTools"))
         .into_iter()
-        .filter(|tool| permitted_by_session_policy(session, &tool_name(tool)))
+        .filter(|tool| {
+            let name = tool_name(tool);
+            (allow_codemode || !name.eq_ignore_ascii_case(CODEMODE_TOOL_NAME)) && permitted_by_session_policy(session, &name)
+        })
         .collect()
 }
 
@@ -200,7 +206,7 @@ pub(super) fn select(
             selection.blocked.push((name, reason));
             continue;
         }
-        if readonly && !readonly_selectable(tool) {
+        if readonly && (name.eq_ignore_ascii_case(CODEMODE_TOOL_NAME) || !readonly_selectable(tool)) {
             selection.blocked.push((name, "readonly mode".to_owned()));
             continue;
         }
@@ -331,7 +337,15 @@ fn feature_denies(session: &Value, name: &str) -> bool {
 /// `permittedNames(session, names)`, and only what the core can run now: the stored lists record what the session chose, and
 /// what is advertised is computed from them through the current availability (a tool that becomes runnable is active again).
 fn permitted(surface: &ToolSurface<'_>, session: &Value, names: Vec<String>) -> Vec<String> {
-    names.into_iter().filter(|name| permitted_by_session_policy(session, name) && surface.available(session, easyhub_js::js_trim(name))).collect()
+    let allow_codemode = is_codemode_permitted(session);
+    names
+        .into_iter()
+        .filter(|name| {
+            (allow_codemode || !name.eq_ignore_ascii_case(CODEMODE_TOOL_NAME))
+                && permitted_by_session_policy(session, name)
+                && surface.available(session, easyhub_js::js_trim(name))
+        })
+        .collect()
 }
 
 /// `sentOnRoute(session, catalog)`: the names the route sends (a name of no known tool is sent).

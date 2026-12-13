@@ -158,7 +158,15 @@ mod tests {
         let pool: Vec<Arc<dyn easyhub_core_api::domain::tool::Tool>> = vec![Arc::new(SkillTool::new(Arc::new(NoSkills)))];
         let env = |var: &str| (var == "EASYHUB_DISABLE_SKILLS").then(|| "yes".to_owned());
         let disallowed = feature_disallowed_tools(&Map::new(), &FeatureFacts::default(), &env, ToolProfile::Headless);
-        let request = Resolve { tool_spec: None, model: "", skills_listed: false, agent_owned: true, schema_allowed: None, disallowed: &disallowed };
+        let request = Resolve {
+            tool_spec: None,
+            model: "",
+            skills_listed: false,
+            agent_owned: true,
+            codemode_enabled: false,
+            schema_allowed: None,
+            disallowed: &disallowed,
+        };
         assert!(resolve(&pool, Vec::new(), &request).is_empty());
     }
 

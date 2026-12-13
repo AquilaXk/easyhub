@@ -28,21 +28,29 @@ pub(crate) enum PreparedSandbox {
 impl PreparedSandbox {
     /// Validates and prepares OS-native confinement for `policy` on the current host platform.
     /// Fails closed whenever a restricted policy cannot be enforced on this host.
-    pub(crate) fn prepare(policy: Option<&ProcessSandbox>) -> io::Result<Self> {
+    pub(crate) fn prepare(policy: Option<&ProcessSandbox>, no_child_processes: bool) -> io::Result<Self> {
         match policy {
-            None => Ok(Self::None),
+            None => {
+                #[cfg(target_os = "linux")]
+                if no_child_processes {
+                    return linux::PreparedLinuxSandbox::prepare_no_child_processes().map(Self::Linux);
+                }
+                let _ = no_child_processes;
+                Ok(Self::None)
+            }
             Some(ProcessSandbox::LinuxLandlockSeccomp(linux_policy)) => {
                 #[cfg(target_os = "linux")]
                 {
-                    linux::PreparedLinuxSandbox::prepare(linux_policy).map(Self::Linux)
+                    linux::PreparedLinuxSandbox::prepare(linux_policy, no_child_processes).map(Self::Linux)
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
-                    let _ = linux_policy;
+                    let _ = (linux_policy, no_child_processes);
                     Err(io::Error::new(io::ErrorKind::PermissionDenied, "Linux Landlock/seccomp sandbox cannot be enforced on this host OS"))
                 }
             }
             Some(ProcessSandbox::WindowsAppContainerJob(windows_policy)) => {
+                let _ = no_child_processes;
                 #[cfg(windows)]
                 {
                     windows::PreparedWindowsSandbox::prepare(windows_policy).map(Self::Windows)
@@ -103,7 +111,7 @@ mod tests {
 
     #[test]
     fn unconfined_request_prepares_as_none() {
-        let prepared = PreparedSandbox::prepare(None).expect("unconfined");
+        let prepared = PreparedSandbox::prepare(None, false).expect("unconfined");
         assert!(matches!(prepared, PreparedSandbox::None));
     }
 
@@ -114,10 +122,11 @@ mod tests {
             min_landlock_abi: 4,
             no_new_privs: true,
             allow_network: false,
+            no_child_processes: false,
             rules: vec![LinuxLandlockRule { path: PathBuf::from("/tmp/ws"), access: LinuxLandlockAccess::ReadWrite }],
             denied_syscalls: vec!["ptrace".to_owned()],
         });
-        let err = PreparedSandbox::prepare(Some(&policy)).err().expect("must fail closed");
+        let err = PreparedSandbox::prepare(Some(&policy), false).err().expect("must fail closed");
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
@@ -136,7 +145,7 @@ mod tests {
                 memory_limit_bytes: 2 * 1024 * 1024 * 1024,
             },
         });
-        let err = PreparedSandbox::prepare(Some(&policy)).err().expect("must fail closed");
+        let err = PreparedSandbox::prepare(Some(&policy), false).err().expect("must fail closed");
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 }

@@ -1140,6 +1140,8 @@ regex-syntax 0.8.11 [MIT OR Apache-2.0]
     Copyright (c) 2014 The Rust Project Developers
 regress 0.10.5 [MIT OR Apache-2.0]
     Copyright (c) 2020 ridiculous_fish
+relative-path 2.1.0 [MIT OR Apache-2.0]
+    Copyright (c) 2014 The Rust Project Developers
 rend 0.5.4 [MIT]
     Copyright 2021 David Koloski
 reqwest 0.12.28 [MIT OR Apache-2.0]
@@ -1159,6 +1161,16 @@ rkyv_derive 0.8.18 [MIT]
     Copyright 2021 David Koloski
 roxmltree 0.20.0 [MIT OR Apache-2.0]
     Copyright (c) 2018 Yevhenii Reizner
+rquickjs 0.15.0 [MIT]
+    Copyright (c) 2020 Mees Delzenne
+    Copyright (c) 2025 Rquickjs Contributors
+rquickjs-core 0.15.0 [MIT]
+    (no copyright line in its licence files) authors: Mees Delzenne <mees.delzenne@gmail.com>; K. <kayo@illumium.org>
+rquickjs-sys 0.15.0 [MIT]
+    Copyright (c) 2017-2026 Fabrice Bellard
+    Copyright (c) 2017-2024 Charlie Gordon
+    Copyright (c) 2023-2026 Ben Noordhuis
+    Copyright (c) 2023-2026 Saúl Ibarra Corretgé
 rsqlite-vfs 0.2.0 [MIT]
     (no copyright line in its licence files; no authors listed)
 rtc 0.21.1 [MIT/Apache-2.0]

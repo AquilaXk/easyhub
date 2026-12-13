@@ -90,6 +90,7 @@ easyhub-app-server-client = { workspace = true, features = ["test-support"] }
 easyhub-image-egress = { workspace = true, features = ["test-support"] }
 easyhub-imaging = { workspace = true, features = ["test-support"] }
 easyhub-graph-host = { workspace = true, features = ["test-support"] }
+easyhub-codemode = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 # The replay's Ctrl+C (a console control event to the binary's own console) and the processes a killed run leaves.

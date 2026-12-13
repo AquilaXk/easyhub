@@ -74,19 +74,22 @@ const LANDLOCK_FS_DIR_WRITE_V1: u64 = LANDLOCK_ACCESS_FS_REMOVE_DIR
     | LANDLOCK_ACCESS_FS_MAKE_BLOCK
     | LANDLOCK_ACCESS_FS_MAKE_SYM;
 
-// COUPLING: Linux UAPI `include/uapi/linux/filter.h`, `linux/seccomp.h`, `linux/audit.h`, and `linux/prctl.h`.
+// COUPLING: Linux UAPI `include/uapi/linux/filter.h`, `linux/seccomp.h`, `linux/audit.h`, `linux/sched.h`, and `linux/prctl.h`.
 const BPF_LD_W_ABS: u16 = 0x20;
 const BPF_JMP_JEQ_K: u16 = 0x15;
 const BPF_JMP_JGE_K: u16 = 0x35;
+const BPF_JMP_JSET_K: u16 = 0x45;
 const BPF_RET_K: u16 = 0x06;
 
 const SECCOMP_DATA_OFFSET_NR: u32 = 0;
 const SECCOMP_DATA_OFFSET_ARCH: u32 = 4;
-// WHY: Both supported Linux architectures (x86_64, aarch64) are little-endian; `socket(int domain, ...)` truncates arg0 to low 32 bits.
+// WHY: Both supported Linux architectures (x86_64, aarch64) are little-endian; `socket(int domain, ...)` and `clone(unsigned long flags, ...)` read arg0 low 32 bits.
 const SECCOMP_DATA_OFFSET_ARG0_LO: u32 = 16;
 
 const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
 const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001;
+// WHY: Returning `ENOSYS` (38) for `clone3` makes glibc `pthread_create` fall back to `clone(CLONE_THREAD | ...)` instead of failing thread creation.
+const SECCOMP_RET_ERRNO_ENOSYS: u32 = 0x0005_0026;
 const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
 
 const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
@@ -96,6 +99,9 @@ const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
 const LINUX_AF_INET: u32 = 2;
 const LINUX_AF_INET6: u32 = 10;
+const LINUX_CLONE_THREAD: u32 = 0x0001_0000;
+const LINUX_X86_64_SYS_FORK: u32 = 57;
+const LINUX_X86_64_SYS_VFORK: u32 = 58;
 
 #[cfg(target_os = "linux")]
 const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
@@ -166,6 +172,20 @@ impl LinuxArch {
         match self {
             Self::X86_64 => 41,
             Self::Aarch64 => 198,
+        }
+    }
+
+    const fn clone_syscall(self) -> u32 {
+        match self {
+            Self::X86_64 => 56,
+            Self::Aarch64 => 220,
+        }
+    }
+
+    const fn clone3_syscall(self) -> u32 {
+        // COUPLING: `__NR_clone3` is 435 on both x86_64 and aarch64 (`include/uapi/asm-generic/unistd.h`).
+        match self {
+            Self::X86_64 | Self::Aarch64 => 435,
         }
     }
 }
@@ -247,6 +267,13 @@ pub(crate) fn rule_allowed_access(access: LinuxLandlockAccess, is_dir: bool, is_
                 file_read | LANDLOCK_ACCESS_FS_READ_DIR
             } else {
                 file_read
+            }
+        }
+        LinuxLandlockAccess::ReadOnlyNoExec => {
+            if is_dir {
+                LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR
+            } else {
+                LANDLOCK_ACCESS_FS_READ_FILE
             }
         }
         LinuxLandlockAccess::ReadWrite => {
@@ -331,15 +358,20 @@ pub(crate) fn validate_linux_policy(policy: &LinuxProcessSandbox) -> io::Result<
 /// 1. Architecture verification (`AUDIT_ARCH_*`; wrong arch terminates with `SECCOMP_RET_KILL_PROCESS`);
 /// 2. On `x86_64`, rejection of x32 ABI syscalls (`nr >= 0x4000_0000`);
 /// 3. `EPERM` on every syscall named in `denied_syscalls` (fails closed on unknown names);
-/// 4. When `allow_network == false`, `EPERM` on `socket(AF_INET | AF_INET6, ...)` as defense-in-depth alongside Landlock TCP filtering.
-pub(crate) fn compile_seccomp_bpf(arch: LinuxArch, denied_syscalls: &[String], allow_network: bool) -> io::Result<Vec<SockFilter>> {
+/// 4. When `no_child_processes == true`, denies `fork`/`vfork` (`EPERM` on x86_64), returns `ENOSYS`
+///    on `clone3` (so glibc `pthread_create` falls back cleanly to `clone(CLONE_THREAD)`), and
+///    denies `clone` without `CLONE_THREAD` (`EPERM`), while keeping `CLONE_THREAD` threads and
+///    the initial `pre_exec` `execve` allowed;
+/// 5. When `allow_network == false`, `EPERM` on `socket(AF_INET | AF_INET6, ...)` as defense-in-depth
+///    alongside Landlock TCP filtering.
+pub(crate) fn compile_seccomp_bpf(arch: LinuxArch, denied_syscalls: &[String], allow_network: bool, no_child_processes: bool) -> io::Result<Vec<SockFilter>> {
     if denied_syscalls.len() > MAX_SECCOMP_DENIED_SYSCALLS {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("seccomp denied_syscalls count {} exceeds limit {MAX_SECCOMP_DENIED_SYSCALLS}", denied_syscalls.len()),
         ));
     }
-    let mut denied_nrs = Vec::with_capacity(denied_syscalls.len());
+    let mut denied_nrs = Vec::with_capacity(denied_syscalls.len() + 2);
     for name in denied_syscalls {
         let nr =
             syscall_number(arch, name).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("unknown Linux seccomp syscall name: {name}")))?;
@@ -347,20 +379,29 @@ pub(crate) fn compile_seccomp_bpf(arch: LinuxArch, denied_syscalls: &[String], a
             denied_nrs.push(nr);
         }
     }
+    if no_child_processes && arch == LinuxArch::X86_64 {
+        for nr in [LINUX_X86_64_SYS_FORK, LINUX_X86_64_SYS_VFORK] {
+            if !denied_nrs.contains(&nr) {
+                denied_nrs.push(nr);
+            }
+        }
+    }
 
     let x32_check = usize::from(arch == LinuxArch::X86_64);
+    let no_child_checks = if no_child_processes { 4 } else { 0 };
     let net_checks = if allow_network { 0 } else { 4 };
-    // Layout: [arch_ld, arch_jeq, kill, nr_ld] + [x32_jge?] + denied_nrs + [net_checks?] + [allow, deny].
+    // Layout: [arch_ld, arch_jeq, kill, nr_ld] + [x32_jge?] + denied_nrs + [no_child_checks?] + [net_checks?] + [allow, deny, enosys?].
     let prefix_len = 4 + x32_check;
-    let idx_allow = prefix_len + denied_nrs.len() + net_checks;
+    let idx_allow = prefix_len + denied_nrs.len() + no_child_checks + net_checks;
     let idx_deny = idx_allow + 1;
-    let total_len = idx_deny + 1;
+    let idx_enosys = idx_deny + 1;
+    let total_len = idx_deny + 1 + usize::from(no_child_processes);
     if total_len > usize::from(u8::MAX) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "compiled seccomp-bpf program exceeds jump-offset ceiling"));
     }
 
-    let jump_to_deny = |current_idx: usize| -> io::Result<u8> {
-        let delta = idx_deny.checked_sub(current_idx + 1).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid seccomp-bpf jump offset"))?;
+    let jump_to = |target_idx: usize, current_idx: usize| -> io::Result<u8> {
+        let delta = target_idx.checked_sub(current_idx + 1).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid seccomp-bpf jump offset"))?;
         u8::try_from(delta).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "seccomp-bpf jump offset exceeds u8::MAX"))
     };
 
@@ -375,45 +416,68 @@ pub(crate) fn compile_seccomp_bpf(arch: LinuxArch, denied_syscalls: &[String], a
     prog.push(SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: SECCOMP_DATA_OFFSET_NR });
 
     if arch == LinuxArch::X86_64 {
-        let jt = jump_to_deny(prog.len())?;
+        let jt = jump_to(idx_deny, prog.len())?;
         prog.push(SockFilter { code: BPF_JMP_JGE_K, jt, jf: 0, k: X32_SYSCALL_BIT });
     }
 
     for nr in denied_nrs {
-        let jt = jump_to_deny(prog.len())?;
+        let jt = jump_to(idx_deny, prog.len())?;
         prog.push(SockFilter { code: BPF_JMP_JEQ_K, jt, jf: 0, k: nr });
+    }
+
+    if no_child_processes {
+        // `clone3` returns ENOSYS so glibc `pthread_create` falls back to `clone(CLONE_THREAD | ...)`.
+        let jt_enosys = jump_to(idx_enosys, prog.len())?;
+        prog.push(SockFilter { code: BPF_JMP_JEQ_K, jt: jt_enosys, jf: 0, k: arch.clone3_syscall() });
+        // If syscall != `clone`, skip the 2 flag-inspection instructions while keeping `acc == nr`.
+        prog.push(SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 2, k: arch.clone_syscall() });
+        prog.push(SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: SECCOMP_DATA_OFFSET_ARG0_LO });
+        let jt_allow = jump_to(idx_allow, prog.len())?;
+        let jf_deny = jump_to(idx_deny, prog.len())?;
+        prog.push(SockFilter { code: BPF_JMP_JSET_K, jt: jt_allow, jf: jf_deny, k: LINUX_CLONE_THREAD });
     }
 
     if !allow_network {
         // If syscall != socket, skip the 3 domain-check instructions directly to `idx_allow`.
         prog.push(SockFilter { code: BPF_JMP_JEQ_K, jt: 0, jf: 3, k: arch.socket_syscall() });
         prog.push(SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: SECCOMP_DATA_OFFSET_ARG0_LO });
-        prog.push(SockFilter { code: BPF_JMP_JEQ_K, jt: 2, jf: 0, k: LINUX_AF_INET });
-        prog.push(SockFilter { code: BPF_JMP_JEQ_K, jt: 1, jf: 0, k: LINUX_AF_INET6 });
+        let jt_inet = jump_to(idx_deny, prog.len())?;
+        prog.push(SockFilter { code: BPF_JMP_JEQ_K, jt: jt_inet, jf: 0, k: LINUX_AF_INET });
+        let jt_inet6 = jump_to(idx_deny, prog.len())?;
+        prog.push(SockFilter { code: BPF_JMP_JEQ_K, jt: jt_inet6, jf: 0, k: LINUX_AF_INET6 });
     }
 
     prog.push(SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW });
     prog.push(SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EPERM });
+    if no_child_processes {
+        prog.push(SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_ENOSYS });
+    }
     Ok(prog)
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) struct PreparedLinuxSandbox {
-    ruleset_fd: std::os::fd::OwnedFd,
+    ruleset_fd: Option<std::os::fd::OwnedFd>,
     proc_self_access: u64,
     bpf: Vec<SockFilter>,
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) struct PreExecLinuxSandbox {
-    ruleset_fd: std::os::fd::OwnedFd,
+    ruleset_fd: Option<std::os::fd::OwnedFd>,
     proc_self_access: u64,
     bpf: Vec<SockFilter>,
 }
 
 #[cfg(target_os = "linux")]
 impl PreparedLinuxSandbox {
-    pub(crate) fn prepare(policy: &LinuxProcessSandbox) -> io::Result<Self> {
+    pub(crate) fn prepare_no_child_processes() -> io::Result<Self> {
+        let arch = current_linux_arch()?;
+        let bpf = compile_seccomp_bpf(arch, &[], true, true)?;
+        Ok(Self { ruleset_fd: None, proc_self_access: 0, bpf })
+    }
+
+    pub(crate) fn prepare(policy: &LinuxProcessSandbox, no_child_processes: bool) -> io::Result<Self> {
         use std::ffi::CString;
         use std::os::fd::AsRawFd;
         use std::os::fd::FromRawFd;
@@ -422,7 +486,7 @@ impl PreparedLinuxSandbox {
 
         let arch = current_linux_arch()?;
         validate_linux_policy(policy)?;
-        let bpf = compile_seccomp_bpf(arch, &policy.denied_syscalls, policy.allow_network)?;
+        let bpf = compile_seccomp_bpf(arch, &policy.denied_syscalls, policy.allow_network, policy.no_child_processes || no_child_processes)?;
 
         // SAFETY: `landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)` is a read-only ABI query taking null pointer and zero length.
         let abi_raw = unsafe { libc::syscall(SYS_LANDLOCK_CREATE_RULESET, std::ptr::null::<libc::c_void>(), 0usize, LANDLOCK_CREATE_RULESET_VERSION) };
@@ -470,7 +534,10 @@ impl PreparedLinuxSandbox {
             let raw_path_fd = unsafe { libc::open(cpath.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
             if raw_path_fd < 0 {
                 let err = io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::ENOENT) && rule.access == LinuxLandlockAccess::ReadOnly && is_optional_system_read_path(&rule.path) {
+                if err.raw_os_error() == Some(libc::ENOENT)
+                    && matches!(rule.access, LinuxLandlockAccess::ReadOnly | LinuxLandlockAccess::ReadOnlyNoExec)
+                    && is_optional_system_read_path(&rule.path)
+                {
                     continue;
                 }
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("failed to open Landlock rule path {}: {err}", rule.path.display())));
@@ -509,40 +576,43 @@ impl PreparedLinuxSandbox {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Landlock ruleset contains zero enforceable rules"));
         }
 
-        Ok(Self { ruleset_fd, proc_self_access, bpf })
+        Ok(Self { ruleset_fd: Some(ruleset_fd), proc_self_access, bpf })
     }
 
     pub(crate) fn clone_for_exec(&self) -> io::Result<PreExecLinuxSandbox> {
-        Ok(PreExecLinuxSandbox { ruleset_fd: self.ruleset_fd.try_clone()?, proc_self_access: self.proc_self_access, bpf: self.bpf.clone() })
+        let ruleset_fd = self.ruleset_fd.as_ref().map(|fd| fd.try_clone()).transpose()?;
+        Ok(PreExecLinuxSandbox { ruleset_fd, proc_self_access: self.proc_self_access, bpf: self.bpf.clone() })
     }
 }
 
 #[cfg(target_os = "linux")]
 impl PreExecLinuxSandbox {
     /// Applies child-scoped `/proc/self` Landlock rule, `PR_SET_NO_NEW_PRIVS`,
-    /// `landlock_restrict_self`, and `PR_SET_SECCOMP` inside `pre_exec`.
+    /// `landlock_restrict_self` (when Landlock is attached), and `PR_SET_SECCOMP` inside `pre_exec`.
     /// Strictly async-signal-safe: performs zero heap allocations and only invokes raw kernel syscalls.
     pub(crate) fn apply_in_child(&self) -> io::Result<()> {
         use std::os::fd::AsRawFd;
 
-        let fd = self.ruleset_fd.as_raw_fd();
-        if self.proc_self_access != 0 {
-            // SAFETY: Static NUL-terminated path `c"/proc/self"` opened in the child after `fork()` resolves to `/proc/<child_pid>`, never `/proc/<parent_pid>`.
-            let proc_fd = unsafe { libc::open(c"/proc/self".as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
-            if proc_fd < 0 {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() != Some(libc::ENOENT) {
-                    return Err(err);
-                }
-            } else {
-                let beneath = LandlockPathBeneathAttr { allowed_access: self.proc_self_access, parent_fd: proc_fd };
-                // SAFETY: `fd` and `proc_fd` are live open FDs and `&beneath` matches packed UAPI `landlock_path_beneath_attr`.
-                let added = unsafe { libc::syscall(SYS_LANDLOCK_ADD_RULE, fd, LANDLOCK_RULE_PATH_BENEATH, std::ptr::addr_of!(beneath), 0u32) };
-                let add_err = (added < 0).then(io::Error::last_os_error);
-                // SAFETY: `proc_fd` was returned by `libc::open` above and is not owned by any RAII wrapper.
-                let _ = unsafe { libc::close(proc_fd) };
-                if let Some(err) = add_err {
-                    return Err(err);
+        if let Some(ruleset_fd) = &self.ruleset_fd {
+            let fd = ruleset_fd.as_raw_fd();
+            if self.proc_self_access != 0 {
+                // SAFETY: Static NUL-terminated path `c"/proc/self"` opened in the child after `fork()` resolves to `/proc/<child_pid>`, never `/proc/<parent_pid>`.
+                let proc_fd = unsafe { libc::open(c"/proc/self".as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+                if proc_fd < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() != Some(libc::ENOENT) {
+                        return Err(err);
+                    }
+                } else {
+                    let beneath = LandlockPathBeneathAttr { allowed_access: self.proc_self_access, parent_fd: proc_fd };
+                    // SAFETY: `fd` and `proc_fd` are live open FDs and `&beneath` matches packed UAPI `landlock_path_beneath_attr`.
+                    let added = unsafe { libc::syscall(SYS_LANDLOCK_ADD_RULE, fd, LANDLOCK_RULE_PATH_BENEATH, std::ptr::addr_of!(beneath), 0u32) };
+                    let add_err = (added < 0).then(io::Error::last_os_error);
+                    // SAFETY: `proc_fd` was returned by `libc::open` above and is not owned by any RAII wrapper.
+                    let _ = unsafe { libc::close(proc_fd) };
+                    if let Some(err) = add_err {
+                        return Err(err);
+                    }
                 }
             }
         }
@@ -551,9 +621,12 @@ impl PreExecLinuxSandbox {
         if unsafe { libc::prctl(PR_SET_NO_NEW_PRIVS, 1 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: `fd` is the prepared `FD_CLOEXEC` Landlock ruleset descriptor inherited across `fork()` and closed automatically on `execve`.
-        if unsafe { libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, fd, 0u32) } != 0 {
-            return Err(io::Error::last_os_error());
+        if let Some(ruleset_fd) = &self.ruleset_fd {
+            let fd = ruleset_fd.as_raw_fd();
+            // SAFETY: `fd` is the prepared `FD_CLOEXEC` Landlock ruleset descriptor inherited across `fork()` and closed automatically on `execve`.
+            if unsafe { libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, fd, 0u32) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
         }
 
         let len = u16::try_from(self.bpf.len()).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
@@ -610,6 +683,10 @@ mod tests {
                     let skip = if acc >= insn.k { usize::from(insn.jt) } else { usize::from(insn.jf) };
                     pc += 1 + skip;
                 }
+                BPF_JMP_JSET_K => {
+                    let skip = if (acc & insn.k) != 0 { usize::from(insn.jt) } else { usize::from(insn.jf) };
+                    pc += 1 + skip;
+                }
                 BPF_RET_K => return insn.k,
                 other => panic!("unexpected BPF opcode {other:#x}"),
             }
@@ -642,7 +719,7 @@ mod tests {
         ];
 
         for arch in [LinuxArch::X86_64, LinuxArch::Aarch64] {
-            let prog = compile_seccomp_bpf(arch, &denied, false).expect("compile bpf");
+            let prog = compile_seccomp_bpf(arch, &denied, false, false).expect("compile bpf");
             // Wrong architecture kills process immediately.
             let wrong_arch = match arch {
                 LinuxArch::X86_64 => AUDIT_ARCH_AARCH64,
@@ -684,24 +761,102 @@ mod tests {
             assert_eq!(eval_bpf(&prog, &SyntheticSeccompData { nr: sock_nr, arch: arch.audit_arch(), arg0: 1 /* AF_UNIX */ }), SECCOMP_RET_ALLOW);
 
             // Network enabled: AF_INET/AF_INET6 sockets allowed while denied syscalls remain blocked.
-            let prog_net = compile_seccomp_bpf(arch, &denied, true).expect("compile net bpf");
+            let prog_net = compile_seccomp_bpf(arch, &denied, true, false).expect("compile net bpf");
             assert_eq!(eval_bpf(&prog_net, &SyntheticSeccompData { nr: sock_nr, arch: arch.audit_arch(), arg0: u64::from(LINUX_AF_INET) }), SECCOMP_RET_ALLOW);
             let ptrace_nr = syscall_number(arch, "ptrace").unwrap();
             assert_eq!(eval_bpf(&prog_net, &SyntheticSeccompData { nr: ptrace_nr, arch: arch.audit_arch(), arg0: 0 }), SECCOMP_RET_ERRNO_EPERM);
         }
 
         // x86_64 x32 ABI bypass attempt (`X32_SYSCALL_BIT | 521`) must be rejected.
-        let x86_prog = compile_seccomp_bpf(LinuxArch::X86_64, &denied, true).expect("x86 bpf");
+        let x86_prog = compile_seccomp_bpf(LinuxArch::X86_64, &denied, true, false).expect("x86 bpf");
         assert_eq!(eval_bpf(&x86_prog, &SyntheticSeccompData { nr: X32_SYSCALL_BIT | 521, arch: AUDIT_ARCH_X86_64, arg0: 0 }), SECCOMP_RET_ERRNO_EPERM);
     }
 
     #[test]
+    fn seccomp_bpf_enforces_no_child_processes_while_permitting_threads_and_execve() {
+        let denied = vec!["ptrace".to_owned(), "unshare".to_owned()];
+        const CLONE_VM: u64 = 0x0000_0100;
+        const CLONE_VFORK: u64 = 0x0000_4000;
+        const CLONE_SIGHAND: u64 = 0x0000_0800;
+        const SIGCHLD: u64 = 17;
+
+        for arch in [LinuxArch::X86_64, LinuxArch::Aarch64] {
+            for allow_network in [false, true] {
+                let prog = compile_seccomp_bpf(arch, &denied, allow_network, true).expect("compile no-child bpf");
+
+                // `clone3` returns ENOSYS so glibc pthread_create falls back to `clone(CLONE_THREAD | ...)`.
+                assert_eq!(
+                    eval_bpf(&prog, &SyntheticSeccompData { nr: arch.clone3_syscall(), arch: arch.audit_arch(), arg0: 0 }),
+                    SECCOMP_RET_ERRNO_ENOSYS,
+                    "clone3 must return ENOSYS on {arch:?} (allow_network={allow_network})"
+                );
+
+                // `clone` without CLONE_THREAD (fork/posix_spawn) returns EPERM.
+                assert_eq!(
+                    eval_bpf(&prog, &SyntheticSeccompData { nr: arch.clone_syscall(), arch: arch.audit_arch(), arg0: SIGCHLD }),
+                    SECCOMP_RET_ERRNO_EPERM
+                );
+                assert_eq!(
+                    eval_bpf(&prog, &SyntheticSeccompData { nr: arch.clone_syscall(), arch: arch.audit_arch(), arg0: CLONE_VM | CLONE_VFORK | SIGCHLD }),
+                    SECCOMP_RET_ERRNO_EPERM
+                );
+
+                // `clone` with CLONE_THREAD (`std::thread::spawn` for `codemode-stdin`) is allowed.
+                assert_eq!(
+                    eval_bpf(
+                        &prog,
+                        &SyntheticSeccompData {
+                            nr: arch.clone_syscall(),
+                            arch: arch.audit_arch(),
+                            arg0: CLONE_VM | CLONE_SIGHAND | u64::from(LINUX_CLONE_THREAD),
+                        },
+                    ),
+                    SECCOMP_RET_ALLOW
+                );
+
+                // Initial `execve` after `pre_exec` remains allowed.
+                let execve_nr = match arch {
+                    LinuxArch::X86_64 => 59,
+                    LinuxArch::Aarch64 => 221,
+                };
+                assert_eq!(eval_bpf(&prog, &SyntheticSeccompData { nr: execve_nr, arch: arch.audit_arch(), arg0: 0 }), SECCOMP_RET_ALLOW);
+
+                // Network rules still evaluate cleanly after `clone` check skips.
+                let expected_inet = if allow_network { SECCOMP_RET_ALLOW } else { SECCOMP_RET_ERRNO_EPERM };
+                assert_eq!(
+                    eval_bpf(&prog, &SyntheticSeccompData { nr: arch.socket_syscall(), arch: arch.audit_arch(), arg0: u64::from(LINUX_AF_INET) }),
+                    expected_inet
+                );
+                assert_eq!(eval_bpf(&prog, &SyntheticSeccompData { nr: arch.socket_syscall(), arch: arch.audit_arch(), arg0: 1 }), SECCOMP_RET_ALLOW);
+            }
+        }
+
+        // On x86_64, legacy `fork` (57) and `vfork` (58) are denied with EPERM when no_child_processes is true,
+        // and allowed when no_child_processes is false.
+        let x86_strict = compile_seccomp_bpf(LinuxArch::X86_64, &denied, false, true).expect("x86 strict");
+        assert_eq!(eval_bpf(&x86_strict, &SyntheticSeccompData { nr: LINUX_X86_64_SYS_FORK, arch: AUDIT_ARCH_X86_64, arg0: 0 }), SECCOMP_RET_ERRNO_EPERM);
+        assert_eq!(eval_bpf(&x86_strict, &SyntheticSeccompData { nr: LINUX_X86_64_SYS_VFORK, arch: AUDIT_ARCH_X86_64, arg0: 0 }), SECCOMP_RET_ERRNO_EPERM);
+
+        let x86_normal = compile_seccomp_bpf(LinuxArch::X86_64, &denied, false, false).expect("x86 normal");
+        assert_eq!(eval_bpf(&x86_normal, &SyntheticSeccompData { nr: LINUX_X86_64_SYS_FORK, arch: AUDIT_ARCH_X86_64, arg0: 0 }), SECCOMP_RET_ALLOW);
+        assert_eq!(eval_bpf(&x86_normal, &SyntheticSeccompData { nr: LINUX_X86_64_SYS_VFORK, arch: AUDIT_ARCH_X86_64, arg0: 0 }), SECCOMP_RET_ALLOW);
+        assert_eq!(
+            eval_bpf(&x86_normal, &SyntheticSeccompData { nr: LinuxArch::X86_64.clone3_syscall(), arch: AUDIT_ARCH_X86_64, arg0: 0 }),
+            SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            eval_bpf(&x86_normal, &SyntheticSeccompData { nr: LinuxArch::X86_64.clone_syscall(), arch: AUDIT_ARCH_X86_64, arg0: SIGCHLD }),
+            SECCOMP_RET_ALLOW
+        );
+    }
+
+    #[test]
     fn seccomp_bpf_fails_closed_on_unknown_or_unbounded_syscalls() {
-        let err = compile_seccomp_bpf(LinuxArch::X86_64, &["nonexistent_syscall".to_owned()], true).unwrap_err();
+        let err = compile_seccomp_bpf(LinuxArch::X86_64, &["nonexistent_syscall".to_owned()], true, false).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
         let too_many = vec!["ptrace".to_owned(); MAX_SECCOMP_DENIED_SYSCALLS + 1];
-        let err_bound = compile_seccomp_bpf(LinuxArch::X86_64, &too_many, true).unwrap_err();
+        let err_bound = compile_seccomp_bpf(LinuxArch::X86_64, &too_many, true, false).unwrap_err();
         assert_eq!(err_bound.kind(), io::ErrorKind::InvalidInput);
     }
 
@@ -726,7 +881,16 @@ mod tests {
         // Directory ReadOnly carries READ_DIR and EXECUTE, never WRITE_FILE.
         let dir_ro = rule_allowed_access(LinuxLandlockAccess::ReadOnly, true, false, v3);
         assert_ne!(dir_ro & LANDLOCK_ACCESS_FS_READ_DIR, 0);
+        assert_ne!(dir_ro & LANDLOCK_ACCESS_FS_EXECUTE, 0);
         assert_eq!(dir_ro & LANDLOCK_ACCESS_FS_WRITE_FILE, 0);
+
+        // ReadOnlyNoExec strips FS_EXECUTE on both directories and regular files while retaining READ_FILE / READ_DIR.
+        let dir_noexec = rule_allowed_access(LinuxLandlockAccess::ReadOnlyNoExec, true, false, v3);
+        assert_eq!(dir_noexec, LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR);
+        assert_eq!(dir_noexec & LANDLOCK_ACCESS_FS_EXECUTE, 0);
+        let file_noexec = rule_allowed_access(LinuxLandlockAccess::ReadOnlyNoExec, false, true, v3);
+        assert_eq!(file_noexec, LANDLOCK_ACCESS_FS_READ_FILE);
+        assert_eq!(file_noexec & LANDLOCK_ACCESS_FS_EXECUTE, 0);
 
         // Directory ReadWrite carries full v3 RW + REFER + TRUNCATE.
         let dir_rw = rule_allowed_access(LinuxLandlockAccess::ReadWrite, true, false, v3);
@@ -739,6 +903,7 @@ mod tests {
             min_landlock_abi: 4,
             no_new_privs: true,
             allow_network: false,
+            no_child_processes: false,
             rules: vec![LinuxLandlockRule { path: PathBuf::from("/workspace/project"), access: LinuxLandlockAccess::ReadWrite }],
             denied_syscalls: vec!["ptrace".to_owned()],
         };
@@ -801,6 +966,7 @@ mod tests {
                 min_landlock_abi: 4,
                 no_new_privs: true,
                 allow_network: false,
+                no_child_processes: false,
                 rules: vec![LinuxLandlockRule { path: PathBuf::from(bad_proc), access: LinuxLandlockAccess::ReadOnly }],
                 denied_syscalls: vec!["ptrace".to_owned()],
             };

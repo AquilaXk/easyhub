@@ -4,9 +4,10 @@ use std::sync::Arc;
 use easyhub_core_api::domain::tool::Tool;
 use easyhub_store::agent_mode::session_mode_of;
 use easyhub_store::schema::record::Header;
-use easyhub_tools::policy::surface::AGENT_DENIED_TOOLS;
+use easyhub_tools::policy::surface::{AGENT_DENIED_TOOLS, CODEMODE_TOOL_NAME};
 use serde_json::Value;
 
+use crate::run_host::tool_exposure::is_codemode_permitted_header;
 use easyhub_core_config::workflow::ids::truthy;
 
 /// What the surface reads of the running runtime and its session.
@@ -68,6 +69,10 @@ pub fn model_internal_tools(standalone: &[Arc<dyn Tool>], agent_tools: &HashSet<
         })
     };
     let denied: HashSet<&str> = inputs.feature_denied.iter().map(String::as_str).collect();
+    let codemode_allowed = match inputs.session {
+        Some(session) => is_codemode_permitted_header(session, agent_owned, session.get("toolSpec")),
+        None => !agent_owned && std::env::var("EASYHUB_CODEMODE").as_deref() == Ok("1"),
+    };
     standalone
         .iter()
         // `public: false` tools are dispatch targets, never part of the model-facing set.
@@ -75,6 +80,7 @@ pub fn model_internal_tools(standalone: &[Arc<dyn Tool>], agent_tools: &HashSet<
         .filter(|tool| allowed_by_profile(tool))
         .filter(|tool| !hide_agent_tool || !agent_tools.contains(name(tool).as_str()))
         .filter(|tool| !agent_owned || !AGENT_DENIED_TOOLS.contains(&name(tool).to_lowercase().as_str()))
+        .filter(|tool| codemode_allowed || !name(tool).eq_ignore_ascii_case(CODEMODE_TOOL_NAME))
         .filter(|tool| !denied.contains(name(tool).as_str()))
         .cloned()
         .collect()

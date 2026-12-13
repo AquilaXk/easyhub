@@ -40,6 +40,11 @@ easyhub-spawn = { workspace = true, features = ["core", "core-test", "lease-cloc
 easyhub-testkit = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time", "sync", "test-util"] }
+# Every workspace crate this crate's tests build, with its test-only features, so a test build has one feature set
+# whatever packages are selected (<build-tools>\unify-test-features.py).
+easyhub-fsio = { workspace = true, features = ["elide-syncs"] }
+easyhub-image-egress = { workspace = true, features = ["test-support"] }
+easyhub-js = { workspace = true, features = ["prefilter-probe"] }
 
 [[bin]]
 name = "codemode_worker_fixture"

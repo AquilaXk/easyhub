@@ -94,3 +94,4 @@ easyhub-browser-engine = { workspace = true, features = ["test-support"] }
 easyhub-image-egress = { workspace = true, features = ["test-support"] }
 easyhub-imaging = { workspace = true, features = ["test-support"] }
 easyhub-graph-host = { workspace = true, features = ["test-support"] }
+easyhub-codemode = { workspace = true, features = ["test-support"] }

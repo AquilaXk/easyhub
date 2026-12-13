@@ -96,3 +96,4 @@ easyhub-workspace = { workspace = true, features = ["count-jobs", "kill-points",
 fancy-regex = { workspace = true, features = ["perf", "probe", "std", "unicode", "variable-lookbehinds"] }
 easyhub-image-egress = { workspace = true, features = ["test-support"] }
 easyhub-graph-host = { workspace = true, features = ["test-support"] }
+easyhub-codemode = { workspace = true, features = ["test-support"] }

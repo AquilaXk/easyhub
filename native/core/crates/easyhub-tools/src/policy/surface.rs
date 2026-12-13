@@ -26,6 +26,18 @@ pub const READONLY_FS_TOOL_NAMES: [&str; 6] = ["code_graph", "find", "glob", "li
 /// `agent` visible); the refusal is exactly these four.
 pub const AGENT_DENIED_TOOLS: [&str; 4] = ["agent", "ask_user", "handoff_user", "session"];
 
+/// Name of the opt-in sandboxed JS orchestration tool.
+pub const CODEMODE_TOOL_NAME: &str = "codemode";
+
+/// Opt-in gate for `codemode`: an explicit `codemodeEnabled` boolean on the session header always
+/// takes precedence; when absent, falls back to `EASYHUB_CODEMODE=1`.
+pub fn is_codemode_enabled_in_header(header: &Map<String, Value>) -> bool {
+    match header.get("codemodeEnabled").and_then(Value::as_bool) {
+        Some(explicit) => explicit,
+        None => std::env::var("EASYHUB_CODEMODE").as_deref() == Ok("1"),
+    }
+}
+
 /// Skill-list plumbing that runs in any read-only session.
 const INACTIVE_INFRA: [&str; 2] = ["skills_list", "skill_view"];
 
@@ -43,7 +55,7 @@ const BRIDGE_EXPOSURE: &str = "bridge-v1";
 
 /// `resolveDeferredSelectMode(session) === 'readonly'`: the `readonly` spec, or a list naming
 /// `tools:readonly` without `full`.
-fn readonly_tool_spec(spec: Option<&Value>) -> bool {
+pub fn readonly_tool_spec(spec: Option<&Value>) -> bool {
     match spec {
         Some(Value::String(spec)) => spec == "readonly",
         Some(Value::Array(items)) => {
@@ -113,6 +125,8 @@ pub struct SessionSurface {
     pub bridge: bool,
     /// An agent worker or sub-agent session.
     pub agent_owned: bool,
+    /// Opt-in `codemode` execution is enabled for this session (`codemodeEnabled` or `EASYHUB_CODEMODE=1`).
+    pub codemode_enabled: bool,
     /// Tools the provider's route left out of this session's requests, with
     /// the model text of why (the run owns this state; it is not persisted).
     pub route_excluded: Vec<(String, String)>,
@@ -218,6 +232,17 @@ impl SessionSurface {
         if self.agent_owned && AGENT_DENIED_TOOLS.contains(&name) {
             return Some(refused("lead-only", format!("Error: control-plane tool \"{name}\" is Lead-only and not available to agent workers.")));
         }
+        if name.eq_ignore_ascii_case(CODEMODE_TOOL_NAME) || schema.eq_ignore_ascii_case(CODEMODE_TOOL_NAME) {
+            if !self.codemode_enabled {
+                return Some(refused("codemode-disabled", format!("Error: tool \"{name}\" is not enabled for this session.")));
+            }
+            if self.agent_owned {
+                return Some(refused("lead-only", format!("Error: tool \"{name}\" is Lead-only and not available to agent workers.")));
+            }
+            if self.readonly || self.mode_readonly || self.deferred_readonly {
+                return Some(refused("readonly-session", format!("Error: tool \"{name}\" is not available in this read-only session.")));
+            }
+        }
         // Node's dispatch check (`tool-exec/dispatch.mjs:125`) runs after `preDispatchDenyForSession` has passed the call: a tool
         // the session does not hold at all is refused above as "not available in this session", never as a user's setting.
         self.live_refusal(name, schema)
@@ -251,23 +276,36 @@ impl SessionSurface {
         };
         let disallowed = names("disallowedTools").unwrap_or_default();
         // `deferredCatalogUnion`: the boot and late catalogs, minus denied tools.
-        let catalog_tools =
+        let mut catalog_tools: Vec<String> =
             ["deferredToolCatalog", "deferredLateToolCatalog"].into_iter().flat_map(tool_names).filter(|name| !listed(&disallowed, name)).collect();
         let text = |key: &str| header.get(key).and_then(Value::as_str).unwrap_or("");
         let overlay = header.get("workflowOverlay");
+        let readonly = readonly_tool_spec(header.get("toolSpec"));
+        let mode_readonly = easyhub_js::js_trim(text("toolMode")).to_lowercase() == "readonly";
+        let deferred_readonly = text("deferredSurfaceMode") == "readonly";
+        let agent_owned =
+            text("scope").starts_with("agent:") || easyhub_js::js_trim(text("owner")).to_lowercase() == "agent" || text("visibility") == "agent-only";
+        let codemode_enabled = is_codemode_enabled_in_header(header);
+        let codemode_allowed = codemode_enabled && !agent_owned && !readonly && !mode_readonly && !deferred_readonly;
+        let mut active_tools = tool_names("tools");
+        if !codemode_allowed {
+            active_tools.retain(|name| !name.eq_ignore_ascii_case(CODEMODE_TOOL_NAME));
+            catalog_tools.retain(|name| !name.eq_ignore_ascii_case(CODEMODE_TOOL_NAME));
+        }
         Self {
             mode_resolved: tool_mode_resolved(header.get("toolSpec")),
             mcp_names: names("deferredMcpToolNames"),
             schema_allowed: names("schemaAllowedTools"),
             disallowed,
             feature_denied: names("featureDeniedTools").unwrap_or_default(),
-            readonly: readonly_tool_spec(header.get("toolSpec")),
-            mode_readonly: easyhub_js::js_trim(text("toolMode")).to_lowercase() == "readonly",
-            deferred_readonly: text("deferredSurfaceMode") == "readonly",
-            active_tools: tool_names("tools"),
+            readonly,
+            mode_readonly,
+            deferred_readonly,
+            active_tools,
             catalog_tools,
             bridge: text("toolExposureMode") == BRIDGE_EXPOSURE,
-            agent_owned: text("scope").starts_with("agent:") || easyhub_js::js_trim(text("owner")).to_lowercase() == "agent",
+            agent_owned,
+            codemode_enabled,
             workflow_name: overlay.and_then(|o| o.pointer("/workflow/name")).and_then(Value::as_str).unwrap_or_default().to_owned(),
             workflow_denied: overlay
                 .and_then(|o| o.get("deniedTools"))
@@ -508,5 +546,58 @@ mod tests {
         assert!(!readonly_selectable("shell", &ToolAnnotations::default()));
         assert!(readonly_selectable("recall", &ToolAnnotations::default()));
         assert!(readonly_selectable("Skill", &destructive));
+    }
+
+    #[test]
+    fn codemode_is_refused_when_disabled_agent_owned_or_readonly() {
+        let disabled = SessionSurface::from_header(
+            &header(serde_json::json!({
+                "codemodeEnabled": false,
+                "tools": [{"name": "read"}, {"name": "codemode"}],
+                "deferredToolCatalog": [{"name": "codemode"}],
+            })),
+            Vec::new(),
+        );
+        assert!(!disabled.codemode_enabled);
+        assert!(!disabled.active_tools.iter().any(|n| n == "codemode"));
+        assert!(!disabled.catalog_tools.iter().any(|n| n == "codemode"));
+        assert_eq!(text(disabled.refusal("codemode", None)), "Error: tool \"codemode\" is not enabled for this session.");
+
+        let agent = SessionSurface::from_header(
+            &header(serde_json::json!({
+                "codemodeEnabled": true,
+                "scope": "agent:worker",
+                "tools": [{"name": "read"}, {"name": "codemode"}],
+                "deferredToolCatalog": [{"name": "codemode"}],
+            })),
+            Vec::new(),
+        );
+        assert!(!agent.active_tools.iter().any(|n| n == "codemode"));
+        assert!(!agent.catalog_tools.iter().any(|n| n == "codemode"));
+        assert_eq!(text(agent.refusal("codemode", None)), "Error: tool \"codemode\" is Lead-only and not available to agent workers.");
+
+        for ro_header in [
+            serde_json::json!({ "codemodeEnabled": true, "toolSpec": "readonly", "tools": [{"name": "codemode"}] }),
+            serde_json::json!({ "codemodeEnabled": true, "toolSpec": ["tools:readonly"], "tools": [{"name": "codemode"}] }),
+            serde_json::json!({ "codemodeEnabled": true, "toolMode": "readonly", "tools": [{"name": "codemode"}] }),
+            serde_json::json!({ "codemodeEnabled": true, "deferredSurfaceMode": "readonly", "deferredToolCatalog": [{"name": "codemode"}] }),
+        ] {
+            let ro = SessionSurface::from_header(&header(ro_header), Vec::new());
+            assert!(!ro.active_tools.iter().any(|n| n == "codemode"));
+            assert!(!ro.catalog_tools.iter().any(|n| n == "codemode"));
+            assert_eq!(text(ro.refusal("codemode", None)), "Error: tool \"codemode\" is not available in this read-only session.");
+        }
+
+        let enabled_lead = SessionSurface::from_header(
+            &header(serde_json::json!({
+                "codemodeEnabled": true,
+                "toolSpec": "full",
+                "tools": [{"name": "read"}, {"name": "codemode"}],
+            })),
+            Vec::new(),
+        );
+        assert!(enabled_lead.codemode_enabled);
+        assert!(enabled_lead.active_tools.iter().any(|n| n == "codemode"));
+        assert!(enabled_lead.refusal("codemode", None).is_none());
     }
 }

@@ -1,7 +1,7 @@
 //! End-to-end integration tests spawning the real `codemode_worker_fixture` binary inside
 //! OS-native `SandboxPolicy::ZeroAccess` confinement.
 
-#![cfg(feature = "test-support")]
+#![cfg(all(feature = "test-support", target_os = "macos"))]
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

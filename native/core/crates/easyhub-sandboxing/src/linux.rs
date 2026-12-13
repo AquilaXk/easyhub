@@ -45,7 +45,10 @@ const LINUX_NULL_SINK_PATHS: &[&str] = &["/dev/null", "/dev/zero"];
 /// Landlock access right bitmask flags matching Linux UAPI (`linux/landlock.h`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LandlockAccess {
+    /// Read-only access including `LANDLOCK_ACCESS_FS_EXECUTE`.
     ReadOnly,
+    /// Read-only access without `LANDLOCK_ACCESS_FS_EXECUTE`.
+    ReadOnlyNoExec,
     ReadWrite,
 }
 
@@ -61,6 +64,7 @@ pub struct LinuxSandboxPolicy {
     pub min_landlock_abi: u32,
     pub no_new_privs: bool,
     pub allow_network: bool,
+    pub no_child_processes: bool,
     pub rules: Vec<LandlockRule>,
     pub denied_syscalls: Vec<&'static str>,
 }
@@ -113,6 +117,7 @@ pub fn build_workspace_only_policy(workspace_root: &Path, extra_writable_roots: 
         min_landlock_abi: if allow_network { 1 } else { 4 },
         no_new_privs: true,
         allow_network,
+        no_child_processes: false,
         rules,
         denied_syscalls: SECCOMP_DENIED_SYSCALLS.to_vec(),
     })
@@ -139,13 +144,15 @@ pub fn build_read_only_policy(workspace_root: &Path, allow_network: bool) -> Res
         min_landlock_abi: if allow_network { 1 } else { 4 },
         no_new_privs: true,
         allow_network,
+        no_child_processes: false,
         rules,
         denied_syscalls: SECCOMP_DENIED_SYSCALLS.to_vec(),
     })
 }
 
 /// Builds a Linux Landlock + seccomp policy for `ZeroAccess` confinement: zero workspace/user FS
-/// access, zero writable paths (except null sinks), and zero network (`min_landlock_abi = 4`).
+/// access, zero writable paths (except null sinks), zero network (`min_landlock_abi = 4`),
+/// `no_child_processes = true`, and `FS_EXECUTE` granted exclusively to `executable`.
 pub fn build_zero_access_policy(executable: &Path) -> Result<LinuxSandboxPolicy, SandboxError> {
     let exe = validate_linux_path(executable)?;
     if is_linux_root(&exe) {
@@ -153,11 +160,20 @@ pub fn build_zero_access_policy(executable: &Path) -> Result<LinuxSandboxPolicy,
     }
     let mut rules = Vec::with_capacity(LINUX_ZERO_ACCESS_READ_PATHS.len() + LINUX_NULL_SINK_PATHS.len() + 1);
     for sys in LINUX_ZERO_ACCESS_READ_PATHS {
-        rules.push(LandlockRule { path: PathBuf::from(sys), access: LandlockAccess::ReadOnly });
+        // Shared library and runtime metadata paths need read access only—never `FS_EXECUTE`—so
+        // helper binaries under `/usr/lib` or loaders under `/lib64` cannot be `execve`'d.
+        rules.push(LandlockRule { path: PathBuf::from(sys), access: LandlockAccess::ReadOnlyNoExec });
     }
     for sink in LINUX_NULL_SINK_PATHS {
         rules.push(LandlockRule { path: PathBuf::from(sink), access: LandlockAccess::ReadWrite });
     }
     rules.push(LandlockRule { path: exe, access: LandlockAccess::ReadOnly });
-    Ok(LinuxSandboxPolicy { min_landlock_abi: 4, no_new_privs: true, allow_network: false, rules, denied_syscalls: SECCOMP_DENIED_SYSCALLS.to_vec() })
+    Ok(LinuxSandboxPolicy {
+        min_landlock_abi: 4,
+        no_new_privs: true,
+        allow_network: false,
+        no_child_processes: true,
+        rules,
+        denied_syscalls: SECCOMP_DENIED_SYSCALLS.to_vec(),
+    })
 }

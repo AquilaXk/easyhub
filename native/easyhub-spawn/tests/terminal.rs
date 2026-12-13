@@ -1632,6 +1632,7 @@ async fn sandboxed_pty_refuses_detached_worker_mode() {
         min_landlock_abi: 1,
         no_new_privs: true,
         allow_network: false,
+        no_child_processes: false,
         rules: Vec::new(),
         denied_syscalls: Vec::new(),
     }));

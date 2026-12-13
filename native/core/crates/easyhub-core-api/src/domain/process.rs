@@ -110,7 +110,10 @@ pub enum OutputMode {
 /// Landlock filesystem access mode enforced for a Linux path rule.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LinuxLandlockAccess {
+    /// Read-only access including `LANDLOCK_ACCESS_FS_EXECUTE` (for executables and shell system roots).
     ReadOnly,
+    /// Read-only access without `LANDLOCK_ACCESS_FS_EXECUTE` (for library/data roots under `ZeroAccess`).
+    ReadOnlyNoExec,
     ReadWrite,
 }
 
@@ -127,6 +130,7 @@ pub struct LinuxProcessSandbox {
     pub min_landlock_abi: u32,
     pub no_new_privs: bool,
     pub allow_network: bool,
+    pub no_child_processes: bool,
     pub rules: Vec<LinuxLandlockRule>,
     pub denied_syscalls: Vec<String>,
 }
@@ -172,9 +176,9 @@ pub struct SpawnRequest {
     /// `KillReason::TimeLimit`. Not a liveness check.
     pub time_limit: Option<Duration>,
     /// Prevent the spawned process from starting any child process. On Windows, caps its job object
-    /// at an active-process limit of 1 (and excludes breakaway); ignored on Unix (Linux suppresses
-    /// browser launches via `env.remove`; macOS stays as it is because `agy`'s keychain read runs
-    /// `/usr/bin/security` as a child process).
+    /// at an active-process limit of 1 (and excludes breakaway); on Linux, enforces seccomp-bpf
+    /// denial of `fork`/`vfork`/`clone3` (with `ENOSYS` fallback) and non-`CLONE_THREAD` `clone`;
+    /// ignored on macOS because `agy`'s keychain read runs `/usr/bin/security` as a child process.
     pub no_child_processes: bool,
     /// Optional OS-native confinement enforced by the launcher (Linux Landlock/seccomp-bpf or
     /// Windows AppContainer/Job Object). `None` leaves the child unconfined (or relies on an

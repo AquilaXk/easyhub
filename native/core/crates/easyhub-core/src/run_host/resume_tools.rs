@@ -38,6 +38,7 @@ use super::session_tools::SkillsListed;
 use super::session_tools::header_scope;
 use super::session_tools::resolve;
 use super::session_tools::session_doc;
+use super::tool_exposure::is_codemode_permitted_header;
 use super::tool_surface::truthy;
 
 /// The producer: the registered tools, the connected servers' tools and the skill catalog.
@@ -114,6 +115,7 @@ impl ResumeTools {
                 model,
                 skills_listed,
                 agent_owned: owner_is_agent,
+                codemode_enabled: is_codemode_permitted_header(header, owner_is_agent, Some(&tool_spec)),
                 schema_allowed: schema_allowed.as_deref(),
                 disallowed: &disallowed,
             },

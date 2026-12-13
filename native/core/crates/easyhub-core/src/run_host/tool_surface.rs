@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use super::deferred_manifest::{apply_initial_manifest, listed_deferred_tool_names};
 use super::tool_exposure::{
     CODEMODE_TOOL_NAME, LoadToolDef, TOOL_EXPOSURE_BRIDGE, TOOL_EXPOSURE_NATIVE, bridge_surface_outdated, deferred_provider_mode, is_bridge_tool_definition,
-    is_codemode_enabled, is_tool_bridge_enabled, native_provider_family, session_tool_exposure, tool_exposure_mode_for_provider,
+    is_codemode_permitted, is_tool_bridge_enabled, native_provider_family, session_tool_exposure, tool_exposure_mode_for_provider,
 };
 
 /// Canonical route order: locator, path, content, symbol, read, edit, execute.
@@ -296,7 +296,7 @@ pub(super) fn readonly_selectable(tool: &Value) -> bool {
 /// Whether a bridge session's roster may name `tool`: only what its own policy lets it run.
 pub(super) fn roster_permits(session: &Value, tool: &Value) -> bool {
     let name = tool_name(tool);
-    if name == CODEMODE_TOOL_NAME && !is_codemode_enabled(session) {
+    if name.eq_ignore_ascii_case(CODEMODE_TOOL_NAME) && !is_codemode_permitted(session) {
         return false;
     }
     if !is_tool_bridge_enabled(session) {
@@ -417,9 +417,16 @@ impl ToolSurface<'_> {
     /// winning same-name collisions. Selection separately checks current availability.
     pub fn catalog_union(&self, session: &Value) -> Vec<Value> {
         let disallowed = disallowed_of(session);
+        let allow_codemode = is_codemode_permitted(session);
         let list = |key: &str| session.get(key).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-        let boot = filter_disallowed_tools(list("deferredToolCatalog"), &disallowed);
-        let late = filter_disallowed_tools(list("deferredLateToolCatalog"), &disallowed);
+        let boot: Vec<Value> = filter_disallowed_tools(list("deferredToolCatalog"), &disallowed)
+            .into_iter()
+            .filter(|tool| allow_codemode || !tool_name(tool).eq_ignore_ascii_case(CODEMODE_TOOL_NAME))
+            .collect();
+        let late: Vec<Value> = filter_disallowed_tools(list("deferredLateToolCatalog"), &disallowed)
+            .into_iter()
+            .filter(|tool| allow_codemode || !tool_name(tool).eq_ignore_ascii_case(CODEMODE_TOOL_NAME))
+            .collect();
         if late.is_empty() {
             return boot;
         }
@@ -563,8 +570,9 @@ impl ToolSurface<'_> {
         sorted_names_by_measured_usage(out.map(tool_name).collect())
     }
 
-    fn surface_catalog(&self, session: &Value, extra: &[Value], options: &ApplyOptions) -> Vec<Value> {
+    fn surface_catalog(&self, session: &Value, extra: &[Value], options: &ApplyOptions, mode: &str) -> Vec<Value> {
         let model = options.model.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| clean(session.get("model")));
+        let allow_codemode = mode != "readonly" && is_codemode_permitted(session);
         let whole = |tool: &Value| {
             let mut tool = tool.clone();
             if let Some(definition) = extra.iter().find(|definition| tool_name(definition) == tool_name(&tool)) {
@@ -583,6 +591,7 @@ impl ToolSurface<'_> {
             .chain(extra.iter().cloned())
             .chain(self.catalog_union(session))
             .filter(|t| !is_bridge_tool_definition(t))
+            .filter(|t| allow_codemode || !tool_name(t).eq_ignore_ascii_case(CODEMODE_TOOL_NAME))
             .collect();
         let mut denied = disallowed_of(session);
         denied.extend(options.disallowed.iter().cloned());
@@ -619,8 +628,8 @@ impl ToolSurface<'_> {
         // Tools a workflow switch opened stay loadable, never eager, until the prompt is rebuilt.
         let opened = clean_list(session, "workflowOpenedTools");
         names.retain(|n| !opened.contains(n));
-        // Opt-in `codemode` becomes eagerly exposed only when `session.codemodeEnabled == true`.
-        if is_codemode_enabled(session) && available.contains(CODEMODE_TOOL_NAME) && !names.iter().any(|n| n == CODEMODE_TOOL_NAME) {
+        // Opt-in `codemode` becomes eagerly exposed only when permitted on this Lead non-readonly session.
+        if mode != "readonly" && is_codemode_permitted(session) && available.contains(CODEMODE_TOOL_NAME) && !names.iter().any(|n| n == CODEMODE_TOOL_NAME) {
             names.push(CODEMODE_TOOL_NAME.to_owned());
         }
         names
@@ -748,7 +757,7 @@ impl ToolSurface<'_> {
             let kept = canonical_deferred_tool_names(&self.catalog_union(session), &clean_list(session, "deferredDiscoveredTools"));
             session["nativeDeferredDiscovery"] = names_value(&kept);
         }
-        let mut catalog = self.surface_catalog(session, extra, options);
+        let mut catalog = self.surface_catalog(session, extra, options, mode);
         if as_stored {
             // A resume lists the tools of the servers connected at that moment ahead of the stored ones: tools the
             // usage order does not tell apart keep the order the session held them in, so its prefix stands.
@@ -1445,7 +1454,7 @@ mod tests {
                 .join("\n")
         };
 
-        // Default (codemodeEnabled absent): codemode is not eagerly installed and not listed in roster or manifest.
+        // Default (codemodeEnabled absent): codemode is not eagerly installed and not listed in catalog, roster, or manifest.
         let mut default_session = json!({
             "provider": "anthropic",
             "model": "claude-sonnet-4-6",
@@ -1455,9 +1464,55 @@ mod tests {
         });
         surface.apply(&mut default_session, "lead", &[], &ApplyOptions::default());
         let default_names: Vec<String> = tools_of(&default_session).iter().map(tool_name).collect();
+        let default_catalog_names: Vec<String> = default_session["deferredToolCatalog"].as_array().expect("catalog").iter().map(tool_name).collect();
         assert!(!default_names.contains(&"codemode".to_owned()));
+        assert!(!default_catalog_names.contains(&"codemode".to_owned()));
         assert!(!surface.pool_tool_names(&default_session).contains(&"codemode".to_owned()));
         assert!(!all_system_text(&default_session).contains("<codemode>"));
+
+        // Explicit `codemodeEnabled: false` must strip `codemode` from tools and deferredToolCatalog even if passed in `extra`.
+        let mut explicit_off = json!({
+            "provider": "gemini",
+            "model": "gemini-2.5-pro",
+            "toolSpec": "full",
+            "codemodeEnabled": false,
+            "tools": catalog.clone(),
+            "messages": [{ "role": "system", "content": "Base system prompt" }],
+        });
+        surface.apply(&mut explicit_off, "lead", &[tool("codemode")], &ApplyOptions::default());
+        assert!(!tools_of(&explicit_off).iter().map(tool_name).any(|n| n == "codemode"));
+        assert!(!explicit_off["deferredToolCatalog"].as_array().expect("catalog").iter().map(tool_name).any(|n| n == "codemode"));
+        assert!(!surface.pool_tool_names(&explicit_off).contains(&"codemode".to_owned()));
+        assert!(!all_system_text(&explicit_off).contains("<codemode>"));
+
+        // Read-only or agent-owned sessions must strip `codemode` even when `codemodeEnabled: true`.
+        for blocked_session in [
+            json!({
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-6",
+                "toolSpec": "readonly",
+                "codemodeEnabled": true,
+                "tools": catalog.clone(),
+                "messages": [{ "role": "system", "content": "Base system prompt" }],
+            }),
+            json!({
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-6",
+                "toolSpec": "full",
+                "scope": "agent:worker",
+                "codemodeEnabled": true,
+                "tools": catalog.clone(),
+                "messages": [{ "role": "system", "content": "Base system prompt" }],
+            }),
+        ] {
+            let mut s = blocked_session;
+            let mode = if s["toolSpec"] == "readonly" { "readonly" } else { "lead" };
+            surface.apply(&mut s, mode, &[tool("codemode")], &ApplyOptions::default());
+            assert!(!tools_of(&s).iter().map(tool_name).any(|n| n == "codemode"));
+            assert!(!s["deferredToolCatalog"].as_array().expect("catalog").iter().map(tool_name).any(|n| n == "codemode"));
+            assert!(!surface.pool_tool_names(&s).contains(&"codemode".to_owned()));
+            assert!(!all_system_text(&s).contains("<codemode>"));
+        }
 
         // Opt-in (codemodeEnabled: true): codemode is eagerly installed and `<codemode>` TS declarations appear in BP2.
         let mut opted_in = json!({

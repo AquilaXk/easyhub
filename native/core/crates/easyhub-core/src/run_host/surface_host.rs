@@ -79,6 +79,7 @@ use super::tool_availability::Moved;
 use super::tool_availability::missing_definitions;
 use super::tool_availability::stage_connector_availability;
 use super::tool_availability::stage_tool_availability;
+use super::tool_exposure::is_codemode_permitted_header;
 use super::tool_exposure::tool_exposure_migration_needed;
 use super::tool_migration::has_unanswered_tool_calls;
 use super::tool_migration::invalidate_for_tool_surface_migration;
@@ -465,10 +466,19 @@ impl LeadSurfaceHost {
         // scope the daemon connected at boot. No session takes it; each is created with a scope of its own.
         let runtime_scope = s.scopes.open_runtime(&s.cwd).await.map_err(|error| format!("mcp scope of the runtime: {error}"))?;
         // `previewSessionTools(toolSpecForMode(mode), [], ..)`: no skills, not an agent's session.
+        let codemode_enabled = self.mode != "readonly" && std::env::var("EASYHUB_CODEMODE").as_deref() == Ok("1");
         let resolved = resolve(
             &s.pool,
             s.mcp.tools(Some(&runtime_scope), &s.cwd),
-            &Resolve { tool_spec: Some(&spec), model: &model, skills_listed: false, agent_owned: false, schema_allowed: None, disallowed: &[] },
+            &Resolve {
+                tool_spec: Some(&spec),
+                model: &model,
+                skills_listed: false,
+                agent_owned: false,
+                codemode_enabled,
+                schema_allowed: None,
+                disallowed: &[],
+            },
         );
         let feature_denied = s.feature_denied.denied(None).await?;
         // With no session the Lead is a coding Lead (`agentMode` false), so the delegatable agents
@@ -590,10 +600,20 @@ impl LeadSurfaceHost {
         let (_, model) = self.seated_route(thread, header);
         let cwd = header.get("cwd").and_then(Value::as_str).map_or_else(|| s.cwd.clone(), PathBuf::from);
         let spec = tool_spec_for_mode(thread_mode(header));
+        let owner_is_agent = is_agent_owner(&Value::Object(header.clone()));
+        let codemode_enabled = is_codemode_permitted_header(header, owner_is_agent, Some(&spec));
         let previewed = resolve(
             &s.pool,
             s.mcp.tools(header_scope(header), &cwd),
-            &Resolve { tool_spec: Some(&spec), model: &model, skills_listed: false, agent_owned: false, schema_allowed: None, disallowed: &[] },
+            &Resolve {
+                tool_spec: Some(&spec),
+                model: &model,
+                skills_listed: false,
+                agent_owned: owner_is_agent,
+                codemode_enabled,
+                schema_allowed: None,
+                disallowed: &[],
+            },
         );
         let mut seen = HashSet::new();
         let docs: Vec<Value> = s
@@ -1260,7 +1280,15 @@ impl NewThreadTools for LeadSurfaceHost {
         let resolved = resolve(
             &s.pool,
             s.mcp.tools(header_scope(header), &cwd),
-            &Resolve { tool_spec: Some(&spec), model: &model, skills_listed, agent_owned: true, schema_allowed: allowed.as_deref(), disallowed: &denied },
+            &Resolve {
+                tool_spec: Some(&spec),
+                model: &model,
+                skills_listed,
+                agent_owned: true,
+                codemode_enabled: is_codemode_permitted_header(header, true, Some(&spec)),
+                schema_allowed: allowed.as_deref(),
+                disallowed: &denied,
+            },
         );
         let docs: Vec<Value> = resolved.iter().map(|tool| session_doc(&s.pool, tool)).collect();
         let mut seeded = header.clone();
@@ -1319,10 +1347,19 @@ impl LeadSurfaceHost {
         let allowed = header.get("schemaAllowedTools").is_some_and(Value::is_array).then(|| strings(header.get("schemaAllowedTools")));
         let feature_denied = s.feature_denied.denied(Some(header)).await?;
         let denied = lead_denials(header, &identified, &target.summary, mode == "agent", &feature_denied);
+        let codemode_enabled = is_codemode_permitted_header(&identified, false, header.get("toolSpec"));
         let routing = resolve(
             &s.pool,
             s.mcp.tools(scope, &cwd),
-            &Resolve { tool_spec: header.get("toolSpec"), model: &model, skills_listed, agent_owned: false, schema_allowed: None, disallowed: &[] },
+            &Resolve {
+                tool_spec: header.get("toolSpec"),
+                model: &model,
+                skills_listed,
+                agent_owned: false,
+                codemode_enabled,
+                schema_allowed: None,
+                disallowed: &[],
+            },
         );
         let resolved = resolve(
             &s.pool,
@@ -1332,6 +1369,7 @@ impl LeadSurfaceHost {
                 model: &model,
                 skills_listed,
                 agent_owned: false,
+                codemode_enabled,
                 schema_allowed: allowed.as_deref(),
                 disallowed: &denied,
             },

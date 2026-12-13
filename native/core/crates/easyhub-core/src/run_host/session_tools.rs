@@ -14,12 +14,13 @@ use easyhub_mcp::scopes::ExtensionScopes;
 use easyhub_store::schema::record::Header;
 use easyhub_tools::policy::SessionSurface;
 use easyhub_tools::policy::Withdrawal;
-use easyhub_tools::policy::surface::{AGENT_DENIED_TOOLS, READONLY_FS_TOOL_NAMES};
+use easyhub_tools::policy::surface::{AGENT_DENIED_TOOLS, CODEMODE_TOOL_NAME, READONLY_FS_TOOL_NAMES, readonly_tool_spec};
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::agent_variants::{VariantError, check_pool};
 use super::assemble::SessionTools;
+use super::tool_exposure::is_codemode_permitted_header;
 use super::tool_surface::{ROUTE_TOOL_ORDER, bind_edit_dialect, filter_model_edit_tool_names, fixed_surface_mode};
 
 type Tools = Vec<Arc<dyn Tool>>;
@@ -80,6 +81,8 @@ pub struct Resolve<'a> {
     /// Skills are listed for the session's folder (a non-agent session carries `Skill` only then).
     pub skills_listed: bool,
     pub agent_owned: bool,
+    /// Whether `codemode` is enabled on this session (`codemodeEnabled` or `EASYHUB_CODEMODE=1`).
+    pub codemode_enabled: bool,
     pub schema_allowed: Option<&'a [String]>,
     pub disallowed: &'a [String],
 }
@@ -203,6 +206,9 @@ pub fn resolve(pool: &[Arc<dyn Tool>], mcp: Tools, request: &Resolve<'_>) -> Too
 fn finalize(mut tools: Tools, request: &Resolve<'_>) -> Tools {
     if easyhub_mcp::skill_catalog::skills_disabled_by_env() {
         tools.retain(|t| name(t) != SKILL);
+    }
+    if !request.codemode_enabled || request.agent_owned || readonly_tool_spec(request.tool_spec) {
+        tools.retain(|t| !name(t).eq_ignore_ascii_case(CODEMODE_TOOL_NAME));
     }
     if let Some(allowed) = request.schema_allowed {
         tools.retain(|t| allowed.iter().any(|a| a.to_lowercase() == name(t).to_lowercase()));
@@ -361,13 +367,29 @@ impl SessionToolBuilder {
         // Read before the tools: a connect that settles in between leaves a list read while it was connecting.
         let connecting = self.mcp.connecting(header_scope(header));
         let listed = self.mcp.tools(header_scope(header), &cwd);
+        let codemode_enabled = is_codemode_permitted_header(header, surface.agent_owned, header.get("toolSpec"))
+            && !surface.readonly
+            && !surface.mode_readonly
+            && !surface.deferred_readonly;
         let resolved = resolve(
             &self.pool,
             listed,
-            &Resolve { tool_spec: header.get("toolSpec"), model, skills_listed, agent_owned: surface.agent_owned, schema_allowed: None, disallowed: &[] },
+            &Resolve {
+                tool_spec: header.get("toolSpec"),
+                model,
+                skills_listed,
+                agent_owned: surface.agent_owned,
+                codemode_enabled,
+                schema_allowed: None,
+                disallowed: &[],
+            },
         );
         let bridge = if surface.bridge { named(&self.pool, &BRIDGE) } else { Vec::new() };
-        let standalone: Tools = if surface.agent_owned { Vec::new() } else { internal_tools(&self.pool) };
+        let standalone: Tools = if surface.agent_owned {
+            Vec::new()
+        } else {
+            internal_tools(&self.pool).into_iter().filter(|t| codemode_enabled || !name(t).eq_ignore_ascii_case(CODEMODE_TOOL_NAME)).collect()
+        };
         let fixed = fixed_surface_mode(header.get("deferredProviderMode"), header.get("toolExposureMode"));
         let tools: Tools = surface
             .active_tools
@@ -646,9 +668,77 @@ mod tests {
         let unlisted: Arc<dyn Tool> = Arc::new(Stub(ToolSpec { public: false, ..stub("local_fetch").spec().clone() }));
         let pool = vec![stub("read"), stub("web_fetch"), unlisted];
         for spec in [None, Some(json!("full")), Some(json!("mcp")), Some(json!("readonly"))] {
-            let request = Resolve { tool_spec: spec.as_ref(), model: "", skills_listed: false, agent_owned: false, schema_allowed: None, disallowed: &[] };
+            let request = Resolve {
+                tool_spec: spec.as_ref(),
+                model: "",
+                skills_listed: false,
+                agent_owned: false,
+                codemode_enabled: false,
+                schema_allowed: None,
+                disallowed: &[],
+            };
             assert!(!names(&resolve(&pool, Vec::new(), &request)).contains(&"local_fetch".to_owned()), "{spec:?}");
         }
+    }
+
+    #[test]
+    fn codemode_is_excluded_from_resolve_when_disabled_agent_owned_or_readonly() {
+        let cm_annotations =
+            ToolAnnotations { read_only_hint: Some(false), destructive_hint: Some(true), agent_hidden: Some(true), ..ToolAnnotations::default() };
+        let codemode: Arc<dyn Tool> = Arc::new(Stub(ToolSpec { annotations: cm_annotations, ..spec_of("codemode") }));
+        let pool = vec![stub("read"), codemode];
+
+        // Disabled on Lead -> excluded.
+        let lead_off = Resolve {
+            tool_spec: Some(&json!("full")),
+            model: "",
+            skills_listed: false,
+            agent_owned: false,
+            codemode_enabled: false,
+            schema_allowed: None,
+            disallowed: &[],
+        };
+        assert!(!names(&resolve(&pool, Vec::new(), &lead_off)).contains(&"codemode".to_owned()));
+
+        // Agent-owned (both disabled and enabled) -> excluded.
+        for enabled in [false, true] {
+            let agent = Resolve {
+                tool_spec: Some(&json!("full")),
+                model: "",
+                skills_listed: false,
+                agent_owned: true,
+                codemode_enabled: enabled,
+                schema_allowed: None,
+                disallowed: &[],
+            };
+            assert!(!names(&resolve(&pool, Vec::new(), &agent)).contains(&"codemode".to_owned()), "agent enabled={enabled}");
+        }
+
+        // Readonly specs (even with codemode_enabled: true) -> excluded.
+        for ro_spec in [json!("readonly"), json!(["tools:readonly"])] {
+            let ro = Resolve {
+                tool_spec: Some(&ro_spec),
+                model: "",
+                skills_listed: false,
+                agent_owned: false,
+                codemode_enabled: true,
+                schema_allowed: None,
+                disallowed: &[],
+            };
+            assert!(!names(&resolve(&pool, Vec::new(), &ro)).contains(&"codemode".to_owned()), "ro_spec={ro_spec}");
+        }
+
+        // Lead full with codemode_enabled: true -> included.
+        let lead_on = Resolve {
+            tool_spec: Some(&json!("full")),
+            model: "",
+            skills_listed: false,
+            agent_owned: false,
+            codemode_enabled: true,
+            schema_allowed: None,
+            disallowed: &[],
+        };
+        assert!(names(&resolve(&pool, Vec::new(), &lead_on)).contains(&"codemode".to_owned()));
     }
 
     /// `readOnlyFilesystemTools()` holds `code_graph` (`tool-resolution.mjs:96`), but only of a pool it is registered in: the explorer host keeps one snapshot at `bind`,

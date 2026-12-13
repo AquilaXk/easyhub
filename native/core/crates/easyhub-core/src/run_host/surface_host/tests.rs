@@ -704,4 +704,80 @@ mod unloading {
         assert_eq!(held(&host, &abandoned), (false, false), "the thread that was never created keeps nothing");
         assert_eq!(held(&host, &kept), (true, true), "another thread keeps its keys");
     }
+
+    #[tokio::test]
+    async fn seed_agent_never_exposes_codemode_for_disabled_readonly_or_agent_sessions() {
+        use easyhub_core_api::domain::tool::{ToolAnnotations, ToolContext, ToolOutcome, ToolOutput, ToolSpec};
+
+        struct Stub(ToolSpec);
+
+        #[async_trait]
+        impl Tool for Stub {
+            fn spec(&self) -> &ToolSpec {
+                &self.0
+            }
+            async fn call(&self, _: &ToolContext, _: Value) -> ToolOutcome {
+                Ok(ToolOutput::default())
+            }
+        }
+
+        let make_tool = |name: &str, destructive: bool, agent_hidden: bool| -> Arc<dyn Tool> {
+            Arc::new(Stub(ToolSpec {
+                name: name.into(),
+                title: None,
+                trigger: None,
+                public: true,
+                aliases: Vec::new(),
+                description: format!("{name} tool"),
+                input_schema: json!({ "type": "object", "properties": {} }),
+                annotations: ToolAnnotations {
+                    read_only_hint: Some(!destructive),
+                    destructive_hint: Some(destructive),
+                    agent_hidden: Some(agent_hidden),
+                    ..ToolAnnotations::default()
+                },
+                parallel_safe: true,
+                exclusive_with: Vec::new(),
+            }))
+        };
+
+        let sources = SurfaceSources {
+            mode: String::new(),
+            pool: vec![make_tool("read", false, false), make_tool("codemode", true, true)],
+            agent_tools: HashSet::new(),
+            mcp: Arc::new(NoMcp),
+            scopes: Arc::new(Scopes),
+            cwd: PathBuf::new(),
+            routes: Arc::new(Routes),
+            feature_denied: Arc::new(NoGates),
+            connectors: Arc::new(NoConnectors),
+            orchestration_mode: Arc::new(String::new),
+            hidden_agent: Arc::new(|_| false),
+            prompt: Arc::new(NoPrompt),
+            skills: Arc::new(NoSkills),
+            tool_host: Arc::new(NoHost),
+            clock: Arc::new(Now),
+            threads: Arc::new(Store(Mutex::new(Header::new()))),
+            messages: Arc::new(NoMessages),
+            live: Arc::new(NoneLive),
+            workflow: Arc::new(NoWorkflow),
+            config_revision: Arc::new(|| 1),
+            surface_generation: SurfaceGeneration::default(),
+        };
+        let host = LeadSurfaceHost::new(sources).expect("host");
+        let thread = ThreadId::from("agent-t1");
+
+        for raw in [
+            json!({ "scope": "agent:worker", "toolSpec": "full", "codemodeEnabled": false }),
+            json!({ "scope": "agent:worker", "toolSpec": "full", "codemodeEnabled": true }),
+            json!({ "scope": "agent:worker", "toolSpec": "readonly", "codemodeEnabled": true }),
+            json!({ "scope": "agent:worker", "toolSpec": ["tools:readonly"], "codemodeEnabled": true }),
+        ] {
+            let header = raw.as_object().expect("header").clone();
+            let seeded = host.seed_agent(&thread, &header).await.expect("seed_agent");
+            let names: Vec<String> = doc_names(seeded.get("tools"));
+            assert!(names.contains(&"read".to_owned()), "read must remain seeded for {raw}: {names:?}");
+            assert!(!names.contains(&"codemode".to_owned()), "codemode must never be seeded into agent session {raw}: {names:?}");
+        }
+    }
 }

@@ -1,9 +1,10 @@
-use serde_json::Value;
+use easyhub_tools::policy::surface::{is_codemode_enabled_in_header, readonly_tool_spec};
+use serde_json::{Map, Value};
 
 pub const TOOL_EXPOSURE_BRIDGE: &str = "bridge-v1";
 pub const TOOL_EXPOSURE_NATIVE: &str = "native";
 pub const TOOL_SURFACE_MIGRATION_INTENT: &str = "tool_surface_bridge_migration";
-pub const CODEMODE_TOOL_NAME: &str = "codemode";
+pub const CODEMODE_TOOL_NAME: &str = easyhub_tools::policy::surface::CODEMODE_TOOL_NAME;
 
 /// Static and byte-stable; it follows the deferred roster, never replaces it. A prompt holding
 /// any other bridge guidance is migrated once.
@@ -88,9 +89,35 @@ pub fn is_tool_bridge_enabled(session: &Value) -> bool {
 /// sessions keep byte-identical surfaces and prompt prefixes. An explicit `session.codemodeEnabled`
 /// boolean always takes precedence; when absent, falls back to `EASYHUB_CODEMODE=1`.
 pub fn is_codemode_enabled(session: &Value) -> bool {
-    match session.get("codemodeEnabled").and_then(Value::as_bool) {
-        Some(explicit) => explicit,
+    match session.as_object() {
+        Some(map) => is_codemode_enabled_in_header(map),
         None => std::env::var("EASYHUB_CODEMODE").as_deref() == Ok("1"),
+    }
+}
+
+fn header_is_agent_owned(header: &Map<String, Value>) -> bool {
+    let text = |key: &str| header.get(key).and_then(Value::as_str).unwrap_or("");
+    text("scope").starts_with("agent:") || easyhub_js::js_trim(text("owner")).eq_ignore_ascii_case("agent") || text("visibility") == "agent-only"
+}
+
+fn header_is_readonly(header: &Map<String, Value>, tool_spec_override: Option<&Value>) -> bool {
+    let text = |key: &str| header.get(key).and_then(Value::as_str).unwrap_or("");
+    let spec = tool_spec_override.or_else(|| header.get("toolSpec"));
+    readonly_tool_spec(spec) || easyhub_js::js_trim(text("toolMode")).eq_ignore_ascii_case("readonly") || text("deferredSurfaceMode") == "readonly"
+}
+
+/// Whether `codemode` may be exposed, loaded, or invoked on `header` (Lead-only, non-readonly,
+/// and enabled via `codemodeEnabled` or `EASYHUB_CODEMODE=1`).
+pub fn is_codemode_permitted_header(header: &Map<String, Value>, agent_owned: bool, tool_spec_override: Option<&Value>) -> bool {
+    is_codemode_enabled_in_header(header) && !agent_owned && !header_is_agent_owned(header) && !header_is_readonly(header, tool_spec_override)
+}
+
+/// Whether `codemode` may be exposed, loaded, or invoked on `session` (Lead-only, non-readonly,
+/// and enabled via `codemodeEnabled` or `EASYHUB_CODEMODE=1`).
+pub fn is_codemode_permitted(session: &Value) -> bool {
+    match session.as_object() {
+        Some(map) => is_codemode_permitted_header(map, false, None),
+        None => false,
     }
 }
 
@@ -214,6 +241,14 @@ mod tests {
         assert!(!is_codemode_enabled(&json!({})));
         assert!(!is_codemode_enabled(&json!({ "codemodeEnabled": false })));
         assert!(is_codemode_enabled(&json!({ "codemodeEnabled": true })));
+        assert!(is_codemode_permitted(&json!({ "codemodeEnabled": true, "toolSpec": "full" })));
+        assert!(!is_codemode_permitted(&json!({ "codemodeEnabled": false, "toolSpec": "full" })));
+        assert!(!is_codemode_permitted(&json!({ "codemodeEnabled": true, "toolSpec": "readonly" })));
+        assert!(!is_codemode_permitted(&json!({ "codemodeEnabled": true, "toolSpec": ["tools:readonly"] })));
+        assert!(!is_codemode_permitted(&json!({ "codemodeEnabled": true, "toolMode": "readonly" })));
+        assert!(!is_codemode_permitted(&json!({ "codemodeEnabled": true, "deferredSurfaceMode": "readonly" })));
+        assert!(!is_codemode_permitted(&json!({ "codemodeEnabled": true, "scope": "agent:worker" })));
+        assert!(!is_codemode_permitted(&json!({ "codemodeEnabled": true, "owner": "agent" })));
 
         let catalog = vec![
             json!({

@@ -83,6 +83,7 @@ fn to_linux_process_sandbox(policy: LinuxSandboxPolicy) -> LinuxProcessSandbox {
         min_landlock_abi: policy.min_landlock_abi,
         no_new_privs: policy.no_new_privs,
         allow_network: policy.allow_network,
+        no_child_processes: policy.no_child_processes,
         rules: policy
             .rules
             .into_iter()
@@ -90,6 +91,7 @@ fn to_linux_process_sandbox(policy: LinuxSandboxPolicy) -> LinuxProcessSandbox {
                 path: rule.path,
                 access: match rule.access {
                     LandlockAccess::ReadOnly => LinuxLandlockAccess::ReadOnly,
+                    LandlockAccess::ReadOnlyNoExec => LinuxLandlockAccess::ReadOnlyNoExec,
                     LandlockAccess::ReadWrite => LinuxLandlockAccess::ReadWrite,
                 },
             })

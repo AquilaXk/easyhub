@@ -85,7 +85,9 @@ impl<'js> PristineBuiltins<'js> {
             .eval("Promise.prototype.then")
             .map_err(|e| WorkerError::new(WorkerErrorCode::ScriptError, format!("failed to capture Promise.prototype.then: {e}")))?;
         let error_factory: Function<'js> = ctx
-            .eval("(function(E){ return function(code, msg){ const e = new E(msg); e.code = code; return e; }; })(Error)")
+            .eval(
+                "(function(E, def, create){ return function(code, msg){ const e = new E(msg); const d = create(null); d.value = code; d.writable = true; d.enumerable = false; d.configurable = true; def(e, 'code', d); return e; }; })(Error, Object.defineProperty, Object.create)",
+            )
             .map_err(|e| WorkerError::new(WorkerErrorCode::ScriptError, format!("failed to capture Error factory: {e}")))?;
         Ok(Self { promise_then, error_factory })
     }
@@ -1481,18 +1483,34 @@ mod tests {
         let breakout = execute_script(&base_req("})(); (async () => { return 99;"), &mut bridge).unwrap_err();
         assert_eq!(breakout.code, WorkerErrorCode::ScriptError, "got {breakout:?}");
 
-        // Tampering with globalThis.Error must not break host tool error delivery.
+        // Tampering with globalThis.Error, Object.prototype.code setter, or Object.prototype.get
+        // must not hijack or break host tool error delivery.
         let err_tamper = r#"
+            let setterHit = false;
+            Object.defineProperty(Object.prototype, "code", {
+                configurable: true,
+                set() { setterHit = true; throw new TypeError("prototype setter hijacked"); },
+                get() { return "poisoned"; },
+            });
+            Object.defineProperty(Object.prototype, "get", {
+                configurable: true,
+                value() { return "poisoned-descriptor"; },
+            });
             globalThis.Error = function() { throw new TypeError("hijacked"); };
             try {
                 await tools.read({ path: "secret" });
                 return "unexpected";
             } catch (e) {
-                return { code: e.code, msg: e.message };
+                return {
+                    code: e.code,
+                    msg: e.message,
+                    setterHit,
+                    hasOwnCode: Object.prototype.hasOwnProperty.call(e, "code"),
+                };
             }
         "#;
         let tamper_out = execute_script(&base_req(err_tamper), &mut bridge).expect("pristine Error factory");
-        assert_eq!(tamper_out.return_value, Some(json!({ "code": "denied", "msg": "policy denied" })));
+        assert_eq!(tamper_out.return_value, Some(json!({ "code": "denied", "msg": "policy denied", "setterHit": false, "hasOwnCode": true })));
 
         // try { exit("first"); } finally { ... } must not overwrite exit value or leak output.
         let finally_script = r#"

@@ -1293,7 +1293,8 @@ fn launch_process(
         let err = std::io::Error::new(std::io::ErrorKind::Unsupported, "sandboxed execution is not supported with detached PTY workers");
         return Err(spawn_error(launch.program(), &err));
     }
-    let prepared_sandbox = crate::sandbox::PreparedSandbox::prepare(request.sandbox.as_ref()).map_err(|e| spawn_error(launch.program(), &e))?;
+    let prepared_sandbox =
+        crate::sandbox::PreparedSandbox::prepare(request.sandbox.as_ref(), request.no_child_processes).map_err(|e| spawn_error(launch.program(), &e))?;
     #[cfg(windows)]
     let containment =
         Containment::create_with_limits(crate::contain::breakaway_ok(&request.owner), request.no_child_processes, prepared_sandbox.windows_job_limits())

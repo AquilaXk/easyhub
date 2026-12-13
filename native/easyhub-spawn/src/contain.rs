@@ -632,8 +632,10 @@ mod imp {
     }
 
     impl Containment {
-        /// `breakaway_ok` and `no_child_processes` are Windows job-object limits. On Linux, callers
-        /// suppress browser launches via `env.remove`; macOS stays as it is.
+        /// `breakaway_ok` and `no_child_processes` are Windows job-object limits. On Linux,
+        /// `no_child_processes` is enforced via seccomp-bpf in `PreparedSandbox` (denying
+        /// `fork`/`vfork`/`clone3` and non-`CLONE_THREAD` `clone`); macOS relies on Seatbelt when
+        /// sandboxed and stays as it is otherwise.
         pub fn create(_breakaway_ok: bool, _no_child_processes: bool) -> std::io::Result<Self> {
             Ok(Self { tree: OnceLock::new() })
         }

@@ -604,11 +604,20 @@ mod tests {
             panic!("expected linux policy");
         };
         assert!(!lp.allow_network);
+        assert!(lp.no_child_processes);
         assert_eq!(lp.min_landlock_abi, 4);
         assert!(lp.no_new_privs);
         assert!(!lp.rules.iter().any(|r| r.path == Path::new("/etc")));
-        assert!(lp.rules.iter().any(|r| r.path == Path::new("/etc/ld.so.cache") && r.access == linux::LandlockAccess::ReadOnly));
+        assert!(lp.rules.iter().any(|r| r.path == Path::new("/lib") && r.access == linux::LandlockAccess::ReadOnlyNoExec));
+        assert!(lp.rules.iter().any(|r| r.path == Path::new("/usr/lib") && r.access == linux::LandlockAccess::ReadOnlyNoExec));
+        assert!(lp.rules.iter().any(|r| r.path == Path::new("/etc/ld.so.cache") && r.access == linux::LandlockAccess::ReadOnlyNoExec));
+        assert!(lp.rules.iter().any(|r| r.path == Path::new("/proc/self") && r.access == linux::LandlockAccess::ReadOnlyNoExec));
         assert!(lp.rules.iter().any(|r| r.path == Path::new("/usr/local/bin/easyhubd") && r.access == linux::LandlockAccess::ReadOnly));
+        assert_eq!(
+            lp.rules.iter().filter(|r| r.access == linux::LandlockAccess::ReadOnly).count(),
+            1,
+            "only the worker executable itself may receive FS_EXECUTE under ZeroAccess"
+        );
 
         let win_policy = SandboxPolicy::zero_access(r"C:\Program Files\EasyHub\easyhubd.exe");
         let Some(OsSandboxPolicy::WindowsAppContainerJob(wp)) = manager.build_os_policy(&win_policy, HostPlatform::Windows).expect("windows zero-access")

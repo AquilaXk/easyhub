@@ -16,7 +16,7 @@ use easyhub_mcp::skills::compact_manifest_text;
 use easyhub_services::connectors::triggers::connector_trigger;
 use serde_json::{Map, Value, json};
 
-use super::tool_exposure::{CODEMODE_TOOL_NAME, TOOL_BRIDGE_GUIDANCE, build_codemode_guidance, is_codemode_enabled, is_tool_bridge_enabled};
+use super::tool_exposure::{CODEMODE_TOOL_NAME, TOOL_BRIDGE_GUIDANCE, build_codemode_guidance, is_codemode_permitted, is_tool_bridge_enabled};
 
 /// `SKILL_TRIGGER_LISTING_MAX`.
 const TRIGGER_LISTING_MAX: usize = 100;
@@ -305,7 +305,7 @@ fn compose_manifest(session: &Value, pool: &[String]) -> String {
     if bridge {
         parts.push(TOOL_BRIDGE_GUIDANCE.to_owned());
     }
-    if is_codemode_enabled(session) {
+    if is_codemode_permitted(session) {
         let has_codemode = session
             .get("tools")
             .and_then(Value::as_array)

@@ -27,6 +27,8 @@ use super::deferred_select::scope_mode;
 use super::route_schema::Verdict;
 use super::route_schema::schema_verdict;
 use super::surface_host::thread_mode;
+use super::tool_exposure::CODEMODE_TOOL_NAME;
+use super::tool_exposure::is_codemode_permitted;
 use super::tool_exposure::is_tool_bridge_enabled;
 use super::tool_surface::SELECT_ALIASES;
 use super::tool_surface::SurfaceHost;
@@ -121,7 +123,14 @@ impl SessionCatalog {
     /// `filterSessionToolPolicy(tools, session)`: what the session's own policy lets it run.
     fn within_policy(&self, tools: &[Value], session: &Value) -> Vec<Value> {
         let denied = strings(session, "disallowedTools");
-        filter_disallowed_tools(tools, &denied).into_iter().filter(|tool| permitted_by_session_policy(session, &tool_name(tool))).collect()
+        let allow_codemode = is_codemode_permitted(session);
+        filter_disallowed_tools(tools, &denied)
+            .into_iter()
+            .filter(|tool| {
+                let name = tool_name(tool);
+                (allow_codemode || !name.eq_ignore_ascii_case(CODEMODE_TOOL_NAME)) && permitted_by_session_policy(session, &name)
+            })
+            .collect()
     }
 
     /// `availableBridgeTools`: eager first, then the deferred catalog, within the session's policy
@@ -443,6 +452,9 @@ impl CatalogView for SessionCatalog {
     /// `resolveBridgeTarget` after the argument checks.
     fn resolve_call(&self, thread: &ThreadId, name: &str) -> CallResolution {
         let Some((header, session)) = self.running(thread) else { return CallResolution::NotFound };
+        if easyhub_js::js_trim(name).eq_ignore_ascii_case(CODEMODE_TOOL_NAME) && !is_codemode_permitted(&session) {
+            return CallResolution::NotFound;
+        }
         let eager = session.get("tools").and_then(Value::as_array).cloned().unwrap_or_default();
         if let Some(tool) = lookup(&eager, name) {
             let direct = tool_name(tool);
@@ -853,5 +865,80 @@ mod tests {
         let second = easyhub_tools::orch::bridge::load(&catalog, &thread, &json!({ "names": ["mcp__gmail__list"] })).await.expect("second load");
         let second_parsed = easyhub_agent::native_search::parse_native_tool_search("load_tool", &second).expect("native payload");
         assert!(!second_parsed["summary"].as_str().expect("summary").contains("## gmail"));
+    }
+
+    #[tokio::test]
+    async fn codemode_query_load_and_call_are_blocked_when_disabled_readonly_or_agent_owned() {
+        let thread = ThreadId::from("t1");
+        let cases = [
+            // Lead session with explicit `codemodeEnabled: false` (even if persisted header had codemode).
+            json!({
+                "codemodeEnabled": false,
+                "toolSpec": "full",
+                "tools": [definition("read"), definition("codemode")],
+                "deferredToolCatalog": [definition("read"), definition("codemode")],
+                "deferredCallableTools": ["read"],
+                "deferredDiscoveredTools": [],
+            }),
+            // Agent session with `codemodeEnabled: false` (or even `codemodeEnabled: true`).
+            json!({
+                "codemodeEnabled": false,
+                "scope": "agent:worker",
+                "toolSpec": "full",
+                "tools": [definition("read"), definition("codemode")],
+                "deferredToolCatalog": [definition("read"), definition("codemode")],
+                "deferredCallableTools": ["read"],
+                "deferredDiscoveredTools": [],
+            }),
+            json!({
+                "codemodeEnabled": true,
+                "owner": "agent",
+                "toolSpec": "full",
+                "tools": [definition("read"), definition("codemode")],
+                "deferredToolCatalog": [definition("read"), definition("codemode")],
+                "deferredCallableTools": ["read"],
+                "deferredDiscoveredTools": [],
+            }),
+            // Read-only session even when `codemodeEnabled: true`.
+            json!({
+                "codemodeEnabled": true,
+                "toolSpec": "readonly",
+                "deferredSurfaceMode": "readonly",
+                "tools": [definition("read"), definition("codemode")],
+                "deferredToolCatalog": [definition("read"), definition("codemode")],
+                "deferredCallableTools": ["read"],
+                "deferredDiscoveredTools": [],
+            }),
+        ];
+
+        for mut session in cases {
+            for bridge in [false, true] {
+                if bridge {
+                    session["toolExposureMode"] = json!(super::super::tool_exposure::TOOL_EXPOSURE_BRIDGE);
+                } else {
+                    session.as_object_mut().expect("object").shift_remove("toolExposureMode");
+                }
+                let store = Store::of(&session);
+                let catalog =
+                    SessionCatalog::new(store.clone(), store.clone(), store.clone(), Arc::new(NoRouteExclusions), Arc::new(Without("")), Arc::new(Now));
+
+                // 1. Query (`available` and `callable`): codemode is never visible.
+                assert!(!catalog.available(&thread).iter().any(|d| d.name == "codemode"), "bridge={bridge} session={session}");
+                assert!(!catalog.callable(&thread).iter().any(|n| n == "codemode"), "bridge={bridge} session={session}");
+
+                // 2. Call resolution (`call_tool`): codemode resolves as NotFound.
+                assert_eq!(catalog.resolve_call(&thread, "codemode"), CallResolution::NotFound, "bridge={bridge} session={session}");
+
+                // 3. Load (`load_tool`): codemode cannot be loaded (missing on native, not found on bridge).
+                let loaded = easyhub_tools::orch::bridge::load(&catalog, &thread, &json!({ "names": ["codemode"] })).await.expect("load answer");
+                if bridge {
+                    assert!(!loaded.contains("\"name\": \"codemode\""), "bridge load leaked codemode: {loaded}");
+                } else {
+                    let parsed: Value = serde_json::from_str(&loaded).expect("native load json");
+                    assert_eq!(parsed["loaded"], json!([]), "native load must not load codemode: {loaded}");
+                    assert_eq!(parsed["missing"], json!(["codemode"]), "native load must treat blocked codemode as missing: {loaded}");
+                }
+            }
+        }
     }
 }

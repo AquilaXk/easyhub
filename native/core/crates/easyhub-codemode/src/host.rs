@@ -170,6 +170,7 @@ impl SandboxedProcessRunner {
                     min_landlock_abi: lp.min_landlock_abi,
                     no_new_privs: lp.no_new_privs,
                     allow_network: lp.allow_network,
+                    no_child_processes: lp.no_child_processes,
                     rules: lp
                         .rules
                         .into_iter()
@@ -177,6 +178,7 @@ impl SandboxedProcessRunner {
                             path: r.path,
                             access: match r.access {
                                 LandlockAccess::ReadOnly => LinuxLandlockAccess::ReadOnly,
+                                LandlockAccess::ReadOnlyNoExec => LinuxLandlockAccess::ReadOnlyNoExec,
                                 LandlockAccess::ReadWrite => LinuxLandlockAccess::ReadWrite,
                             },
                         })
@@ -642,7 +644,15 @@ mod tests {
         }
 
         let linux_req = unix_runner.build_spawn_request(&ctx, ProcessHandle::from("h2"), Duration::from_secs(10), HostPlatform::Linux).expect("linux");
-        assert!(matches!(linux_req.sandbox, Some(ProcessSandbox::LinuxLandlockSeccomp(ref lp)) if !lp.allow_network && lp.min_landlock_abi == 4));
+        assert!(linux_req.no_child_processes);
+        assert!(matches!(
+            linux_req.sandbox,
+            Some(ProcessSandbox::LinuxLandlockSeccomp(ref lp))
+                if !lp.allow_network
+                    && lp.no_child_processes
+                    && lp.min_landlock_abi == 4
+                    && lp.rules.iter().any(|r| r.path == std::path::Path::new("/usr/lib") && r.access == LinuxLandlockAccess::ReadOnlyNoExec)
+        ));
 
         let win_runner = SandboxedProcessRunner::new(WorkerBinary {
             program: PathBuf::from(r"C:\Program Files\EasyHub\easyhubd.exe"),

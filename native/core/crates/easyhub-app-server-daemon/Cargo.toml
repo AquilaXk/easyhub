@@ -180,6 +180,7 @@ easyhub-app-server-client = { workspace = true, features = ["test-support"] }
 easyhub-image-egress = { workspace = true, features = ["test-support"] }
 easyhub-imaging = { workspace = true, features = ["test-support"] }
 easyhub-launch = { workspace = true, features = ["fake-core"] }
+easyhub-codemode = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 # The composed tests' child process and what it starts, in a job object of the test (`compose_test_support::Tree`).
