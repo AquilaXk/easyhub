@@ -1,7 +1,7 @@
 # TODO
 
-- Re-run Deploy (`native=auto`, `mobile=skip`) after `Release Gate` passes on `main` to publish the first release v0.1.0 (still a hidden draft); until `v0.1.0` is public, installed npm packages and the Release Gate's runtime downloads 404.
-- Keep the push Release Gate on `main` green after the first release, so a Deploy reuses its verdict (the gate proof) and runs only the release jobs instead of the whole 2-3 hour gate.
+- Publish the `effort-judge-v7` release assets (`model.onnx`, `tokenizer.json`, `calibration.json` referenced by `src/runtime/effort-judge/model-manifest.json`) or gate/remove the check in `scripts/post-release-check.mjs` so `Deploy`'s `post-release-check` passes.
+- Keep the push Release Gate on `main` green so a Deploy reuses its verdict (the gate proof) and runs only the release jobs instead of the whole 2-3 hour gate.
 - Run a Deploy rehearsal (`rehearsal=true`) before each release that changes the release workflows or native assets; it publishes nothing.
 - Resolve SonarCloud `new_coverage=0.0%` on the Quality Gate (upload coverage reports in `.github/workflows/sonarcloud.yml` or adjust the Quality Gate condition in SonarCloud).
 - Compile-verify `EasyHubDownloadHandler` in `apps/mobile/ios/App/App/EasyHubNativeBridge.swift` in Xcode once Apple signing is set up.
