@@ -623,6 +623,10 @@ impl ProviderAdapter for AnthropicAdapter {
 
 // Stream
 
+// WHY: bounds infinite keepalive/ping-only Anthropic streams without tripping on legitimate multi-minute thinking pauses
+// or existing 600s keepalive/fragment tests (6 * 120s = 720s default semantic inactivity ceiling).
+const ANTHROPIC_SEMANTIC_STALL_MULTIPLIER: u32 = 6;
+
 struct AnthropicStream {
     body: Option<Box<dyn BodyStream>>,
     decoder: Box<dyn WireDecoder>,
@@ -640,11 +644,15 @@ struct AnthropicStream {
     /// The send this stream answers: each body chunk read marks transport on it.
     identity: Option<easyhub_core_api::domain::provider::SendIdentity>,
     /// The attempt this stream answers: `message_start` and the output are reported on it, and the driver, which owns the
-    /// body this stream reads, follows the deadlines they install. The stream runs no timer of its own.
+    /// body this stream reads, follows the deadlines they install.
     attempt: Option<AttemptHandle>,
     /// The cache owner's permit of this attempt: the input usage goes back on it once the response ends, is cut, or the
     /// stream is dropped.
     tail: Tail,
+    /// Secondary semantic inactivity ceiling so ping-only keepalive frames cannot hold a dead stream open forever.
+    semantic_idle_cap: Option<std::time::Duration>,
+    semantic_label: &'static str,
+    last_semantic_at: Option<tokio::time::Instant>,
 }
 
 impl Drop for AnthropicStream {
@@ -752,7 +760,12 @@ mod idle_tests {
     async fn open(script: Arc<Script>, call: &ModelCall, identity: &SendIdentity) -> Result<AnthropicStream, ProviderError> {
         let (response, attempt) = ModelDriver::new(script).send(call, wire(), MODEL_STREAM).await?;
         let decoder = shared();
-        Ok(AnthropicStream::new(response.body, Box::new(decoder.clone())).with_partial(decoder).with_identity(identity.clone()).with_attempt(attempt))
+        let semantic_cap = call.windows().idle.map(|idle| idle.saturating_mul(ANTHROPIC_SEMANTIC_STALL_MULTIPLIER));
+        Ok(AnthropicStream::new(response.body, Box::new(decoder.clone()))
+            .with_partial(decoder)
+            .with_identity(identity.clone())
+            .with_attempt(attempt)
+            .with_semantic_idle("Anthropic", semantic_cap))
     }
 
     async fn failure(stream: &mut AnthropicStream) -> ProviderError {
@@ -1378,6 +1391,29 @@ mod idle_tests {
                 .await;
         assert!(transport && matches!(event, Some(StreamEvent::TextDelta(t)) if t == "hi"), "a semantic delta");
     }
+
+    /// Continuous ping frames after `message_start` keep the byte-idle timer alive, but cannot hold a
+    /// zombie stream open past the secondary semantic inactivity ceiling (`ANTHROPIC_SEMANTIC_STALL_MULTIPLIER * idle`).
+    #[tokio::test(start_paused = true)]
+    async fn continuous_pings_without_semantic_output_trip_the_semantic_stall_cap() {
+        let (adapter, identity) = (adapter(), SendIdentity::default());
+        let call = model_call(&adapter, &identity);
+        let idle = adapter.stream_idle_ms().expect("the watchdog is on") as u64 / 1000;
+        let step = idle / 2;
+        let mut chunks: Vec<(u64, &'static str)> = vec![(0, MESSAGE_START)];
+        for _ in 0..20 {
+            chunks.push((step, "event: ping\ndata: {\"type\":\"ping\"}\n\n"));
+        }
+        let script = Arc::new(Script { head_after: vec![0], chunks: vec![chunks], next: 0.into() });
+        let mut stream = open(script, &call, &identity).await.expect("the head");
+        let began = tokio::time::Instant::now();
+        let err = failure(&mut stream).await;
+        let expected_secs = idle * u64::from(ANTHROPIC_SEMANTIC_STALL_MULTIPLIER);
+        assert_eq!(err.code.as_deref(), Some("ESTREAMSTALL"));
+        assert!(err.timed_out);
+        assert_eq!(err.timeout_phase, Some(StreamTimeoutPhase::Idle));
+        assert_eq!(began.elapsed(), Duration::from_secs(expected_secs));
+    }
 }
 #[async_trait]
 impl ModelStream for AnthropicStream {
@@ -1397,7 +1433,48 @@ impl ModelStream for AnthropicStream {
                 return None;
             }
             // The body is the driver's: a read that outlives the deadline of the phase the attempt is in ends with its fault.
-            let read = body.next().await;
+            // Alongside the byte-idle deadline, enforce a secondary semantic inactivity ceiling so ping-only keepalives
+            // cannot hold a dead stream open indefinitely.
+            let read = if let (Some(cap), Some(last_semantic)) = (self.semantic_idle_cap, self.last_semantic_at) {
+                let remaining = cap.saturating_sub(last_semantic.elapsed());
+                if remaining.is_zero() {
+                    let exposure = self.decoder.exposure();
+                    let connection = body.connection();
+                    let mut err = ProviderError::new(ErrorKind::Transient, DeliveryState::Accepted);
+                    err.code = Some("ESTREAMSTALL".into());
+                    err.message = format!("{} SSE stream produced no semantic progress within {}ms", self.semantic_label, cap.as_millis());
+                    easyhub_rt::node_stderr!("[provider-stall] {} (tool dispatched: {})", err.message, exposure.tool_dispatched);
+                    err.timed_out = true;
+                    err.timeout_phase = Some(StreamTimeoutPhase::Idle);
+                    err.exposure = exposure;
+                    err.unsafe_to_retry = exposure.tool_dispatched;
+                    err.partial_usage = self.last_usage.clone().map(Box::new);
+                    err.connection = connection;
+                    self.fail(err);
+                    continue;
+                }
+                tokio::select! {
+                    read = body.next() => read,
+                    () = easyhub_rt::time::sleep(remaining) => {
+                        let exposure = self.decoder.exposure();
+                        let connection = body.connection();
+                        let mut err = ProviderError::new(ErrorKind::Transient, DeliveryState::Accepted);
+                        err.code = Some("ESTREAMSTALL".into());
+                        err.message = format!("{} SSE stream produced no semantic progress within {}ms", self.semantic_label, cap.as_millis());
+                        easyhub_rt::node_stderr!("[provider-stall] {} (tool dispatched: {})", err.message, exposure.tool_dispatched);
+                        err.timed_out = true;
+                        err.timeout_phase = Some(StreamTimeoutPhase::Idle);
+                        err.exposure = exposure;
+                        err.unsafe_to_retry = exposure.tool_dispatched;
+                        err.partial_usage = self.last_usage.clone().map(Box::new);
+                        err.connection = connection;
+                        self.fail(err);
+                        continue;
+                    }
+                }
+            } else {
+                body.next().await
+            };
             match read {
                 Some(Ok(chunk)) => {
                     self.mark_transport();
@@ -1420,6 +1497,10 @@ impl ModelStream for AnthropicStream {
                             // recognized fallback block is progress too, but not the message. The first output is the
                             // semantic one; both move this attempt's clock only while it is the current attempt.
                             let message_started = started(self);
+                            let saw_semantic_output = events.iter().any(crate::providers::idle::output);
+                            if message_started && (!was_started || saw_semantic_output) {
+                                self.last_semantic_at = Some(tokio::time::Instant::now());
+                            }
                             if let Some(attempt) = &self.attempt
                                 && message_started
                             {
@@ -1430,7 +1511,7 @@ impl ModelStream for AnthropicStream {
                                 if !was_started && !chunk.is_empty() {
                                     attempt.renew_idle();
                                 }
-                                if events.iter().any(crate::providers::idle::output) {
+                                if saw_semantic_output {
                                     attempt.observe(Boundary::FirstSemanticOutput);
                                 }
                             }
@@ -2168,6 +2249,8 @@ impl AnthropicAdapter {
                     // The transport mark is the stream's, raised on each body chunk (`anthropic-sse.mjs:275`): health only.
                     let decoder = self.codec.decoder_with_partial(&request, super::betas::sent_display_updates(&super::codec::beta_names(&wire)));
                     let thread = plan.as_mut().and_then(Plan::take_session).map(|session| session.with_decoder(decoder.clone()));
+                    let semantic_cap =
+                        self.stream_idle_ms().map(|ms| std::time::Duration::from_millis(ms as u64).saturating_mul(ANTHROPIC_SEMANTIC_STALL_MULTIPLIER));
                     let stream = Box::new(
                         AnthropicStream::new(response.body, Box::new(decoder.clone()))
                             .with_identity(request.options.send_identity.clone())
@@ -2175,7 +2258,8 @@ impl AnthropicAdapter {
                             .with_partial(decoder)
                             .with_thread(thread)
                             .with_secret(&secret)
-                            .with_tail(tail.take()),
+                            .with_tail(tail.take())
+                            .with_semantic_idle(self.stream_label(), semantic_cap),
                     );
                     // OAuth replays only a rejected initial response (`_resendAfterRejection`); an engine has no capability
                     // replay to read the opening for.
@@ -2333,6 +2417,9 @@ impl AnthropicStream {
             identity: None,
             attempt: None,
             tail: None,
+            semantic_idle_cap: None,
+            semantic_label: "Anthropic",
+            last_semantic_at: None,
         }
     }
 
@@ -2354,7 +2441,16 @@ impl AnthropicStream {
             identity: None,
             attempt: None,
             tail: None,
+            semantic_idle_cap: None,
+            semantic_label: "Anthropic",
+            last_semantic_at: None,
         }
+    }
+
+    fn with_semantic_idle(mut self, label: &'static str, cap: Option<std::time::Duration>) -> Self {
+        self.semantic_label = label;
+        self.semantic_idle_cap = cap;
+        self
     }
 
     fn with_tail(mut self, tail: Tail) -> Self {

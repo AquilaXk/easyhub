@@ -86,6 +86,11 @@ impl ModelCall {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn windows(&self) -> &PhaseWindows {
+        &self.windows
+    }
+
     /// Begins the attempt: a fresh identity and a full window, whatever attempt came before.
     pub fn begin(&self) -> ModelAttempt {
         ModelAttempt { handle: self.identity.begin_attempt(self.windows, self.recovery), classify: Arc::clone(&self.classify) }

@@ -61,14 +61,101 @@ fn reset_at(detail: &JsonValue, now: SystemTime) -> Option<SystemTime> {
     Some(UNIX_EPOCH + Duration::from_millis(u64::try_from(when as i64).ok()?))
 }
 
+// WHY: bounds recursive unwrapping of nested gateway error envelopes/JSON strings against hostile payloads.
+const MAX_ERROR_UNWRAP_DEPTH: usize = 8;
+// WHY: bounds raw HTML error body scanning when extracting a `<title>` fallback from proxy error pages.
+const MAX_HTML_TITLE_SCAN_BYTES: usize = 64 * 1024;
+// WHY: caps extracted HTML `<title>` length to avoid dumping huge pages into user-visible error text.
+const MAX_HTML_TITLE_CHARS: usize = 300;
+
 /// The wire error object of a body: `{error:{…}}`, `{error:"text"}` or a bare
-/// `{code,message,type}`.
+/// `{code,message,type}`. Unwraps nested `{error:{error:{…}}}` envelopes up to [`MAX_ERROR_UNWRAP_DEPTH`].
 fn detail_of(body: &JsonValue) -> Option<&JsonValue> {
-    match body.get("error") {
-        Some(inner) if inner.is_object() => Some(inner),
-        Some(_) => Some(body),
-        None => body.as_object().filter(|o| o.contains_key("code") || o.contains_key("message") || o.contains_key("type")).map(|_| body),
+    let mut current = body;
+    let mut saw_error_key = false;
+    for _ in 0..MAX_ERROR_UNWRAP_DEPTH {
+        match current.get("error") {
+            Some(inner) if inner.is_object() => {
+                saw_error_key = true;
+                current = inner;
+            }
+            Some(_) => return Some(current),
+            None => break,
+        }
     }
+    if saw_error_key {
+        return Some(current);
+    }
+    current.as_object().filter(|o| o.contains_key("code") || o.contains_key("message") || o.contains_key("type")).map(|_| current)
+}
+
+#[derive(Default)]
+struct UnwrappedError {
+    message: Option<String>,
+    code: Option<String>,
+    kind_type: Option<String>,
+}
+
+/// Recursively unwraps JSON error envelopes embedded inside a gateway error message string
+/// (e.g. LiteLLM wrapping upstream `{ "error": { "message": "...", "type": "..." } }`).
+fn unwrap_embedded_json_error(raw: &str) -> UnwrappedError {
+    let mut result = UnwrappedError::default();
+    let mut current = raw.to_owned();
+    for _ in 0..MAX_ERROR_UNWRAP_DEPTH {
+        let Some(start) = current.find('{') else { break };
+        let Some(end) = current.rfind('}') else { break };
+        if end <= start {
+            break;
+        }
+        let Ok(parsed) = serde_json::from_str::<JsonValue>(&current[start..=end]) else {
+            break;
+        };
+        let Some(detail) = detail_of(&parsed) else {
+            break;
+        };
+        let inner_code = lowered(detail.get("code"));
+        let inner_type = lowered(detail.get("type"));
+        let inner_msg = detail
+            .get("message")
+            .and_then(JsonValue::as_str)
+            .or_else(|| parsed.get("error").and_then(JsonValue::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if inner_code.is_some() {
+            result.code = inner_code;
+        }
+        if inner_type.is_some() {
+            result.kind_type = inner_type;
+        }
+        match inner_msg {
+            Some(msg) if msg != current => {
+                result.message = Some(msg.clone());
+                current = msg;
+            }
+            _ => break,
+        }
+    }
+    result
+}
+
+/// Extracts a concise `<title>` fallback from an HTML gateway/proxy error response (e.g. 502 Bad Gateway).
+pub(crate) fn extract_html_title(body: &[u8]) -> Option<String> {
+    let slice = &body[..body.len().min(MAX_HTML_TITLE_SCAN_BYTES)];
+    let text = String::from_utf8_lossy(slice);
+    let lower = text.to_ascii_lowercase();
+    let open = lower.find("<title")?;
+    let after_open = open + "<title".len();
+    let tag_end_rel = lower[after_open..].find('>')?;
+    let content_start = after_open + tag_end_rel + 1;
+    let close_rel = lower[content_start..].find("</title>")?;
+    let raw_title = &text[content_start..content_start + close_rel];
+    let decoded = raw_title.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'");
+    let collapsed: String = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    Some(collapsed.chars().take(MAX_HTML_TITLE_CHARS).collect())
 }
 
 /// A numeric status the payload itself states (`status` or a numeric `code`).
@@ -125,28 +212,31 @@ pub fn classify_parts(profile: &CompatProfile, status: Option<u16>, headers: &[(
                 .any(|name| advice::header(headers, name).is_some_and(|value| !value.is_empty() && easyhub_js::string_to_number(value) == 0.0)))
         .then_some(Duration::ZERO)
     });
-    let facts_code = if budget { Some(OPENROUTER_IN_FLIGHT_BUDGET) } else { typed };
     let message =
         detail.and_then(|d| d.get("message")).and_then(JsonValue::as_str).or_else(|| body.get("error").and_then(JsonValue::as_str)).unwrap_or_default();
+    let unwrapped = unwrap_embedded_json_error(message);
+    let effective_message = unwrapped.message.as_deref().unwrap_or(message);
+    let inner_typed = [unwrapped.code.as_deref(), unwrapped.kind_type.as_deref()].into_iter().flatten().find(|c| kind_from_code(c).is_some());
+    let facts_code = if budget { Some(OPENROUTER_IN_FLIGHT_BUDGET) } else { typed.or(inner_typed) };
     let kind = kind_of(&Facts {
         status,
         code: facts_code,
-        text: Some(message),
+        text: Some(effective_message),
         gateway_error_type: gateway,
         retry_after,
-        wire_error_without_code: status.is_none() && typed.is_none(),
+        wire_error_without_code: status.is_none() && typed.is_none() && inner_typed.is_none(),
         ..Facts::default()
     });
 
     let mut err = ProviderError::new(kind, DeliveryState::Accepted);
     err.status = status;
-    err.code = code.or(kind_type);
+    err.code = code.or(kind_type).or(unwrapped.code).or(unwrapped.kind_type);
     err.retry_after = retry_after;
     err.reset_at = detail.and_then(|d| reset_at(d, now));
     let rejected_key = status == Some(401) && matches!(profile.credential, CredentialKind::StaticKey { reauth_on_401: true });
     let signed_out = status == Some(401) && profile.chat.reauth == ReauthText::SignInExpired && !super::login::opencode_go::gateway_owns_auth_recovery();
     err.reauth_required = rejected_key || signed_out;
-    let mut text = friendly_message(profile, detail, message);
+    let mut text = friendly_message(profile, detail, effective_message);
     // The OpenAI SDK words an HTTP refusal `<status> <message>`.
     if profile.chat.status_in_message
         && let Some(code) = status
@@ -209,8 +299,11 @@ fn friendly_message(profile: &CompatProfile, detail: Option<&JsonValue>, message
 
 /// `WireCodec::classify` for the family.
 pub fn classify(profile: &CompatProfile, response: &ErrorResponse) -> ProviderError {
-    // A body that is not JSON adds no detail; the status still classifies.
-    let body = serde_json::from_slice::<JsonValue>(&response.body).unwrap_or(JsonValue::Null);
+    // A body that is not JSON falls back to an HTML `<title>` if present; otherwise the status classifies alone.
+    let body = serde_json::from_slice::<JsonValue>(&response.body).unwrap_or_else(|_| match extract_html_title(&response.body) {
+        Some(title) => serde_json::json!({ "error": { "message": title } }),
+        None => JsonValue::Null,
+    });
     classify_parts(profile, response.status, &response.headers, &body, SystemTime::now())
 }
 
@@ -301,5 +394,31 @@ mod tests {
         let p = CompatProfile::xai();
         let err = classify_parts(&p, None, &[], &json!({"error":{"message":"boom"}}), SystemTime::now());
         assert_eq!(err.kind, ErrorKind::Transient);
+    }
+
+    #[test]
+    fn nested_gateway_json_errors_unwrap_to_innermost_reason_and_kind() {
+        let p = CompatProfile::openrouter();
+        let body = json!({
+            "error": {
+                "message": "litellm.BadRequestError: upstream - {\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"prompt is too long: 210000 tokens\"}}"
+            }
+        });
+        let err = run(&p, 400, &[], body);
+        assert_eq!(err.kind, ErrorKind::ContextOverflow);
+        assert!(err.message.contains("prompt is too long: 210000 tokens"), "{}", err.message);
+    }
+
+    #[test]
+    fn html_error_pages_fall_back_to_extracted_title() {
+        let p = CompatProfile::deepseek();
+        let response = ErrorResponse {
+            status: Some(502),
+            headers: Vec::new(),
+            body: b"<!doctype html><html><head><TITLE>  502 Bad Gateway &amp; Proxy Error </TITLE></head><body>oops</body></html>".to_vec(),
+        };
+        let err = classify(&p, &response);
+        assert_eq!(err.kind, ErrorKind::Transient);
+        assert!(err.message.contains("502 Bad Gateway & Proxy Error"), "{}", err.message);
     }
 }
