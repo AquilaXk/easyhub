@@ -26,22 +26,45 @@ impl TrigramSignature {
     }
 
     pub(super) fn push(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            if self.seen >= 2 {
-                let (first, second) = trigram_bits(self.previous[0], self.previous[1], byte);
-                self.bits[first / 64] |= 1u64 << (first % 64);
-                self.bits[second / 64] |= 1u64 << (second % 64);
-                let folded = byte.to_ascii_lowercase();
-                let (folded_first, folded_second) = trigram_bits(self.folded_previous[0], self.folded_previous[1], folded);
-                self.folded_bits[folded_first / 64] |= 1u64 << (folded_first % 64);
-                self.folded_bits[folded_second / 64] |= 1u64 << (folded_second % 64);
-            }
+        if bytes.is_empty() {
+            return;
+        }
+        let mut idx = 0usize;
+        while self.seen < 2 && idx < bytes.len() {
+            let byte = bytes[idx];
+            let folded = byte.to_ascii_lowercase();
             self.previous[0] = self.previous[1];
             self.previous[1] = byte;
             self.folded_previous[0] = self.folded_previous[1];
-            self.folded_previous[1] = byte.to_ascii_lowercase();
-            self.seen = self.seen.saturating_add(1);
+            self.folded_previous[1] = folded;
+            self.seen += 1;
+            idx += 1;
         }
+        if idx >= bytes.len() {
+            return;
+        }
+        let mut p0 = self.previous[0];
+        let mut p1 = self.previous[1];
+        let mut fp0 = self.folded_previous[0];
+        let mut fp1 = self.folded_previous[1];
+        let bits = &mut self.bits;
+        let folded_bits = &mut self.folded_bits;
+        for &byte in &bytes[idx..] {
+            let (first, second) = trigram_bits(p0, p1, byte);
+            bits[first >> 6] |= 1u64 << (first & 63);
+            bits[second >> 6] |= 1u64 << (second & 63);
+            let folded = byte.to_ascii_lowercase();
+            let (folded_first, folded_second) = trigram_bits(fp0, fp1, folded);
+            folded_bits[folded_first >> 6] |= 1u64 << (folded_first & 63);
+            folded_bits[folded_second >> 6] |= 1u64 << (folded_second & 63);
+            p0 = p1;
+            p1 = byte;
+            fp0 = fp1;
+            fp1 = folded;
+        }
+        self.previous = [p0, p1];
+        self.folded_previous = [fp0, fp1];
+        self.seen = self.seen.saturating_add(bytes.len() - idx);
     }
 
     pub(super) fn contains(&self, first: usize, second: usize, folded: bool) -> bool {
@@ -623,4 +646,36 @@ pub(super) fn invalidate_content_signatures(paths: &[PathBuf], recursive: bool) 
 
 pub(super) fn invalidate_file_metadata(paths: &[PathBuf], recursive: bool) {
     invalidate_path_keyed_shards(file_metadata_cache(), file_metadata_cache, paths, recursive);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trigram_signature_push_matches_chunked_and_whole_inputs() {
+        let input = b"AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+        let mut whole = TrigramSignature::new();
+        whole.push(input);
+
+        // Feed 1-byte and mixed-size chunks to verify warmup and sliding-window carryover.
+        let mut chunked = TrigramSignature::new();
+        chunked.push(&[]);
+        chunked.push(&input[..1]);
+        chunked.push(&input[1..2]);
+        chunked.push(&input[2..5]);
+        chunked.push(&input[5..]);
+
+        assert_eq!(whole.bits, chunked.bits);
+        assert_eq!(whole.folded_bits, chunked.folded_bits);
+        assert_eq!(whole.previous, chunked.previous);
+        assert_eq!(whole.folded_previous, chunked.folded_previous);
+        assert_eq!(whole.seen, chunked.seen);
+
+        let (f, s) = trigram_bits(b'a', b'b', b'c');
+        assert!(whole.contains(f, s, true));
+        assert!(!whole.contains(f, s, false));
+        let (f_exact, s_exact) = trigram_bits(b'A', b'b', b'C');
+        assert!(whole.contains(f_exact, s_exact, false));
+    }
 }

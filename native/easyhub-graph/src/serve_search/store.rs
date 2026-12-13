@@ -28,7 +28,7 @@ pub(super) struct ReadyEntry {
 
 pub(super) struct FuzzyIndexedPath {
     pub(super) path: String,
-    pub(super) ascii_mask: Option<(u64, u64)>,
+    pub(super) ascii_mask: Option<u128>,
 }
 
 pub(super) struct FuzzyCorpus {

@@ -111,7 +111,7 @@ impl PickerState {
         let buttons = context.confirm_buttons as i64;
         let has_confirm = buttons > 0;
         let selected = self.selected_index as i64;
-        if key.up_arrow {
+        if key.up_arrow() {
             if has_confirm {
                 if self.confirm_focus > 0 {
                     self.confirm_focus -= 1;
@@ -130,7 +130,7 @@ impl PickerState {
             }
             return PickerAction::None;
         }
-        if key.down_arrow {
+        if key.down_arrow() {
             if has_confirm {
                 if self.confirm_focus >= 0 {
                     if self.confirm_focus < buttons - 1 {
@@ -151,37 +151,37 @@ impl PickerState {
             }
             return PickerAction::None;
         }
-        if key.page_up {
+        if key.page_up() {
             self.selected_index = self.selected_index.saturating_sub(context.effective_visible_limit);
             return PickerAction::None;
         }
-        if key.page_down {
+        if key.page_down() {
             self.selected_index = (self.selected_index + context.effective_visible_limit).min(context.item_count.saturating_sub(1));
             return PickerAction::None;
         }
-        if key.home {
+        if key.home() {
             self.selected_index = 0;
             return PickerAction::None;
         }
-        if key.end {
+        if key.end() {
             self.selected_index = context.item_count.saturating_sub(1);
             return PickerAction::None;
         }
-        if key.left_arrow {
+        if key.left_arrow() {
             if has_confirm {
                 self.confirm_focus = if self.confirm_focus <= 0 { -1 } else { self.confirm_focus - 1 };
                 return PickerAction::None;
             }
             return PickerAction::Left(self.selected_index);
         }
-        if key.right_arrow {
+        if key.right_arrow() {
             if has_confirm {
                 self.confirm_focus = if self.confirm_focus < 0 { 0 } else { (buttons - 1).min(self.confirm_focus + 1) };
                 return PickerAction::None;
             }
             return PickerAction::Right(self.selected_index);
         }
-        if key.tab || input == "\t" {
+        if key.tab() || input == "\t" {
             if now_ms.wrapping_sub(self.last_tab_at) < TAB_DEBOUNCE_MS {
                 return PickerAction::None;
             }
@@ -198,16 +198,16 @@ impl PickerState {
             }
             return PickerAction::Tab(self.selected_index);
         }
-        if key.return_key {
+        if key.return_key() {
             if has_confirm && self.confirm_focus >= 0 {
                 return if self.confirm_focus < buttons { PickerAction::Confirm(self.confirm_focus as usize) } else { PickerAction::None };
             }
             return if self.selected_index < context.item_count { PickerAction::Select(self.selected_index) } else { PickerAction::None };
         }
-        if key.escape {
+        if key.escape() {
             return PickerAction::Cancel;
         }
-        if key.ctrl && (input == "c" || input == "C") {
+        if key.ctrl() && (input == "c" || input == "C") {
             return PickerAction::None;
         }
         if context.has_detail && crate::sign_in_url::is_sign_in_copy_key(input, key) {
@@ -230,11 +230,11 @@ mod tests {
     }
 
     fn up() -> KeyFlags {
-        KeyFlags { up_arrow: true, ..KeyFlags::default() }
+        KeyFlags::UP_ARROW
     }
 
     fn down() -> KeyFlags {
-        KeyFlags { down_arrow: true, ..KeyFlags::default() }
+        KeyFlags::DOWN_ARROW
     }
 
     #[test]
@@ -263,7 +263,7 @@ mod tests {
         press(&mut state, &context, up(), 0);
         press(&mut state, &context, up(), 0);
         assert_eq!((state.selected_index, state.confirm_focus), (1, -1));
-        let enter = KeyFlags { return_key: true, ..KeyFlags::default() };
+        let enter = KeyFlags::RETURN_KEY;
         state.confirm_focus = 1;
         assert_eq!(press(&mut state, &context, enter, 0), PickerAction::Confirm(1));
     }
@@ -273,15 +273,15 @@ mod tests {
         let list = items(&["a", "b", "c", "d", "e"]);
         let context = PickerKeyContext { item_count: 5, effective_visible_limit: 2, ..PickerKeyContext::default() };
         let mut state = PickerState::new(&list, None);
-        press(&mut state, &context, KeyFlags { page_down: true, ..KeyFlags::default() }, 0);
-        press(&mut state, &context, KeyFlags { page_down: true, ..KeyFlags::default() }, 0);
-        press(&mut state, &context, KeyFlags { page_down: true, ..KeyFlags::default() }, 0);
+        press(&mut state, &context, KeyFlags::PAGE_DOWN, 0);
+        press(&mut state, &context, KeyFlags::PAGE_DOWN, 0);
+        press(&mut state, &context, KeyFlags::PAGE_DOWN, 0);
         assert_eq!(state.selected_index, 4);
-        press(&mut state, &context, KeyFlags { home: true, ..KeyFlags::default() }, 0);
+        press(&mut state, &context, KeyFlags::HOME, 0);
         assert_eq!(state.selected_index, 0);
-        press(&mut state, &context, KeyFlags { end: true, ..KeyFlags::default() }, 0);
-        assert_eq!(press(&mut state, &context, KeyFlags { return_key: true, ..KeyFlags::default() }, 0), PickerAction::Select(4));
-        assert_eq!(press(&mut state, &context, KeyFlags { escape: true, ..KeyFlags::default() }, 0), PickerAction::Cancel);
+        press(&mut state, &context, KeyFlags::END, 0);
+        assert_eq!(press(&mut state, &context, KeyFlags::RETURN_KEY, 0), PickerAction::Select(4));
+        assert_eq!(press(&mut state, &context, KeyFlags::ESCAPE, 0), PickerAction::Cancel);
     }
 
     #[test]
@@ -289,9 +289,9 @@ mod tests {
         let list = items(&["a"]);
         let context = PickerKeyContext { item_count: 1, effective_visible_limit: 8, ..PickerKeyContext::default() };
         let mut state = PickerState::new(&list, None);
-        let tab = KeyFlags { tab: true, ..KeyFlags::default() };
-        assert_eq!(press(&mut state, &context, tab.clone(), 500), PickerAction::Tab(0));
-        assert_eq!(press(&mut state, &context, tab.clone(), 560), PickerAction::None);
+        let tab = KeyFlags::TAB;
+        assert_eq!(press(&mut state, &context, tab, 500), PickerAction::Tab(0));
+        assert_eq!(press(&mut state, &context, tab, 560), PickerAction::None);
         assert_eq!(press(&mut state, &context, tab, 700), PickerAction::Tab(0));
     }
 
@@ -319,7 +319,7 @@ mod tests {
         let list = items(&["a"]);
         let context = PickerKeyContext { item_count: 1, effective_visible_limit: 8, has_detail: true, ..PickerKeyContext::default() };
         let mut state = PickerState::new(&list, None);
-        let ctrl = KeyFlags { ctrl: true, ..KeyFlags::default() };
+        let ctrl = KeyFlags::CTRL;
         assert_eq!(state.handle_key("c", &ctrl, &context, 0), PickerAction::None);
         assert_eq!(state.handle_key("y", &ctrl, &context, 0), PickerAction::CopyUrl);
         assert_eq!(state.handle_key("x", &KeyFlags::default(), &context, 0), PickerAction::Key(0));

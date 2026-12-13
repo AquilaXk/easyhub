@@ -319,7 +319,7 @@ fn typing_a_quit_command_and_pressing_enter_starts_the_exit_and_freezes_the_prom
     h.app.chrome.tick_after_mount();
     assert!(h.app.prompt_key("/quit", &KeyFlags::default()));
     assert!(!h.app.exiting());
-    let enter = KeyFlags { return_key: true, ..KeyFlags::default() };
+    let enter = KeyFlags::RETURN_KEY;
     assert!(h.app.prompt_key("\r", &enter));
     assert!(h.app.exiting());
 }
@@ -426,7 +426,7 @@ fn switching_sessions_drops_row_index_and_height_caches_on_the_next_frame() {
     let screen = render_text(&mut app);
     assert!(screen.contains("chat2-tail"), "tail of resumed session must be painted:\n{screen}");
     assert!(!screen.contains("chat2-top"), "top of tall resumed session starts above the 16-row viewport");
-    let page_up = KeyFlags { page_up: true, ..KeyFlags::default() };
+    let page_up = KeyFlags::PAGE_UP;
     app.on_key("", &page_up);
     app.on_key("", &page_up);
     let scrolled = render_text(&mut app);
@@ -526,7 +526,7 @@ fn lasting_only_tool_approval_labels_always_allow_blocks_y_and_sends_always() {
     assert!(resolved.borrow().is_empty(), "y shortcut must not approve lastingOnly: {:?}", resolved.borrow());
 
     // Explicitly moving to Always allow and pressing Enter sends remember: "always".
-    app.on_key("", &KeyFlags { down_arrow: true, ..KeyFlags::default() });
-    app.on_key("", &KeyFlags { return_key: true, ..KeyFlags::default() });
+    app.on_key("", &KeyFlags::DOWN_ARROW);
+    app.on_key("", &KeyFlags::RETURN_KEY);
     assert_eq!(*resolved.borrow(), vec![("apr-1".to_owned(), json!({ "approved": true, "reason": "approved by user", "remember": "always" }))]);
 }

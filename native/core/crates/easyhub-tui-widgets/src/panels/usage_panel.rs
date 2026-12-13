@@ -106,17 +106,17 @@ impl UsagePanelState {
         let max = props.max_scroll_offset();
         let page = props.max_provider_rows();
         let offset = self.scroll_offset(props);
-        if key.up_arrow {
+        if key.up_arrow() {
             self.scroll_offset = offset.saturating_sub(1);
-        } else if key.down_arrow {
+        } else if key.down_arrow() {
             self.scroll_offset = (offset + 1).min(max);
-        } else if key.page_up {
+        } else if key.page_up() {
             self.scroll_offset = offset.saturating_sub(page);
-        } else if key.page_down {
+        } else if key.page_down() {
             self.scroll_offset = (offset + page).min(max);
-        } else if key.home {
+        } else if key.home() {
             self.scroll_offset = 0;
-        } else if key.end {
+        } else if key.end() {
             self.scroll_offset = max;
         }
     }

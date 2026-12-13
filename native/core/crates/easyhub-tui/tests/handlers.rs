@@ -829,12 +829,6 @@ fn palette_rows_complete_and_cancel_as_the_node_flow_does() {
 
 // ---- the global key handler ------------------------------------------------------------------------------------------------
 
-fn key(configure: impl FnOnce(&mut KeyFlags)) -> KeyFlags {
-    let mut flags = KeyFlags::default();
-    configure(&mut flags);
-    flags
-}
-
 fn rect(x1: i64, y1: i64, x2: i64, y2: i64) -> SelectionRect {
     SelectionRect { mode: None, x1, y1, x2, y2, clip_y1: None, clip_y2: None, capture_text: None }
 }
@@ -845,7 +839,7 @@ fn an_approval_key_resolves_the_approval_before_anything_else() {
     host.approval = Some(ToolApproval { id: "a1".into(), kind: "tool".into(), lasting_only: false });
     assert_eq!(handle_global_key(&mut host, "y", &KeyFlags::default()), GlobalKeyOutcome::Consumed);
     assert_eq!(host.named("approval"), [json!(["approval", "a1", true, "approved by user"])]);
-    handle_global_key(&mut host, "", &key(|k| k.escape = true));
+    handle_global_key(&mut host, "", &KeyFlags::ESCAPE);
     assert_eq!(host.named("approval").last(), Some(&json!(["approval", "a1", false, "denied by user"])));
     host.approval = Some(ToolApproval { id: "q".into(), kind: "question".into(), lasting_only: false });
     host.events.clear();
@@ -855,7 +849,7 @@ fn an_approval_key_resolves_the_approval_before_anything_else() {
 
 #[test]
 fn ctrl_c_copies_the_prompt_selection_then_the_grid_selection_and_never_interrupts() {
-    let ctrl_c = key(|k| k.ctrl = true);
+    let ctrl_c = KeyFlags::CTRL;
     let mut host = H::new();
     host.selection_text = Some("a😀".to_owned());
     assert_eq!(handle_global_key(&mut host, "c", &ctrl_c), GlobalKeyOutcome::Consumed);
@@ -889,10 +883,7 @@ fn ctrl_c_copies_the_prompt_selection_then_the_grid_selection_and_never_interrup
 #[test]
 fn a_grid_selection_chord_moves_the_focus_only_while_a_selection_is_live() {
     let mut host = H::new();
-    let shift_right = key(|k| {
-        k.shift = true;
-        k.right_arrow = true;
-    });
+    let shift_right = KeyFlags::SHIFT | KeyFlags::RIGHT_ARROW;
     assert_eq!(handle_global_key(&mut host, "", &shift_right), GlobalKeyOutcome::Pass, "no live selection: the prompt gets it");
     host.grid_active = true;
     assert_eq!(handle_global_key(&mut host, "", &shift_right), GlobalKeyOutcome::Consumed);
@@ -906,7 +897,7 @@ fn a_grid_selection_chord_moves_the_focus_only_while_a_selection_is_live() {
 
 #[test]
 fn escape_closes_a_panel_then_pages_and_the_final_escape_clears_the_selections() {
-    let escape = key(|k| k.escape = true);
+    let escape = KeyFlags::ESCAPE;
     let mut host = H::new();
     host.usage = true;
     assert_eq!(handle_global_key(&mut host, "", &escape), GlobalKeyOutcome::Consumed);
@@ -929,8 +920,8 @@ fn escape_closes_a_panel_then_pages_and_the_final_escape_clears_the_selections()
 
 #[test]
 fn paging_scrolls_by_sixty_percent_of_the_rows_unless_an_overlay_owns_the_keys() {
-    let page_up = key(|k| k.page_up = true);
-    let page_down = key(|k| k.page_down = true);
+    let page_up = KeyFlags::PAGE_UP;
+    let page_down = KeyFlags::PAGE_DOWN;
     let mut host = H::new();
     host.rows = Some(50);
     handle_global_key(&mut host, "", &page_up);
@@ -949,13 +940,10 @@ fn paging_scrolls_by_sixty_percent_of_the_rows_unless_an_overlay_owns_the_keys()
     assert_eq!(handle_global_key(&mut host, "", &page_up), GlobalKeyOutcome::Consumed);
     assert!(host.named("scroll").is_empty());
 
-    let ctrl_end = key(|k| {
-        k.ctrl = true;
-        k.end = true;
-    });
+    let ctrl_end = KeyFlags::CTRL | KeyFlags::END;
     handle_global_key(&mut host, "", &ctrl_end);
     assert_eq!(host.named("resetScroll").len(), 1);
-    handle_global_key(&mut host, "o", &key(|k| k.ctrl = true));
+    handle_global_key(&mut host, "o", &KeyFlags::CTRL);
     assert_eq!(host.named("toggleExpand").len(), 1);
     assert_eq!(host.named("settleDrag").len(), 3, "every keystroke settles a stuck drag first");
 }

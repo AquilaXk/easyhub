@@ -418,7 +418,7 @@ fn keystrokes(event: easyhub_term::InputEvent) -> Vec<easyhub_term::InputEvent> 
     if input.len() < 2 || !input.contains(['\r', '\n']) || *key != KeyFlags::default() {
         return vec![event];
     }
-    let enter = KeyFlags { return_key: true, ..KeyFlags::default() };
+    let enter = KeyFlags::RETURN_KEY;
     let mut keys = Vec::new();
     for (index, text) in input.replace("\r\n", "\r").split(['\r', '\n']).enumerate() {
         if index > 0 {

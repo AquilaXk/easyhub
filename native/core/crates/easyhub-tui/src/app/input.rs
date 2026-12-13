@@ -380,9 +380,9 @@ impl AppState {
         }
         let lasting_only =
             approval.get("kind").and_then(Value::as_str).unwrap_or("approval") == "approval" && approval.get("lastingOnly") == Some(&Value::Bool(true));
-        if key.up_arrow || key.down_arrow {
+        if key.intersects(KeyFlags::UP_ARROW | KeyFlags::DOWN_ARROW) {
             self.approval_selected = 1 - self.approval_selected.min(1);
-        } else if key.return_key {
+        } else if key.return_key() {
             let approved = self.approval_selected == 1;
             let remember = (approved && lasting_only).then_some("always");
             self.finish_approval(&id, approved, if approved { "approved by user" } else { "denied by user" }, None, remember);

@@ -85,37 +85,80 @@ fn planes(width: usize, height: usize, rgb: &[u8]) -> Planes {
     const B_CR: i32 = -fix(0.08131);
     const ONE_HALF: i32 = 1 << 15;
     const CBCR_OFFSET: i32 = 128 << 16;
+
+    #[inline(always)]
+    fn rgb_to_ycbcr(r: i32, g: i32, b: i32) -> (u8, u8, u8) {
+        let y = ((R_Y * r + G_Y * g + B_Y * b + ONE_HALF) >> 16) as u8;
+        let cb = ((R_CB * r + G_CB * g + B_CB * b + CBCR_OFFSET + ONE_HALF - 1) >> 16) as u8;
+        let cr = ((R_CR * r + G_CR * g + B_CR * b + CBCR_OFFSET + ONE_HALF - 1) >> 16) as u8;
+        (y, cb, cr)
+    }
+
     let width16 = width.div_ceil(16) * 16;
     let height16 = height.div_ceil(16) * 16;
+    let (chroma_w, chroma_h) = (width16 / 2, height16 / 2);
     let mut y_plane = vec![0u8; width16 * height16];
-    let mut cb_full = vec![0u8; width16 * height16];
-    let mut cr_full = vec![0u8; width16 * height16];
-    for row in 0..height16 {
-        let source_row = row.min(height - 1);
-        for column in 0..width16 {
-            let at = (source_row * width + column.min(width - 1)) * 3;
-            let (r, g, b) = (i32::from(rgb[at]), i32::from(rgb[at + 1]), i32::from(rgb[at + 2]));
-            let target = row * width16 + column;
-            y_plane[target] = ((R_Y * r + G_Y * g + B_Y * b + ONE_HALF) >> 16) as u8;
-            cb_full[target] = ((R_CB * r + G_CB * g + B_CB * b + CBCR_OFFSET + ONE_HALF - 1) >> 16) as u8;
-            cr_full[target] = ((R_CR * r + G_CR * g + B_CR * b + CBCR_OFFSET + ONE_HALF - 1) >> 16) as u8;
+    let mut cb_plane = vec![0u8; chroma_w * chroma_h];
+    let mut cr_plane = vec![0u8; chroma_w * chroma_h];
+
+    let row_bytes = width * 3;
+    let interior_cx = width / 2;
+
+    for cy in 0..chroma_h {
+        let y0 = 2 * cy;
+        let src_y0 = y0.min(height - 1);
+        let src_y1 = (y0 + 1).min(height - 1);
+        let rgb_row0 = &rgb[src_y0 * row_bytes..(src_y0 + 1) * row_bytes];
+        let rgb_row1 = &rgb[src_y1 * row_bytes..(src_y1 + 1) * row_bytes];
+
+        let (y_rows_top, y_rows_bot) = y_plane[y0 * width16..(y0 + 2) * width16].split_at_mut(width16);
+        let chroma_row_start = cy * chroma_w;
+        let cb_row = &mut cb_plane[chroma_row_start..chroma_row_start + chroma_w];
+        let cr_row = &mut cr_plane[chroma_row_start..chroma_row_start + chroma_w];
+
+        let mut bias = 1u32;
+
+        // Interior 2x2 blocks: both columns are strictly within `0..width`, avoiding per-pixel clamps.
+        for cx in 0..interior_cx {
+            let x0 = cx * 2;
+            let p0 = x0 * 3;
+            let (y00, cb00, cr00) = rgb_to_ycbcr(i32::from(rgb_row0[p0]), i32::from(rgb_row0[p0 + 1]), i32::from(rgb_row0[p0 + 2]));
+            let (y01, cb01, cr01) = rgb_to_ycbcr(i32::from(rgb_row0[p0 + 3]), i32::from(rgb_row0[p0 + 4]), i32::from(rgb_row0[p0 + 5]));
+            let (y10, cb10, cr10) = rgb_to_ycbcr(i32::from(rgb_row1[p0]), i32::from(rgb_row1[p0 + 1]), i32::from(rgb_row1[p0 + 2]));
+            let (y11, cb11, cr11) = rgb_to_ycbcr(i32::from(rgb_row1[p0 + 3]), i32::from(rgb_row1[p0 + 4]), i32::from(rgb_row1[p0 + 5]));
+            y_rows_top[x0] = y00;
+            y_rows_top[x0 + 1] = y01;
+            y_rows_bot[x0] = y10;
+            y_rows_bot[x0 + 1] = y11;
+            let cb_sum = u32::from(cb00) + u32::from(cb01) + u32::from(cb10) + u32::from(cb11);
+            let cr_sum = u32::from(cr00) + u32::from(cr01) + u32::from(cr10) + u32::from(cr11);
+            cb_row[cx] = ((cb_sum + bias) >> 2) as u8;
+            cr_row[cx] = ((cr_sum + bias) >> 2) as u8;
+            bias ^= 3;
+        }
+
+        // Right-edge / MCU-padding 2x2 blocks: replicate the last pixel column.
+        for cx in interior_cx..chroma_w {
+            let x0 = cx * 2;
+            let sx0 = x0.min(width - 1) * 3;
+            let sx1 = (x0 + 1).min(width - 1) * 3;
+            let (y00, cb00, cr00) = rgb_to_ycbcr(i32::from(rgb_row0[sx0]), i32::from(rgb_row0[sx0 + 1]), i32::from(rgb_row0[sx0 + 2]));
+            let (y01, cb01, cr01) = rgb_to_ycbcr(i32::from(rgb_row0[sx1]), i32::from(rgb_row0[sx1 + 1]), i32::from(rgb_row0[sx1 + 2]));
+            let (y10, cb10, cr10) = rgb_to_ycbcr(i32::from(rgb_row1[sx0]), i32::from(rgb_row1[sx0 + 1]), i32::from(rgb_row1[sx0 + 2]));
+            let (y11, cb11, cr11) = rgb_to_ycbcr(i32::from(rgb_row1[sx1]), i32::from(rgb_row1[sx1 + 1]), i32::from(rgb_row1[sx1 + 2]));
+            y_rows_top[x0] = y00;
+            y_rows_top[x0 + 1] = y01;
+            y_rows_bot[x0] = y10;
+            y_rows_bot[x0 + 1] = y11;
+            let cb_sum = u32::from(cb00) + u32::from(cb01) + u32::from(cb10) + u32::from(cb11);
+            let cr_sum = u32::from(cr00) + u32::from(cr01) + u32::from(cr10) + u32::from(cr11);
+            cb_row[cx] = ((cb_sum + bias) >> 2) as u8;
+            cr_row[cx] = ((cr_sum + bias) >> 2) as u8;
+            bias ^= 3;
         }
     }
-    let (chroma_w, chroma_h) = (width16 / 2, height16 / 2);
-    let downsample = |full: &[u8]| {
-        let mut out = vec![0u8; chroma_w * chroma_h];
-        for cy in 0..chroma_h {
-            let mut bias = 1u32;
-            for cx in 0..chroma_w {
-                let top = 2 * cy * width16 + 2 * cx;
-                let sum = u32::from(full[top]) + u32::from(full[top + 1]) + u32::from(full[top + width16]) + u32::from(full[top + width16 + 1]);
-                out[cy * chroma_w + cx] = ((sum + bias) >> 2) as u8;
-                bias ^= 3;
-            }
-        }
-        out
-    };
-    Planes { cb: downsample(&cb_full), cr: downsample(&cr_full), y: y_plane, width16, height16 }
+
+    Planes { cb: cb_plane, cr: cr_plane, y: y_plane, width16, height16 }
 }
 
 const CONST_BITS: i32 = 13;
@@ -216,13 +259,37 @@ const DC_CHROMA: u8 = 1;
 const AC_LUMA: u8 = 2;
 const AC_CHROMA: u8 = 3;
 
-/// One Huffman symbol with the extra bits that follow it.
+/// One Huffman symbol with the extra bits that follow it, bit-packed into a `u32`:
+/// bits 0..16 = `extra`, bits 16..24 = `symbol`, bits 24..28 = `extra_len` (0..=11), bits 28..30 = `table` (0..=3).
 #[derive(Clone, Copy)]
-struct Symbol {
-    table: u8,
-    symbol: u8,
-    extra_len: u8,
-    extra: u16,
+struct Symbol(u32);
+
+impl Symbol {
+    #[inline(always)]
+    fn pack(table: u8, symbol: u8, extra_len: u8, extra: u16) -> Self {
+        debug_assert!(table < 4 && extra_len < 16);
+        Self((u32::from(table) << 28) | (u32::from(extra_len) << 24) | (u32::from(symbol) << 16) | u32::from(extra))
+    }
+
+    #[inline(always)]
+    fn table(self) -> usize {
+        ((self.0 >> 28) & 0x3) as usize
+    }
+
+    #[inline(always)]
+    fn symbol(self) -> usize {
+        ((self.0 >> 16) & 0xFF) as usize
+    }
+
+    #[inline(always)]
+    fn extra_len(self) -> u8 {
+        ((self.0 >> 24) & 0xF) as u8
+    }
+
+    #[inline(always)]
+    fn extra(self) -> u32 {
+        self.0 & 0xFFFF
+    }
 }
 
 fn magnitude(value: i32) -> (u8, u16) {
@@ -232,12 +299,15 @@ fn magnitude(value: i32) -> (u8, u16) {
     (len, bits as u16)
 }
 
-/// The symbols of one block: its DC difference, then run-length coded AC coefficients.
-fn symbols(block: &[i16; 64], previous_dc: &mut i32, dc_table: u8, ac_table: u8, out: &mut Vec<Symbol>) {
+/// The symbols of one block: its DC difference, then run-length coded AC coefficients, updating Huffman frequencies in pass 1.
+fn symbols(block: &[i16; 64], previous_dc: &mut i32, dc_table: u8, ac_table: u8, out: &mut Vec<Symbol>, frequencies: &mut [[u32; 257]; 4]) {
     let dc = i32::from(block[0]);
     let (len, bits) = magnitude(dc - *previous_dc);
     *previous_dc = dc;
-    out.push(Symbol { table: dc_table, symbol: len, extra_len: len, extra: bits });
+    out.push(Symbol::pack(dc_table, len, len, bits));
+    frequencies[usize::from(dc_table)][usize::from(len)] += 1;
+
+    let ac_freq = &mut frequencies[usize::from(ac_table)];
     let mut run = 0u8;
     for &coefficient in &block[1..] {
         if coefficient == 0 {
@@ -245,15 +315,19 @@ fn symbols(block: &[i16; 64], previous_dc: &mut i32, dc_table: u8, ac_table: u8,
             continue;
         }
         while run > 15 {
-            out.push(Symbol { table: ac_table, symbol: 0xF0, extra_len: 0, extra: 0 });
+            out.push(Symbol::pack(ac_table, 0xF0, 0, 0));
+            ac_freq[0xF0] += 1;
             run -= 16;
         }
         let (len, bits) = magnitude(i32::from(coefficient));
-        out.push(Symbol { table: ac_table, symbol: (run << 4) | len, extra_len: len, extra: bits });
+        let sym = (run << 4) | len;
+        out.push(Symbol::pack(ac_table, sym, len, bits));
+        ac_freq[usize::from(sym)] += 1;
         run = 0;
     }
     if run > 0 {
-        out.push(Symbol { table: ac_table, symbol: 0x00, extra_len: 0, extra: 0 });
+        out.push(Symbol::pack(ac_table, 0x00, 0, 0));
+        ac_freq[0x00] += 1;
     }
 }
 
@@ -368,28 +442,59 @@ struct BitWriter {
 }
 
 impl BitWriter {
+    #[inline(always)]
+    fn push_byte(&mut self, byte: u8) {
+        self.out.push(byte);
+        if byte == 0xFF {
+            self.out.push(0);
+        }
+    }
+
+    #[inline(always)]
+    fn flush_word32(&mut self, word: u32) {
+        // SWAR zero-byte test on `!word`: non-zero iff any of the 4 bytes equals 0xFF.
+        let has_ff = ((!word).wrapping_sub(0x0101_0101) & word & 0x8080_8080) != 0;
+        let bytes = word.to_be_bytes();
+        if !has_ff {
+            self.out.extend_from_slice(&bytes);
+        } else {
+            for byte in bytes {
+                self.push_byte(byte);
+            }
+        }
+    }
+
+    /// Appends `length` bits (0..=32) from the low bits of `bits`.
+    #[inline(always)]
     fn put(&mut self, bits: u32, length: u8) {
+        debug_assert!(length <= 32);
         if length == 0 {
             return;
         }
         self.accumulator = (self.accumulator << length) | u64::from(bits);
         self.count += length;
-        while self.count >= 8 {
-            let byte = ((self.accumulator >> (self.count - 8)) & 0xFF) as u8;
-            self.out.push(byte);
-            if byte == 0xFF {
-                self.out.push(0);
-            }
-            self.count -= 8;
+        if self.count >= 32 {
+            let shift = self.count - 32;
+            let word = (self.accumulator >> shift) as u32;
+            self.count = shift;
+            self.accumulator &= (1u64 << shift) - 1;
+            self.flush_word32(word);
         }
-        self.accumulator &= (1u64 << self.count) - 1;
     }
 
     /// Pads the last byte with ones, as the standard asks.
     fn finish(mut self) -> Vec<u8> {
+        while self.count >= 8 {
+            let shift = self.count - 8;
+            let byte = ((self.accumulator >> shift) & 0xFF) as u8;
+            self.push_byte(byte);
+            self.count = shift;
+        }
         if self.count > 0 {
             let pad = 8 - self.count;
-            self.put((1u32 << pad) - 1, pad);
+            let mask = (1u64 << self.count) - 1;
+            let byte = (((self.accumulator & mask) << pad) | ((1u64 << pad) - 1)) as u8;
+            self.push_byte(byte);
         }
         self.out
     }
@@ -440,24 +545,21 @@ pub fn encode_rgb(width: u32, height: u32, rgb: &[u8], quality: u8) -> Vec<u8> {
     let chroma_stride = planes.width16 / 2;
     debug_assert_eq!(planes.height16 / 2 * chroma_stride, planes.cb.len());
 
-    // Pass one: every block's coefficients become symbols, which also count the frequencies.
+    // Pass one: every block's coefficients become bit-packed symbols while accumulating Huffman frequencies.
     let mut events: Vec<Symbol> = Vec::with_capacity(mcus_x * mcus_y * 80);
+    let mut frequencies = [[0u32; 257]; 4];
     let mut last_dc = [0i32; 3];
     for my in 0..mcus_y {
         for mx in 0..mcus_x {
             for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                 let coefficients = block(&planes.y, planes.width16, mx * 2 + dx, my * 2 + dy, &luma_quant);
-                symbols(&coefficients, &mut last_dc[0], DC_LUMA, AC_LUMA, &mut events);
+                symbols(&coefficients, &mut last_dc[0], DC_LUMA, AC_LUMA, &mut events, &mut frequencies);
             }
             let cb = block(&planes.cb, chroma_stride, mx, my, &chroma_quant);
-            symbols(&cb, &mut last_dc[1], DC_CHROMA, AC_CHROMA, &mut events);
+            symbols(&cb, &mut last_dc[1], DC_CHROMA, AC_CHROMA, &mut events, &mut frequencies);
             let cr = block(&planes.cr, chroma_stride, mx, my, &chroma_quant);
-            symbols(&cr, &mut last_dc[2], DC_CHROMA, AC_CHROMA, &mut events);
+            symbols(&cr, &mut last_dc[2], DC_CHROMA, AC_CHROMA, &mut events, &mut frequencies);
         }
-    }
-    let mut frequencies = [[0u32; 257]; 4];
-    for event in &events {
-        frequencies[usize::from(event.table)][usize::from(event.symbol)] += 1;
     }
     let tables: Vec<HuffmanTable> = frequencies.iter().map(optimal_table).collect();
     let table_codes: Vec<[(u32, u8); 256]> = tables.iter().map(codes).collect();
@@ -466,10 +568,10 @@ pub fn encode_rgb(width: u32, height: u32, rgb: &[u8], quality: u8) -> Vec<u8> {
     write_headers(&mut out, (w, h), [&luma_quant, &chroma_quant], &tables);
 
     let mut writer = BitWriter { out, accumulator: 0, count: 0 };
-    for event in &events {
-        let (code, length) = table_codes[usize::from(event.table)][usize::from(event.symbol)];
-        writer.put(code, length);
-        writer.put(u32::from(event.extra), event.extra_len);
+    for &event in &events {
+        let (code, length) = table_codes[event.table()][event.symbol()];
+        let extra_len = event.extra_len();
+        writer.put((code << extra_len) | event.extra(), length + extra_len);
     }
     let mut out = writer.finish();
     out.extend_from_slice(&[0xFF, 0xD9]);
@@ -581,5 +683,111 @@ mod tests {
         let high = encode_rgb(w, h, &rgb, 90).len();
         let low = encode_rgb(w, h, &rgb, 20).len();
         assert!(low < high, "{low} vs {high}");
+    }
+
+    #[test]
+    fn fused_planes_match_two_pass_reference_across_even_and_odd_dimensions() {
+        const R_Y: i32 = fix(0.29900);
+        const G_Y: i32 = fix(0.58700);
+        const B_Y: i32 = fix(0.11400);
+        const R_CB: i32 = -fix(0.16874);
+        const G_CB: i32 = -fix(0.33126);
+        const B_CB: i32 = fix(0.50000);
+        const R_CR: i32 = fix(0.50000);
+        const G_CR: i32 = -fix(0.41869);
+        const B_CR: i32 = -fix(0.08131);
+        const ONE_HALF: i32 = 1 << 15;
+        const CBCR_OFFSET: i32 = 128 << 16;
+
+        for (w, h) in [(1usize, 1usize), (1, 17), (17, 1), (3, 5), (15, 17), (16, 16), (19, 7), (33, 29)] {
+            let rgb: Vec<u8> = (0..w * h * 3).map(|i| ((i * 131 + 17) % 256) as u8).collect();
+            let got = planes(w, h, &rgb);
+            let width16 = w.div_ceil(16) * 16;
+            let height16 = h.div_ceil(16) * 16;
+            let mut y_ref = vec![0u8; width16 * height16];
+            let mut cb_full = vec![0u8; width16 * height16];
+            let mut cr_full = vec![0u8; width16 * height16];
+            for row in 0..height16 {
+                let sr = row.min(h - 1);
+                for col in 0..width16 {
+                    let at = (sr * w + col.min(w - 1)) * 3;
+                    let (r, g, b) = (i32::from(rgb[at]), i32::from(rgb[at + 1]), i32::from(rgb[at + 2]));
+                    let dst = row * width16 + col;
+                    y_ref[dst] = ((R_Y * r + G_Y * g + B_Y * b + ONE_HALF) >> 16) as u8;
+                    cb_full[dst] = ((R_CB * r + G_CB * g + B_CB * b + CBCR_OFFSET + ONE_HALF - 1) >> 16) as u8;
+                    cr_full[dst] = ((R_CR * r + G_CR * g + B_CR * b + CBCR_OFFSET + ONE_HALF - 1) >> 16) as u8;
+                }
+            }
+            let (cw, ch) = (width16 / 2, height16 / 2);
+            let mut cb_ref = vec![0u8; cw * ch];
+            let mut cr_ref = vec![0u8; cw * ch];
+            for cy in 0..ch {
+                let mut bias = 1u32;
+                for cx in 0..cw {
+                    let top = 2 * cy * width16 + 2 * cx;
+                    let cb_sum =
+                        u32::from(cb_full[top]) + u32::from(cb_full[top + 1]) + u32::from(cb_full[top + width16]) + u32::from(cb_full[top + width16 + 1]);
+                    let cr_sum =
+                        u32::from(cr_full[top]) + u32::from(cr_full[top + 1]) + u32::from(cr_full[top + width16]) + u32::from(cr_full[top + width16 + 1]);
+                    cb_ref[cy * cw + cx] = ((cb_sum + bias) >> 2) as u8;
+                    cr_ref[cy * cw + cx] = ((cr_sum + bias) >> 2) as u8;
+                    bias ^= 3;
+                }
+            }
+            assert_eq!(got.y, y_ref, "y mismatch for {w}x{h}");
+            assert_eq!(got.cb, cb_ref, "cb mismatch for {w}x{h}");
+            assert_eq!(got.cr, cr_ref, "cr mismatch for {w}x{h}");
+        }
+    }
+
+    #[test]
+    fn bit_writer_swar_stuffing_matches_byte_by_byte_reference() {
+        assert_eq!(std::mem::size_of::<Symbol>(), std::mem::size_of::<u32>());
+        let inputs: &[(u32, u8)] = &[
+            (0xFF, 8),
+            (0x00, 8),
+            (0xFF, 8),
+            (0xFF, 8),
+            (0x12345, 17),
+            (0x7FF, 11),
+            (0x0, 0),
+            (0xFFFF, 16),
+            (0xFE, 8),
+            (0x7F, 7),
+            (0x3, 2),
+            (0x1FF, 9),
+            (0xA5A5, 16),
+            (0b111, 3),
+        ];
+        // Reference byte-by-byte bit writer.
+        fn ref_put(ref_out: &mut Vec<u8>, ref_acc: &mut u64, ref_cnt: &mut u8, bits: u32, len: u8) {
+            if len == 0 {
+                return;
+            }
+            *ref_acc = (*ref_acc << len) | u64::from(bits);
+            *ref_cnt += len;
+            while *ref_cnt >= 8 {
+                let b = ((*ref_acc >> (*ref_cnt - 8)) & 0xFF) as u8;
+                ref_out.push(b);
+                if b == 0xFF {
+                    ref_out.push(0);
+                }
+                *ref_cnt -= 8;
+            }
+            *ref_acc &= (1u64 << *ref_cnt) - 1;
+        }
+        let mut ref_out = Vec::new();
+        let mut ref_acc = 0u64;
+        let mut ref_cnt = 0u8;
+        let mut writer = BitWriter { out: Vec::new(), accumulator: 0, count: 0 };
+        for &(bits, len) in inputs {
+            ref_put(&mut ref_out, &mut ref_acc, &mut ref_cnt, bits, len);
+            writer.put(bits, len);
+        }
+        if ref_cnt > 0 {
+            let pad = 8 - ref_cnt;
+            ref_put(&mut ref_out, &mut ref_acc, &mut ref_cnt, (1u32 << pad) - 1, pad);
+        }
+        assert_eq!(writer.finish(), ref_out);
     }
 }

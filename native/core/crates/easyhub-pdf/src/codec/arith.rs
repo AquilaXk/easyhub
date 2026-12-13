@@ -63,11 +63,27 @@ static QE_TABLE: [Qe; 47] = [
     q(0x5601, 46, 46, 0),
 ];
 
-/// The state of one coding context: an index into the estimation table and the more probable symbol.
+/// The state of one coding context: an index into the estimation table (bits 1..7, `0..=46`) and the more probable
+/// symbol (bit 0, `0` or `1`), bit-packed into a single `u8` to halve JBIG2 context table footprints.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ArithCx {
-    index: u8,
-    mps: u8,
+pub struct ArithCx(u8);
+
+impl ArithCx {
+    #[inline(always)]
+    fn index(self) -> usize {
+        usize::from(self.0 >> 1)
+    }
+
+    #[inline(always)]
+    fn mps(self) -> u8 {
+        self.0 & 1
+    }
+
+    #[inline(always)]
+    fn set(&mut self, index: u8, mps: u8) {
+        debug_assert!(usize::from(index) < QE_TABLE.len() && mps <= 1);
+        self.0 = (index << 1) | mps;
+    }
 }
 
 /// The arithmetic decoder over `data` starting at byte `start`. It reads the bytes the way the JBIG2 stream's byte
@@ -159,22 +175,21 @@ impl<'a> ArithDecoder<'a> {
 
     /// DECODE: the next decision (0 or 1) coded in context `cx`.
     pub fn decode(&mut self, cx: &mut ArithCx) -> u8 {
-        let entry = &QE_TABLE[usize::from(cx.index)];
+        let entry = &QE_TABLE[cx.index()];
+        let mps = cx.mps();
         self.a -= entry.qe;
         if (self.c >> 16) < self.a {
             if self.a & 0x8000 != 0 {
-                return cx.mps;
+                return mps;
             }
             let bit;
             if self.a < entry.qe {
-                bit = 1 - cx.mps;
-                if entry.switch {
-                    cx.mps = 1 - cx.mps;
-                }
-                cx.index = entry.nlps;
+                bit = 1 - mps;
+                let next_mps = mps ^ u8::from(entry.switch);
+                cx.set(entry.nlps, next_mps);
             } else {
-                bit = cx.mps;
-                cx.index = entry.nmps;
+                bit = mps;
+                cx.set(entry.nmps, mps);
             }
             self.renormalise();
             bit
@@ -182,14 +197,12 @@ impl<'a> ArithDecoder<'a> {
             self.c -= self.a << 16;
             let bit;
             if self.a < entry.qe {
-                bit = cx.mps;
-                cx.index = entry.nmps;
+                bit = mps;
+                cx.set(entry.nmps, mps);
             } else {
-                bit = 1 - cx.mps;
-                if entry.switch {
-                    cx.mps = 1 - cx.mps;
-                }
-                cx.index = entry.nlps;
+                bit = 1 - mps;
+                let next_mps = mps ^ u8::from(entry.switch);
+                cx.set(entry.nlps, next_mps);
             }
             self.a = entry.qe;
             self.renormalise();
@@ -319,5 +332,18 @@ mod tests {
         }
         assert!(decoder.is_complete());
         assert_eq!(decoder.byte_index(), 1);
+    }
+
+    #[test]
+    fn arith_cx_is_packed_into_one_byte() {
+        assert_eq!(std::mem::size_of::<ArithCx>(), 1);
+        let mut cx = ArithCx::default();
+        assert_eq!((cx.index(), cx.mps()), (0, 0));
+        for index in 0..(QE_TABLE.len() as u8) {
+            for mps in 0..=1u8 {
+                cx.set(index, mps);
+                assert_eq!((cx.index(), cx.mps()), (usize::from(index), mps));
+            }
+        }
     }
 }

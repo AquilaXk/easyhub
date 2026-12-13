@@ -436,12 +436,12 @@ impl QuestionState {
         let last = questions.len() - 1;
 
         if self.typing {
-            if key.escape {
+            if key.escape() {
                 self.typing = false;
                 self.buf.clear();
                 return QuestionAction::None;
             }
-            if key.return_key {
+            if key.return_key() {
                 let text = js_trim(&self.buf).to_owned();
                 let selected = if multi { self.drafts[qi].selected.clone() } else { Vec::new() };
                 let mut next = self.clone();
@@ -450,34 +450,34 @@ impl QuestionState {
                 next.buf.clear();
                 return self.settle(next, questions, !text.is_empty());
             }
-            if key.backspace || key.delete {
+            if key.intersects(KeyFlags::BACKSPACE | KeyFlags::DELETE) {
                 self.buf.pop();
                 return QuestionAction::None;
             }
-            if key.ctrl || key.meta || key.up_arrow || key.down_arrow || key.left_arrow || key.right_arrow || key.tab {
+            if key.intersects(KeyFlags::CTRL | KeyFlags::META | KeyFlags::ANY_ARROW | KeyFlags::TAB) {
                 return QuestionAction::None;
             }
             self.type_into(input);
             return QuestionAction::None;
         }
 
-        if key.escape {
+        if key.escape() {
             return QuestionAction::Dismiss;
         }
         let cursor = self.cursors[qi];
-        if key.up_arrow {
+        if key.up_arrow() {
             self.cursors[qi] = (cursor + n) % (n + 1);
             return QuestionAction::None;
         }
-        if key.down_arrow {
+        if key.down_arrow() {
             self.cursors[qi] = (cursor + 1) % (n + 1);
             return QuestionAction::None;
         }
-        if key.left_arrow || key.right_arrow {
-            self.qi = if key.left_arrow { qi.saturating_sub(1) } else { (qi + 1).min(last) };
+        if key.intersects(KeyFlags::LEFT_ARROW | KeyFlags::RIGHT_ARROW) {
+            self.qi = if key.left_arrow() { qi.saturating_sub(1) } else { (qi + 1).min(last) };
             return QuestionAction::None;
         }
-        if key.return_key {
+        if key.return_key() {
             if cursor == n {
                 self.typing = true;
                 self.buf = self.drafts[qi].text.clone();
@@ -492,7 +492,7 @@ impl QuestionState {
             }
             return self.settle(next, questions, true);
         }
-        if input == " " && !key.ctrl && !key.meta {
+        if input == " " && !key.intersects(KeyFlags::CTRL | KeyFlags::META) {
             if cursor < n {
                 self.choose(qi, multi, cursor);
             }
@@ -710,18 +710,16 @@ mod tests {
     }
 
     fn key(name: &str) -> KeyFlags {
-        let mut flags = KeyFlags::default();
         match name {
-            "up" => flags.up_arrow = true,
-            "down" => flags.down_arrow = true,
-            "left" => flags.left_arrow = true,
-            "right" => flags.right_arrow = true,
-            "return" => flags.return_key = true,
-            "escape" => flags.escape = true,
-            "backspace" => flags.backspace = true,
-            _ => {}
+            "up" => KeyFlags::UP_ARROW,
+            "down" => KeyFlags::DOWN_ARROW,
+            "left" => KeyFlags::LEFT_ARROW,
+            "right" => KeyFlags::RIGHT_ARROW,
+            "return" => KeyFlags::RETURN_KEY,
+            "escape" => KeyFlags::ESCAPE,
+            "backspace" => KeyFlags::BACKSPACE,
+            _ => KeyFlags::EMPTY,
         }
-        flags
     }
 
     #[test]

@@ -12,78 +12,66 @@ pub(super) struct FuzzyHit {
 // Rejecting paths that fail that necessary condition is exact, not heuristic.
 // Keep non-ASCII paths on the full matcher path because Smart normalization
 // may fold Unicode characters onto an ASCII query.
+#[cfg(test)]
 pub(super) fn fuzzy_ascii_subsequence_possible(query: &str, path: &str) -> bool {
     if !query.is_ascii() || !path.is_ascii() {
         return true;
     }
-    let mut query = query.bytes().map(|byte| byte.to_ascii_lowercase());
-    let mut wanted = query.next();
-    if wanted.is_none() {
+    let query_bytes = query.as_bytes();
+    let qlen = query_bytes.len();
+    if qlen == 0 {
         return true;
     }
+    let mut qi = 0usize;
+    let mut wanted = query_bytes[0].to_ascii_lowercase();
     for byte in path.bytes() {
-        if Some(byte.to_ascii_lowercase()) == wanted {
-            wanted = query.next();
-            if wanted.is_none() {
+        if byte.to_ascii_lowercase() == wanted {
+            qi += 1;
+            if qi == qlen {
                 return true;
             }
+            wanted = query_bytes[qi].to_ascii_lowercase();
         }
     }
     false
 }
 
-pub(super) fn fuzzy_ascii_presence(value: &str) -> Option<(u64, u64)> {
+/// Fast path for callers that already verified `path.is_ascii()` and pre-lowercased the ASCII query bytes.
+#[inline]
+fn fuzzy_ascii_lower_subsequence(query_lower: &[u8], path: &str) -> bool {
+    let qlen = query_lower.len();
+    if qlen == 0 {
+        return true;
+    }
+    let mut qi = 0usize;
+    let mut wanted = query_lower[0];
+    for byte in path.bytes() {
+        if byte.to_ascii_lowercase() == wanted {
+            qi += 1;
+            if qi == qlen {
+                return true;
+            }
+            wanted = query_lower[qi];
+        }
+    }
+    false
+}
+
+pub(super) fn fuzzy_ascii_presence(value: &str) -> Option<u128> {
     if !value.is_ascii() {
         return None;
     }
-    let mut low = 0u64;
-    let mut high = 0u64;
-    for byte in value.bytes().map(|byte| byte.to_ascii_lowercase()) {
-        if byte < 64 {
-            low |= 1u64 << byte;
-        } else {
-            high |= 1u64 << (byte - 64);
-        }
+    let mut mask = 0u128;
+    for byte in value.bytes() {
+        mask |= 1u128 << byte.to_ascii_lowercase();
     }
-    Some((low, high))
+    Some(mask)
 }
 
 pub(super) struct FuzzyQueryToken {
-    pub(super) text: String,
-    pub(super) mask: Option<(u64, u64)>,
+    pub(super) ascii_lower: Option<Vec<u8>>,
+    pub(super) mask: Option<u128>,
     pub(super) pattern: Pattern,
-}
-
-pub(super) fn retain_fuzzy_path(
-    tokens: &[FuzzyQueryToken],
-    path: &str,
-    path_mask: Option<(u64, u64)>,
-    matcher: &mut FuzzyMatcher,
-    matches: &mut std::collections::BinaryHeap<FuzzyHit>,
-    limit: usize,
-    total_matches: &mut usize,
-) {
-    for token in tokens {
-        if let (Some((query_low, query_high)), Some((path_low, path_high))) = (token.mask, path_mask) {
-            if path_low & query_low != query_low || path_high & query_high != query_high {
-                return;
-            }
-        }
-        if !fuzzy_ascii_subsequence_possible(&token.text, path) {
-            return;
-        }
-    }
-    let matcher_text = Utf32String::from(path.to_string());
-    let mut score = 0u32;
-    for token in tokens {
-        let Some(token_score) = token.pattern.score(matcher_text.slice(..), matcher) else {
-            return;
-        };
-        score = score.saturating_add(token_score);
-    }
-    *total_matches += 1;
-    let candidate = FuzzyHit { score, path: path.to_string() };
-    retain_bounded(matches, candidate, limit);
 }
 
 impl Ord for FuzzyHit {
@@ -144,10 +132,13 @@ fn fuzzy_scope(req: &ServeRequest) -> Result<FuzzyScope<'_>, String> {
 fn fuzzy_query_tokens(query: &str) -> Vec<FuzzyQueryToken> {
     query
         .split_whitespace()
-        .map(|text| FuzzyQueryToken {
-            text: text.to_string(),
-            mask: fuzzy_ascii_presence(text),
-            pattern: Pattern::new(text, CaseMatching::Ignore, Normalization::Smart, AtomKind::Fuzzy),
+        .map(|text| {
+            let ascii_lower = text.is_ascii().then(|| text.bytes().map(|byte| byte.to_ascii_lowercase()).collect());
+            FuzzyQueryToken {
+                ascii_lower,
+                mask: fuzzy_ascii_presence(text),
+                pattern: Pattern::new(text, CaseMatching::Ignore, Normalization::Smart, AtomKind::Fuzzy),
+            }
         })
         .collect::<Vec<_>>()
 }
@@ -158,6 +149,7 @@ fn fuzzy_query_tokens(query: &str) -> Vec<FuzzyQueryToken> {
 struct FuzzyRanking<'a> {
     tokens: &'a [FuzzyQueryToken],
     matcher: FuzzyMatcher,
+    scratch: Vec<char>,
     matches: std::collections::BinaryHeap<FuzzyHit>,
     limit: usize,
     total_matches: usize,
@@ -169,6 +161,7 @@ impl<'a> FuzzyRanking<'a> {
         Self {
             tokens,
             matcher: FuzzyMatcher::new(FuzzyConfig::DEFAULT.match_paths()),
+            scratch: Vec::new(),
             matches: std::collections::BinaryHeap::with_capacity(limit + 1),
             limit,
             total_matches: 0,
@@ -176,8 +169,39 @@ impl<'a> FuzzyRanking<'a> {
         }
     }
 
-    fn consider(&mut self, path: &str, path_mask: Option<(u64, u64)>) {
-        retain_fuzzy_path(self.tokens, path, path_mask, &mut self.matcher, &mut self.matches, self.limit, &mut self.total_matches);
+    fn consider(&mut self, path: &str, path_mask: Option<u128>) {
+        if let Some(path_bits) = path_mask {
+            for token in self.tokens {
+                if let Some(query_bits) = token.mask {
+                    if (path_bits & query_bits) != query_bits {
+                        return;
+                    }
+                }
+                if let Some(query_lower) = token.ascii_lower.as_deref() {
+                    if !fuzzy_ascii_lower_subsequence(query_lower, path) {
+                        return;
+                    }
+                }
+            }
+        }
+        self.scratch.clear();
+        let matcher_text = Utf32Str::new(path, &mut self.scratch);
+        let mut score = 0u32;
+        for token in self.tokens {
+            let Some(token_score) = token.pattern.score(matcher_text, &mut self.matcher) else {
+                return;
+            };
+            score = score.saturating_add(token_score);
+        }
+        self.total_matches += 1;
+        if self.matches.len() < self.limit {
+            self.matches.push(FuzzyHit { score, path: path.to_string() });
+        } else if let Some(worst) = self.matches.peek() {
+            if score > worst.score || (score == worst.score && path < worst.path.as_str()) {
+                self.matches.pop();
+                self.matches.push(FuzzyHit { score, path: path.to_string() });
+            }
+        }
     }
 }
 
@@ -355,5 +379,19 @@ mod tests {
         }
         let kept: Vec<_> = hits.into_sorted_vec().into_iter().map(|hit| (hit.score, hit.path)).collect();
         assert_eq!(kept, vec![(10, "alpha".to_string()), (10, "beta".to_string())]);
+    }
+
+    #[test]
+    fn fuzzy_ascii_presence_and_subsequence_match_case_insensitively() {
+        let mask = fuzzy_ascii_presence("Src/Main.rs").expect("ASCII");
+        assert_eq!(mask, fuzzy_ascii_presence("src/main.rs").expect("ASCII"));
+        assert!(fuzzy_ascii_presence("src/한글.rs").is_none());
+        let tokens = fuzzy_query_tokens("MAIN rs");
+        let mut ranking = FuzzyRanking::new(&tokens, 2);
+        for path in ["src/z_main.rs", "src/a_main.rs", "src/b_main.rs", "src/other.txt", "src/한글_main.rs"] {
+            ranking.consider(path, fuzzy_ascii_presence(path));
+        }
+        assert_eq!(ranking.total_matches, 4);
+        assert_eq!(ranking.matches.len(), 2);
     }
 }

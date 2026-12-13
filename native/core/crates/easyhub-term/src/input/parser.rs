@@ -405,7 +405,7 @@ mod tests {
         events
             .iter()
             .map(|e| match e {
-                InputEvent::Key { input, key } => format!("key:{input}:{}", key.escape),
+                InputEvent::Key { input, key } => format!("key:{input}:{}", key.escape()),
                 InputEvent::Paste(text) => format!("paste:{text}"),
                 InputEvent::Mouse(r) => format!("mouse:{:?}:{}:{}", r.kind, r.col, r.row),
                 InputEvent::Focus(on) => format!("focus:{on}"),
@@ -433,14 +433,14 @@ mod tests {
     fn held_backspace_is_three_keys() {
         let events = run(&[b"\x7f\x7f\x7f"]);
         assert_eq!(events.len(), 3);
-        assert!(events.iter().all(|e| matches!(e, InputEvent::Key { key, .. } if key.backspace)));
+        assert!(events.iter().all(|e| matches!(e, InputEvent::Key { key, .. } if key.backspace())));
     }
 
     #[test]
     fn a_sequence_split_across_reads_is_assembled() {
         let events = run(&[b"\x1b[", b"1;5", b"A"]);
         let [InputEvent::Key { key, input }] = events.as_slice() else { panic!("{events:?}") };
-        assert!(key.up_arrow && key.ctrl && input.is_empty());
+        assert!(key.up_arrow() && key.ctrl() && input.is_empty());
     }
 
     #[test]

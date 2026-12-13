@@ -311,8 +311,8 @@ fn typing_inserts_at_the_caret_and_reports_value_and_caret() {
 #[test]
 fn enter_submits_and_clears_and_the_gate_blocks_a_second_return_of_the_same_batch() {
     let mut h = Harness::new("send it");
-    let enter = KeyFlags { return_key: true, ..KeyFlags::default() };
-    h.press("", enter.clone());
+    let enter = KeyFlags::RETURN_KEY;
+    h.press("", enter);
     h.press("", enter);
     assert_eq!(h.rec.submits, ["send it"]);
     assert_eq!(h.value(), "");
@@ -339,7 +339,7 @@ fn a_blank_draft_is_not_submitted_and_a_refused_submit_keeps_the_draft() {
 #[test]
 fn newline_chords_and_the_backslash_enter() {
     let mut h = Harness::new("a");
-    h.press("", KeyFlags { return_key: true, shift: true, ..KeyFlags::default() });
+    h.press("", KeyFlags::RETURN_KEY | KeyFlags::SHIFT);
     h.feed("b");
     h.press("\n", KeyFlags::default());
     h.feed("c");
@@ -349,7 +349,7 @@ fn newline_chords_and_the_backslash_enter() {
     let mut h = Harness::new("line\\");
     // A bare Enter event carries no text of its own; a decoded CR is raw Enter text, which takes the submit-chunk path
     // before the backslash rule, in Node as here.
-    h.press("", KeyFlags { return_key: true, ..KeyFlags::default() });
+    h.press("", KeyFlags::RETURN_KEY);
     assert_eq!((h.value(), h.cursor()), ("line\n", 5));
     assert!(h.rec.submits.is_empty());
     let mut h = Harness::new("x");

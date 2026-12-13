@@ -47,17 +47,33 @@ pub struct Overlay {
     pub placement: Placement,
 }
 
+// WHY: 256-entry exact `u8 / 255.0` LUT eliminates per-pixel float divisions with zero ULP drift.
+static U8_TO_F32: [f32; 256] = {
+    let mut lut = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        lut[i] = i as f32 / 255.0;
+        i += 1;
+    }
+    lut
+};
+
 /// Straight RGBA bytes to premultiplied floats in 0 to 1.
+#[inline(always)]
 fn premultiplied(pixel: &[u8], has_alpha: bool) -> [f32; 4] {
-    let a = if has_alpha { f32::from(pixel[3]) / 255.0 } else { 1.0 };
-    [f32::from(pixel[0]) / 255.0 * a, f32::from(pixel[1]) / 255.0 * a, f32::from(pixel[2]) / 255.0 * a, a]
+    if has_alpha {
+        let a = U8_TO_F32[usize::from(pixel[3])];
+        [U8_TO_F32[usize::from(pixel[0])] * a, U8_TO_F32[usize::from(pixel[1])] * a, U8_TO_F32[usize::from(pixel[2])] * a, a]
+    } else {
+        [U8_TO_F32[usize::from(pixel[0])], U8_TO_F32[usize::from(pixel[1])], U8_TO_F32[usize::from(pixel[2])], 1.0]
+    }
 }
 
 /// The base with every overlay blended on in order.
 pub fn composite(base: &Image, overlays: &[Overlay]) -> Image {
     let (width, height) = (base.width() as usize, base.height() as usize);
     let mut canvas: Vec<f32> = Vec::with_capacity(width * height * 4);
-    for pixel in base.rgba().chunks_exact(4) {
+    for pixel in base.rgba().as_chunks::<4>().0 {
         canvas.extend_from_slice(&premultiplied(pixel, base.has_alpha()));
     }
     for overlay in overlays {
@@ -67,33 +83,104 @@ pub fn composite(base: &Image, overlays: &[Overlay]) -> Image {
             Placement::At { left, top } => (left, top),
             Placement::Centre => ((width as i64 - ow) / 2, (height as i64 - oh) / 2),
         };
-        for y in 0..height {
-            for x in 0..width {
-                let (ox, oy) = (x as i64 - left, y as i64 - top);
-                let above = if (0..ow).contains(&ox) && (0..oh).contains(&oy) {
-                    let at = (oy * ow + ox) as usize * 4;
-                    premultiplied(&image.rgba()[at..at + 4], image.has_alpha())
-                } else {
-                    [0.0; 4]
-                };
-                let at = (y * width + x) * 4;
-                let below = [canvas[at], canvas[at + 1], canvas[at + 2], canvas[at + 3]];
-                for c in 0..4 {
-                    let (o, b) = (above[c], below[c]);
-                    canvas[at + c] = match overlay.blend {
-                        Blend::Over => o + b * (1.0 - above[3]),
-                        Blend::DestIn => b * above[3],
-                        Blend::Multiply => o * (1.0 - below[3]) + b * (1.0 - above[3]) + o * b,
-                    };
+        let x_start = left.max(0).min(width as i64) as usize;
+        let y_start = top.max(0).min(height as i64) as usize;
+        let x_end = left.saturating_add(ow).max(0).min(width as i64) as usize;
+        let y_end = top.saturating_add(oh).max(0).min(height as i64) as usize;
+        let has_overlap = x_start < x_end && y_start < y_end;
+        let overlay_rgba = image.rgba();
+        let overlay_has_alpha = image.has_alpha();
+        let ow_usize = ow as usize;
+
+        match overlay.blend {
+            Blend::Over => {
+                if !has_overlap {
+                    continue;
+                }
+                for y in y_start..y_end {
+                    let oy = (y as i64 - top) as usize;
+                    let src_row = oy * ow_usize;
+                    let dst_row = y * width;
+                    for x in x_start..x_end {
+                        let ox = (x as i64 - left) as usize;
+                        let src_at = (src_row + ox) * 4;
+                        let above = premultiplied(&overlay_rgba[src_at..src_at + 4], overlay_has_alpha);
+                        let inv_a = 1.0 - above[3];
+                        let dst_at = (dst_row + x) * 4;
+                        let dst = &mut canvas[dst_at..dst_at + 4];
+                        dst[0] = above[0] + dst[0] * inv_a;
+                        dst[1] = above[1] + dst[1] * inv_a;
+                        dst[2] = above[2] + dst[2] * inv_a;
+                        dst[3] = above[3] + dst[3] * inv_a;
+                    }
+                }
+            }
+            Blend::Multiply => {
+                if !has_overlap {
+                    continue;
+                }
+                for y in y_start..y_end {
+                    let oy = (y as i64 - top) as usize;
+                    let src_row = oy * ow_usize;
+                    let dst_row = y * width;
+                    for x in x_start..x_end {
+                        let ox = (x as i64 - left) as usize;
+                        let src_at = (src_row + ox) * 4;
+                        let above = premultiplied(&overlay_rgba[src_at..src_at + 4], overlay_has_alpha);
+                        let inv_oa = 1.0 - above[3];
+                        let dst_at = (dst_row + x) * 4;
+                        let dst = &mut canvas[dst_at..dst_at + 4];
+                        let inv_ba = 1.0 - dst[3];
+                        dst[0] = above[0] * inv_ba + dst[0] * inv_oa + above[0] * dst[0];
+                        dst[1] = above[1] * inv_ba + dst[1] * inv_oa + above[1] * dst[1];
+                        dst[2] = above[2] * inv_ba + dst[2] * inv_oa + above[2] * dst[2];
+                        dst[3] = above[3] * inv_ba + dst[3] * inv_oa + above[3] * dst[3];
+                    }
+                }
+            }
+            Blend::DestIn => {
+                if !has_overlap {
+                    canvas.fill(0.0);
+                    continue;
+                }
+                if y_start > 0 {
+                    canvas[..y_start * width * 4].fill(0.0);
+                }
+                for y in y_start..y_end {
+                    let dst_row_start = y * width * 4;
+                    if x_start > 0 {
+                        canvas[dst_row_start..dst_row_start + x_start * 4].fill(0.0);
+                    }
+                    if overlay_has_alpha {
+                        let oy = (y as i64 - top) as usize;
+                        let src_row = oy * ow_usize;
+                        for x in x_start..x_end {
+                            let ox = (x as i64 - left) as usize;
+                            let a = U8_TO_F32[usize::from(overlay_rgba[(src_row + ox) * 4 + 3])];
+                            let dst_at = dst_row_start + x * 4;
+                            let dst = &mut canvas[dst_at..dst_at + 4];
+                            dst[0] *= a;
+                            dst[1] *= a;
+                            dst[2] *= a;
+                            dst[3] *= a;
+                        }
+                    }
+                    if x_end < width {
+                        canvas[dst_row_start + x_end * 4..dst_row_start + width * 4].fill(0.0);
+                    }
+                }
+                if y_end < height {
+                    canvas[y_end * width * 4..].fill(0.0);
                 }
             }
         }
     }
     let mut data = Vec::with_capacity(canvas.len());
-    for pixel in canvas.chunks_exact(4) {
+    for pixel in canvas.as_chunks::<4>().0 {
         let a = pixel[3];
         if a > 0.0 {
-            let byte = |v: f32| ((v / a) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            let inv_a = 255.0 / a;
+            let byte = |v: f32| (v * inv_a + 0.5).clamp(0.0, 255.0) as u8;
             data.extend_from_slice(&[byte(pixel[0]), byte(pixel[1]), byte(pixel[2]), (a * 255.0 + 0.5).clamp(0.0, 255.0) as u8]);
         } else {
             data.extend_from_slice(&[0, 0, 0, 0]);
@@ -159,5 +246,30 @@ mod tests {
         let out = composite(&base, &[]);
         assert_eq!(out.channels(), 4);
         assert_eq!(out.rgba(), &[1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn clipped_and_disjoint_overlays_handle_negative_and_out_of_bounds_offsets() {
+        let base = solid(4, 3, [40, 80, 120, 255]);
+        // Negative offset partially overlapping top-left corner.
+        let ov = solid(3, 3, [200, 100, 50, 128]);
+        let over = composite(&base, &[overlay(ov.clone(), Blend::Over, Placement::At { left: -1, top: -1 })]);
+        // (0,0) overlaps, (3,2) is untouched.
+        assert_ne!(&over.rgba()[..4], &[40, 80, 120, 255]);
+        assert_eq!(&over.rgba()[(2 * 4 + 3) * 4..][..4], &[40, 80, 120, 255]);
+
+        // Completely disjoint Over and Multiply leave base untouched; DestIn clears entire base.
+        let disjoint = Placement::At { left: 10, top: 10 };
+        assert_eq!(composite(&base, &[overlay(ov.clone(), Blend::Over, disjoint)]).rgba(), base.rgba());
+        assert_eq!(composite(&base, &[overlay(ov.clone(), Blend::Multiply, disjoint)]).rgba(), base.rgba());
+        let cleared = composite(&base, &[overlay(ov, Blend::DestIn, disjoint)]);
+        assert!(cleared.rgba().iter().all(|&b| b == 0));
+
+        // DestIn with opaque non-alpha mask keeps only the clipped intersection.
+        let mask_rgb = Image::create(2, 2, 3, [255, 255, 255, 255]).unwrap();
+        let masked = composite(&base, &[overlay(mask_rgb, Blend::DestIn, Placement::At { left: 1, top: 1 })]);
+        assert_eq!(&masked.rgba()[..4], &[0, 0, 0, 0]);
+        assert_eq!(&masked.rgba()[(4 + 1) * 4..][..4], &[40, 80, 120, 255]);
+        assert_eq!(&masked.rgba()[(2 * 4 + 3) * 4..][..4], &[0, 0, 0, 0]);
     }
 }

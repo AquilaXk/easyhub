@@ -34,7 +34,7 @@ pub fn approval_shortcut_decision(approval: Option<&ToolApproval>, input: &str, 
         return None;
     }
     let value = js_to_lowercase(js_trim(input));
-    if key.escape || value == "d" || value == "n" {
+    if key.escape() || value == "d" || value == "n" {
         return Some(ApprovalDecision { approved: false, reason: "denied by user" });
     }
     if !approval.lasting_only && (value == "a" || value == "y") {
@@ -68,30 +68,29 @@ impl SelectionMove {
     }
 }
 
-/// Terminals that do not set the shift flag deliver the chord as a raw CSI sequence instead.
-const RAW_SHIFT_ARROWS: [(SelectionMove, [&str; 5]); 4] = [
-    (SelectionMove::Up, ["\x1b[1;2A", "\x1b[a", "[1;2A", "\x1b[1;6A", "[1;6A"]),
-    (SelectionMove::Down, ["\x1b[1;2B", "\x1b[b", "[1;2B", "\x1b[1;6B", "[1;6B"]),
-    (SelectionMove::Right, ["\x1b[1;2C", "\x1b[c", "[1;2C", "\x1b[1;6C", "[1;6C"]),
-    (SelectionMove::Left, ["\x1b[1;2D", "\x1b[d", "[1;2D", "\x1b[1;6D", "[1;6D"]),
-];
-
 /// `decodeSelectionMoveChord(input, key)`: whether the keypress is a grid-selection move chord at all, and the direction it
 /// asks for.
 pub fn decode_selection_move_chord(input: &str, key: &KeyFlags) -> (bool, Option<SelectionMove>) {
-    let raw = RAW_SHIFT_ARROWS.iter().find(|(_, sequences)| sequences.contains(&input)).map(|(direction, _)| *direction);
-    let is_chord = raw.is_some() || (key.shift && (key.left_arrow || key.right_arrow || key.up_arrow || key.down_arrow || key.home || key.end));
-    let direction = if key.left_arrow || raw == Some(SelectionMove::Left) {
+    // Terminals that do not set the shift flag deliver the chord as a raw CSI sequence instead.
+    let raw = match input {
+        "\x1b[1;2A" | "\x1b[a" | "[1;2A" | "\x1b[1;6A" | "[1;6A" => Some(SelectionMove::Up),
+        "\x1b[1;2B" | "\x1b[b" | "[1;2B" | "\x1b[1;6B" | "[1;6B" => Some(SelectionMove::Down),
+        "\x1b[1;2C" | "\x1b[c" | "[1;2C" | "\x1b[1;6C" | "[1;6C" => Some(SelectionMove::Right),
+        "\x1b[1;2D" | "\x1b[d" | "[1;2D" | "\x1b[1;6D" | "[1;6D" => Some(SelectionMove::Left),
+        _ => None,
+    };
+    let is_chord = raw.is_some() || (key.shift() && key.intersects(KeyFlags::ANY_ARROW | KeyFlags::HOME | KeyFlags::END));
+    let direction = if key.left_arrow() || raw == Some(SelectionMove::Left) {
         Some(SelectionMove::Left)
-    } else if key.right_arrow || raw == Some(SelectionMove::Right) {
+    } else if key.right_arrow() || raw == Some(SelectionMove::Right) {
         Some(SelectionMove::Right)
-    } else if key.up_arrow || raw == Some(SelectionMove::Up) {
+    } else if key.up_arrow() || raw == Some(SelectionMove::Up) {
         Some(SelectionMove::Up)
-    } else if key.down_arrow || raw == Some(SelectionMove::Down) {
+    } else if key.down_arrow() || raw == Some(SelectionMove::Down) {
         Some(SelectionMove::Down)
-    } else if key.home {
+    } else if key.home() {
         Some(SelectionMove::LineStart)
-    } else if key.end {
+    } else if key.end() {
         Some(SelectionMove::LineEnd)
     } else {
         None
@@ -167,11 +166,11 @@ pub fn handle_global_key(host: &mut dyn GlobalKeyHost, input: &str, key: &KeyFla
         }
         return GlobalKeyOutcome::Consumed;
     }
-    if key.ctrl && (input == "c" || input == "C") {
+    if key.ctrl() && (input == "c" || input == "C") {
         copy_active_selection(host);
         return GlobalKeyOutcome::Consumed;
     }
-    if key.ctrl && (input == "o" || input == "O") {
+    if key.ctrl() && (input == "o" || input == "O") {
         host.toggle_expand();
         return GlobalKeyOutcome::Consumed;
     }
@@ -187,28 +186,28 @@ pub fn handle_global_key(host: &mut dyn GlobalKeyHost, input: &str, key: &KeyFla
             return GlobalKeyOutcome::Consumed;
         }
     }
-    if key.escape && host.usage_panel_open() && !picker {
+    if key.escape() && host.usage_panel_open() && !picker {
         host.close_usage_panel();
         return GlobalKeyOutcome::Consumed;
     }
-    if key.escape && host.context_panel_open() && !picker {
+    if key.escape() && host.context_panel_open() && !picker {
         host.clear_context_panel();
         return GlobalKeyOutcome::Consumed;
     }
-    if key.page_up || key.page_down {
+    if key.intersects(KeyFlags::PAGE_UP | KeyFlags::PAGE_DOWN) {
         if overlay_blocks_global_transcript_scroll(host.scroll_focus()) {
             return GlobalKeyOutcome::Consumed;
         }
         let rows = host.rows().unwrap_or(24);
         let page_rows = ((rows as f64 * 0.6).floor() as i64).max(3);
-        host.scroll_transcript_rows(if key.page_up { page_rows } else { -page_rows });
+        host.scroll_transcript_rows(if key.page_up() { page_rows } else { -page_rows });
         return GlobalKeyOutcome::Consumed;
     }
-    if key.ctrl && key.end {
+    if key.contains(KeyFlags::CTRL | KeyFlags::END) {
         host.reset_transcript_scroll();
         return GlobalKeyOutcome::Consumed;
     }
-    if key.escape && !picker {
+    if key.escape() && !picker {
         host.reset_drag();
         // Clears whichever region's selection is active: the prompt's own Escape clears its selection only when focused and
         // enabled, so this covers the disabled case and a status or transcript grid selection in one press.
@@ -231,7 +230,7 @@ mod tests {
         let tool = ToolApproval { id: "a1".into(), kind: "tool".into(), lasting_only: false };
         let lasting = ToolApproval { id: "a3".into(), kind: "approval".into(), lasting_only: true };
         let question = ToolApproval { id: "a2".into(), kind: "question".into(), lasting_only: false };
-        let escape = KeyFlags { escape: true, ..KeyFlags::default() };
+        let escape = KeyFlags::ESCAPE;
         let approved = |input: &str| approval_shortcut_decision(Some(&tool), input, &KeyFlags::default()).map(|d| d.approved);
         assert_eq!(approved(" Y "), Some(true));
         assert_eq!(approved("a"), Some(true));
@@ -253,13 +252,13 @@ mod tests {
         assert_eq!(decode_selection_move_chord("\x1b[1;2A", &none), (true, Some(SelectionMove::Up)));
         assert_eq!(decode_selection_move_chord("[1;6D", &none), (true, Some(SelectionMove::Left)));
         assert_eq!(decode_selection_move_chord("\x1b[c", &none), (true, Some(SelectionMove::Right)));
-        let shift_down = KeyFlags { shift: true, down_arrow: true, ..KeyFlags::default() };
+        let shift_down = KeyFlags::SHIFT | KeyFlags::DOWN_ARROW;
         assert_eq!(decode_selection_move_chord("", &shift_down), (true, Some(SelectionMove::Down)));
-        let shift_home = KeyFlags { shift: true, home: true, ..KeyFlags::default() };
+        let shift_home = KeyFlags::SHIFT | KeyFlags::HOME;
         assert_eq!(decode_selection_move_chord("", &shift_home), (true, Some(SelectionMove::LineStart)));
-        let shift_end = KeyFlags { shift: true, end: true, ..KeyFlags::default() };
+        let shift_end = KeyFlags::SHIFT | KeyFlags::END;
         assert_eq!(decode_selection_move_chord("", &shift_end), (true, Some(SelectionMove::LineEnd)));
-        let plain_arrow = KeyFlags { left_arrow: true, ..KeyFlags::default() };
+        let plain_arrow = KeyFlags::LEFT_ARROW;
         assert_eq!(decode_selection_move_chord("", &plain_arrow), (false, Some(SelectionMove::Left)));
         assert_eq!(decode_selection_move_chord("x", &none), (false, None));
     }

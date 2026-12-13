@@ -55,10 +55,10 @@ pub fn btw_scroll_max(total: usize, visible: usize) -> usize {
 pub fn btw_scroll_offset(key: &KeyFlags, offset: usize, visible: usize, total: usize) -> usize {
     let max = btw_scroll_max(total, visible);
     let page = 1.max(visible.saturating_sub(1));
-    if key.page_up {
+    if key.page_up() {
         return offset.min(max).saturating_sub(page);
     }
-    if key.page_down {
+    if key.page_down() {
         return (offset + page).min(max);
     }
     offset.min(max)
@@ -124,7 +124,7 @@ impl BtwPanelState {
     /// One key (`useInput`): only PageUp and PageDown, and only when the answer does not fit.
     pub fn handle_key(&mut self, key: &KeyFlags, props: &BtwPanelProps) {
         self.sync(props);
-        if props.max_offset() == 0 || (!key.page_up && !key.page_down) {
+        if props.max_offset() == 0 || !key.intersects(KeyFlags::PAGE_UP | KeyFlags::PAGE_DOWN) {
             return;
         }
         self.offset = btw_scroll_offset(key, self.offset, props.body_rows(), props.total());

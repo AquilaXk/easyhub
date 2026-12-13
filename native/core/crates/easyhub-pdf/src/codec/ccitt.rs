@@ -77,24 +77,44 @@ fn find_bit(buf: &[u8], max: i32, start: i32, bit: bool) -> i32 {
     if start >= max {
         return max;
     }
-    let mut p = start as usize;
+    let mut p = start.max(0) as usize;
     let max = max as usize;
-    let at = |p: usize| buf[p >> 3] & (0x80 >> (p & 7)) != 0;
-    while p < max && p & 7 != 0 {
-        if at(p) == bit {
-            return p as i32;
+    let xor_byte = if bit { 0x00u8 } else { 0xffu8 };
+
+    // Handle an unaligned starting byte with a single mask + `leading_zeros`.
+    let bit_off = p & 7;
+    if bit_off != 0 {
+        let byte_idx = p >> 3;
+        let masked = (buf[byte_idx] ^ xor_byte) & (0xffu8 >> bit_off);
+        if masked != 0 {
+            return ((byte_idx << 3) + masked.leading_zeros() as usize).min(max) as i32;
         }
-        p += 1;
+        p = (byte_idx + 1) << 3;
+        if p >= max {
+            return max as i32;
+        }
     }
-    let skip = if bit { 0x00 } else { 0xff };
-    while p + 8 <= max && buf[p >> 3] == skip {
-        p += 8;
+
+    // Skip 64-bit chunks of uniform non-matching bits.
+    let skip_word = if bit { 0u64 } else { u64::MAX };
+    let xor_word = skip_word;
+    while p + 64 <= max {
+        let byte_idx = p >> 3;
+        let word = u64::from_be_bytes(buf[byte_idx..byte_idx + 8].try_into().expect("8-byte slice"));
+        if word == skip_word {
+            p += 64;
+            continue;
+        }
+        return (p + (word ^ xor_word).leading_zeros() as usize) as i32;
     }
+
+    // Remaining full bytes and trailing partial byte.
     while p < max {
-        if at(p) == bit {
-            return p as i32;
+        let v = buf[p >> 3] ^ xor_byte;
+        if v != 0 {
+            return (p + v.leading_zeros() as usize).min(max) as i32;
         }
-        p += 1;
+        p += 8;
     }
     max as i32
 }
@@ -120,8 +140,24 @@ fn find_b1_b2(reference: &[u8], columns: i32, a0: i32, a0_color: bool) -> (i32, 
 fn fill_black(dest: &mut [u8], columns: i32, start: i32, end: i32) {
     let start = start.max(0);
     let end = end.clamp(0, columns);
-    for p in start..end {
-        dest[(p >> 3) as usize] &= !(0x80 >> (p & 7));
+    if start >= end {
+        return;
+    }
+    let s = start as usize;
+    let e = end as usize;
+    let first_byte = s >> 3;
+    let last_byte = (e - 1) >> 3;
+    let first_mask = 0xffu8 >> (s & 7);
+    let last_bits = e & 7;
+    let last_mask = if last_bits == 0 { 0xffu8 } else { 0xffu8 << (8 - last_bits) };
+    if first_byte == last_byte {
+        dest[first_byte] &= !(first_mask & last_mask);
+    } else {
+        dest[first_byte] &= !first_mask;
+        if first_byte + 1 < last_byte {
+            dest[first_byte + 1..last_byte].fill(0x00);
+        }
+        dest[last_byte] &= !last_mask;
     }
 }
 
@@ -131,25 +167,72 @@ fn next_bit(src: &[u8], bit_pos: &mut usize) -> bool {
     src.get(pos >> 3).is_some_and(|b| b & (0x80 >> (pos & 7)) != 0)
 }
 
-/// `FaxGetRun`: one run-length code of the white or black table; -1 when the data ends or no code matches.
-fn get_run(runs: &[(u16, u16)], len_start: &[usize], src: &[u8], bit_pos: &mut usize, bit_size: usize) -> i32 {
-    let mut code: u32 = 0;
-    for len in 1..len_start.len() - 1 {
-        if *bit_pos >= bit_size {
-            return -1;
-        }
-        code = (code << 1) | u32::from(next_bit(src, bit_pos));
-        for &(c, run) in &runs[len_start[len]..len_start[len + 1]] {
-            if u32::from(c) == code {
-                return i32::from(run);
+const WHITE_MAX_BITS: u32 = 12;
+const BLACK_MAX_BITS: u32 = 13;
+
+/// Builds a direct prefix-code lookup table of `1 << MAX_BITS` entries, each packed as `(len << 12) | run` (or `0` for invalid).
+const fn build_run_lut<const SIZE: usize>(runs: &[(u16, u16)], len_start: &[usize], max_bits: u32) -> [u16; SIZE] {
+    let mut table = [0u16; SIZE];
+    let mut len = 1usize;
+    while len + 1 < len_start.len() {
+        let mut idx = len_start[len];
+        let stop = len_start[len + 1];
+        let shift = max_bits - (len as u32);
+        let fill = 1usize << shift;
+        while idx < stop {
+            let (code, run) = runs[idx];
+            let entry = ((len as u16) << 12) | run;
+            let base = (code as usize) << shift;
+            let mut k = 0usize;
+            while k < fill {
+                table[base + k] = entry;
+                k += 1;
             }
+            idx += 1;
         }
+        len += 1;
     }
-    -1
+    table
+}
+
+static WHITE_LUT: [u16; 1 << WHITE_MAX_BITS] = build_run_lut(&WHITE_RUNS, &WHITE_LEN_START, WHITE_MAX_BITS);
+static BLACK_LUT: [u16; 1 << BLACK_MAX_BITS] = build_run_lut(&BLACK_RUNS, &BLACK_LEN_START, BLACK_MAX_BITS);
+
+#[inline(always)]
+fn peek_bits<const BITS: u32>(src: &[u8], bit_pos: usize) -> usize {
+    let byte_idx = bit_pos >> 3;
+    let bit_off = (bit_pos & 7) as u32;
+    let window = if byte_idx + 2 < src.len() {
+        (u32::from(src[byte_idx]) << 16) | (u32::from(src[byte_idx + 1]) << 8) | u32::from(src[byte_idx + 2])
+    } else {
+        let b0 = u32::from(*src.get(byte_idx).unwrap_or(&0));
+        let b1 = u32::from(*src.get(byte_idx + 1).unwrap_or(&0));
+        let b2 = u32::from(*src.get(byte_idx + 2).unwrap_or(&0));
+        (b0 << 16) | (b1 << 8) | b2
+    };
+    ((window >> (24 - BITS - bit_off)) & ((1 << BITS) - 1)) as usize
+}
+
+/// `FaxGetRun`: one run-length code of the white or black table; -1 when the data ends or no code matches.
+#[inline(always)]
+fn get_run<const MAX_BITS: u32>(table: &[u16], src: &[u8], bit_pos: &mut usize, bit_size: usize) -> i32 {
+    let avail = bit_size.saturating_sub(*bit_pos);
+    if avail == 0 {
+        return -1;
+    }
+    let entry = table[peek_bits::<MAX_BITS>(src, *bit_pos)];
+    let len = usize::from(entry >> 12);
+    if len != 0 && len <= avail {
+        *bit_pos += len;
+        i32::from(entry & 0x0fff)
+    } else {
+        *bit_pos += avail.min(MAX_BITS as usize);
+        -1
+    }
 }
 
 fn run_of(color_white: bool, src: &[u8], bit_pos: &mut usize, bit_size: usize) -> i32 {
-    if color_white { get_run(&WHITE_RUNS, &WHITE_LEN_START, src, bit_pos, bit_size) } else { get_run(&BLACK_RUNS, &BLACK_LEN_START, src, bit_pos, bit_size) }
+    if color_white { get_run::<WHITE_MAX_BITS>(&WHITE_LUT, src, bit_pos, bit_size) } else { get_run::<BLACK_MAX_BITS>(&BLACK_LUT, src, bit_pos, bit_size) }
 }
 
 /// The total of a make-up/terminating run sequence; `None` when it overruns the row or a code is invalid.
@@ -676,6 +759,98 @@ mod tests {
                     if j != i && other_len >= len {
                         assert_ne!(u32::from(other) >> (other_len - len), u32::from(code));
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fill_black_matches_bit_by_bit_reference_for_all_alignments() {
+        let cols = 131i32;
+        let bytes = ((cols + 7) / 8) as usize;
+        for start in [-3, 0, 1, 7, 8, 9, 15, 16, 63, 64, 127, 130, 131] {
+            for end in [start - 1, start, start + 1, start + 5, start + 8, start + 19, start + 73, cols, cols + 5] {
+                let mut got = vec![0xffu8; bytes];
+                let mut expected = vec![0xffu8; bytes];
+                fill_black(&mut got, cols, start, end);
+                for p in start.max(0)..end.clamp(0, cols) {
+                    expected[(p >> 3) as usize] &= !(0x80 >> (p & 7));
+                }
+                assert_eq!(got, expected, "start={start} end={end}");
+            }
+        }
+    }
+
+    #[test]
+    fn find_bit_matches_linear_reference_across_word_and_byte_boundaries() {
+        let mut buf = vec![0u8; 20];
+        // Set scattered bits across multiple 64-bit word boundaries.
+        for bit_idx in [0usize, 3, 7, 8, 63, 64, 65, 127, 128, 155, 159] {
+            buf[bit_idx >> 3] |= 0x80 >> (bit_idx & 7);
+        }
+        let ref_find = |buf: &[u8], max: i32, start: i32, bit: bool| -> i32 {
+            if start >= max {
+                return max;
+            }
+            for p in start..max {
+                let v = buf[(p >> 3) as usize] & (0x80 >> (p & 7)) != 0;
+                if v == bit {
+                    return p;
+                }
+            }
+            max
+        };
+        for &bit in &[true, false] {
+            for max in [0, 1, 5, 8, 13, 64, 65, 128, 133, 160] {
+                for start in [0, 1, 3, 7, 8, 9, 62, 63, 64, 65, 127, 128, 154, 159, 160] {
+                    assert_eq!(find_bit(&buf, max, start, bit), ref_find(&buf, max, start, bit), "bit={bit} max={max} start={start}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn huffman_lut_matches_linear_scan_for_every_bit_pattern_and_truncation() {
+        fn ref_get_run(runs: &[(u16, u16)], len_start: &[usize], src: &[u8], bit_pos: &mut usize, bit_size: usize) -> i32 {
+            let mut code: u32 = 0;
+            for len in 1..len_start.len() - 1 {
+                if *bit_pos >= bit_size {
+                    return -1;
+                }
+                code = (code << 1) | u32::from(next_bit(src, bit_pos));
+                for &(c, run) in &runs[len_start[len]..len_start[len + 1]] {
+                    if u32::from(c) == code {
+                        return i32::from(run);
+                    }
+                }
+            }
+            -1
+        }
+        // Exhaustively verify all 4,096 12-bit patterns (white) and all 8,192 13-bit patterns (black)
+        // across bit offsets 0..8 and both full and truncated bit lengths.
+        for bit_off in 0usize..8 {
+            for pattern in 0u32..(1 << WHITE_MAX_BITS) {
+                let raw = pattern << (24 - WHITE_MAX_BITS - bit_off as u32);
+                let src = [(raw >> 16) as u8, (raw >> 8) as u8, raw as u8];
+                for avail in [0usize, 1, 4, 7, 11, 12, 16] {
+                    let bit_size = (bit_off + avail).min(24);
+                    let mut p1 = bit_off;
+                    let mut p2 = bit_off;
+                    let r1 = run_of(true, &src, &mut p1, bit_size);
+                    let r2 = ref_get_run(&WHITE_RUNS, &WHITE_LEN_START, &src, &mut p2, bit_size);
+                    assert_eq!((r1, p1), (r2, p2), "white off={bit_off} pat={pattern:#x} avail={avail}");
+                }
+            }
+            for pattern in 0u32..(1 << BLACK_MAX_BITS) {
+                let raw = pattern << (24 - BLACK_MAX_BITS - bit_off as u32);
+                let src = [(raw >> 16) as u8, (raw >> 8) as u8, raw as u8];
+                for avail in [0usize, 1, 2, 6, 12, 13, 16] {
+                    let bit_size = (bit_off + avail).min(24);
+                    let mut p1 = bit_off;
+                    let mut p2 = bit_off;
+                    let r1 = run_of(false, &src, &mut p1, bit_size);
+                    let r2 = ref_get_run(&BLACK_RUNS, &BLACK_LEN_START, &src, &mut p2, bit_size);
+                    assert_eq!((r1, p1), (r2, p2), "black off={bit_off} pat={pattern:#x} avail={avail}");
                 }
             }
         }

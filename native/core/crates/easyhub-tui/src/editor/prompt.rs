@@ -27,7 +27,7 @@ use super::helpers::{
 };
 use super::mouse_selection::MouseCoalesce;
 use super::restore::palette_owns_prompt_vertical_arrow;
-use super::signals::{decode_arrow_signals, is_csi_private_reply, is_discarded_control_input, is_mouse_report_sequence, printable_from_input};
+use super::signals::{ArrowSignals, decode_arrow_signals, is_csi_private_reply, is_discarded_control_input, is_mouse_report_sequence, printable_from_input};
 use super::undo::UndoStack;
 
 /// Milliseconds on the wall clock; the editor's timestamps (undo coalescing, the escape double press, mouse-drag pacing).
@@ -586,15 +586,15 @@ impl PromptEditor {
         }
         let raw = input;
         let input_key = js_to_lowercase(raw);
-        if !key.escape {
+        if !key.escape() {
             self.escape_clear_at = 0;
         }
         let signals = decode_arrow_signals(raw, key);
 
         // The app owns Shift+Arrow while a transcript or status grid selection is live.
         if cb.grid_selection_active() {
-            let shift_arrow = key.shift && (key.left_arrow || key.right_arrow || key.up_arrow || key.down_arrow || key.home || key.end);
-            if shift_arrow || signals.raw_shift_arrow_for_grid {
+            let shift_arrow = key.shift() && key.intersects(KeyFlags::ANY_ARROW | KeyFlags::HOME | KeyFlags::END);
+            if shift_arrow || signals.raw_shift_arrow_for_grid() {
                 return;
             }
         }
@@ -608,12 +608,12 @@ impl PromptEditor {
         let raw_enter = matches!(raw, "\r" | "\n" | "\r\n");
         let trailing_enter_prefix = single_trailing_line_break_prefix(raw);
         let raw_modified_enter = is_modified_enter_sequence(raw);
-        let modified_line_break = key.shift || key.meta || key.ctrl || raw_modified_enter;
+        let modified_line_break = key.intersects(KeyFlags::SHIFT | KeyFlags::META | KeyFlags::CTRL) || raw_modified_enter;
 
         // Ctrl+J is the protocol-independent newline. A lone `\n` is Ctrl+J on legacy terminals (a real Enter is CR); under
         // the kitty protocol it arrives as `j` with ctrl. It runs before the trailing-newline paths, which would take a bare
         // `\n` for a submit.
-        if (raw == "\n" && !key.return_key) || (key.ctrl && input_key == "j") {
+        if (raw == "\n" && !key.return_key()) || (key.ctrl() && input_key == "j") {
             self.update(|d| replace_selection(d, "\n"), cb);
             return;
         }
@@ -624,7 +624,7 @@ impl PromptEditor {
         }
 
         // Bracketed paste arrives on its own channel; this is the defensive path for a multi-character chunk with a newline.
-        let paste_fallback = has_line_break && trailing_enter_prefix.is_none() && !raw_enter && (len16(raw) > 1 || !key.return_key);
+        let paste_fallback = has_line_break && trailing_enter_prefix.is_none() && !raw_enter && (len16(raw) > 1 || !key.return_key());
         if paste_fallback {
             self.handle_external_paste(raw, PasteSource::PasteFallback, cb);
             return;
@@ -644,48 +644,48 @@ impl PromptEditor {
             return;
         }
 
-        if !props.command_palette_active && (key.ctrl || key.meta) && input_key == "v" {
+        if !props.command_palette_active && key.intersects(KeyFlags::CTRL | KeyFlags::META) && input_key == "v" {
             // Ctrl+V / Meta+V reads the OS clipboard (text first, image fallback); the empty text tags the shortcut path.
             self.handle_external_paste("", PasteSource::ClipboardShortcut, cb);
             return;
         }
 
-        if key.return_key {
+        if key.return_key() {
             self.handle_return(modified_line_break, props, cb);
             return;
         }
 
         // Ctrl+Shift+Left/Right extend the selection by whole words, before the plain shift-arrow branches.
-        if signals.ctrl_shift_held && (signals.raw_ctrl_shift_left || (key.ctrl && key.shift && key.left_arrow)) {
+        if signals.ctrl_shift_held() && (signals.raw_ctrl_shift_left() || key.contains(KeyFlags::CTRL | KeyFlags::SHIFT | KeyFlags::LEFT_ARROW)) {
             if !props.command_palette_active {
                 self.update(|d| move_cursor(d, previous_word_offset(&d.value, d.cursor), true), cb);
             }
             return;
         }
-        if signals.ctrl_shift_held && (signals.raw_ctrl_shift_right || (key.ctrl && key.shift && key.right_arrow)) {
+        if signals.ctrl_shift_held() && (signals.raw_ctrl_shift_right() || key.contains(KeyFlags::CTRL | KeyFlags::SHIFT | KeyFlags::RIGHT_ARROW)) {
             if !props.command_palette_active {
                 self.update(|d| move_cursor(d, next_word_offset(&d.value, d.cursor), true), cb);
             }
             return;
         }
 
-        if key.up_arrow || signals.raw_up_arrow || signals.raw_shift_up || signals.raw_ctrl_shift_up {
-            self.handle_vertical_arrow(-1, signals.shift_held, props, cb);
+        if key.up_arrow() || signals.intersects(ArrowSignals::ANY_RAW_UP) {
+            self.handle_vertical_arrow(-1, signals.shift_held(), props, cb);
             return;
         }
-        if key.down_arrow || signals.raw_down_arrow || signals.raw_shift_down || signals.raw_ctrl_shift_down {
-            self.handle_vertical_arrow(1, signals.shift_held, props, cb);
+        if key.down_arrow() || signals.intersects(ArrowSignals::ANY_RAW_DOWN) {
+            self.handle_vertical_arrow(1, signals.shift_held(), props, cb);
             return;
         }
 
         if props.command_palette_active {
-            let nav = if key.page_up {
+            let nav = if key.page_up() {
                 Some(PaletteNav::Step(-8))
-            } else if key.page_down {
+            } else if key.page_down() {
                 Some(PaletteNav::Step(8))
-            } else if key.home {
+            } else if key.home() {
                 Some(PaletteNav::Home)
-            } else if key.end {
+            } else if key.end() {
                 Some(PaletteNav::End)
             } else {
                 None
@@ -696,7 +696,7 @@ impl PromptEditor {
             }
         }
 
-        if key.tab {
+        if key.tab() {
             if props.command_palette_active {
                 let value = stored(&self.draft.value).into_owned();
                 let completed = palette_result_draft(&cb.on_command_palette_complete(&value, self.draft.cursor));
@@ -711,35 +711,35 @@ impl PromptEditor {
             }
         }
 
-        if key.escape {
+        if key.escape() {
             self.handle_escape_key(props, cb);
             return;
         }
 
-        let shift_held = signals.shift_held;
-        if key.left_arrow || signals.raw_shift_left {
+        let shift_held = signals.shift_held();
+        if key.left_arrow() || signals.raw_shift_left() {
             if props.command_palette_active && !props.command_palette_moves_caret {
                 cb.on_command_palette_navigate(PaletteNav::Left);
                 return;
             }
-            let word = key.ctrl || key.meta;
+            let word = key.intersects(KeyFlags::CTRL | KeyFlags::META);
             self.update(|d| move_cursor(d, left_arrow_offset(d, word, shift_held), shift_held), cb);
             return;
         }
-        if key.right_arrow || signals.raw_shift_right {
+        if key.right_arrow() || signals.raw_shift_right() {
             if props.command_palette_active && !props.command_palette_moves_caret {
                 cb.on_command_palette_navigate(PaletteNav::Right);
                 return;
             }
-            let word = key.ctrl || key.meta;
+            let word = key.intersects(KeyFlags::CTRL | KeyFlags::META);
             self.update(|d| move_cursor(d, right_arrow_offset(d, word, shift_held), shift_held), cb);
             return;
         }
-        if key.home {
+        if key.home() {
             self.update(|d| move_cursor(d, line_start(&d.value, d.cursor), shift_held), cb);
             return;
         }
-        if key.end {
+        if key.end() {
             self.update(|d| move_cursor(d, line_end(&d.value, d.cursor), shift_held), cb);
             return;
         }
@@ -751,9 +751,9 @@ impl PromptEditor {
     fn handle_edit_key(&mut self, raw: &str, input_key: &str, key: &KeyFlags, shift_held: bool, cb: &mut dyn PromptCallbacks) {
         // Undo and redo. Kitty reports Ctrl+Z as `z` with ctrl (and Ctrl+Shift+Z for redo); legacy terminals send the control
         // bytes 0x1A and 0x19, which can arrive without ctrl set, so the byte is matched too.
-        let ctrl_z = (key.ctrl && input_key == "z") || raw == "\x1a";
-        let ctrl_y = (key.ctrl && input_key == "y") || raw == "\x19";
-        if ctrl_z && (key.shift || shift_held) {
+        let ctrl_z = (key.ctrl() && input_key == "z") || raw == "\x1a";
+        let ctrl_y = (key.ctrl() && input_key == "y") || raw == "\x19";
+        if ctrl_z && (key.shift() || shift_held) {
             self.redo(cb);
             return;
         }
@@ -767,7 +767,7 @@ impl PromptEditor {
         }
 
         // Ctrl+A selects all like a normal text box; Ctrl+E keeps readline's line end.
-        if key.ctrl && input_key == "a" {
+        if key.ctrl() && input_key == "a" {
             self.update(
                 |d| {
                     if d.value.is_empty() { clear_selection(d) } else { Draft { value: d.value.clone(), cursor: d.len16(), selection_anchor: Some(0) } }
@@ -776,8 +776,8 @@ impl PromptEditor {
             );
             return;
         }
-        if key.ctrl && input_key == "e" {
-            self.update(|d| move_cursor(d, line_end(&d.value, d.cursor), key.shift), cb);
+        if key.ctrl() && input_key == "e" {
+            self.update(|d| move_cursor(d, line_end(&d.value, d.cursor), key.shift()), cb);
             return;
         }
         if let Some(next) = apply_edit_chord(key, input_key, &self.draft) {
@@ -790,7 +790,7 @@ impl PromptEditor {
             return;
         }
         let printable = printable_from_input(raw);
-        if !printable.is_empty() && !key.ctrl && !key.meta {
+        if !printable.is_empty() && !key.intersects(KeyFlags::CTRL | KeyFlags::META) {
             self.update(|d| insert_text(d, &printable), cb);
         }
     }

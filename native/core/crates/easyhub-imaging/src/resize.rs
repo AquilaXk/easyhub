@@ -60,9 +60,9 @@ impl Taps {
         let scale = f64::from(in_len) / f64::from(out_len);
         let last = i64::from(in_len) - 1;
         let mut offsets = Vec::with_capacity(out_len as usize + 1);
-        let mut entries = Vec::new();
         offsets.push(0);
         if scale < 1.0 {
+            let mut entries = Vec::with_capacity(out_len as usize * 4);
             for out in 0..out_len {
                 let center = (f64::from(out) + 0.5) * scale - 0.5;
                 let base = center.floor();
@@ -75,6 +75,8 @@ impl Taps {
         }
         let filter_scale = scale.max(1.0);
         let support = 3.0 * filter_scale;
+        let taps_per_out = (2.0 * support).ceil() as usize + 1;
+        let mut entries = Vec::with_capacity(out_len as usize * taps_per_out);
         for out in 0..out_len {
             let center = (f64::from(out) + 0.5) * scale - 0.5;
             let first = (center - support).ceil() as i64;
@@ -100,38 +102,37 @@ impl Taps {
     }
 }
 
-/// Resamples the x axis: `h` rows of `w_in` pixels become rows of `out_w` pixels. `load` reads pixel `index` into
-/// `px` (as many values as `channels`).
-fn pass_x(load: impl Fn(usize, &mut [f32; 4]), w_in: usize, h: usize, out_w: usize, channels: usize, taps: &Taps) -> Vec<f32> {
-    let mut out = vec![0f32; out_w * h * channels];
-    let mut px = [0f32; 4];
+/// Resamples the x axis: `h` rows of `w_in` pixels become rows of `out_w` pixels.
+fn pass_x<const C: usize>(load: impl Fn(usize) -> [f32; C], w_in: usize, h: usize, out_w: usize, taps: &Taps) -> Vec<f32> {
+    let mut out = vec![0f32; out_w * h * C];
     for y in 0..h {
-        for ox in 0..out_w {
-            let mut acc = [0f32; 4];
+        let row_in = y * w_in;
+        let row_out = &mut out[y * out_w * C..(y + 1) * out_w * C];
+        for (ox, dst) in row_out.as_chunks_mut::<C>().0.iter_mut().enumerate() {
+            let mut acc = [0f32; C];
             for &(ix, weight) in taps.of(ox) {
-                load(y * w_in + ix as usize, &mut px);
-                for c in 0..channels {
+                let px = load(row_in + ix as usize);
+                for c in 0..C {
                     acc[c] += weight * px[c];
                 }
             }
-            let at = (y * out_w + ox) * channels;
-            out[at..at + channels].copy_from_slice(&acc[..channels]);
+            *dst = acc;
         }
     }
     out
 }
 
 /// Resamples the y axis: `w` columns of `h_in` pixels become columns of `out_h` pixels.
-fn pass_y(load: impl Fn(usize, &mut [f32; 4]), w: usize, out_h: usize, channels: usize, taps: &Taps) -> Vec<f32> {
-    let mut out = vec![0f32; w * out_h * channels];
-    let mut px = [0f32; 4];
+fn pass_y<const C: usize>(load: impl Fn(usize) -> [f32; C], w: usize, out_h: usize, taps: &Taps) -> Vec<f32> {
+    let mut out = vec![0f32; w * out_h * C];
     for oy in 0..out_h {
-        let row = &mut out[oy * w * channels..(oy + 1) * w * channels];
+        let row = &mut out[oy * w * C..(oy + 1) * w * C];
         for &(iy, weight) in taps.of(oy) {
-            for x in 0..w {
-                load(iy as usize * w + x, &mut px);
-                for c in 0..channels {
-                    row[x * channels + c] += weight * px[c];
+            let row_in = iy as usize * w;
+            for (x, dst) in row.as_chunks_mut::<C>().0.iter_mut().enumerate() {
+                let px = load(row_in + x);
+                for c in 0..C {
+                    dst[c] += weight * px[c];
                 }
             }
         }
@@ -140,10 +141,30 @@ fn pass_y(load: impl Fn(usize, &mut [f32; 4]), w: usize, out_h: usize, channels:
 }
 
 /// A loader over the floats an earlier pass left.
-fn from_floats(buffer: &[f32], channels: usize) -> impl Fn(usize, &mut [f32; 4]) + '_ {
-    move |index, px| {
-        let at = index * channels;
-        px[..channels].copy_from_slice(&buffer[at..at + channels]);
+#[inline(always)]
+fn from_floats<const C: usize>(buffer: &[f32]) -> impl Fn(usize) -> [f32; C] + '_ {
+    move |index| {
+        let at = index * C;
+        std::array::from_fn(|c| buffer[at + c])
+    }
+}
+
+fn resample_both<const C: usize>(
+    source: impl Fn(usize) -> [f32; C],
+    w_in: usize,
+    h_in: usize,
+    out_w: usize,
+    out_h: usize,
+    taps_x: &Taps,
+    taps_y: &Taps,
+) -> Vec<f32> {
+    // Whichever axis shrinks the working buffer more goes first.
+    if out_w * h_in <= w_in * out_h {
+        let wide = pass_x::<C>(source, w_in, h_in, out_w, taps_x);
+        pass_y::<C>(from_floats::<C>(&wide), out_w, out_h, taps_y)
+    } else {
+        let tall = pass_y::<C>(source, w_in, out_h, taps_y);
+        pass_x::<C>(from_floats::<C>(&tall), w_in, out_h, out_w, taps_x)
     }
 }
 
@@ -158,34 +179,43 @@ pub(crate) fn fit_inside_view(raster: &Raster, box_width: u32, box_height: u32, 
     if (out_w, out_h) == (raster.width, raster.height) {
         return Cow::Borrowed(raster);
     }
-    let channels = raster.channels();
-    let premultiply = raster.has_alpha;
-    let source = |index: usize, px: &mut [f32; 4]| {
-        let at = index * channels;
-        if premultiply {
-            let alpha = f32::from(raster.data[at + 3]) / 255.0;
-            for (c, slot) in px.iter_mut().take(3).enumerate() {
-                *slot = f32::from(raster.data[at + c]) * alpha;
-            }
-            px[3] = f32::from(raster.data[at + 3]);
-        } else {
-            for (c, slot) in px.iter_mut().take(channels).enumerate() {
-                *slot = f32::from(raster.data[at + c]);
-            }
-        }
-    };
     let (w_in, h_in) = (raster.width as usize, raster.height as usize);
     let taps_x = Taps::new(raster.width, out_w);
     let taps_y = Taps::new(raster.height, out_h);
-    // Whichever axis shrinks the working buffer more goes first.
-    let floats = if out_w as usize * h_in <= w_in * out_h as usize {
-        let wide = pass_x(source, w_in, h_in, out_w as usize, channels, &taps_x);
-        pass_y(from_floats(&wide, channels), out_w as usize, out_h as usize, channels, &taps_y)
+    let data = if raster.has_alpha {
+        let src = &raster.data;
+        let floats = resample_both::<4>(
+            |index| {
+                let at = index * 4;
+                let a = f32::from(src[at + 3]);
+                let alpha = a / 255.0;
+                [f32::from(src[at]) * alpha, f32::from(src[at + 1]) * alpha, f32::from(src[at + 2]) * alpha, a]
+            },
+            w_in,
+            h_in,
+            out_w as usize,
+            out_h as usize,
+            &taps_x,
+            &taps_y,
+        );
+        quantize(&floats, 4, true)
     } else {
-        let tall = pass_y(source, w_in, out_h as usize, channels, &taps_y);
-        pass_x(from_floats(&tall, channels), w_in, out_h as usize, out_w as usize, channels, &taps_x)
+        let src = &raster.data;
+        let floats = resample_both::<3>(
+            |index| {
+                let at = index * 3;
+                [f32::from(src[at]), f32::from(src[at + 1]), f32::from(src[at + 2])]
+            },
+            w_in,
+            h_in,
+            out_w as usize,
+            out_h as usize,
+            &taps_x,
+            &taps_y,
+        );
+        quantize(&floats, 3, false)
     };
-    Cow::Owned(Raster { width: out_w, height: out_h, has_alpha: raster.has_alpha, data: quantize(&floats, channels, premultiply) })
+    Cow::Owned(Raster { width: out_w, height: out_h, has_alpha: raster.has_alpha, data })
 }
 
 fn to_byte(value: f32) -> u8 {

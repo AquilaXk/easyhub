@@ -341,12 +341,12 @@ impl LineEditor {
 
     fn key(&mut self, input: &str, key: &KeyFlags) -> Vec<Effect> {
         let lower = input.to_lowercase();
-        if !(key.meta && lower == "y") {
+        if !(key.meta() && lower == "y") {
             self.yanking = false;
         }
         // Up and Down (without a modifier) walk the history matching the text before the cursor; any other key ends the walk's
         // search.
-        if (key.up_arrow || key.down_arrow) && !key.ctrl && !key.meta && !key.shift {
+        if key.intersects(KeyFlags::UP_ARROW | KeyFlags::DOWN_ARROW) && !key.intersects(KeyFlags::CTRL | KeyFlags::META | KeyFlags::SHIFT) {
             if self.search.is_none() {
                 self.search = Some(self.line[..self.cursor].to_owned());
             }
@@ -364,28 +364,28 @@ impl LineEditor {
             }
             _ => {}
         }
-        if key.escape {
+        if key.escape() {
             return Vec::new();
         }
-        if key.return_key || (key.ctrl && matches!(lower.as_str(), "j" | "m")) {
+        if key.return_key() || (key.ctrl() && matches!(lower.as_str(), "j" | "m")) {
             return vec![Effect::Submit];
         }
-        if key.ctrl && key.shift && (key.backspace || key.delete) {
-            if key.backspace {
+        if key.contains(KeyFlags::CTRL | KeyFlags::SHIFT) && key.intersects(KeyFlags::BACKSPACE | KeyFlags::DELETE) {
+            if key.backspace() {
                 self.delete_line_left();
             } else {
                 self.delete_line_right();
             }
             return vec![Effect::Redraw];
         }
-        if key.ctrl {
-            if key.backspace {
+        if key.ctrl() {
+            if key.backspace() {
                 self.delete_word_left();
-            } else if key.delete {
+            } else if key.delete() {
                 self.delete_word_right();
-            } else if key.left_arrow {
+            } else if key.left_arrow() {
                 return self.move_to(word_left(&self.line, self.cursor));
-            } else if key.right_arrow {
+            } else if key.right_arrow() {
                 return self.move_to(word_right(&self.line, self.cursor));
             } else {
                 match lower.as_str() {
@@ -410,10 +410,10 @@ impl LineEditor {
             }
             return vec![Effect::Redraw];
         }
-        if key.meta {
-            if key.backspace {
+        if key.meta() {
+            if key.backspace() {
                 self.delete_word_left();
-            } else if key.delete {
+            } else if key.delete() {
                 self.delete_word_right();
             } else {
                 match lower.as_str() {
@@ -426,26 +426,26 @@ impl LineEditor {
             }
             return vec![Effect::Redraw];
         }
-        if key.backspace {
+        if key.backspace() {
             self.delete_left();
-        } else if key.delete {
+        } else if key.delete() {
             self.delete_right();
-        } else if key.left_arrow {
+        } else if key.left_arrow() {
             return self.move_to(prev_boundary(&self.line, self.cursor));
-        } else if key.right_arrow {
+        } else if key.right_arrow() {
             return self.move_to(next_boundary(&self.line, self.cursor));
-        } else if key.home {
+        } else if key.home() {
             return self.move_to(0);
-        } else if key.end {
+        } else if key.end() {
             return self.move_to(self.line.len());
-        } else if key.up_arrow {
+        } else if key.up_arrow() {
             self.history_prev();
-        } else if key.down_arrow {
+        } else if key.down_arrow() {
             self.history_next();
-        } else if key.tab {
+        } else if key.tab() {
             // No completer: the tab is typed.
             self.insert("\t");
-        } else if key.page_up || key.page_down {
+        } else if key.intersects(KeyFlags::PAGE_UP | KeyFlags::PAGE_DOWN) {
             return Vec::new();
         } else {
             let typed: String = input.chars().filter(|c| !c.is_control()).collect();
@@ -570,31 +570,29 @@ mod tests {
 
     use super::*;
 
-    fn key(input: &str, set: impl FnOnce(&mut KeyFlags)) -> InputEvent {
-        let mut flags = KeyFlags::default();
-        set(&mut flags);
+    fn key(input: &str, flags: KeyFlags) -> InputEvent {
         InputEvent::Key { input: input.to_owned(), key: flags }
     }
 
     fn type_text(editor: &mut LineEditor, text: &str) {
-        editor.apply(&key(text, |_| {}));
+        editor.apply(&key(text, KeyFlags::EMPTY));
     }
 
     fn ctrl(editor: &mut LineEditor, letter: &str) -> Vec<Effect> {
-        editor.apply(&key(letter, |flags| flags.ctrl = true))
+        editor.apply(&key(letter, KeyFlags::CTRL))
     }
 
     fn meta(editor: &mut LineEditor, letter: &str) -> Vec<Effect> {
-        editor.apply(&key(letter, |flags| flags.meta = true))
+        editor.apply(&key(letter, KeyFlags::META))
     }
 
-    fn named(editor: &mut LineEditor, set: impl FnOnce(&mut KeyFlags)) -> Vec<Effect> {
-        editor.apply(&key("", set))
+    fn named(editor: &mut LineEditor, flags: KeyFlags) -> Vec<Effect> {
+        editor.apply(&key("", flags))
     }
 
     fn enter(editor: &mut LineEditor, line: &str) -> String {
         type_text(editor, line);
-        assert_eq!(named(editor, |flags| flags.return_key = true), vec![Effect::Submit]);
+        assert_eq!(named(editor, KeyFlags::RETURN_KEY), vec![Effect::Submit]);
         editor.take()
     }
 
@@ -630,11 +628,8 @@ mod tests {
     fn words_are_runs_of_word_characters_or_of_punctuation_as_readline_matches_them() {
         let mut editor = LineEditor::new();
         type_text(&mut editor, "alpha beta gamma");
-        named(&mut editor, |flags| flags.left_arrow = true);
-        named(&mut editor, |flags| {
-            flags.left_arrow = true;
-            flags.ctrl = true;
-        });
+        named(&mut editor, KeyFlags::LEFT_ARROW);
+        named(&mut editor, KeyFlags::LEFT_ARROW | KeyFlags::CTRL);
         type_text(&mut editor, "|");
         assert_eq!(editor.line(), "alpha beta |gamma");
         meta(&mut editor, "b");
@@ -648,22 +643,18 @@ mod tests {
         assert_eq!(path.line(), "cd foo.bar/");
         ctrl(&mut path, "w");
         assert_eq!(path.line(), "cd foo.bar");
-        named(&mut path, |flags| flags.home = true);
+        named(&mut path, KeyFlags::HOME);
         meta(&mut path, "f");
         meta(&mut path, "f");
         type_text(&mut path, "^");
         assert_eq!(path.line(), "cd foo^.bar");
-        named(&mut path, |flags| flags.home = true);
-        named(&mut path, |flags| flags.delete = true);
+        named(&mut path, KeyFlags::HOME);
+        named(&mut path, KeyFlags::DELETE);
         assert_eq!(path.line(), "d foo^.bar");
-        named(&mut path, |flags| flags.end = true);
-        named(&mut path, |flags| flags.backspace = true);
+        named(&mut path, KeyFlags::END);
+        named(&mut path, KeyFlags::BACKSPACE);
         assert_eq!(path.line(), "d foo^.ba");
-        named(&mut path, |flags| {
-            flags.backspace = true;
-            flags.ctrl = true;
-            flags.shift = true;
-        });
+        named(&mut path, KeyFlags::BACKSPACE | KeyFlags::CTRL | KeyFlags::SHIFT);
         assert_eq!(path.line(), "");
     }
 
@@ -673,7 +664,7 @@ mod tests {
         type_text(&mut swap, "abc");
         ctrl(&mut swap, "t");
         assert_eq!(swap.line(), "acb");
-        named(&mut swap, |flags| flags.tab = true);
+        named(&mut swap, KeyFlags::TAB);
         assert_eq!(swap.line(), "acb\t");
         assert_eq!(locate(2, "acb\t", 20), Place { row: 0, column: 8, pending: false });
         // A tab never wraps: it stops at the last column, where the next character is written and the row waits to wrap.
@@ -707,7 +698,7 @@ mod tests {
         let mut editor = LineEditor::new();
         type_text(&mut editor, "ab");
         type_text(&mut editor, "c");
-        named(&mut editor, |flags| flags.backspace = true);
+        named(&mut editor, KeyFlags::BACKSPACE);
         assert_eq!(editor.line(), "ab");
         type_text(&mut editor, "\u{1f}");
         assert_eq!(editor.line(), "abc");
@@ -728,20 +719,20 @@ mod tests {
         }
         assert_eq!(editor.history(), ["two", "one"]);
         assert!(editor.is_empty());
-        named(&mut editor, |flags| flags.up_arrow = true);
+        named(&mut editor, KeyFlags::UP_ARROW);
         assert_eq!(editor.line(), "two");
-        named(&mut editor, |flags| flags.up_arrow = true);
+        named(&mut editor, KeyFlags::UP_ARROW);
         assert_eq!(editor.line(), "one");
         // Past the oldest entry the line is the search text (empty here); Down comes back.
-        named(&mut editor, |flags| flags.up_arrow = true);
+        named(&mut editor, KeyFlags::UP_ARROW);
         assert_eq!(editor.line(), "");
-        named(&mut editor, |flags| flags.down_arrow = true);
+        named(&mut editor, KeyFlags::DOWN_ARROW);
         assert_eq!(editor.line(), "one");
-        named(&mut editor, |flags| flags.down_arrow = true);
+        named(&mut editor, KeyFlags::DOWN_ARROW);
         assert_eq!(editor.line(), "two");
-        named(&mut editor, |flags| flags.down_arrow = true);
+        named(&mut editor, KeyFlags::DOWN_ARROW);
         assert_eq!(editor.line(), "");
-        named(&mut editor, |flags| flags.down_arrow = true);
+        named(&mut editor, KeyFlags::DOWN_ARROW);
         assert_eq!(editor.line(), "");
         ctrl(&mut editor, "p");
         assert_eq!(editor.line(), "two");
@@ -754,17 +745,17 @@ mod tests {
             enter(&mut editor, line);
         }
         type_text(&mut editor, "git");
-        named(&mut editor, |flags| flags.up_arrow = true);
+        named(&mut editor, KeyFlags::UP_ARROW);
         assert_eq!(editor.line(), "git log");
-        named(&mut editor, |flags| flags.up_arrow = true);
+        named(&mut editor, KeyFlags::UP_ARROW);
         assert_eq!(editor.line(), "git status");
-        named(&mut editor, |flags| flags.up_arrow = true);
+        named(&mut editor, KeyFlags::UP_ARROW);
         assert_eq!(editor.line(), "git");
-        named(&mut editor, |flags| flags.down_arrow = true);
+        named(&mut editor, KeyFlags::DOWN_ARROW);
         assert_eq!(editor.line(), "git status");
-        named(&mut editor, |flags| flags.down_arrow = true);
+        named(&mut editor, KeyFlags::DOWN_ARROW);
         assert_eq!(editor.line(), "git log");
-        named(&mut editor, |flags| flags.down_arrow = true);
+        named(&mut editor, KeyFlags::DOWN_ARROW);
         assert_eq!(editor.line(), "git");
     }
 
@@ -784,7 +775,7 @@ mod tests {
         assert_eq!(editor.apply(&InputEvent::Paste("x\r\ny\u{1b}z\tw".to_owned())), vec![Effect::Redraw]);
         assert_eq!(editor.line(), "ax\nyz\tw");
         assert!(editor.apply(&InputEvent::Paste(String::new())).is_empty());
-        assert_eq!(named(&mut editor, |flags| flags.return_key = true), vec![Effect::Submit]);
+        assert_eq!(named(&mut editor, KeyFlags::RETURN_KEY), vec![Effect::Submit]);
         assert_eq!(editor.take(), "ax\nyz\tw");
     }
 
@@ -833,7 +824,7 @@ mod tests {
     fn finishing_a_line_moves_below_it_and_a_cursor_in_the_middle_of_a_wrapped_line_is_placed() {
         let mut editor = LineEditor::new();
         type_text(&mut editor, "abcdefghij");
-        named(&mut editor, |flags| flags.home = true);
+        named(&mut editor, KeyFlags::HOME);
         let paint = editor.paint("> ", 6);
         let grid = screen(6, 6, &[paint.clone()]);
         assert_eq!(grid.cursor(), (2, 0));

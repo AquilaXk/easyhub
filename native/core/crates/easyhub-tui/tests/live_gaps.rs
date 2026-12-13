@@ -120,7 +120,7 @@ fn key() -> KeyFlags {
 }
 
 fn escape() -> KeyFlags {
-    KeyFlags { escape: true, ..KeyFlags::default() }
+    KeyFlags::ESCAPE
 }
 
 fn epoch_ms() -> u64 {
@@ -169,7 +169,7 @@ fn the_api_key_prompt_takes_typing_masks_it_and_escape_cancels_the_login() {
     let at = rows.iter().find(|row| row.contains("API key >")).unwrap_or_else(|| panic!("no key prompt\n{}", rows.join("\n")));
     assert_eq!(at.matches('*').count(), 4, "four masked characters: {at:?}");
     assert!(!rows.iter().any(|row| row.contains("sk-1")), "the key is not on screen");
-    h.app.on_key("", &KeyFlags { backspace: true, ..KeyFlags::default() });
+    h.app.on_key("", &KeyFlags::BACKSPACE);
     h.app.prompt_paste("abc");
     let rows = h.screen();
     let at = rows.iter().find(|row| row.contains("API key >")).expect("the key prompt");

@@ -190,7 +190,7 @@ impl InspectorState {
             self.fit = !self.fit;
             return InspectorEffect::None;
         }
-        if key.backspace || key.left_arrow {
+        if key.intersects(KeyFlags::BACKSPACE | KeyFlags::LEFT_ARROW) {
             self.request += 1;
             if self.preview.is_some() {
                 self.preview = None;
@@ -200,17 +200,17 @@ impl InspectorState {
             }
             return InspectorEffect::None;
         }
-        if key.return_key && self.preview.is_none() {
+        if key.return_key() && self.preview.is_none() {
             return self.open_entry(props);
         }
         let visible = props.visible_rows(!self.category.is_empty()) as i64;
-        let delta: i64 = if key.up_arrow {
+        let delta: i64 = if key.up_arrow() {
             -1
-        } else if key.down_arrow {
+        } else if key.down_arrow() {
             1
-        } else if key.page_up {
+        } else if key.page_up() {
             -visible
-        } else if key.page_down {
+        } else if key.page_down() {
             visible
         } else {
             0

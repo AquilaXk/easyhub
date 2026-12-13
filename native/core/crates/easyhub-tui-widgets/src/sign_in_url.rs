@@ -39,7 +39,7 @@ pub enum CopyMethod {
 
 /// `isSignInCopyKey(input, key)`.
 pub fn is_sign_in_copy_key(input: &str, key: &KeyFlags) -> bool {
-    key.ctrl && input.to_lowercase() == "y"
+    key.ctrl() && input.to_lowercase() == "y"
 }
 
 /// `signInUrlNote(status)`: the copy-key note, or what the last copy did.
@@ -157,7 +157,7 @@ mod tests {
         assert_eq!(copy_url("u", |_| Ok(CopyMethod::System)), Some(CopyStatus::Copied));
         assert_eq!(copy_url("u", |_| Err("none".to_owned())), Some(CopyStatus::Failed));
         assert_eq!(copy_url("", |_| Ok(CopyMethod::System)), None);
-        assert!(is_sign_in_copy_key("Y", &KeyFlags { ctrl: true, ..KeyFlags::default() }));
+        assert!(is_sign_in_copy_key("Y", &KeyFlags::CTRL));
         assert!(!is_sign_in_copy_key("y", &KeyFlags::default()));
     }
 }

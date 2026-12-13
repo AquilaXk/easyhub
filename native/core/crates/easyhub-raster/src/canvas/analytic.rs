@@ -74,35 +74,68 @@ fn valid_unit_divide(mut numer: f32, mut denom: f32) -> Option<f32> {
     if ratio.is_nan() || ratio == 0.0 { None } else { Some(ratio) }
 }
 
+/// Fixed-capacity stack buffer avoiding per-segment heap allocations during path chopping.
+struct StackBuf<T, const N: usize> {
+    items: [T; N],
+    len: usize,
+}
+
+impl<T: Copy, const N: usize> StackBuf<T, N> {
+    #[inline(always)]
+    fn new(fill: T) -> Self {
+        Self { items: [fill; N], len: 0 }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, value: T) {
+        debug_assert!(self.len < N);
+        self.items[self.len] = value;
+        self.len += 1;
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[T] {
+        &self.items[..self.len]
+    }
+}
+
 /// `SkFindUnitQuadRoots`: the roots of `a t^2 + b t + c` strictly between 0 and 1, ascending and distinct.
-fn unit_quad_roots(a: f32, b: f32, c: f32) -> Vec<f32> {
+fn unit_quad_roots(a: f32, b: f32, c: f32) -> StackBuf<f32, 2> {
+    let mut roots = StackBuf::new(0.0f32);
     if a == 0.0 {
-        return valid_unit_divide(-c, b).into_iter().collect();
+        if let Some(r) = valid_unit_divide(-c, b) {
+            roots.push(r);
+        }
+        return roots;
     }
     let discriminant = f64::from(b) * f64::from(b) - 4.0 * f64::from(a) * f64::from(c);
     if discriminant < 0.0 {
-        return Vec::new();
+        return roots;
     }
     let root = discriminant.sqrt() as f32;
     if !root.is_finite() {
-        return Vec::new();
+        return roots;
     }
     let q = if b < 0.0 { -(b - root) / 2.0 } else { -(b + root) / 2.0 };
-    let mut roots: Vec<f32> = Vec::new();
-    roots.extend(valid_unit_divide(q, a));
-    roots.extend(valid_unit_divide(c, q));
-    if roots.len() == 2 {
-        if roots[0] > roots[1] {
-            roots.swap(0, 1);
-        } else if roots[0] == roots[1] {
-            roots.pop();
+    if let Some(r) = valid_unit_divide(q, a) {
+        roots.push(r);
+    }
+    if let Some(r) = valid_unit_divide(c, q) {
+        roots.push(r);
+    }
+    if roots.len == 2 {
+        if roots.items[0] > roots.items[1] {
+            roots.items.swap(0, 1);
+        } else if roots.items[0] == roots.items[1] {
+            roots.len = 1;
         }
     }
     roots
 }
 
 /// `SkChopQuadAtYExtrema`: the quad as one or two pieces whose y is monotonic.
-fn chop_quad(p: [Point; 3]) -> Vec<[Point; 3]> {
+fn chop_quad(p: [Point; 3]) -> StackBuf<[Point; 3], 2> {
+    let mut out = StackBuf::new([(0.0, 0.0); 3]);
     let (a, mut b, c) = (p[0].1, p[1].1, p[2].1);
     let ab = a - b;
     let mut bc = b - c;
@@ -115,11 +148,14 @@ fn chop_quad(p: [Point; 3]) -> Vec<[Point; 3]> {
             let p12 = interpolate(p[1], p[2], t);
             let mid = interpolate(p01, p12, t);
             // The control points beside the extremum take its y.
-            return vec![[p[0], (p01.0, mid.1), mid], [mid, (p12.0, mid.1), p[2]]];
+            out.push([p[0], (p01.0, mid.1), mid]);
+            out.push([mid, (p12.0, mid.1), p[2]]);
+            return out;
         }
         b = if (a - b).abs() < (b - c).abs() { a } else { c };
     }
-    vec![[(p[0].0, a), (p[1].0, b), (p[2].0, c)]]
+    out.push([(p[0].0, a), (p[1].0, b), (p[2].0, c)]);
+    out
 }
 
 /// `SkChopCubicAt` at one parameter.
@@ -135,13 +171,15 @@ fn chop_cubic_at(p: [Point; 4], t: f32) -> ([Point; 4], [Point; 4]) {
 
 /// `SkChopCubicAtYExtrema`: the cubic as up to three pieces whose y is monotonic, the control points beside an extremum
 /// flattened onto it.
-fn chop_cubic(p: [Point; 4]) -> Vec<[Point; 4]> {
+fn chop_cubic(p: [Point; 4]) -> StackBuf<[Point; 4], 3> {
+    let mut pieces = StackBuf::new([(0.0, 0.0); 4]);
     let (a, b, c, d) = (p[0].1, p[1].1, p[2].1, p[3].1);
-    let roots = unit_quad_roots(d - a + 3.0 * (b - c), 2.0 * (a - b - b + c), b - a);
+    let roots_buf = unit_quad_roots(d - a + 3.0 * (b - c), 2.0 * (a - b - b + c), b - a);
+    let roots = roots_buf.as_slice();
     if roots.is_empty() {
-        return vec![p];
+        pieces.push(p);
+        return pieces;
     }
-    let mut pieces: Vec<[Point; 4]> = Vec::new();
     let mut rest = p;
     let mut t = roots[0];
     for index in 0..roots.len() {
@@ -161,12 +199,12 @@ fn chop_cubic(p: [Point; 4]) -> Vec<[Point; 4]> {
         }
     }
     for at in 0..roots.len().min(2) {
-        if at + 1 >= pieces.len() {
+        if at + 1 >= pieces.len {
             break;
         }
-        let extremum = pieces[at][3].1;
-        pieces[at][2].1 = extremum;
-        pieces[at + 1][1].1 = extremum;
+        let extremum = pieces.items[at][3].1;
+        pieces.items[at][2].1 = extremum;
+        pieces.items[at + 1][1].1 = extremum;
     }
     pieces
 }
@@ -466,13 +504,13 @@ fn edges(path: &Path) -> Vec<Edge> {
                 last = (p.x, p.y);
             }
             PathSegment::QuadTo(c, p) => {
-                for piece in chop_quad([last, (c.x, c.y), (p.x, p.y)]) {
+                for &piece in chop_quad([last, (c.x, c.y), (p.x, p.y)]).as_slice() {
                     quad_edges(&mut out, piece);
                 }
                 last = (p.x, p.y);
             }
             PathSegment::CubicTo(c1, c2, p) => {
-                for piece in chop_cubic([last, (c1.x, c1.y), (c2.x, c2.y), (p.x, p.y)]) {
+                for &piece in chop_cubic([last, (c1.x, c1.y), (c2.x, c2.y), (p.x, p.y)]).as_slice() {
                     cubic_edges(&mut out, piece);
                 }
                 last = (p.x, p.y);

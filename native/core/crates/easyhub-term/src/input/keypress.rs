@@ -34,29 +34,234 @@ pub struct Keypress {
 }
 
 /// The flags a handler receives next to the input text: what `useInput` builds from a keypress.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct KeyFlags {
-    pub up_arrow: bool,
-    pub down_arrow: bool,
-    pub left_arrow: bool,
-    pub right_arrow: bool,
-    pub page_down: bool,
-    pub page_up: bool,
-    pub home: bool,
-    pub end: bool,
-    pub return_key: bool,
-    pub escape: bool,
-    pub ctrl: bool,
-    pub shift: bool,
-    pub tab: bool,
-    pub backspace: bool,
-    pub delete: bool,
-    pub meta: bool,
-    pub super_key: bool,
-    pub hyper: bool,
-    pub caps_lock: bool,
-    pub num_lock: bool,
-    pub event_type: Option<KeyEventType>,
+///
+/// Packs all 20 boolean flags (bits 0..20) and `Option<KeyEventType>` (bits 20..22) into a single `u32`.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeyFlags(u32);
+
+impl KeyFlags {
+    pub const EMPTY: Self = Self(0);
+    pub const UP_ARROW: Self = Self(1 << 0);
+    pub const DOWN_ARROW: Self = Self(1 << 1);
+    pub const LEFT_ARROW: Self = Self(1 << 2);
+    pub const RIGHT_ARROW: Self = Self(1 << 3);
+    pub const PAGE_DOWN: Self = Self(1 << 4);
+    pub const PAGE_UP: Self = Self(1 << 5);
+    pub const HOME: Self = Self(1 << 6);
+    pub const END: Self = Self(1 << 7);
+    pub const RETURN_KEY: Self = Self(1 << 8);
+    pub const ESCAPE: Self = Self(1 << 9);
+    pub const CTRL: Self = Self(1 << 10);
+    pub const SHIFT: Self = Self(1 << 11);
+    pub const TAB: Self = Self(1 << 12);
+    pub const BACKSPACE: Self = Self(1 << 13);
+    pub const DELETE: Self = Self(1 << 14);
+    pub const META: Self = Self(1 << 15);
+    pub const SUPER_KEY: Self = Self(1 << 16);
+    pub const HYPER: Self = Self(1 << 17);
+    pub const CAPS_LOCK: Self = Self(1 << 18);
+    pub const NUM_LOCK: Self = Self(1 << 19);
+    pub const ANY_ARROW: Self = Self(Self::UP_ARROW.0 | Self::DOWN_ARROW.0 | Self::LEFT_ARROW.0 | Self::RIGHT_ARROW.0);
+
+    // WHY: Two bits encode the 4 states of `Option<KeyEventType>` (0=None, 1=Press, 2=Repeat, 3=Release)
+    // immediately above the 20 boolean flag bits so `KeyFlags` stays 4 bytes.
+    const EVENT_TYPE_SHIFT: u32 = 20;
+    const EVENT_TYPE_MASK: u32 = 0b11 << Self::EVENT_TYPE_SHIFT;
+
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        let flags = (self.0 | other.0) & !Self::EVENT_TYPE_MASK;
+        let event = if (other.0 & Self::EVENT_TYPE_MASK) != 0 { other.0 & Self::EVENT_TYPE_MASK } else { self.0 & Self::EVENT_TYPE_MASK };
+        Self(flags | event)
+    }
+
+    #[inline]
+    pub fn insert(&mut self, other: Self) {
+        *self = self.union(other);
+    }
+
+    #[inline]
+    pub const fn with_event_type(self, event_type: Option<KeyEventType>) -> Self {
+        let tag = match event_type {
+            None => 0,
+            Some(KeyEventType::Press) => 1,
+            Some(KeyEventType::Repeat) => 2,
+            Some(KeyEventType::Release) => 3,
+        };
+        Self((self.0 & !Self::EVENT_TYPE_MASK) | (tag << Self::EVENT_TYPE_SHIFT))
+    }
+
+    #[inline]
+    pub const fn event_type(self) -> Option<KeyEventType> {
+        match (self.0 & Self::EVENT_TYPE_MASK) >> Self::EVENT_TYPE_SHIFT {
+            1 => Some(KeyEventType::Press),
+            2 => Some(KeyEventType::Repeat),
+            3 => Some(KeyEventType::Release),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn up_arrow(self) -> bool {
+        self.intersects(Self::UP_ARROW)
+    }
+    #[inline]
+    pub const fn down_arrow(self) -> bool {
+        self.intersects(Self::DOWN_ARROW)
+    }
+    #[inline]
+    pub const fn left_arrow(self) -> bool {
+        self.intersects(Self::LEFT_ARROW)
+    }
+    #[inline]
+    pub const fn right_arrow(self) -> bool {
+        self.intersects(Self::RIGHT_ARROW)
+    }
+    #[inline]
+    pub const fn page_down(self) -> bool {
+        self.intersects(Self::PAGE_DOWN)
+    }
+    #[inline]
+    pub const fn page_up(self) -> bool {
+        self.intersects(Self::PAGE_UP)
+    }
+    #[inline]
+    pub const fn home(self) -> bool {
+        self.intersects(Self::HOME)
+    }
+    #[inline]
+    pub const fn end(self) -> bool {
+        self.intersects(Self::END)
+    }
+    #[inline]
+    pub const fn return_key(self) -> bool {
+        self.intersects(Self::RETURN_KEY)
+    }
+    #[inline]
+    pub const fn escape(self) -> bool {
+        self.intersects(Self::ESCAPE)
+    }
+    #[inline]
+    pub const fn ctrl(self) -> bool {
+        self.intersects(Self::CTRL)
+    }
+    #[inline]
+    pub const fn shift(self) -> bool {
+        self.intersects(Self::SHIFT)
+    }
+    #[inline]
+    pub const fn tab(self) -> bool {
+        self.intersects(Self::TAB)
+    }
+    #[inline]
+    pub const fn backspace(self) -> bool {
+        self.intersects(Self::BACKSPACE)
+    }
+    #[inline]
+    pub const fn delete(self) -> bool {
+        self.intersects(Self::DELETE)
+    }
+    #[inline]
+    pub const fn meta(self) -> bool {
+        self.intersects(Self::META)
+    }
+    #[inline]
+    pub const fn super_key(self) -> bool {
+        self.intersects(Self::SUPER_KEY)
+    }
+    #[inline]
+    pub const fn hyper(self) -> bool {
+        self.intersects(Self::HYPER)
+    }
+    #[inline]
+    pub const fn caps_lock(self) -> bool {
+        self.intersects(Self::CAPS_LOCK)
+    }
+    #[inline]
+    pub const fn num_lock(self) -> bool {
+        self.intersects(Self::NUM_LOCK)
+    }
+}
+
+impl std::ops::BitOr for KeyFlags {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
+    }
+}
+
+impl std::ops::BitOrAssign for KeyFlags {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        *self = self.union(rhs);
+    }
+}
+
+impl std::fmt::Debug for KeyFlags {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const NAMES: [(KeyFlags, &str); 20] = [
+            (KeyFlags::UP_ARROW, "UP_ARROW"),
+            (KeyFlags::DOWN_ARROW, "DOWN_ARROW"),
+            (KeyFlags::LEFT_ARROW, "LEFT_ARROW"),
+            (KeyFlags::RIGHT_ARROW, "RIGHT_ARROW"),
+            (KeyFlags::PAGE_DOWN, "PAGE_DOWN"),
+            (KeyFlags::PAGE_UP, "PAGE_UP"),
+            (KeyFlags::HOME, "HOME"),
+            (KeyFlags::END, "END"),
+            (KeyFlags::RETURN_KEY, "RETURN_KEY"),
+            (KeyFlags::ESCAPE, "ESCAPE"),
+            (KeyFlags::CTRL, "CTRL"),
+            (KeyFlags::SHIFT, "SHIFT"),
+            (KeyFlags::TAB, "TAB"),
+            (KeyFlags::BACKSPACE, "BACKSPACE"),
+            (KeyFlags::DELETE, "DELETE"),
+            (KeyFlags::META, "META"),
+            (KeyFlags::SUPER_KEY, "SUPER_KEY"),
+            (KeyFlags::HYPER, "HYPER"),
+            (KeyFlags::CAPS_LOCK, "CAPS_LOCK"),
+            (KeyFlags::NUM_LOCK, "NUM_LOCK"),
+        ];
+        f.write_str("KeyFlags(")?;
+        let mut first = true;
+        for (flag, name) in NAMES {
+            if self.intersects(flag) {
+                if !first {
+                    f.write_str(" | ")?;
+                }
+                f.write_str(name)?;
+                first = false;
+            }
+        }
+        if first {
+            f.write_str("EMPTY")?;
+        }
+        if let Some(ev) = self.event_type() {
+            write!(f, ", event_type: {ev:?}")?;
+        }
+        f.write_str(")")
+    }
 }
 
 /// A cursor over the ASCII structure of a sequence. Every pattern the decoder recognises is ASCII, so it works on bytes.
@@ -367,35 +572,50 @@ pub fn decode_key(sequence: &str) -> (String, KeyFlags) {
     let mut key = key_flags(&keypress);
     let input = key_input(&keypress);
     if input.len() == 1 && input.as_bytes()[0].is_ascii_uppercase() {
-        key.shift = true;
+        key |= KeyFlags::SHIFT;
     }
     (input, key)
 }
 
 fn key_flags(keypress: &Keypress) -> KeyFlags {
-    KeyFlags {
-        up_arrow: keypress.name == "up",
-        down_arrow: keypress.name == "down",
-        left_arrow: keypress.name == "left",
-        right_arrow: keypress.name == "right",
-        page_down: keypress.name == "pagedown",
-        page_up: keypress.name == "pageup",
-        home: keypress.name == "home",
-        end: keypress.name == "end",
-        return_key: keypress.name == "return",
-        escape: keypress.name == "escape",
-        ctrl: keypress.ctrl,
-        shift: keypress.shift,
-        tab: keypress.name == "tab",
-        backspace: keypress.name == "backspace",
-        delete: keypress.name == "delete",
-        meta: keypress.meta,
-        super_key: keypress.sup,
-        hyper: keypress.hyper,
-        caps_lock: keypress.caps_lock,
-        num_lock: keypress.num_lock,
-        event_type: keypress.event_type,
+    let mut flags = match keypress.name.as_str() {
+        "up" => KeyFlags::UP_ARROW,
+        "down" => KeyFlags::DOWN_ARROW,
+        "left" => KeyFlags::LEFT_ARROW,
+        "right" => KeyFlags::RIGHT_ARROW,
+        "pagedown" => KeyFlags::PAGE_DOWN,
+        "pageup" => KeyFlags::PAGE_UP,
+        "home" => KeyFlags::HOME,
+        "end" => KeyFlags::END,
+        "return" => KeyFlags::RETURN_KEY,
+        "escape" => KeyFlags::ESCAPE,
+        "tab" => KeyFlags::TAB,
+        "backspace" => KeyFlags::BACKSPACE,
+        "delete" => KeyFlags::DELETE,
+        _ => KeyFlags::EMPTY,
+    };
+    if keypress.ctrl {
+        flags |= KeyFlags::CTRL;
     }
+    if keypress.shift {
+        flags |= KeyFlags::SHIFT;
+    }
+    if keypress.meta {
+        flags |= KeyFlags::META;
+    }
+    if keypress.sup {
+        flags |= KeyFlags::SUPER_KEY;
+    }
+    if keypress.hyper {
+        flags |= KeyFlags::HYPER;
+    }
+    if keypress.caps_lock {
+        flags |= KeyFlags::CAPS_LOCK;
+    }
+    if keypress.num_lock {
+        flags |= KeyFlags::NUM_LOCK;
+    }
+    flags.with_event_type(keypress.event_type)
 }
 
 fn key_input(keypress: &Keypress) -> String {
@@ -448,27 +668,27 @@ mod tests {
     use super::*;
 
     fn flags(names: &[&str]) -> KeyFlags {
-        let mut f = KeyFlags::default();
+        let mut f = KeyFlags::EMPTY;
         for name in names {
-            match *name {
-                "up" => f.up_arrow = true,
-                "down" => f.down_arrow = true,
-                "left" => f.left_arrow = true,
-                "right" => f.right_arrow = true,
-                "return" => f.return_key = true,
-                "escape" => f.escape = true,
-                "ctrl" => f.ctrl = true,
-                "shift" => f.shift = true,
-                "tab" => f.tab = true,
-                "backspace" => f.backspace = true,
-                "delete" => f.delete = true,
-                "meta" => f.meta = true,
-                "home" => f.home = true,
-                "end" => f.end = true,
-                "pageup" => f.page_up = true,
-                "pagedown" => f.page_down = true,
+            f |= match *name {
+                "up" => KeyFlags::UP_ARROW,
+                "down" => KeyFlags::DOWN_ARROW,
+                "left" => KeyFlags::LEFT_ARROW,
+                "right" => KeyFlags::RIGHT_ARROW,
+                "return" => KeyFlags::RETURN_KEY,
+                "escape" => KeyFlags::ESCAPE,
+                "ctrl" => KeyFlags::CTRL,
+                "shift" => KeyFlags::SHIFT,
+                "tab" => KeyFlags::TAB,
+                "backspace" => KeyFlags::BACKSPACE,
+                "delete" => KeyFlags::DELETE,
+                "meta" => KeyFlags::META,
+                "home" => KeyFlags::HOME,
+                "end" => KeyFlags::END,
+                "pageup" => KeyFlags::PAGE_UP,
+                "pagedown" => KeyFlags::PAGE_DOWN,
                 other => panic!("unknown flag {other}"),
-            }
+            };
         }
         f
     }
@@ -571,17 +791,49 @@ mod tests {
     #[test]
     fn kitty_keys_use_text_and_keep_ctrl_letter() {
         let (input, key) = decoded("\x1b[97u");
-        assert_eq!((input.as_str(), key.event_type), ("a", Some(KeyEventType::Press)));
+        assert_eq!((input.as_str(), key.event_type()), ("a", Some(KeyEventType::Press)));
         assert_eq!(decoded("\x1b[3;5u").0, "c");
         let (input, key) = decoded("\x1b[3;5u");
-        assert_eq!((input.as_str(), key.ctrl), ("c", true));
+        assert_eq!((input.as_str(), key.ctrl()), ("c", true));
         assert_eq!(decoded("\x1b[27u").0, "");
         let (_, key) = decoded("\x1b[97;1:3u");
-        assert_eq!(key.event_type, Some(KeyEventType::Release));
+        assert_eq!(key.event_type(), Some(KeyEventType::Release));
         let (input, key) = decoded("\x1b[65;2u");
-        assert_eq!((input.as_str(), key.shift), ("A", true));
+        assert_eq!((input.as_str(), key.shift()), ("A", true));
         let (input, _) = decoded("\x1b[1114112u");
         assert_eq!(input, "");
+    }
+
+    #[test]
+    fn key_flags_bit_packing_size_and_round_trip() {
+        assert_eq!(std::mem::size_of::<KeyFlags>(), std::mem::size_of::<u32>());
+        let all = KeyFlags::UP_ARROW
+            | KeyFlags::DOWN_ARROW
+            | KeyFlags::LEFT_ARROW
+            | KeyFlags::RIGHT_ARROW
+            | KeyFlags::PAGE_DOWN
+            | KeyFlags::PAGE_UP
+            | KeyFlags::HOME
+            | KeyFlags::END
+            | KeyFlags::RETURN_KEY
+            | KeyFlags::ESCAPE
+            | KeyFlags::CTRL
+            | KeyFlags::SHIFT
+            | KeyFlags::TAB
+            | KeyFlags::BACKSPACE
+            | KeyFlags::DELETE
+            | KeyFlags::META
+            | KeyFlags::SUPER_KEY
+            | KeyFlags::HYPER
+            | KeyFlags::CAPS_LOCK
+            | KeyFlags::NUM_LOCK;
+        assert!(all.contains(KeyFlags::ANY_ARROW));
+        for ev in [None, Some(KeyEventType::Press), Some(KeyEventType::Repeat), Some(KeyEventType::Release)] {
+            let f = all.with_event_type(ev);
+            assert_eq!(f.event_type(), ev);
+            assert!(f.up_arrow() && f.num_lock() && f.ctrl() && f.shift() && f.meta());
+        }
+        assert_eq!((KeyFlags::CTRL.with_event_type(Some(KeyEventType::Press)) | KeyFlags::SHIFT).event_type(), Some(KeyEventType::Press));
     }
 
     #[test]

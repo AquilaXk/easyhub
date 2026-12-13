@@ -151,7 +151,7 @@ impl TextEntryEditor {
             return;
         }
 
-        if key.escape {
+        if key.escape() {
             if selection_range(&self.draft).is_some() {
                 let cleared = clear_selection(&self.draft);
                 self.commit(cleared, false);
@@ -163,12 +163,12 @@ impl TextEntryEditor {
         let trailing_enter_prefix = single_trailing_line_break_prefix(&raw_input);
         let raw_ctrl_enter = is_modified_enter_sequence(raw_source) || is_modified_enter_sequence(&raw_input);
         // Newline chords are meaningless, and dangerous (hidden newlines in API keys and URLs), outside multiline mode.
-        let modified_line_break = props.multiline && (key.shift || key.meta || key.ctrl || raw_ctrl_enter);
+        let modified_line_break = props.multiline && (key.intersects(KeyFlags::SHIFT | KeyFlags::META | KeyFlags::CTRL) || raw_ctrl_enter);
         let input_key = js_to_lowercase(input);
 
         // Ctrl+J, the protocol-independent newline: a lone `\n` (a real Enter is CR) or `j` with ctrl under kitty. It
         // precedes the trailing-newline paths, which would take a bare `\n` for a submit.
-        if props.multiline && ((raw_source == "\n" && !key.return_key) || (key.ctrl && input_key == "j")) {
+        if props.multiline && ((raw_source == "\n" && !key.return_key()) || (key.ctrl() && input_key == "j")) {
             self.update(|d| replace_selection(d, "\n"));
             return;
         }
@@ -178,7 +178,7 @@ impl TextEntryEditor {
             return;
         }
 
-        let paste_fallback = raw_input.contains('\n') && trailing_enter_prefix.is_none() && (easyhub_js::utf16_len(&raw_input) > 1 || !key.return_key);
+        let paste_fallback = raw_input.contains('\n') && trailing_enter_prefix.is_none() && (easyhub_js::utf16_len(&raw_input) > 1 || !key.return_key());
         if paste_fallback {
             self.update(|d| insert_text(d, &raw_input));
             return;
@@ -195,7 +195,7 @@ impl TextEntryEditor {
             self.update(|d| replace_selection(d, "\n"));
             return;
         }
-        if key.return_key {
+        if key.return_key() {
             if modified_line_break {
                 self.update(|d| replace_selection(d, "\n"));
                 return;
@@ -203,29 +203,29 @@ impl TextEntryEditor {
             self.submit_enter_chunk("", props, cb);
             return;
         }
-        if key.left_arrow {
-            let word = key.ctrl || key.meta;
-            let extend = key.shift;
+        if key.left_arrow() {
+            let word = key.intersects(KeyFlags::CTRL | KeyFlags::META);
+            let extend = key.shift();
             self.update(|d| move_cursor(d, left_arrow_offset(d, word, extend), extend));
             return;
         }
-        if key.right_arrow {
-            let word = key.ctrl || key.meta;
-            let extend = key.shift;
+        if key.right_arrow() {
+            let word = key.intersects(KeyFlags::CTRL | KeyFlags::META);
+            let extend = key.shift();
             self.update(|d| move_cursor(d, right_arrow_offset(d, word, extend), extend));
             return;
         }
-        if key.up_arrow {
-            self.move_vertically(-1, key.shift);
+        if key.up_arrow() {
+            self.move_vertically(-1, key.shift());
             return;
         }
-        if key.down_arrow {
-            self.move_vertically(1, key.shift);
+        if key.down_arrow() {
+            self.move_vertically(1, key.shift());
             return;
         }
-        let ctrl_a = key.ctrl && input_key == "a";
-        if key.home || ctrl_a {
-            let extend = key.shift;
+        let ctrl_a = key.ctrl() && input_key == "a";
+        if key.home() || ctrl_a {
+            let extend = key.shift();
             self.update(|d| {
                 if ctrl_a && !d.value.is_empty() {
                     Draft { value: d.value.clone(), cursor: d.len16(), selection_anchor: Some(0) }
@@ -235,8 +235,8 @@ impl TextEntryEditor {
             });
             return;
         }
-        if key.end || (key.ctrl && input_key == "e") {
-            let extend = key.shift;
+        if key.end() || (key.ctrl() && input_key == "e") {
+            let extend = key.shift();
             self.update(|d| move_cursor(d, line_end(&d.value, d.cursor), extend));
             return;
         }
@@ -247,7 +247,7 @@ impl TextEntryEditor {
             self.commit(next, false);
             return;
         }
-        if !raw_input.is_empty() && !key.ctrl && !key.meta {
+        if !raw_input.is_empty() && !key.intersects(KeyFlags::CTRL | KeyFlags::META) {
             self.update(|d| insert_text(d, &raw_input));
         }
     }
@@ -274,14 +274,14 @@ mod tests {
             self.cancels += 1;
         }
         fn on_copy_key(&mut self, input: &str, key: &KeyFlags) -> bool {
-            let copy = key.ctrl && input == "c";
+            let copy = key.ctrl() && input == "c";
             self.copies += usize::from(copy);
             copy
         }
     }
 
     fn enter() -> KeyFlags {
-        KeyFlags { return_key: true, ..KeyFlags::default() }
+        KeyFlags::RETURN_KEY
     }
 
     #[test]
@@ -319,17 +319,17 @@ mod tests {
         let mut panel = Panel::default();
         let mut field = TextEntryEditor::new("a");
         field.handle_key("\n", &KeyFlags::default(), &props, &mut panel);
-        field.handle_key("", &KeyFlags { return_key: true, shift: true, ..KeyFlags::default() }, &props, &mut panel);
+        field.handle_key("", &(KeyFlags::RETURN_KEY | KeyFlags::SHIFT), &props, &mut panel);
         field.handle_key("\x1b[13;5u", &KeyFlags::default(), &props, &mut panel);
         assert_eq!(field.draft().value, "a\n\n\n");
         assert!(panel.submits.is_empty());
 
         let single = TextEntryProps::default();
         let mut field = TextEntryEditor::new("key");
-        field.handle_key("", &KeyFlags { return_key: true, shift: true, ..KeyFlags::default() }, &single, &mut panel);
+        field.handle_key("", &(KeyFlags::RETURN_KEY | KeyFlags::SHIFT), &single, &mut panel);
         assert_eq!(panel.submits, ["key"], "Shift+Enter submits a single-line field");
         let mut field = TextEntryEditor::new("k");
-        field.handle_key("j", &KeyFlags { ctrl: true, ..KeyFlags::default() }, &single, &mut panel);
+        field.handle_key("j", &KeyFlags::CTRL, &single, &mut panel);
         assert_eq!(field.draft().value, "k", "Ctrl+J is no newline in a single-line field and Ctrl keys do not type");
     }
 
@@ -338,10 +338,10 @@ mod tests {
         let mut field = TextEntryEditor::new("abc");
         let mut panel = Panel::default();
         let props = TextEntryProps::default();
-        let ctrl = KeyFlags { ctrl: true, ..KeyFlags::default() };
+        let ctrl = KeyFlags::CTRL;
         field.handle_key("a", &ctrl, &props, &mut panel);
         assert_eq!(field.draft().selection_anchor, Some(0));
-        let escape = KeyFlags { escape: true, ..KeyFlags::default() };
+        let escape = KeyFlags::ESCAPE;
         field.handle_key("", &escape, &props, &mut panel);
         assert_eq!((field.draft().selection_anchor, panel.cancels), (None, 0));
         field.handle_key("", &escape, &props, &mut panel);
@@ -368,15 +368,15 @@ mod tests {
         let mut field = TextEntryEditor::new("alpha beta");
         let mut panel = Panel::default();
         let props = TextEntryProps { has_detail: true, ..TextEntryProps::default() };
-        field.handle_key("", &KeyFlags { left_arrow: true, shift: true, ..KeyFlags::default() }, &props, &mut panel);
+        field.handle_key("", &(KeyFlags::LEFT_ARROW | KeyFlags::SHIFT), &props, &mut panel);
         assert_eq!(*field.draft(), Draft::new("alpha beta", 9, Some(10)));
-        field.handle_key("", &KeyFlags { home: true, ..KeyFlags::default() }, &props, &mut panel);
+        field.handle_key("", &KeyFlags::HOME, &props, &mut panel);
         assert_eq!(*field.draft(), Draft::new("alpha beta", 0, None));
-        field.handle_key("", &KeyFlags { end: true, ..KeyFlags::default() }, &props, &mut panel);
+        field.handle_key("", &KeyFlags::END, &props, &mut panel);
         assert_eq!(field.draft().cursor, 10);
-        field.handle_key("w", &KeyFlags { ctrl: true, ..KeyFlags::default() }, &props, &mut panel);
+        field.handle_key("w", &KeyFlags::CTRL, &props, &mut panel);
         assert_eq!(field.draft().value, "alpha ");
-        field.handle_key("c", &KeyFlags { ctrl: true, ..KeyFlags::default() }, &props, &mut panel);
+        field.handle_key("c", &KeyFlags::CTRL, &props, &mut panel);
         assert_eq!(panel.copies, 1);
         assert!(field.take_dirty());
         assert!(!field.take_dirty());
@@ -390,7 +390,7 @@ mod tests {
         let mut panel = Panel::default();
         let mut field = TextEntryEditor::new("abcdef\nab\nabcdef");
         field.set_content_width(20);
-        let up = KeyFlags { up_arrow: true, ..KeyFlags::default() };
+        let up = KeyFlags::UP_ARROW;
         field.handle_key("", &up, &props, &mut panel);
         assert_eq!(field.draft().cursor, 9);
         field.handle_key("", &up, &props, &mut panel);
