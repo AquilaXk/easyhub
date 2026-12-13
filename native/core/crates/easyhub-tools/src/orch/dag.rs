@@ -168,6 +168,81 @@ pub fn topological_sort(nodes: &[DagNode]) -> Result<Vec<String>, DagError> {
     Ok(waves.into_iter().flatten().collect())
 }
 
+// WHY: Matches `easyhub-store::park::MAX_PARK_PAYLOAD_BYTES` (64 KiB) so serialized DAG checkpoint snapshots fit bounded SQLite storage.
+pub const MAX_DAG_CHECKPOINT_BYTES: usize = 64 * 1024;
+
+/// Serializable checkpoint snapshot for a long-running background DAG, designed to be persisted in
+/// `CoreState`'s `park_checkpoints.payload_json` and paired with idempotent `memos` (`dag:<key>`).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct DagCheckpointSnapshot {
+    pub waves: Vec<Vec<String>>,
+    pub completed: Vec<String>,
+}
+
+impl DagCheckpointSnapshot {
+    /// Validates `nodes` via [`resolve_dependency_waves`] and initializes an unstarted checkpoint snapshot.
+    pub fn from_nodes(nodes: &[DagNode]) -> Result<Self, DagError> {
+        let waves = resolve_dependency_waves(nodes)?;
+        Ok(Self { waves, completed: Vec::new() })
+    }
+
+    /// Deterministic idempotent memo key for a DAG node inside a checkpoint's `memos` table.
+    pub fn memo_key_for_node(node_key: &str) -> String {
+        format!("dag:{node_key}")
+    }
+
+    /// Returns the next wave's unfinished node keys (skipping nodes already present in `completed`
+    /// or recovered from idempotent `memos`). Returns `None` once all waves are complete.
+    pub fn next_pending_wave(&self) -> Option<Vec<String>> {
+        let done: HashSet<&str> = self.completed.iter().map(String::as_str).collect();
+        for wave in &self.waves {
+            let remaining: Vec<String> = wave.iter().filter(|k| !done.contains(k.as_str())).cloned().collect();
+            if !remaining.is_empty() {
+                return Some(remaining);
+            }
+        }
+        None
+    }
+
+    /// Marks `node_key` as completed (idempotent).
+    pub fn mark_completed(&mut self, node_key: &str) {
+        if !self.completed.iter().any(|k| k == node_key) {
+            self.completed.push(node_key.to_owned());
+        }
+    }
+
+    /// Reconciles `completed` against memo keys recovered after daemon restart (`dag:<key>`).
+    pub fn apply_recovered_memo_keys(&mut self, memo_keys: &[String]) {
+        for key in memo_keys {
+            if let Some(node_key) = key.strip_prefix("dag:") {
+                self.mark_completed(node_key);
+            }
+        }
+    }
+
+    /// Serializes the snapshot to bounded JSON (Fail-Closed above [`MAX_DAG_CHECKPOINT_BYTES`]).
+    pub fn to_payload_json(&self) -> Result<String, String> {
+        let json = serde_json::to_string(self).map_err(|e| format!("failed to serialize DAG checkpoint: {e}"))?;
+        if json.len() > MAX_DAG_CHECKPOINT_BYTES {
+            return Err(format!("DAG checkpoint payload {} bytes exceeds limit {MAX_DAG_CHECKPOINT_BYTES}", json.len()));
+        }
+        Ok(json)
+    }
+
+    /// Deserializes a checkpoint snapshot from bounded JSON (Fail-Closed on oversized or corrupt input).
+    pub fn from_payload_json(raw: &str) -> Result<Self, String> {
+        if raw.len() > MAX_DAG_CHECKPOINT_BYTES {
+            return Err(format!("DAG checkpoint payload {} bytes exceeds limit {MAX_DAG_CHECKPOINT_BYTES}", raw.len()));
+        }
+        let parsed: Self = serde_json::from_str(raw).map_err(|e| format!("corrupt DAG checkpoint payload: {e}"))?;
+        let total_nodes: usize = parsed.waves.iter().map(Vec::len).sum();
+        if total_nodes > MAX_DAG_NODES {
+            return Err(format!("DAG checkpoint has {total_nodes} nodes, exceeding limit {MAX_DAG_NODES}"));
+        }
+        Ok(parsed)
+    }
+}
+
 fn find_cycle_path(nodes: &[DagNode], deps: &[Vec<usize>], indegree: &[usize]) -> Vec<String> {
     let mut state = vec![0u8; nodes.len()]; // 0 = unvisited, 1 = visiting, 2 = done
     let mut stack = Vec::new();
@@ -250,5 +325,25 @@ mod tests {
         assert!(parse_depends_on(Some(&serde_json::json!(["  "]))).is_err());
         let too_many: Vec<String> = (0..=MAX_DEPENDS_ON).map(|i| format!("dep_{i}")).collect();
         assert!(parse_depends_on(Some(&serde_json::json!(too_many))).is_err());
+    }
+
+    #[test]
+    fn dag_checkpoint_snapshot_resumes_next_wave_from_recovered_memos_and_bounds_payload() {
+        let nodes = vec![node("deploy", &["test", "docs"]), node("build", &[]), node("test", &["build"]), node("docs", &["build"])];
+        let snapshot = DagCheckpointSnapshot::from_nodes(&nodes).expect("snapshot");
+        assert_eq!(snapshot.next_pending_wave(), Some(vec!["build".to_owned()]));
+
+        let serialized = snapshot.to_payload_json().expect("serializes");
+        let mut restored = DagCheckpointSnapshot::from_payload_json(&serialized).expect("deserializes");
+        restored.apply_recovered_memo_keys(&[DagCheckpointSnapshot::memo_key_for_node("build"), DagCheckpointSnapshot::memo_key_for_node("docs")]);
+        assert_eq!(restored.next_pending_wave(), Some(vec!["test".to_owned()]));
+
+        restored.mark_completed("test");
+        assert_eq!(restored.next_pending_wave(), Some(vec!["deploy".to_owned()]));
+        restored.mark_completed("deploy");
+        assert_eq!(restored.next_pending_wave(), None);
+
+        let oversized = "x".repeat(MAX_DAG_CHECKPOINT_BYTES + 1);
+        assert!(DagCheckpointSnapshot::from_payload_json(&oversized).is_err());
     }
 }

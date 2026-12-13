@@ -191,6 +191,42 @@ impl StateTx<'_> {
             )?
             .execute(params![scope, v7_floor(ms), limit as i64])?)
     }
+
+    pub fn create_park_checkpoint(&self, new: &crate::park::NewParkCheckpoint) -> Result<crate::park::ParkCheckpoint, crate::park::ParkError> {
+        crate::park::create_checkpoint(self.tx, new)
+    }
+
+    pub fn transition_park_checkpoint(&self, req: &crate::park::ParkTransition) -> Result<crate::park::ParkCheckpoint, crate::park::ParkError> {
+        crate::park::transition_checkpoint(self.tx, req)
+    }
+
+    pub fn deliver_park_signal(
+        &self,
+        checkpoint_id: &str,
+        signal: &str,
+        payload_json: Option<String>,
+        now_ms: i64,
+    ) -> Result<crate::park::ParkCheckpoint, crate::park::ParkError> {
+        crate::park::deliver_signal(self.tx, checkpoint_id, signal, payload_json, now_ms)
+    }
+
+    pub fn wake_due_sleeping_checkpoints(&self, now_ms: i64, limit: usize) -> Result<Vec<crate::park::ParkCheckpoint>, crate::park::ParkError> {
+        crate::park::wake_due_sleeping(self.tx, now_ms, limit)
+    }
+
+    pub fn put_park_memo_idempotent(
+        &self,
+        checkpoint_id: &str,
+        memo_key: &str,
+        payload_json: &str,
+        now_ms: i64,
+    ) -> Result<crate::park::MemoPutOutcome, crate::park::ParkError> {
+        crate::park::put_memo_idempotent(self.tx, checkpoint_id, memo_key, payload_json, now_ms)
+    }
+
+    pub fn delete_park_checkpoint(&self, checkpoint_id: &str) -> Result<bool, crate::park::ParkError> {
+        crate::park::delete_checkpoint(self.tx, checkpoint_id)
+    }
 }
 
 /// The first key above every key that starts with `prefix` (keys compare bytewise, and no
@@ -214,7 +250,8 @@ struct Shared {
     commit_fault: std::sync::atomic::AtomicBool,
 }
 
-/// Brings a `user_version` 1 file to 2 in one transaction. Any other file is left to `open_schema`'s checks.
+/// Brings a `user_version` 1 or 2 file to `STATE_USER_VERSION` (3) in one transaction.
+/// Any other file is left to `open_schema`'s checks.
 pub(crate) fn upgrade_v1(path: &Path) -> Result<(), DbError> {
     if !easyhub_fsio::exists(&easyhub_fsio::Unlaned, path).unwrap_or(false) {
         return Ok(());
@@ -222,9 +259,12 @@ pub(crate) fn upgrade_v1(path: &Path) -> Result<(), DbError> {
     let mut conn = crate::sqlite::open_connection(path)?;
     let app: i32 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
     let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if app == STATE_APPLICATION_ID && version == 1 {
+    if app == STATE_APPLICATION_ID && (version == 1 || version == 2) {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute_batch(crate::schema::sql::STATE_V2_DELTA)?;
+        if version == 1 {
+            tx.execute_batch(crate::schema::sql::STATE_V2_DELTA)?;
+        }
+        tx.execute_batch(crate::schema::sql::STATE_V3_DELTA)?;
         tx.commit()?;
     }
     Ok(())
@@ -522,6 +562,33 @@ impl CoreState {
         self.write_then(f, |_| {}).await
     }
 
+    /// Runs a Park/Wake checkpoint/memo write in one `BEGIN IMMEDIATE` transaction on the writer;
+    /// commits on `Ok`, rolls back on any [`crate::park::ParkError`] or SQLite error.
+    pub async fn write_park<R, F>(&self, f: F) -> Result<R, crate::park::ParkError>
+    where
+        F: FnOnce(&StateTx<'_>) -> Result<R, crate::park::ParkError> + Send + 'static,
+        R: Send + 'static,
+    {
+        let (ack, rx) = oneshot::channel();
+        #[cfg(any(test, feature = "test-support"))]
+        let shared = self.shared.clone();
+        let job: Job = Box::new(move |conn| {
+            let result = (|| -> Result<R, crate::park::ParkError> {
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let out = f(&StateTx { tx: &tx })?;
+                #[cfg(any(test, feature = "test-support"))]
+                if shared.commit_fault.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(crate::park::ParkError::Db(DbError::Write(std::io::Error::other("injected EIO at the commit").to_string())));
+                }
+                tx.commit()?;
+                Ok(out)
+            })();
+            let _ = ack.send(result);
+        });
+        self.sender.send(job).map_err(|_| crate::park::ParkError::Db(DbError::Stopped))?;
+        rx.await.map_err(|_| crate::park::ParkError::Db(DbError::Stopped))?
+    }
+
     /// [`Self::write`], and `committed` runs on the writer right after the commit succeeded, before the next write starts:
     /// an owner that keeps a view of its rows in memory publishes it there, in commit order, whether or not the caller is
     /// still waiting for the answer.
@@ -598,6 +665,41 @@ impl CoreState {
     pub async fn meta_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>, DbError> {
         let prefix = prefix.to_owned();
         self.read(move |c| meta_prefix_rows(c, &prefix)).await
+    }
+
+    pub async fn park_checkpoint(&self, checkpoint_id: &str) -> Result<Option<crate::park::ParkCheckpoint>, crate::park::ParkError> {
+        let checkpoint_id = checkpoint_id.to_owned();
+        self.read(move |c| match crate::park::get_checkpoint(c, &checkpoint_id) {
+            Ok(val) => Ok(Ok(val)),
+            Err(err) => Ok(Err(err)),
+        })
+        .await?
+    }
+
+    pub async fn recoverable_park_checkpoints(&self) -> Result<Vec<(crate::park::ParkCheckpoint, crate::park::RecoveryAction)>, crate::park::ParkError> {
+        self.read(move |c| match crate::park::list_recoverable_checkpoints(c) {
+            Ok(val) => Ok(Ok(val)),
+            Err(err) => Ok(Err(err)),
+        })
+        .await?
+    }
+
+    pub async fn park_memo(&self, checkpoint_id: &str, memo_key: &str) -> Result<Option<crate::park::ParkMemo>, crate::park::ParkError> {
+        let (checkpoint_id, memo_key) = (checkpoint_id.to_owned(), memo_key.to_owned());
+        self.read(move |c| match crate::park::get_memo(c, &checkpoint_id, &memo_key) {
+            Ok(val) => Ok(Ok(val)),
+            Err(err) => Ok(Err(err)),
+        })
+        .await?
+    }
+
+    pub async fn park_memos(&self, checkpoint_id: &str) -> Result<Vec<crate::park::ParkMemo>, crate::park::ParkError> {
+        let checkpoint_id = checkpoint_id.to_owned();
+        self.read(move |c| match crate::park::list_memos(c, &checkpoint_id) {
+            Ok(val) => Ok(Ok(val)),
+            Err(err) => Ok(Err(err)),
+        })
+        .await?
     }
 
     /// The op record of `(scope, op_id)`.

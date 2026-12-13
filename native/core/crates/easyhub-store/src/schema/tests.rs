@@ -610,7 +610,27 @@ fn state_ddl_creates_the_core_state() {
     assert_eq!(pragma(&conn, "application_id"), i64::from(STATE_APPLICATION_ID));
     assert_eq!(pragma(&conn, "user_version"), i64::from(STATE_USER_VERSION));
     let tables: Vec<String> = objects(&conn).into_iter().filter(|(t, _, _)| t == "table").map(|(_, name, _)| name).collect();
-    assert_eq!(tables, ["meta", "op_watermarks", "ops", "projects", "rooms"]);
+    assert_eq!(tables, ["memos", "meta", "op_watermarks", "ops", "park_checkpoints", "projects", "rooms"]);
+}
+
+/// A `user_version` 2 core state file upgrades atomically to v3 with `park_checkpoints` and `memos` intact.
+#[test]
+fn state_v2_file_upgrades_to_v3_keeping_its_rows() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("core.sqlite");
+    {
+        let conn = Connection::open(&path).expect("open");
+        conn.execute_batch(concat!(include_str!("sql/state_v1.sql"), include_str!("sql/state_v2_delta.sql"))).expect("v2 ddl");
+        conn.execute("INSERT INTO projects (path, alias, hidden, hidden_rank, last_used_at, name) VALUES ('/p', 'Alias', 1, 0, 7, 'Proj')", []).expect("row");
+    }
+    assert_eq!(pragma(&Connection::open(&path).unwrap(), "user_version"), 2);
+    for _ in 0..2 {
+        crate::state::upgrade_v1(&path).expect("upgrade");
+        let conn = Connection::open(&path).expect("reopen");
+        assert_eq!(pragma(&conn, "user_version"), i64::from(STATE_USER_VERSION));
+        let tables: Vec<String> = objects(&conn).into_iter().filter(|(t, _, _)| t == "table").map(|(_, name, _)| name).collect();
+        assert_eq!(tables, ["memos", "meta", "op_watermarks", "ops", "park_checkpoints", "projects", "rooms"]);
+    }
 }
 
 /// A `user_version` 1 core state file (the frozen v1 DDL, a row written) opens as version 2 with its rows intact and the new
