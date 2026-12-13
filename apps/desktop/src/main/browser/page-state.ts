@@ -123,7 +123,7 @@ export function createBrowserPageState(host: BrowserPageStateHost) {
       const key = ${JSON.stringify(command.name || '')};
       const value = ${JSON.stringify(command.value ?? '')};
       const sensitivePattern = new RegExp(
-        ${JSON.stringify(SENSITIVE_STORAGE_KEY_PATTERN)},
+        ${JSON.stringify(SENSITIVE_STORAGE_KEY_RE.source)},
         'i',
       );
       const sensitive = (name) => sensitivePattern.test(String(name || ''));

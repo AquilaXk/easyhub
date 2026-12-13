@@ -11,6 +11,7 @@ mod json;
 mod json_error;
 mod json_parse;
 mod json_well_formed;
+pub mod line_framer;
 mod locale_compare;
 pub mod lru;
 pub mod math;

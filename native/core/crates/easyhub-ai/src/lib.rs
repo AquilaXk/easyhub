@@ -23,7 +23,7 @@ pub mod claude_floors;
 pub mod client_versions;
 pub mod effort;
 pub mod image_route;
-pub mod line_framer;
+pub use easyhub_js::line_framer;
 pub mod netproxy;
 pub mod oauth;
 pub mod pid;

@@ -227,10 +227,18 @@ impl LineCursor {
         self.buf.extend_from_slice(bytes);
     }
 
-    /// Clears all buffered bytes and resets the read cursor.
+    /// Current retained heap capacity of the backing buffer.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+
+    /// Clears all buffered bytes, resets the read cursor, and drops oversized capacity above
+    /// [`BUFFER_RETAIN_BYTES`].
     pub fn clear(&mut self) {
         self.buf.clear();
         self.pos = 0;
+        self.shrink_if_oversized();
     }
 
     /// Borrows the next complete `\n`-terminated line (without `\n` and optional trailing `\r`),
@@ -264,24 +272,40 @@ impl LineCursor {
         Some(out)
     }
 
-    /// Resets buffer and cursor to 0 if all buffered bytes have been consumed.
+    /// Resets buffer and cursor to 0 if all buffered bytes have been consumed, dropping oversized
+    /// capacity above [`BUFFER_RETAIN_BYTES`].
     #[inline]
     pub fn reset_if_empty(&mut self) {
         if self.pos == self.buf.len() {
             self.buf.clear();
             self.pos = 0;
+            self.shrink_if_oversized();
         }
     }
 
-    fn compact_if_needed(&mut self) {
+    /// Compacts consumed prefix bytes when the buffer is empty or the consumed prefix exceeds the
+    /// compaction threshold, and drops oversized capacity above [`BUFFER_RETAIN_BYTES`].
+    pub fn compact_if_needed(&mut self) {
         if self.pos == self.buf.len() {
             self.buf.clear();
             self.pos = 0;
+            self.shrink_if_oversized();
         } else if self.pos >= COMPACT_THRESHOLD_BYTES {
             let remaining = self.buf.len() - self.pos;
             self.buf.copy_within(self.pos.., 0);
             self.buf.truncate(remaining);
             self.pos = 0;
+            self.shrink_if_oversized();
+        }
+    }
+
+    fn shrink_if_oversized(&mut self) {
+        if self.buf.capacity() > BUFFER_RETAIN_BYTES {
+            if self.buf.is_empty() {
+                self.buf = Vec::new();
+            } else if self.buf.len() <= BUFFER_RETAIN_BYTES {
+                self.buf.shrink_to(BUFFER_RETAIN_BYTES);
+            }
         }
     }
 }
@@ -314,7 +338,7 @@ mod tests {
     fn find_eol_finds_earliest_cr_or_lf_across_alignments() {
         for len in 0..=32 {
             for pos in 0..=len {
-                for &eol in &[b'\n', b'\r'] {
+                for &eol in b"\n\r" {
                     let mut buf = vec![b'a'; len];
                     if pos < len {
                         buf[pos] = eol;
@@ -395,5 +419,11 @@ mod tests {
         cursor.extend_from_slice(b"_more\n");
         assert_eq!(cursor.take_line().as_deref(), Some(&b"rest_more"[..]));
         assert_eq!(cursor.pending_len(), 0);
+
+        // Oversized capacity from one huge line is released once drained.
+        let huge = format!("{}\n", "z".repeat(BUFFER_RETAIN_BYTES * 2));
+        cursor.extend_from_slice(huge.as_bytes());
+        assert_eq!(cursor.take_line().map(|l| l.len()), Some(BUFFER_RETAIN_BYTES * 2));
+        assert!(cursor.capacity() <= BUFFER_RETAIN_BYTES);
     }
 }

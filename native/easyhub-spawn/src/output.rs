@@ -30,9 +30,23 @@ fn account_dequeued(len: usize) {
     }
 }
 
+struct WriterPanicGuard;
+
+impl Drop for WriterPanicGuard {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            let (lock, cv) = &QUEUED_BYTES;
+            let mut queued = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *queued = 0;
+            cv.notify_all();
+        }
+    }
+}
+
 fn start_writer(mut sink: impl Write + Send + 'static) -> mpsc::Sender<Out> {
     let (queue, items) = mpsc::channel::<Out>();
     thread::spawn(move || {
+        let _panic_guard = WriterPanicGuard;
         for item in items {
             match item {
                 Out::Line(line) => {
@@ -311,4 +325,56 @@ pub(crate) fn arm_output_size_watchdog(managed: Arc<ManagedProcess>, stdout_path
             thread::sleep(Duration::from_millis(SIZE_WATCHDOG_INTERVAL_MS));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_base64_matches_rfc_4648_vectors_and_all_byte_values() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foob"), "Zm9vYg==");
+        assert_eq!(encode_base64(b"fooba"), "Zm9vYmE=");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(encode_base64(&[0x00, 0x10, 0x83, 0x10, 0x51, 0x87, 0x20, 0x92, 0x8b]), "ABCDEFGHIJKL");
+        assert_eq!(encode_base64(&[0xfb, 0xff]), "+/8=");
+        let all_bytes: Vec<u8> = (0u8..=255).collect();
+        let encoded = encode_base64(&all_bytes);
+        assert_eq!(encoded.len(), 256usize.div_ceil(3) * 4);
+        assert!(encoded.ends_with("/w=="));
+    }
+
+    #[test]
+    fn queued_bytes_condvar_wakes_waiter_when_drained_below_high_water() {
+        let (lock, _) = &QUEUED_BYTES;
+        {
+            let mut queued = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *queued = OUTPUT_HIGH_WATER + 128;
+        }
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (woke_tx, woke_rx) = mpsc::channel();
+        let waiter = thread::spawn(move || {
+            let (lock, cv) = &QUEUED_BYTES;
+            let mut queued = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = ready_tx.send(());
+            while *queued > OUTPUT_HIGH_WATER {
+                queued = cv.wait(queued).unwrap_or_else(|e| e.into_inner());
+            }
+            let _ = woke_tx.send(*queued);
+        });
+        ready_rx.recv_timeout(Duration::from_secs(2)).expect("waiter reached lock");
+        // Partial drain that stays above high water must not wake the waiter.
+        account_dequeued(64);
+        assert!(woke_rx.recv_timeout(Duration::from_millis(30)).is_err());
+        // Draining to or below high water wakes the waiter immediately.
+        account_dequeued(64);
+        let remaining = woke_rx.recv_timeout(Duration::from_secs(2)).expect("waiter woke after crossing high water");
+        assert_eq!(remaining, OUTPUT_HIGH_WATER);
+        waiter.join().expect("waiter exited cleanly");
+        account_dequeued(OUTPUT_HIGH_WATER);
+    }
 }

@@ -5,7 +5,7 @@
 //! `Value`, changed in place as Node changes its live session; whatever the load asks of the world
 //! (the route's exclusions, the MCP servers' status) is looked up before and passed in.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use easyhub_store::schema::record::Header;
 use serde_json::Map;
@@ -283,16 +283,15 @@ pub(super) fn tool_search_native_payload<'a>(catalog: impl IntoIterator<Item = &
 /// `activeToolSchemas(catalog, session, names)`: the schemas of tools already active, the
 /// session's own first.
 fn active_tool_schemas(catalog: &[Value], session: &Value, names: &[String]) -> Vec<Value> {
-    let wanted: Vec<&str> = names.iter().map(|name| easyhub_js::js_trim(name)).filter(|name| !name.is_empty()).collect();
-    let mut seen: Vec<String> = Vec::new();
+    let wanted: HashSet<&str> = names.iter().map(|name| easyhub_js::js_trim(name)).filter(|name| !name.is_empty()).collect();
+    let mut seen: HashSet<String> = HashSet::with_capacity(wanted.len());
     let mut specs = Vec::new();
     let eager = session.get("tools").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
     for tool in eager.iter().chain(catalog) {
         let name = tool_name(tool);
-        if name.is_empty() || !wanted.contains(&name.as_str()) || seen.contains(&name) {
+        if name.is_empty() || !wanted.contains(name.as_str()) || !seen.insert(name.clone()) {
             continue;
         }
-        seen.push(name.clone());
         specs.push(json!({ "name": name, "description": clean(tool.get("description")), "parameters": tool_parameters(tool) }));
     }
     specs
@@ -301,23 +300,23 @@ fn active_tool_schemas(catalog: &[Value], session: &Value, names: &[String]) -> 
 /// The MCP servers `mcpStatus` names as still connecting (`disconnected`) and as `failed`, each
 /// sorted, once (`pendingAndFailedMcpServers`). A status that is not `{servers: [..]}` names none.
 pub(super) fn pending_and_failed_mcp_servers(status: &Value) -> (Vec<String>, Vec<String>) {
-    let (mut pending, mut failed) = (OrderedSet::default(), OrderedSet::default());
+    let (mut pending, mut failed) = (BTreeSet::new(), BTreeSet::new());
     for row in status.get("servers").and_then(Value::as_array).into_iter().flatten() {
         let name = clean(row.get("name"));
         if name.is_empty() {
             continue;
         }
         match row.get("status").and_then(Value::as_str) {
-            Some("disconnected") => pending.insert(name),
-            Some("failed") => failed.insert(name),
+            Some("disconnected") => {
+                pending.insert(name);
+            }
+            Some("failed") => {
+                failed.insert(name);
+            }
             _ => {}
         }
     }
-    let mut pending = pending.into_vec();
-    let mut failed = failed.into_vec();
-    pending.sort();
-    failed.sort();
-    (pending, failed)
+    (pending.into_iter().collect(), failed.into_iter().collect())
 }
 
 /// `sessionFeatureDenies(session, name)`: a settings gate closed `name` for the session.
