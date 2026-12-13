@@ -1311,6 +1311,18 @@ impl Real {
         });
     }
 
+    /// When detached terminal workers are opted in (`EASYHUB_DETACHED_TERMINAL_WORKER`), reattaches any
+    /// surviving non-sandboxed interactive terminal tabs in the background after daemon boot.
+    pub fn recover_detached_terminals_in_background(&self) {
+        if !self.terminal.tabs().has_detached_worker() {
+            return;
+        }
+        let terminal = self.terminal.clone();
+        easyhub_rt::spawn("detached-terminal-recovery", easyhub_rt::TaskClass::Work, async move {
+            let _ = terminal.recover_detached().await;
+        });
+    }
+
     /// Closes `state/core.sqlite` and `index/store.sqlite` after the stop steps, so a core composed on a folder the process
     /// removes while it lives on (the exec's private root) leaves no file open in it. Blocks until both writers are done.
     pub fn close_data_files(&self) {
@@ -1459,7 +1471,16 @@ impl Real {
         let room_host = self.room_host.clone();
         let detach: StopStep = ("room host", Box::pin(async move { room_host.unregister() }));
         let terminal = self.terminal.clone();
-        let terminals: StopStep = ("terminals", Box::pin(async move { terminal.tabs().dispose_all() }));
+        let terminals: StopStep = (
+            "terminals",
+            Box::pin(async move {
+                if terminal.tabs().has_detached_worker() {
+                    terminal.tabs().detach_all();
+                } else {
+                    terminal.tabs().dispose_all();
+                }
+            }),
+        );
         let (channels, log) = (self.channels.clone(), self.log.clone());
         let channel_step: StopStep = (
             "channels",
@@ -3078,11 +3099,12 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
         easyhub_tools::desktop::pending::TERMINAL_CLAIM_WAIT,
     );
     let process_feeds = easyhub_spawn::service::ProcessFeeds::new(b.local_processes.clone(), b.scoped_feeds.clone());
+    let detached_worker = std::env::current_exe().ok().and_then(|exe| easyhub_spawn::pty_worker::DetachedWorkerConfig::from_opt_in_env(&b.user_data_dir, exe));
     let terminal = easyhub_spawn::service::TerminalService::new(
         b.local_processes.clone(),
         process_feeds.clone(),
         pre.state.publisher.clone(),
-        easyhub_spawn::service::TerminalServiceConfig { shell_integration_dir: Some(b.user_data_dir.join("shell-integration")), detached_worker: None }, // `join(userDataPath, 'shell-integration')`, desktop-operations.ts:625
+        easyhub_spawn::service::TerminalServiceConfig { shell_integration_dir: Some(b.user_data_dir.join("shell-integration")), detached_worker }, // `join(userDataPath, 'shell-integration')`, desktop-operations.ts:625
     );
     // The one "a folder is going away" hook set: `project/delete` (workspace) and worktree removal run it; the terminals register here (`termDisposeUnder`), the language servers where they are built.
     let folder_releases = easyhub_workspace::release::FolderReleases::new();

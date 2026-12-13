@@ -1433,3 +1433,211 @@ async fn cli_agent_needs_input_hook_and_osc_notification_through_terminal_tabs()
 
     rig.tabs.dispose(&id);
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn detached_worker_delta_resume_fg_pgid_and_post_exit_retention() {
+    use std::path::PathBuf;
+
+    use easyhub_core_api::domain::process::ExitStatus;
+    use easyhub_core_api::domain::process::ProcessEvent;
+    use easyhub_protocol::ProcessHandle;
+    use easyhub_spawn::ProcessConfig;
+    use easyhub_spawn::SpawnOptions;
+    use easyhub_spawn::manager::DetachedWorkerMode;
+    use easyhub_spawn::pty_worker::DetachedWorkerConfig;
+    use easyhub_spawn::pty_worker::list_live_workers;
+    use easyhub_spawn::pty_worker::query_foreground_pgid;
+
+    let base = std::env::temp_dir().join(format!("eh-dw-delta-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let worker_dir = base.join("w");
+    let worktree = base.join("wt");
+    std::fs::create_dir_all(&worker_dir).unwrap();
+    std::fs::create_dir_all(&worktree).unwrap();
+
+    let exe = std::env::current_exe().unwrap();
+    let script = format!(
+        "EASYHUB_DETACHED_WORKER_RETENTION_MS=2000 EASYHUB_TEST_WORKER_SPEC=\"$1\" exec \"{}\" --exact detached_worker_entrypoint --nocapture",
+        exe.display()
+    );
+    let worker_cfg = DetachedWorkerConfig { dir: worker_dir.clone(), program: PathBuf::from("/bin/sh"), args: vec!["-c".into(), script, "_".into()] };
+    let _cleanup = WorkerCleanupGuard { cfg: worker_cfg.clone(), base: base.clone() };
+
+    let tokens1 = easyhub_rt::testing::tokens();
+    let manager1 = LocalProcessManager::new(tokens1.spawn_io, ProcessConfig::default());
+    let events1 = Arc::new(Events::default());
+    let mut cfg1 = TerminalConfig::new(Arc::clone(&events1) as Arc<dyn TerminalEvents>);
+    cfg1.detached_worker = Some(worker_cfg.clone());
+    let tabs1 = Arc::new(TerminalTabs::new(manager1.clone(), cfg1));
+
+    let profile = SpawnProfile { path: "/bin/sh".into(), args: Vec::new(), env: Vec::new() };
+    let req = EnsureRequest { cwd: Some(worktree.to_string_lossy().into_owned()), profile: Some(profile), cols: Some(80), rows: Some(24) };
+    tabs1.ensure(Some("term_delta"), req).await.unwrap();
+
+    let _ = tabs1.write("term_delta", "printf 'BEFORE_DETACH_MARKER\\n'\r");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if tabs1.snapshot("term_delta", None).is_some_and(|s| s.text.contains("BEFORE_DETACH_MARKER")) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "BEFORE_DETACH_MARKER never arrived");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Verify Unix `tcgetpgrp` foreground process group query succeeds on a live detached PTY.
+    let pgid_via_tab = tabs1.foreground_pgid("term_delta");
+    let pgid_via_ipc = query_foreground_pgid(&worker_cfg, "term_delta").unwrap();
+    assert!(pgid_via_tab.is_some_and(|p| p > 0), "expected positive foreground pgid via tab, got {pgid_via_tab:?}");
+    assert_eq!(pgid_via_tab, pgid_via_ipc, "tab and standalone IPC fg pgid query must agree");
+
+    // Capture exact monotonic byte offset after initial output settles.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let (initial_cursor, saved_offset) = tabs1.detached_replay_cursor("term_delta").expect("detached replay cursor present");
+    assert_eq!(initial_cursor.from, 0);
+    assert_eq!(initial_cursor.skipped, 0);
+    assert!(saved_offset > 0, "received offset must advance past initial output");
+
+    // Schedule output + exit right after daemon #1 detaches.
+    let _ = tabs1.write("term_delta", "sleep 0.25; printf 'WHILE_DETACHED_DELTA\\n'; exit 0\r");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    tabs1.detach_all();
+    let _ = manager1.shutdown().await;
+    drop(tabs1);
+    drop(manager1);
+
+    // Wait past the shell's exit while no daemon is attached; finite retention keeps worker alive.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(list_live_workers(&worker_cfg).len(), 1, "exited worker must be retained briefly while detached");
+    assert_eq!(query_foreground_pgid(&worker_cfg, "term_delta").unwrap(), None, "exited worker fg pgid must report None without consuming retention");
+
+    // Reattach using `AttachFrom` from `saved_offset`: must receive ONLY the delta + ExitStatus::Code(0).
+    let tokens2 = easyhub_rt::testing::tokens();
+    let manager2 = LocalProcessManager::new(tokens2.spawn_io, ProcessConfig::default());
+    let attach_handle = ProcessHandle::from("term_delta");
+    let attach_req = pty_request(&attach_handle, shell("", ""), PtySize { cols: 80, rows: 24 });
+    let mut attach_opts = SpawnOptions::default();
+    attach_opts.replays_after_exit = true;
+    attach_opts.detached_worker = Some(DetachedWorkerMode::AttachFrom { config: worker_cfg.clone(), from_offset: saved_offset });
+    let (_, mut sub) = manager2.spawn_subscribed_with(attach_req, attach_opts).await.unwrap();
+    let mut delta_bytes = Vec::new();
+    let mut exit_seen = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(ev) = sub.next().await {
+            match ev {
+                ProcessEvent::Output { bytes, .. } => delta_bytes.extend_from_slice(&bytes),
+                ProcessEvent::Exited { exit, .. } => {
+                    exit_seen = Some(exit.status);
+                    break;
+                }
+            }
+        } else {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out reading retained delta output");
+    }
+    let delta_text = String::from_utf8_lossy(&delta_bytes);
+    assert!(delta_text.contains("WHILE_DETACHED_DELTA"), "retained delta output missing: {delta_text:?}");
+    assert!(!delta_text.contains("BEFORE_DETACH_MARKER"), "delta resume must not replay bytes before saved_offset: {delta_text:?}");
+    assert_eq!(exit_seen, Some(ExitStatus::Code(0)));
+
+    // Once the retained exit has been delivered to the reattached client, the worker cleans up.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if list_live_workers(&worker_cfg).is_empty() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "worker did not clean up after delivering retained exit");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let _ = manager2.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn detached_worker_post_exit_retention_expires_cleanly_without_client() {
+    use std::path::PathBuf;
+
+    use easyhub_spawn::ProcessConfig;
+    use easyhub_spawn::pty_worker::DetachedWorkerConfig;
+    use easyhub_spawn::pty_worker::list_live_workers;
+
+    let base = std::env::temp_dir().join(format!("eh-dw-expire-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let worker_dir = base.join("w");
+    let worktree = base.join("wt");
+    std::fs::create_dir_all(&worker_dir).unwrap();
+    std::fs::create_dir_all(&worktree).unwrap();
+
+    let exe = std::env::current_exe().unwrap();
+    let script = format!(
+        "EASYHUB_DETACHED_WORKER_RETENTION_MS=250 EASYHUB_TEST_WORKER_SPEC=\"$1\" exec \"{}\" --exact detached_worker_entrypoint --nocapture",
+        exe.display()
+    );
+    let worker_cfg = DetachedWorkerConfig { dir: worker_dir.clone(), program: PathBuf::from("/bin/sh"), args: vec!["-c".into(), script, "_".into()] };
+    let _cleanup = WorkerCleanupGuard { cfg: worker_cfg.clone(), base: base.clone() };
+
+    let tokens = easyhub_rt::testing::tokens();
+    let manager = LocalProcessManager::new(tokens.spawn_io, ProcessConfig::default());
+    let events = Arc::new(Events::default());
+    let mut cfg = TerminalConfig::new(Arc::clone(&events) as Arc<dyn TerminalEvents>);
+    cfg.detached_worker = Some(worker_cfg.clone());
+    let tabs = Arc::new(TerminalTabs::new(manager.clone(), cfg));
+
+    let profile = SpawnProfile { path: "/bin/sh".into(), args: Vec::new(), env: Vec::new() };
+    let req = EnsureRequest { cwd: Some(worktree.to_string_lossy().into_owned()), profile: Some(profile), cols: Some(80), rows: Some(24) };
+    tabs.ensure(Some("term_expire"), req).await.unwrap();
+    let _ = tabs.write("term_expire", "sleep 0.12; exit 0\r");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    tabs.detach_all();
+    let _ = manager.shutdown().await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if list_live_workers(&worker_cfg).is_empty() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "retained exited worker never expired");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sandboxed_pty_refuses_detached_worker_mode() {
+    use std::path::PathBuf;
+
+    use easyhub_core_api::domain::process::LinuxProcessSandbox;
+    use easyhub_core_api::domain::process::ProcessError;
+    use easyhub_core_api::domain::process::ProcessSandbox;
+    use easyhub_protocol::ProcessHandle;
+    use easyhub_spawn::ProcessConfig;
+    use easyhub_spawn::SpawnOptions;
+    use easyhub_spawn::manager::DetachedWorkerMode;
+    use easyhub_spawn::pty_worker::DetachedWorkerConfig;
+
+    let dir = std::env::temp_dir().join(format!("eh-dw-sbx-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let tokens = easyhub_rt::testing::tokens();
+    let manager = LocalProcessManager::new(tokens.spawn_io, ProcessConfig::default());
+    let handle = ProcessHandle::from("term_sandbox_refused");
+    let mut req = pty_request(&handle, shell("", ""), PtySize { cols: 80, rows: 24 });
+    req.sandbox = Some(ProcessSandbox::LinuxLandlockSeccomp(LinuxProcessSandbox {
+        min_landlock_abi: 1,
+        no_new_privs: true,
+        allow_network: false,
+        rules: Vec::new(),
+        denied_syscalls: Vec::new(),
+    }));
+    let mut opts = SpawnOptions::default();
+    opts.detached_worker = Some(DetachedWorkerMode::Ensure(DetachedWorkerConfig { dir: dir.join("w"), program: PathBuf::from("/bin/sh"), args: Vec::new() }));
+    let err = manager.spawn_with(req, opts).await.unwrap_err();
+    assert_eq!(err, ProcessError::Io { os_code: None }, "sandbox + detached worker must fail closed before launching");
+    assert!(!dir.join("w").exists(), "detached worker dir must not be created when sandbox refusal triggers");
+    let _ = manager.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

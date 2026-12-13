@@ -41,23 +41,34 @@ pub const MAX_WORKER_FRAME_BYTES: usize = 256 * 1024;
 // WHY: bounds worker launch spec and metadata files read from disk (fail-closed against malformed/oversize files).
 pub const MAX_WORKER_SPEC_BYTES: usize = 256 * 1024;
 // WHY: caps the worker-side output replay ring buffered while easyhubd is disconnected or upgrading.
-pub const MAX_WORKER_RING_BYTES: usize = 512 * 1024;
+pub const MAX_WORKER_RING_BYTES: usize = 4 * 1024 * 1024;
 // WHY: matches terminal tab id bounds and prevents oversized or traversal-like identifiers.
 pub const MAX_WORKER_TAB_ID_BYTES: usize = 160;
 // WHY: finite upper bound waiting for a freshly spawned detached worker to publish its metadata and listener.
 pub const WORKER_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 // WHY: finite upper bound on IPC connect and authentication handshake so a wedged peer never hangs the daemon.
 pub const WORKER_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+// WHY: retains an exited worker's buffered output and exit status briefly when no daemon is attached,
+// allowing a restarting or upgrading daemon to recover final output before cleanup.
+pub const DEFAULT_WORKER_EXIT_RETENTION: Duration = Duration::from_secs(60);
+// WHY: hard upper bound on post-exit worker retention so orphaned workers never linger indefinitely.
+pub const MAX_WORKER_EXIT_RETENTION: Duration = Duration::from_secs(300);
+// WHY: opt-in environment switch enabling detached terminal workers for non-sandboxed interactive
+// tabs in `easyhubd` without altering default direct-PTY behavior or sandbox refusal contracts.
+pub const DETACHED_TERMINAL_WORKER_ENV: &str = "EASYHUB_DETACHED_TERMINAL_WORKER";
+// WHY: optional retention override (milliseconds, clamped to MAX_WORKER_EXIT_RETENTION) for tests and tuning.
+const WORKER_EXIT_RETENTION_ENV: &str = "EASYHUB_DETACHED_WORKER_RETENTION_MS";
 
 // WHY: caps launch argument and environment counts read from a worker spec file.
 const MAX_SPEC_ARGS: usize = 256;
 const MAX_SPEC_ENV: usize = 512;
 // WHY: 32 random bytes hex-encoded to 64 ASCII characters for per-worker IPC authentication.
 const AUTH_TOKEN_HEX_LEN: usize = 64;
-// WHY: caps the local reader channel between IPC demux thread and LocalProcessManager reader thread.
-const CLIENT_READ_QUEUE_MAX_BYTES: usize = 2 * 1024 * 1024;
+// WHY: caps the local reader channel between IPC demux thread and LocalProcessManager reader thread,
+// sized above MAX_WORKER_RING_BYTES so a full 4 MiB attach replay is not truncated before draining.
+const CLIENT_READ_QUEUE_MAX_BYTES: usize = MAX_WORKER_RING_BYTES + 1024 * 1024;
 
-// Wire frame opcodes (client -> worker: 0x01..0x07, worker -> client: 0x81..0x84).
+// Wire frame opcodes (client -> worker: 0x01..0x08, worker -> client: 0x81..0x85).
 const FRAME_AUTH: u8 = 0x01;
 const FRAME_INPUT: u8 = 0x02;
 const FRAME_RESIZE: u8 = 0x03;
@@ -65,6 +76,7 @@ const FRAME_KILL: u8 = 0x04;
 const FRAME_DETACH: u8 = 0x05;
 const FRAME_PING: u8 = 0x06;
 const FRAME_PROBE: u8 = 0x07;
+const FRAME_QUERY_FG_PGID: u8 = 0x08;
 
 // WHY: caps simultaneous unauthenticated/probing client threads on one worker listener.
 const MAX_CONCURRENT_IPC_HANDLERS: usize = 8;
@@ -76,6 +88,24 @@ const FRAME_WELCOME: u8 = 0x81;
 const FRAME_OUTPUT: u8 = 0x82;
 const FRAME_EXITED: u8 = 0x83;
 const FRAME_PONG: u8 = 0x84;
+const FRAME_FG_PGID: u8 = 0x85;
+
+// WHY: legacy WELCOME frame carries pid(4)+cols(2)+rows(2)+exit_tag(1)+code(4)+signal(4); extended adds from(8)+skipped(8)+end(8).
+const LEGACY_WELCOME_LEN: usize = 17;
+const EXTENDED_WELCOME_LEN: usize = LEGACY_WELCOME_LEN + 24;
+const EXTENDED_AUTH_LEN: usize = AUTH_TOKEN_HEX_LEN + 8;
+const FG_PGID_PAYLOAD_LEN: usize = 5;
+
+/// Monotonic byte-offset cursor reported by a detached worker on attach/resume.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayCursor {
+    /// First absolute byte offset being replayed in this attach stream.
+    pub from: u64,
+    /// Number of bytes evicted from the ring between the client's requested offset and `from`.
+    pub skipped: u64,
+    /// Current absolute end offset of the worker's output stream at attach time.
+    pub end: u64,
+}
 
 /// Configuration enabling detached terminal workers that survive daemon restart/upgrade.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,6 +116,26 @@ pub struct DetachedWorkerConfig {
     pub program: PathBuf,
     /// Prefix arguments passed before the spec file path (e.g. `["terminal-worker"]`).
     pub args: Vec<String>,
+}
+
+impl DetachedWorkerConfig {
+    /// Builds an opt-in detached worker configuration when [`DETACHED_TERMINAL_WORKER_ENV`] is set
+    /// to a truthy value (`1`, `true`, `yes`, `on`). Returns `None` by default so non-sandboxed
+    /// interactive terminals opt in explicitly without altering sandbox refusal contracts.
+    pub fn from_opt_in_env(user_data_dir: &Path, program: PathBuf) -> Option<Self> {
+        let raw = std::env::var(DETACHED_TERMINAL_WORKER_ENV).ok();
+        Self::from_opt_in_env_value(raw.as_deref(), user_data_dir, program)
+    }
+
+    pub(crate) fn from_opt_in_env_value(raw: Option<&str>, user_data_dir: &Path, program: PathBuf) -> Option<Self> {
+        let enabled = raw.map(str::trim).is_some_and(|val| {
+            val.eq_ignore_ascii_case("1") || val.eq_ignore_ascii_case("true") || val.eq_ignore_ascii_case("yes") || val.eq_ignore_ascii_case("on")
+        });
+        if !enabled {
+            return None;
+        }
+        Some(Self { dir: user_data_dir.join("terminal-workers"), program, args: vec!["terminal-worker".to_owned()] })
+    }
 }
 
 /// Summary of a surviving detached terminal worker discovered on disk.
@@ -114,6 +164,8 @@ struct WorkerSpec {
     auth_token: String,
     endpoint: String,
     meta_path: String,
+    #[serde(default)]
+    exit_retention_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -446,8 +498,28 @@ fn read_frame_poll(stream: &mut IpcStream, poll_timeout: Duration) -> io::Result
     read_frame_after_header(stream, header).map(Some)
 }
 
-fn encode_welcome(pid: u32, cols: u16, rows: u16, exited: Option<(i32, i32)>) -> [u8; 17] {
-    let mut buf = [0u8; 17];
+fn encode_auth(token: &str, from_offset: u64) -> [u8; EXTENDED_AUTH_LEN] {
+    let mut buf = [0u8; EXTENDED_AUTH_LEN];
+    let token_bytes = token.as_bytes();
+    let copy_len = token_bytes.len().min(AUTH_TOKEN_HEX_LEN);
+    buf[..copy_len].copy_from_slice(&token_bytes[..copy_len]);
+    buf[AUTH_TOKEN_HEX_LEN..EXTENDED_AUTH_LEN].copy_from_slice(&from_offset.to_be_bytes());
+    buf
+}
+
+fn decode_auth(payload: &[u8]) -> Option<(&[u8], u64)> {
+    match payload.len() {
+        AUTH_TOKEN_HEX_LEN => Some((payload, 0)),
+        EXTENDED_AUTH_LEN => {
+            let offset = u64::from_be_bytes(payload[AUTH_TOKEN_HEX_LEN..EXTENDED_AUTH_LEN].try_into().ok()?);
+            Some((&payload[..AUTH_TOKEN_HEX_LEN], offset))
+        }
+        _ => None,
+    }
+}
+
+fn encode_welcome(pid: u32, cols: u16, rows: u16, exited: Option<(i32, i32)>, cursor: ReplayCursor) -> [u8; EXTENDED_WELCOME_LEN] {
+    let mut buf = [0u8; EXTENDED_WELCOME_LEN];
     buf[0..4].copy_from_slice(&pid.to_be_bytes());
     buf[4..6].copy_from_slice(&cols.to_be_bytes());
     buf[6..8].copy_from_slice(&rows.to_be_bytes());
@@ -456,11 +528,14 @@ fn encode_welcome(pid: u32, cols: u16, rows: u16, exited: Option<(i32, i32)>) ->
         buf[9..13].copy_from_slice(&code.to_be_bytes());
         buf[13..17].copy_from_slice(&signal.to_be_bytes());
     }
+    buf[17..25].copy_from_slice(&cursor.from.to_be_bytes());
+    buf[25..33].copy_from_slice(&cursor.skipped.to_be_bytes());
+    buf[33..41].copy_from_slice(&cursor.end.to_be_bytes());
     buf
 }
 
-fn decode_welcome(payload: &[u8]) -> io::Result<(u32, u16, u16, Option<ExitStatus>)> {
-    if payload.len() != 17 {
+fn decode_welcome(payload: &[u8]) -> io::Result<(u32, u16, u16, Option<ExitStatus>, ReplayCursor)> {
+    if payload.len() != LEGACY_WELCOME_LEN && payload.len() != EXTENDED_WELCOME_LEN {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid welcome frame"));
     }
     let pid = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
@@ -475,7 +550,46 @@ fn decode_welcome(payload: &[u8]) -> io::Result<(u32, u16, u16, Option<ExitStatu
         }
         _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid welcome exit tag")),
     };
-    Ok((pid, cols, rows, exited))
+    let cursor = if payload.len() == EXTENDED_WELCOME_LEN {
+        let from = u64::from_be_bytes([payload[17], payload[18], payload[19], payload[20], payload[21], payload[22], payload[23], payload[24]]);
+        let skipped = u64::from_be_bytes([payload[25], payload[26], payload[27], payload[28], payload[29], payload[30], payload[31], payload[32]]);
+        let end = u64::from_be_bytes([payload[33], payload[34], payload[35], payload[36], payload[37], payload[38], payload[39], payload[40]]);
+        ReplayCursor { from, skipped, end }
+    } else {
+        ReplayCursor::default()
+    };
+    Ok((pid, cols, rows, exited, cursor))
+}
+
+fn encode_fg_pgid(pgid: Option<u32>) -> [u8; FG_PGID_PAYLOAD_LEN] {
+    let mut buf = [0u8; FG_PGID_PAYLOAD_LEN];
+    if let Some(id) = pgid {
+        buf[0] = 1;
+        buf[1..5].copy_from_slice(&id.to_be_bytes());
+    }
+    buf
+}
+
+fn decode_fg_pgid(payload: &[u8]) -> io::Result<Option<u32>> {
+    if payload.len() != FG_PGID_PAYLOAD_LEN {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid fg pgid frame"));
+    }
+    match payload[0] {
+        0 => Ok(None),
+        1 => {
+            let pgid = u32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]);
+            Ok((pgid > 0).then_some(pgid))
+        }
+        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "invalid fg pgid presence tag")),
+    }
+}
+
+fn effective_exit_retention(spec_ms: Option<u64>, env_override: Option<&str>) -> Duration {
+    let raw_ms = spec_ms.or_else(|| env_override.and_then(|s| s.trim().parse::<u64>().ok()));
+    match raw_ms {
+        Some(ms) => Duration::from_millis(ms).min(MAX_WORKER_EXIT_RETENTION),
+        None => DEFAULT_WORKER_EXIT_RETENTION,
+    }
 }
 
 fn encode_exit(status: ExitStatus) -> [u8; 8] {
@@ -677,6 +791,10 @@ pub(crate) struct DetachedPty {
     lifecycle: Arc<DetachedLifecycle>,
     read_pipe: Arc<ClientReadPipe>,
     closed: AtomicBool,
+    endpoint: String,
+    auth_token: String,
+    replay_cursor: ReplayCursor,
+    received_offset: Arc<AtomicU64>,
 }
 
 impl DetachedPty {
@@ -689,6 +807,23 @@ impl DetachedPty {
         payload[2..4].copy_from_slice(&size.rows.to_be_bytes());
         let mut stream = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         write_frame(&mut *stream, FRAME_RESIZE, &payload)
+    }
+
+    pub(crate) fn replay_cursor(&self) -> ReplayCursor {
+        self.replay_cursor
+    }
+
+    pub(crate) fn received_offset(&self) -> u64 {
+        self.received_offset.load(Ordering::Acquire)
+    }
+
+    /// Queries the worker's PTY foreground process group ID via an isolated one-shot IPC frame
+    /// so it never races with the live output demux stream.
+    pub(crate) fn foreground_pgid(&self) -> io::Result<Option<u32>> {
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        query_foreground_pgid_endpoint(&self.endpoint, &self.auth_token)
     }
 
     /// Explicitly kills the detached worker and its PTY shell (called on `terminal/dispose` and `TerminalFolderRelease`).
@@ -735,37 +870,44 @@ fn load_meta(dir: &Path, tab_id: &str) -> io::Result<WorkerMeta> {
     Ok(meta)
 }
 
-/// Attempts to connect to an already-running detached worker for `tab_id` and returns its live metadata and PTY parts.
-pub(crate) fn attach_detached(config: &DetachedWorkerConfig, tab_id: &str) -> io::Result<(DetachedWorkerInfo, PtyParts)> {
+/// Attempts to connect to an already-running detached worker for `tab_id`, resuming output from
+/// absolute byte offset `from_offset`, and returns its live metadata, replay cursor, and PTY parts.
+pub(crate) fn attach_detached_from(config: &DetachedWorkerConfig, tab_id: &str, from_offset: u64) -> io::Result<(DetachedWorkerInfo, ReplayCursor, PtyParts)> {
     let meta = load_meta(&config.dir, tab_id)?;
     let mut stream = connect_ipc(&meta.endpoint)?;
-    write_frame(&mut stream, FRAME_AUTH, meta.auth_token.as_bytes())?;
+    let auth_payload = encode_auth(&meta.auth_token, from_offset);
+    write_frame(&mut stream, FRAME_AUTH, &auth_payload)?;
     let (kind, payload) = read_frame(&mut stream)?;
     if kind != FRAME_WELCOME {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "expected welcome frame from detached worker"));
     }
-    let (pid, cols, rows, initial_exit) = decode_welcome(&payload)?;
+    let (pid, cols, rows, initial_exit, replay_cursor) = decode_welcome(&payload)?;
     // Switch to blocking reads once the handshake completes.
     let _ = stream.set_read_timeout(None);
     let mut rx_stream = stream.try_clone()?;
     let tx = Arc::new(Mutex::new(stream));
     let read_pipe = ClientReadPipe::new();
+    let received_offset = Arc::new(AtomicU64::new(replay_cursor.from));
     // Keep lifecycle running until the demux thread finishes draining any buffered snapshot frames.
     let lifecycle = DetachedLifecycle::new(None);
     {
         let pipe = Arc::clone(&read_pipe);
         let life = Arc::clone(&lifecycle);
+        let offset = Arc::clone(&received_offset);
         thread::Builder::new().name("detached-pty-demux".to_owned()).spawn(move || {
             loop {
                 match read_frame(&mut rx_stream) {
-                    Ok((FRAME_OUTPUT, bytes)) => pipe.push(&bytes),
+                    Ok((FRAME_OUTPUT, bytes)) => {
+                        offset.fetch_add(bytes.len() as u64, Ordering::AcqRel);
+                        pipe.push(&bytes);
+                    }
                     Ok((FRAME_EXITED, bytes)) => {
                         let status = decode_exit(&bytes).or(initial_exit.ok_or(())).unwrap_or(ExitStatus::Code(1));
                         pipe.close();
                         life.finish(DetachedWaitState::Exited(status));
                         break;
                     }
-                    Ok((FRAME_PONG, _)) => {}
+                    Ok((FRAME_PONG | FRAME_FG_PGID, _)) => {}
                     Ok(_) | Err(_) => {
                         pipe.close();
                         let next = match initial_exit {
@@ -785,11 +927,43 @@ pub(crate) fn attach_detached(config: &DetachedWorkerConfig, tab_id: &str) -> io
     info.rows = rows;
     let parts = PtyParts {
         root: pty::Root::Detached(DetachedRoot { pid, lifecycle: Arc::clone(&lifecycle) }),
-        pty: pty::Pty::Detached(DetachedPty { tx: Arc::clone(&tx), lifecycle, read_pipe: Arc::clone(&read_pipe), closed: AtomicBool::new(false) }),
+        pty: pty::Pty::Detached(DetachedPty {
+            tx: Arc::clone(&tx),
+            lifecycle,
+            read_pipe: Arc::clone(&read_pipe),
+            closed: AtomicBool::new(false),
+            endpoint: meta.endpoint,
+            auth_token: meta.auth_token,
+            replay_cursor,
+            received_offset,
+        }),
         reader: Box::new(DetachedReader { pipe: read_pipe }),
         writer: Box::new(DetachedWriter { tx }),
     };
+    Ok((info, replay_cursor, parts))
+}
+
+/// Attempts to connect to an already-running detached worker for `tab_id` from offset 0 and returns its live metadata and PTY parts.
+pub(crate) fn attach_detached(config: &DetachedWorkerConfig, tab_id: &str) -> io::Result<(DetachedWorkerInfo, PtyParts)> {
+    let (info, _, parts) = attach_detached_from(config, tab_id, 0)?;
     Ok((info, parts))
+}
+
+/// Queries the foreground process group ID (`tcgetpgrp` on Unix; `None` on Windows) of a running
+/// detached worker without disturbing any currently attached daemon connection.
+pub fn query_foreground_pgid(config: &DetachedWorkerConfig, tab_id: &str) -> io::Result<Option<u32>> {
+    let meta = load_meta(&config.dir, tab_id)?;
+    query_foreground_pgid_endpoint(&meta.endpoint, &meta.auth_token)
+}
+
+fn query_foreground_pgid_endpoint(endpoint: &str, auth_token: &str) -> io::Result<Option<u32>> {
+    let mut stream = connect_ipc(endpoint)?;
+    write_frame(&mut stream, FRAME_QUERY_FG_PGID, auth_token.as_bytes())?;
+    let (kind, payload) = read_frame(&mut stream)?;
+    if kind != FRAME_FG_PGID {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "expected fg pgid frame from detached worker"));
+    }
+    decode_fg_pgid(&payload)
 }
 
 /// Ensures a detached worker is running for `tab_id`: reattaches if a live worker already exists,
@@ -834,6 +1008,7 @@ pub(crate) fn spawn_or_attach_detached(
         auth_token,
         endpoint,
         meta_path: meta_path.to_string_lossy().into_owned(),
+        exit_retention_ms: None,
     };
     let spec_bytes = serde_json::to_vec(&spec).map_err(io::Error::other)?;
     if spec_bytes.len() > MAX_WORKER_SPEC_BYTES {
@@ -925,15 +1100,23 @@ fn cleanup_stale_files(dir: &Path, tab_id: &str) {
 
 struct WorkerShared {
     ring: VecDeque<u8>,
+    /// Monotonic total output bytes written by the PTY since worker start.
+    total_bytes: u64,
     client: Option<Arc<Mutex<IpcStream>>>,
     cols: u16,
     rows: u16,
     exited: Option<ExitStatus>,
+    exited_at: Option<Instant>,
     stopping: bool,
 }
 
 impl WorkerShared {
+    fn new(cols: u16, rows: u16) -> Self {
+        Self { ring: VecDeque::new(), total_bytes: 0, client: None, cols, rows, exited: None, exited_at: None, stopping: false }
+    }
+
     fn push_output(&mut self, bytes: &[u8]) {
+        self.total_bytes = self.total_bytes.saturating_add(bytes.len() as u64);
         if bytes.len() >= MAX_WORKER_RING_BYTES {
             self.ring.clear();
             self.ring.extend(&bytes[bytes.len() - MAX_WORKER_RING_BYTES..]);
@@ -946,12 +1129,41 @@ impl WorkerShared {
         }
     }
 
-    fn snapshot_ring(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.ring.len());
+    fn ring_start(&self) -> u64 {
+        self.total_bytes.saturating_sub(self.ring.len() as u64)
+    }
+
+    /// Returns a monotonic byte-offset replay cursor (`from`/`skipped`/`end`) and the exact
+    /// buffered delta bytes needed to catch a client up from `requested_from`.
+    fn snapshot_from(&self, requested_from: u64) -> (ReplayCursor, Vec<u8>) {
+        let end = self.total_bytes;
+        let ring_start = self.ring_start();
+        if requested_from >= end {
+            return (ReplayCursor { from: end, skipped: 0, end }, Vec::new());
+        }
+        let (from, skipped, skip_in_ring) = if requested_from < ring_start {
+            (ring_start, ring_start - requested_from, 0usize)
+        } else {
+            (requested_from, 0, (requested_from - ring_start) as usize)
+        };
+        let available = self.ring.len().saturating_sub(skip_in_ring);
+        let mut out = Vec::with_capacity(available);
         let (a, b) = self.ring.as_slices();
-        out.extend_from_slice(a);
-        out.extend_from_slice(b);
-        out
+        if skip_in_ring < a.len() {
+            out.extend_from_slice(&a[skip_in_ring..]);
+            out.extend_from_slice(b);
+        } else {
+            let b_skip = skip_in_ring - a.len();
+            if b_skip < b.len() {
+                out.extend_from_slice(&b[b_skip..]);
+            }
+        }
+        (ReplayCursor { from, skipped, end }, out)
+    }
+
+    #[cfg(test)]
+    fn snapshot_ring(&self) -> Vec<u8> {
+        self.snapshot_from(0).1
     }
 }
 
@@ -1042,7 +1254,9 @@ fn run_terminal_worker(spec_path: &Path) -> io::Result<()> {
     let meta_bytes = serde_json::to_vec(&meta).map_err(io::Error::other)?;
     write_owner_file_atomic(&meta_path, &meta_bytes)?;
 
-    let shared = Arc::new(Mutex::new(WorkerShared { ring: VecDeque::new(), client: None, cols, rows, exited: None, stopping: false }));
+    let env_retention = std::env::var(WORKER_EXIT_RETENTION_ENV).ok();
+    let exit_retention = effective_exit_retention(spec.exit_retention_ms, env_retention.as_deref());
+    let shared = Arc::new(Mutex::new(WorkerShared::new(cols, rows)));
     let reader_done = Arc::new((Mutex::new(false), Condvar::new()));
 
     // PTY output reader thread: always drains PTY into bounded ring and forwards to active client.
@@ -1108,8 +1322,12 @@ fn run_terminal_worker(spec_path: &Path) -> io::Result<()> {
         let client = {
             let mut state = lock_shared(&waiter_shared);
             state.exited = Some(status);
-            state.stopping = true;
-            state.client.take()
+            state.exited_at = Some(Instant::now());
+            let client = state.client.take();
+            if client.is_some() || exit_retention.is_zero() {
+                state.stopping = true;
+            }
+            client
         };
         if let Some(client) = client {
             let payload = encode_exit(status);
@@ -1125,8 +1343,17 @@ fn run_terminal_worker(spec_path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     let mut last_socket_check = Instant::now();
     loop {
-        if lock_shared(&shared).stopping {
-            break;
+        {
+            let mut state = lock_shared(&shared);
+            if !state.stopping
+                && let Some(exited_at) = state.exited_at
+                && exited_at.elapsed() >= exit_retention
+            {
+                state.stopping = true;
+            }
+            if state.stopping {
+                break;
+            }
         }
         #[cfg(unix)]
         if last_socket_check.elapsed() >= SOCKET_HEALTH_CHECK_INTERVAL {
@@ -1201,20 +1428,43 @@ fn handle_worker_client(
     }
     let _ = stream.set_read_timeout(Some(WORKER_CONNECT_TIMEOUT));
     let _ = stream.set_write_timeout(Some(WORKER_CONNECT_TIMEOUT));
-    let Ok((first_kind, token_bytes)) = read_frame(&mut stream) else {
+    let Ok((first_kind, auth_payload)) = read_frame(&mut stream) else {
         shutdown_ipc(&stream);
         return;
     };
-    if !ct_eq(&token_bytes, expected_token.as_bytes()) {
-        shutdown_ipc(&stream);
-        return;
-    }
+    let requested_from = match first_kind {
+        FRAME_PROBE | FRAME_QUERY_FG_PGID => {
+            if !ct_eq(&auth_payload, expected_token.as_bytes()) {
+                shutdown_ipc(&stream);
+                return;
+            }
+            0
+        }
+        FRAME_AUTH => {
+            let Some((token_bytes, from_offset)) = decode_auth(&auth_payload) else {
+                shutdown_ipc(&stream);
+                return;
+            };
+            if !ct_eq(token_bytes, expected_token.as_bytes()) {
+                shutdown_ipc(&stream);
+                return;
+            }
+            from_offset
+        }
+        _ => {
+            shutdown_ipc(&stream);
+            return;
+        }
+    };
     if first_kind == FRAME_PROBE {
         let _ = write_frame(&mut stream, FRAME_PONG, &[]);
         shutdown_ipc(&stream);
         return;
     }
-    if first_kind != FRAME_AUTH {
+    if first_kind == FRAME_QUERY_FG_PGID {
+        let pgid = if lock_shared(shared).exited.is_some() { None } else { pty.foreground_pgid().ok().flatten() };
+        let payload = encode_fg_pgid(pgid);
+        let _ = write_frame(&mut stream, FRAME_FG_PGID, &payload);
         shutdown_ipc(&stream);
         return;
     }
@@ -1235,8 +1485,8 @@ fn handle_worker_client(
                 ExitStatus::Code(c) => (c, 0),
                 ExitStatus::Signal(s) => (0, s),
             });
-            let welcome = encode_welcome(child_pid, state.cols, state.rows, exited_wire);
-            let ring = state.snapshot_ring();
+            let (cursor, ring) = state.snapshot_from(requested_from);
+            let welcome = encode_welcome(child_pid, state.cols, state.rows, exited_wire, cursor);
             let previous = state.client.replace(Arc::clone(&client_tx));
             (welcome, ring, exited, previous)
         };
@@ -1260,8 +1510,11 @@ fn handle_worker_client(
         }
         if let Some(status) = exited {
             let payload = encode_exit(status);
-            let _ = write_frame(&mut *tx, FRAME_EXITED, &payload);
+            let delivered = write_frame(&mut *tx, FRAME_EXITED, &payload).is_ok();
             shutdown_ipc(&tx);
+            if delivered {
+                lock_shared(shared).stopping = true;
+            }
         }
         exited
     };
@@ -1292,6 +1545,14 @@ fn handle_worker_client(
             Ok(Some((FRAME_PING, _))) => {
                 let mut tx = client_tx.lock().unwrap_or_else(|e| e.into_inner());
                 if write_frame(&mut *tx, FRAME_PONG, &[]).is_err() {
+                    break;
+                }
+            }
+            Ok(Some((FRAME_QUERY_FG_PGID, _))) => {
+                let pgid = if lock_shared(shared).exited.is_some() { None } else { pty.foreground_pgid().ok().flatten() };
+                let payload = encode_fg_pgid(pgid);
+                let mut tx = client_tx.lock().unwrap_or_else(|e| e.into_inner());
+                if write_frame(&mut *tx, FRAME_FG_PGID, &payload).is_err() {
                     break;
                 }
             }
@@ -1344,7 +1605,8 @@ mod unit_tests {
 
     #[test]
     fn ring_buffer_bounds_output_to_max_worker_ring_bytes() {
-        let mut shared = WorkerShared { ring: VecDeque::new(), client: None, cols: 80, rows: 24, exited: None, stopping: false };
+        assert_eq!(MAX_WORKER_RING_BYTES, 4 * 1024 * 1024);
+        let mut shared = WorkerShared::new(80, 24);
         let first = vec![b'A'; MAX_WORKER_RING_BYTES];
         let second = vec![b'B'; 128];
         shared.push_output(&first);
@@ -1353,6 +1615,99 @@ mod unit_tests {
         assert_eq!(snap.len(), MAX_WORKER_RING_BYTES);
         assert!(snap.ends_with(&second));
         assert_eq!(snap[0], b'A');
+    }
+
+    #[test]
+    fn ring_buffer_tracks_monotonic_offsets_and_skipped_bytes() {
+        let mut shared = WorkerShared::new(80, 24);
+        // Empty ring returns zeroed cursor.
+        let (empty_cursor, empty_data) = shared.snapshot_from(0);
+        assert_eq!(empty_cursor, ReplayCursor { from: 0, skipped: 0, end: 0 });
+        assert!(empty_data.is_empty());
+
+        // Write 100 bytes; delta from 40 skips 0 and returns bytes 40..100.
+        shared.push_output(&(0u8..100).collect::<Vec<_>>());
+        let (delta_cursor, delta_data) = shared.snapshot_from(40);
+        assert_eq!(delta_cursor, ReplayCursor { from: 40, skipped: 0, end: 100 });
+        assert_eq!(delta_data, (40u8..100).collect::<Vec<_>>());
+
+        // Offset at or beyond end returns empty delta at end.
+        let (caught_up, caught_data) = shared.snapshot_from(100);
+        assert_eq!(caught_up, ReplayCursor { from: 100, skipped: 0, end: 100 });
+        assert!(caught_data.is_empty());
+        let (beyond, beyond_data) = shared.snapshot_from(999);
+        assert_eq!(beyond, ReplayCursor { from: 100, skipped: 0, end: 100 });
+        assert!(beyond_data.is_empty());
+
+        // Evict 256 bytes past the 4 MiB ring to test skipped calculation and wrapped VecDeque slices.
+        let fill = vec![b'X'; MAX_WORKER_RING_BYTES];
+        let tail = vec![b'Y'; 156];
+        shared.push_output(&fill);
+        shared.push_output(&tail);
+        let expected_end = (100 + MAX_WORKER_RING_BYTES + 156) as u64;
+        let expected_ring_start = expected_end - MAX_WORKER_RING_BYTES as u64;
+        assert_eq!(expected_ring_start, 256);
+
+        let (evicted_cursor, evicted_data) = shared.snapshot_from(50);
+        assert_eq!(evicted_cursor, ReplayCursor { from: 256, skipped: 206, end: expected_end });
+        assert_eq!(evicted_data.len(), MAX_WORKER_RING_BYTES);
+        assert!(evicted_data.ends_with(&tail));
+
+        let (tail_cursor, tail_data) = shared.snapshot_from(expected_end - 156);
+        assert_eq!(tail_cursor, ReplayCursor { from: expected_end - 156, skipped: 0, end: expected_end });
+        assert_eq!(tail_data, tail);
+    }
+
+    #[test]
+    fn auth_welcome_and_fg_pgid_codecs_preserve_legacy_and_fail_closed() {
+        let token = "a".repeat(AUTH_TOKEN_HEX_LEN);
+        // Legacy 64-byte AUTH decodes with from=0.
+        let (dec_tok, dec_off) = decode_auth(token.as_bytes()).unwrap();
+        assert_eq!(dec_tok, token.as_bytes());
+        assert_eq!(dec_off, 0);
+        // Extended 72-byte AUTH round-trips monotonic offset.
+        let encoded_auth = encode_auth(&token, 0x0102_0304_0506_0708);
+        let (dec_tok, dec_off) = decode_auth(&encoded_auth).unwrap();
+        assert_eq!(dec_tok, token.as_bytes());
+        assert_eq!(dec_off, 0x0102_0304_0506_0708);
+        // Malformed lengths fail closed.
+        assert!(decode_auth(&[0u8; 63]).is_none());
+        assert!(decode_auth(&[0u8; 71]).is_none());
+
+        // Extended 41-byte WELCOME round-trips ReplayCursor.
+        let cursor = ReplayCursor { from: 1024, skipped: 128, end: 4096 };
+        let encoded_welcome = encode_welcome(4321, 120, 40, Some((7, 0)), cursor);
+        let (pid, cols, rows, exited, dec_cursor) = decode_welcome(&encoded_welcome).unwrap();
+        assert_eq!((pid, cols, rows, exited, dec_cursor), (4321, 120, 40, Some(ExitStatus::Code(7)), cursor));
+        // Legacy 17-byte WELCOME still decodes with zeroed ReplayCursor.
+        let (pid, cols, rows, exited, dec_cursor) = decode_welcome(&encoded_welcome[..LEGACY_WELCOME_LEN]).unwrap();
+        assert_eq!((pid, cols, rows, exited, dec_cursor), (4321, 120, 40, Some(ExitStatus::Code(7)), ReplayCursor::default()));
+        // Invalid welcome length fails closed.
+        assert!(decode_welcome(&encoded_welcome[..16]).is_err());
+
+        // FG PGID codec round-trips None/Some and rejects invalid tags/lengths.
+        assert_eq!(decode_fg_pgid(&encode_fg_pgid(None)).unwrap(), None);
+        assert_eq!(decode_fg_pgid(&encode_fg_pgid(Some(98765))).unwrap(), Some(98765));
+        assert!(decode_fg_pgid(&[2, 0, 0, 0, 1]).is_err());
+        assert!(decode_fg_pgid(&[1, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn opt_in_env_and_exit_retention_respect_bounds() {
+        let dir = Path::new("/tmp/eh-data");
+        let exe = PathBuf::from("/usr/local/bin/easyhubd");
+        assert!(DetachedWorkerConfig::from_opt_in_env_value(None, dir, exe.clone()).is_none());
+        assert!(DetachedWorkerConfig::from_opt_in_env_value(Some("0"), dir, exe.clone()).is_none());
+        assert!(DetachedWorkerConfig::from_opt_in_env_value(Some("false"), dir, exe.clone()).is_none());
+        let cfg = DetachedWorkerConfig::from_opt_in_env_value(Some(" true "), dir, exe.clone()).unwrap();
+        assert_eq!(cfg.dir, dir.join("terminal-workers"));
+        assert_eq!(cfg.program, exe);
+        assert_eq!(cfg.args, vec!["terminal-worker".to_owned()]);
+
+        assert_eq!(effective_exit_retention(None, None), DEFAULT_WORKER_EXIT_RETENTION);
+        assert_eq!(effective_exit_retention(Some(250), None), Duration::from_millis(250));
+        assert_eq!(effective_exit_retention(None, Some("500")), Duration::from_millis(500));
+        assert_eq!(effective_exit_retention(Some(999_999_999), None), MAX_WORKER_EXIT_RETENTION);
     }
 
     #[test]

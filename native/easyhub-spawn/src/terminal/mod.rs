@@ -789,7 +789,7 @@ impl TerminalTabs {
             on_exit: Some(on_exit),
             // The tab's exit comes when Node's node-pty raised it, on this runtime's clock.
             node_pty_exit: Some(NodePtyExit { runtime: tokio::runtime::Handle::current() }),
-            detached_worker: self.config.detached_worker.clone().map(DetachedWorkerMode::Ensure),
+            detached_worker: if spawn.sandbox.is_none() { self.config.detached_worker.clone().map(DetachedWorkerMode::Ensure) } else { None },
             #[cfg(feature = "scripted-shell")]
             scripted_frames: crate::scripted::in_place_of(&mut spawn),
         };
@@ -1187,6 +1187,23 @@ impl TerminalTabs {
             }
         }
         self.table().clear();
+    }
+
+    /// Whether detached terminal workers are configured for interactive non-sandboxed tabs.
+    pub fn has_detached_worker(&self) -> bool {
+        self.config.detached_worker.is_some()
+    }
+
+    /// Queries the foreground process group ID for a live terminal tab (`tcgetpgrp` on Unix; `None` on Windows).
+    pub fn foreground_pgid(&self, id: &str) -> Option<u32> {
+        let tab = self.live(id)?;
+        self.manager.pty_foreground_pgid(&tab.handle).ok().flatten()
+    }
+
+    /// Returns the attach replay cursor and monotonic received byte offset for a detached terminal tab.
+    pub fn detached_replay_cursor(&self, id: &str) -> Option<(crate::pty_worker::ReplayCursor, u64)> {
+        let tab = self.live(id)?;
+        self.manager.detached_replay_cursor(&tab.handle)
     }
 
     /// Discovers surviving detached terminal workers in `config.detached_worker` and reattaches them as live tabs.

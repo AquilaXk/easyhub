@@ -425,6 +425,8 @@ fn start_after_ready_tasks(
     core.open_memory_in_background();
     // A pinned channel session outlives the core that pinned it (daemon.mjs:1284-1293): restored after ready, off the boot path.
     core.restore_remote_intent();
+    // Opt-in detached interactive terminal workers (`EASYHUB_DETACHED_TERMINAL_WORKER`): reattach surviving tabs off the boot path.
+    core.recover_detached_terminals_in_background();
     // The sessions of the earlier version convert from here, behind the serving core: each is listed once it is verified, and a conversion the stop cuts is resumed by the next start.
     if let Some(behind) = behind
         && let Err(error) = behind.run(

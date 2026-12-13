@@ -1547,6 +1547,10 @@ impl ComposedCore {
         self.real.restore_remote_intent();
     }
 
+    pub fn recover_detached_terminals_in_background(&self) {
+        self.real.recover_detached_terminals_in_background();
+    }
+
     /// After the stop: closes the core's SQLite files, for a process that removes the data directory and lives on (`easyhubd exec`).
     /// The daemon never calls it; its process exit closes them.
     pub fn close_data_files(&self) {

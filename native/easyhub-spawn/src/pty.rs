@@ -152,6 +152,20 @@ impl Pty {
             }
         }
     }
+
+    pub(crate) fn foreground_pgid(&self) -> io::Result<Option<u32>> {
+        match self {
+            Self::Direct(pty) => pty.foreground_pgid(),
+            Self::Detached(detached) => detached.foreground_pgid(),
+        }
+    }
+
+    pub(crate) fn detached_cursor(&self) -> Option<(crate::pty_worker::ReplayCursor, u64)> {
+        match self {
+            Self::Direct(_) => None,
+            Self::Detached(detached) => Some((detached.replay_cursor(), detached.received_offset())),
+        }
+    }
 }
 
 pub(crate) struct PtyParts {
@@ -246,6 +260,10 @@ mod windows {
                 // SAFETY: `console` was exclusively taken from `self.console` and is closed once here.
                 unsafe { ClosePseudoConsole(console) };
             }
+        }
+
+        pub(crate) fn foreground_pgid(&self) -> io::Result<Option<u32>> {
+            Ok(None)
         }
     }
 
@@ -348,6 +366,20 @@ mod unix {
 
         /// The kernel ends the stream when the session leader exits.
         pub(crate) fn close(&self) {}
+
+        /// Queries the foreground process group ID attached to this PTY master (`tcgetpgrp`).
+        pub(crate) fn foreground_pgid(&self) -> io::Result<Option<u32>> {
+            // SAFETY: `self.master` is a live PTY master FD; `tcgetpgrp` takes no pointer arguments.
+            let pgid = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
+            if pgid < 0 {
+                let err = io::Error::last_os_error();
+                if matches!(err.raw_os_error(), Some(libc::ENOTTY | libc::EBADF | libc::EINVAL)) {
+                    return Ok(None);
+                }
+                return Err(err);
+            }
+            Ok(u32::try_from(pgid).ok().filter(|&id| id > 0))
+        }
     }
 
     fn winsize(size: PtySize) -> libc::winsize {

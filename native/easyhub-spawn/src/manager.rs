@@ -114,6 +114,8 @@ pub enum DetachedWorkerMode {
     Ensure(crate::pty_worker::DetachedWorkerConfig),
     /// Reattach only to an already-running detached worker (fails if not running).
     AttachOnly(crate::pty_worker::DetachedWorkerConfig),
+    /// Reattach only to an already-running detached worker, resuming output from absolute byte offset `from_offset`.
+    AttachFrom { config: crate::pty_worker::DetachedWorkerConfig, from_offset: u64 },
 }
 
 /// What a spawn needs beyond the domain request.
@@ -1455,6 +1457,9 @@ fn start_under_scope<'a>(
                         crate::pty_worker::spawn_or_attach_detached(config, request.handle.as_str(), launch, request.cwd.as_path(), env, size)
                     }
                     Some(DetachedWorkerMode::AttachOnly(config)) => crate::pty_worker::attach_detached(config, request.handle.as_str()).map(|(_, parts)| parts),
+                    Some(DetachedWorkerMode::AttachFrom { config, from_offset }) => {
+                        crate::pty_worker::attach_detached_from(config, request.handle.as_str(), *from_offset).map(|(_, _, parts)| parts)
+                    }
                     None => pty::spawn(launch, request.cwd.as_path(), env, size, containment, sandbox, abandoned),
                 };
                 parts.map(|parts| Started {
@@ -1532,6 +1537,23 @@ impl LocalProcessManager {
     /// Containment remains addressable after the output replay is discarded.
     pub(crate) fn survivor_containment(&self, handle: &ProcessHandle) -> Option<(Arc<Containment>, bool)> {
         self.inner.survivor_containment(handle)
+    }
+
+    /// Queries the foreground process group ID of a live PTY process (`tcgetpgrp` on Unix; `None` on Windows).
+    pub fn pty_foreground_pgid(&self, handle: &ProcessHandle) -> Result<Option<u32>, ProcessError> {
+        let proc = self.inner.lookup(handle)?;
+        let pty = proc.pty.as_ref().ok_or(ProcessError::NotPty)?;
+        if !proc.life().running {
+            return Err(ProcessError::AlreadyExited);
+        }
+        pty.foreground_pgid().map_err(|e| io_error(&e))
+    }
+
+    /// Returns the attach replay cursor and live received byte offset for a detached PTY handle, if any.
+    pub fn detached_replay_cursor(&self, handle: &ProcessHandle) -> Option<(crate::pty_worker::ReplayCursor, u64)> {
+        let proc = self.inner.lookup(handle).ok()?;
+        let pty = proc.pty.as_ref()?;
+        pty.detached_cursor()
     }
 
     /// `spawn_io` is the io-spawn lane token the composition root hands to this module.
