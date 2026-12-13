@@ -892,6 +892,22 @@ impl Repair<'_> {
 // ---------------------------------------------------------------------------------------------------------------------
 // The Type 2 interpreter (font_renderer.js compileCharString)
 
+enum LineOp {
+    Relative,
+    Horizontal,
+    Vertical,
+}
+
+enum CurveOp {
+    RRCurveTo,
+    RCurveLine,
+    RLineCurve,
+    VVCurveTo,
+    HHCurveTo,
+    VHCurveTo,
+    HVCurveTo,
+}
+
 struct Interpreter<'a> {
     font: &'a Type2Font,
     cmap: &'a [CmapRange],
@@ -975,8 +991,16 @@ impl<'a> Interpreter<'a> {
                     self.move_to(self.x, self.y);
                     stack_clean = true;
                 }
-                5..=7 => self.exec_line_op(v),
-                8 | 24..=27 | 30 | 31 => self.exec_curve_op(v),
+                5 => self.exec_line_op(LineOp::Relative),
+                6 => self.exec_line_op(LineOp::Horizontal),
+                7 => self.exec_line_op(LineOp::Vertical),
+                8 => self.exec_curve_op(CurveOp::RRCurveTo),
+                24 => self.exec_curve_op(CurveOp::RCurveLine),
+                25 => self.exec_curve_op(CurveOp::RLineCurve),
+                26 => self.exec_curve_op(CurveOp::VVCurveTo),
+                27 => self.exec_curve_op(CurveOp::HHCurveTo),
+                30 => self.exec_curve_op(CurveOp::VHCurveTo),
+                31 => self.exec_curve_op(CurveOp::HVCurveTo),
                 10 => {
                     let n = self.pop();
                     if let Some(subr) = self.local_subr(n) {
@@ -1060,14 +1084,14 @@ impl<'a> Interpreter<'a> {
         self.curve_to(xa, ya, xb, yb, self.x, self.y);
     }
 
-    fn exec_line_op(&mut self, op: u8) {
+    fn exec_line_op(&mut self, op: LineOp) {
         match op {
-            5 => {
+            LineOp::Relative => {
                 while !self.stack.is_empty() {
                     self.rlineto_step();
                 }
             }
-            6 => {
+            LineOp::Horizontal => {
                 while !self.stack.is_empty() {
                     self.x += self.shift();
                     self.line_to(self.x, self.y);
@@ -1078,7 +1102,7 @@ impl<'a> Interpreter<'a> {
                     self.line_to(self.x, self.y);
                 }
             }
-            7 => {
+            LineOp::Vertical => {
                 while !self.stack.is_empty() {
                     self.y += self.shift();
                     self.line_to(self.x, self.y);
@@ -1089,30 +1113,29 @@ impl<'a> Interpreter<'a> {
                     self.line_to(self.x, self.y);
                 }
             }
-            _ => unreachable!("exec_line_op only handles operators 5, 6, and 7"),
         }
     }
 
-    fn exec_curve_op(&mut self, op: u8) {
+    fn exec_curve_op(&mut self, op: CurveOp) {
         match op {
-            8 => {
+            CurveOp::RRCurveTo => {
                 while !self.stack.is_empty() {
                     self.rrcurveto_step();
                 }
             }
-            24 => {
+            CurveOp::RCurveLine => {
                 while self.stack.len() > 2 {
                     self.rrcurveto_step();
                 }
                 self.rlineto_step();
             }
-            25 => {
+            CurveOp::RLineCurve => {
                 while self.stack.len() > 6 {
                     self.rlineto_step();
                 }
                 self.rrcurveto_step();
             }
-            26 => {
+            CurveOp::VVCurveTo => {
                 if self.stack.len() % 2 == 1 {
                     self.x += self.shift();
                 }
@@ -1126,7 +1149,7 @@ impl<'a> Interpreter<'a> {
                     self.curve_to(xa, ya, xb, yb, self.x, self.y);
                 }
             }
-            27 => {
+            CurveOp::HHCurveTo => {
                 if self.stack.len() % 2 == 1 {
                     self.y += self.shift();
                 }
@@ -1140,7 +1163,7 @@ impl<'a> Interpreter<'a> {
                     self.curve_to(xa, ya, xb, yb, self.x, self.y);
                 }
             }
-            30 => {
+            CurveOp::VHCurveTo => {
                 while !self.stack.is_empty() {
                     self.vhcurveto_step();
                     if self.stack.is_empty() {
@@ -1149,7 +1172,7 @@ impl<'a> Interpreter<'a> {
                     self.hvcurveto_step();
                 }
             }
-            31 => {
+            CurveOp::HVCurveTo => {
                 while !self.stack.is_empty() {
                     self.hvcurveto_step();
                     if self.stack.is_empty() {
@@ -1158,7 +1181,6 @@ impl<'a> Interpreter<'a> {
                     self.vhcurveto_step();
                 }
             }
-            _ => unreachable!("exec_curve_op only handles operators 8, 24..=27, 30, and 31"),
         }
     }
 

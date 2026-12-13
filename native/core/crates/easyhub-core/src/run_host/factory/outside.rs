@@ -982,7 +982,7 @@ enum CompletedRoundAction {
 
 enum FailedRoundAction {
     Switch(OutsideOutcome),
-    Finish(RunOutcome),
+    Finish(RunOutcome, Box<FailoverOwned>),
 }
 
 struct InitialSkillsInput<'a> {
@@ -1380,7 +1380,24 @@ struct FailoverOwned {
     guards: Arc<dyn TurnGuards>,
 }
 
-async fn handle_failed_round(mut error: TurnError, ctx: FailoverContext<'_>, owned: &mut Option<FailoverOwned>) -> FailedRoundAction {
+async fn build_failover_handover(
+    owned: FailoverOwned,
+    progress: &watch::Sender<RunProgress>,
+    held: &Arc<std::sync::atomic::AtomicUsize>,
+    leave_header: Header,
+    mut after_rows: Vec<(ItemId, Value)>,
+) -> Box<OutsideHandover> {
+    let FailoverOwned { watchdog, hints, ended_input, goal_reminder, notice, guards } = owned;
+    drop(watchdog);
+    hints.finish().await;
+    progress.send_modify(|p| p.evict_terminal());
+    let at = held.load(Ordering::SeqCst).min(after_rows.len());
+    let committed_after_input = after_rows.split_off(at);
+    let (stored_ids, prior) = after_rows.into_iter().unzip();
+    Box::new(OutsideHandover { old_header: leave_header, input_body: ended_input, stored_ids, prior, committed_after_input, goal_reminder, notice, guards })
+}
+
+async fn handle_failed_round(mut error: TurnError, ctx: FailoverContext<'_>, owned: FailoverOwned) -> FailedRoundAction {
     if ctx.report.pending_final.as_ref().is_some_and(|slot| lock(slot).is_some()) {
         ctx.report.mark_output();
         let _ = flush_pending_final(ctx.end_port, ctx.end_port, ctx.report, false).await;
@@ -1405,7 +1422,7 @@ async fn handle_failed_round(mut error: TurnError, ctx: FailoverContext<'_>, own
         let visible_output = ctx.report.output_produced() || streamed_output;
         let after_rows = if !visible_output { conversation_after(ctx.redactor).await } else { None };
         if !visible_output
-            && let Some(mut after_rows) = after_rows
+            && let Some(after_rows) = after_rows
             && {
                 let at = ctx.held.load(Ordering::SeqCst).min(after_rows.len());
                 !after_rows[at..].iter().any(|(iid, _)| !ctx.preloaded_ids.contains(iid))
@@ -1414,7 +1431,7 @@ async fn handle_failed_round(mut error: TurnError, ctx: FailoverContext<'_>, own
             let leave_header = ctx.parts.live_header(ctx.thread).unwrap_or_else(|| ctx.round_header.clone());
             if ctx.cancel.is_cancelled() || ctx.signal.is_aborted() {
                 super::drive::flush_buffered_switches(ctx.switch_bus, ctx.port).await;
-                return FailedRoundAction::Finish(RunOutcome::Interrupted);
+                return FailedRoundAction::Finish(RunOutcome::Interrupted, Box::new(owned));
             }
             let decision = tokio::select! {
                 biased;
@@ -1423,7 +1440,7 @@ async fn handle_failed_round(mut error: TurnError, ctx: FailoverContext<'_>, own
                         let _ = super::drive::leave_agent(ctx.agents.as_ref(), ctx.thread, &leave_header, ctx.end_port, ctx.handover).await;
                     }
                     super::drive::flush_buffered_switches(ctx.switch_bus, ctx.port).await;
-                    return FailedRoundAction::Finish(RunOutcome::Interrupted);
+                    return FailedRoundAction::Finish(RunOutcome::Interrupted, Box::new(owned));
                 }
                 decision = route_hop.decide(provider_error, None) => decision,
             };
@@ -1433,18 +1450,12 @@ async fn handle_failed_round(mut error: TurnError, ctx: FailoverContext<'_>, own
                     let _ = super::drive::leave_agent(ctx.agents.as_ref(), ctx.thread, &leave_header, ctx.end_port, ctx.handover).await;
                 }
                 super::drive::flush_buffered_switches(ctx.switch_bus, ctx.port).await;
-                return FailedRoundAction::Finish(RunOutcome::Interrupted);
+                return FailedRoundAction::Finish(RunOutcome::Interrupted, Box::new(owned));
             }
             match decision {
                 easyhub_agent::env::RouteDecision::Switch(switch) => {
-                    let FailoverOwned { watchdog, hints, ended_input, goal_reminder, notice, guards } = owned.take().expect("failover state owned once");
-                    drop(watchdog);
-                    hints.finish().await;
-                    ctx.progress.send_modify(|p| p.evict_terminal());
+                    let state = build_failover_handover(owned, ctx.progress, ctx.held, leave_header, after_rows).await;
                     ctx.asked.store(false, Ordering::SeqCst);
-                    let at = ctx.held.load(Ordering::SeqCst).min(after_rows.len());
-                    let committed_after_input = after_rows.split_off(at);
-                    let (stored_ids, prior) = after_rows.into_iter().unzip();
                     return FailedRoundAction::Switch(OutsideOutcome::SwitchLoop {
                         preflight: Box::new(PreflightLoop {
                             header: switch.request.header,
@@ -1455,40 +1466,16 @@ async fn handle_failed_round(mut error: TurnError, ctx: FailoverContext<'_>, own
                             leave_old_agent: true,
                         }),
                         notice: (!switch.notice.is_empty()).then_some(switch.notice),
-                        state: Box::new(OutsideHandover {
-                            old_header: leave_header,
-                            input_body: ended_input,
-                            stored_ids,
-                            prior,
-                            committed_after_input,
-                            goal_reminder,
-                            notice,
-                            guards,
-                        }),
+                        state,
                     });
                 }
                 easyhub_agent::env::RouteDecision::Outside(moved) => {
-                    let FailoverOwned { watchdog, hints, ended_input, goal_reminder, notice, guards } = owned.take().expect("failover state owned once");
-                    drop(watchdog);
-                    hints.finish().await;
-                    ctx.progress.send_modify(|p| p.evict_terminal());
-                    let at = ctx.held.load(Ordering::SeqCst).min(after_rows.len());
-                    let committed_after_input = after_rows.split_off(at);
-                    let (stored_ids, prior) = after_rows.into_iter().unzip();
+                    let state = build_failover_handover(owned, ctx.progress, ctx.held, leave_header, after_rows).await;
                     return FailedRoundAction::Switch(OutsideOutcome::SwitchOutside {
                         header: moved.header,
                         notice: (!moved.notice.is_empty()).then_some(moved.notice),
                         switch_bus: ctx.switch_bus.cloned(),
-                        state: Box::new(OutsideHandover {
-                            old_header: leave_header,
-                            input_body: ended_input,
-                            stored_ids,
-                            prior,
-                            committed_after_input,
-                            goal_reminder,
-                            notice,
-                            guards,
-                        }),
+                        state,
                     });
                 }
                 easyhub_agent::env::RouteDecision::Surface(surface) => {
@@ -1518,10 +1505,184 @@ async fn handle_failed_round(mut error: TurnError, ctx: FailoverContext<'_>, own
             }
         }
     }
-    FailedRoundAction::Finish(RunOutcome::Failed(error))
+    FailedRoundAction::Finish(RunOutcome::Failed(error), Box::new(owned))
 }
 
-pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
+struct OutsideWiring {
+    stored_rows: Arc<StoredRows>,
+    prior_messages: Vec<AgentMessage>,
+    _reaction_scope: ReactionScope,
+    skill_selector: Option<Arc<dyn SkillSelector>>,
+    thread_mcp: Arc<dyn easyhub_agent::env::McpCatalog>,
+    calls: Arc<HandedCalls>,
+    failures: Option<Arc<dyn easyhub_agent::env::ToolFailureLog>>,
+}
+
+struct OutsideWiringInput<'a> {
+    parts: &'a Arc<dyn RunParts>,
+    thread: &'a ThreadId,
+    header: &'a Header,
+    port: &'a RunPort,
+    context: easyhub_core_session::session::run::ModelContext,
+    surface: watch::Receiver<Arc<SessionSurface>>,
+    progress: &'a watch::Sender<RunProgress>,
+    cancel: &'a tokio_util::sync::CancellationToken,
+    review: TurnSnapshot,
+    prior: &'a [Value],
+    input_body: &'a Value,
+    skill_selection: Option<&'a str>,
+    slot: Option<Arc<dyn easyhub_agent::env::Yielder>>,
+    tools: ToolSet,
+    tool_env: ToolEnv,
+    gate: GateBuilder,
+    clock: &'a Arc<dyn Clock>,
+    guards: &'a Arc<dyn TurnGuards>,
+    hooks: Option<&'a Arc<dyn ToolHooks>>,
+    reuse: Option<Arc<dyn ResultReuse>>,
+    hidden_agent: bool,
+    live_cwd: Option<&'a easyhub_agent::tools::LiveCwd>,
+    artifacts: Option<Arc<dyn easyhub_agent::offload::ArtifactStore>>,
+    images: Option<Arc<dyn easyhub_agent::offload::ImageCompactor>>,
+    failures: Option<Arc<dyn easyhub_agent::env::ToolFailureLog>>,
+    repeat: easyhub_agent::tools::RepeatGuards,
+    limits: Option<TurnLimits>,
+    skills: Option<SkillsBuilder>,
+    reaction_targets: Option<Arc<ReactionTargets>>,
+    vision: Option<Arc<dyn ModelVision>>,
+}
+
+fn build_outside_wiring(input: OutsideWiringInput<'_>) -> OutsideWiring {
+    let observer: Arc<dyn RunObserver> = Arc::new(HandedObserver { progress: input.progress.clone(), clock: input.clock.clone() });
+    let asks = easyhub_agent::handed::JudgedAsks::over(Arc::new(input.port.clone()));
+    let gate: Arc<dyn ToolGate> = Arc::new(ReviewGate::new(
+        input.review,
+        (input.gate)(GateContext { observer: observer.clone(), cancel: input.cancel.clone(), guards: input.guards.clone(), approvals: asks.clone() }),
+    ));
+    let failures = input.failures.map(|inner| Arc::new(SensitiveFailures { inner, context: input.context }) as Arc<dyn easyhub_agent::env::ToolFailureLog>);
+    let stored_rows = Arc::new(StoredRows::new());
+    let prior_messages: Vec<AgentMessage> = input.prior.iter().filter_map(|row| message_of(row).ok()).collect();
+    for msg in &prior_messages {
+        stored_rows.record_stored(msg);
+    }
+    if let Ok(input_msg) = message_of(input.input_body) {
+        stored_rows.record(&input_msg, input.input_body.clone());
+    }
+    let reaction_targets = input.reaction_targets.unwrap_or_else(|| Arc::new(ReactionTargets::new()));
+    let _reaction_scope = ReactionScope::new(reaction_targets.clone(), input.thread.as_str());
+    let reactions: Arc<dyn Reactions> = Arc::new(LoopReactions::new(
+        input.thread.as_str(),
+        reaction_targets,
+        stored_rows.clone(),
+        easyhub_protocol::text_class::is_internal_transcript_display_text,
+    ));
+    let skill_selector: Option<Arc<dyn SkillSelector>> =
+        input.skills.map(|build| build(SkillContext { gate: gate.clone(), env: input.tool_env.clone(), cancel: input.cancel.clone() })).or_else(|| {
+            input.tools.get("Skill").map(|skill_tool| {
+                let names = Arc::new(HeaderSkillNames::from_header(input.header));
+                let trusted_selection = input.skill_selection.map(str::to_owned).or_else(|| {
+                    input.header.get("skillSelection").or_else(|| input.input_body.pointer("/meta/skillSelection")).and_then(Value::as_str).map(str::to_owned)
+                });
+                Arc::new(
+                    ExplicitSkillSelector::new(names, skill_tool.clone(), gate.clone(), input.tool_env.clone(), input.cancel.clone())
+                        .with_selection(trusted_selection)
+                        .with_deliveries(None),
+                ) as Arc<dyn SkillSelector>
+            })
+        });
+    let limits = input.limits.or_else(|| limits_from_header(input.header, input.clock.now_ms()));
+    let vision: Arc<dyn ModelVision> = match input.vision {
+        Some(inner) => Arc::new(BoundVision {
+            inner,
+            provider: input.header.get("provider").and_then(Value::as_str).unwrap_or_default().to_owned(),
+            model: input.header.get("model").and_then(Value::as_str).unwrap_or_default().to_owned(),
+        }),
+        None => Arc::new(OutsideVision::from_header(input.header)),
+    };
+    let thread_mcp: Arc<dyn easyhub_agent::env::McpCatalog> =
+        Arc::new(ThreadMcp { parts: input.parts.clone(), thread: input.thread.clone(), surface: input.surface });
+    let header_model = input.header.get("model").and_then(Value::as_str).unwrap_or_default();
+    let calls = Arc::new(
+        HandedCalls::new(HandedParts {
+            tools: input.tools,
+            tool_env: input.tool_env,
+            gate,
+            hooks: input.hooks.cloned(),
+            guards: input.guards.clone(),
+            reuse: input.reuse,
+            clock: input.clock.clone(),
+            observer,
+            mcp: Some(thread_mcp.clone()),
+            live_cwd: input.live_cwd.cloned(),
+            artifacts: input.artifacts,
+            images: input.images,
+            failures: failures.clone(),
+            repeat: input.repeat,
+            cancel: input.cancel.clone(),
+            slot: input.slot,
+            asks: Some(asks),
+            limits,
+            hidden_agent: input.hidden_agent,
+            vision: Some(vision),
+            reactions: Some(reactions),
+        })
+        .with_computer_coordinate_space(easyhub_core_api::domain::computer::CoordinateSpace::for_model(header_model)),
+    );
+    OutsideWiring { stored_rows, prior_messages, _reaction_scope, skill_selector, thread_mcp, calls, failures }
+}
+
+/// Prepared state carried from [`prepare_outside`] into [`run_outside_rounds`], preserving the
+/// session's [`ReactionScope`] drop guard across every round and teardown.
+struct PreparedOutside {
+    parts: Arc<dyn RunParts>,
+    agents: Arc<dyn OutsideAgents>,
+    thread: ThreadId,
+    turn: TurnId,
+    turn_id: TurnId,
+    stalled_thread: ThreadId,
+    header: Header,
+    model: String,
+    system: Vec<AgentMessage>,
+    tail_reminder: Arc<dyn easyhub_agent::env::TailReminder>,
+    port: RunPort,
+    end_port: RunPort,
+    redactor: easyhub_core_session::session::run::ModelContext,
+    progress: watch::Sender<RunProgress>,
+    cancel: tokio_util::sync::CancellationToken,
+    signal: easyhub_agent::cancel::Cancel,
+    transcript: Option<TurnTranscript>,
+    asked: Arc<std::sync::atomic::AtomicBool>,
+    handover: Arc<AgentReach>,
+    on_tool_result: Option<Arc<ToolResultCallback>>,
+    prompts_turn: bool,
+    loop_produced: bool,
+    hidden_agent: bool,
+    clock: Arc<dyn Clock>,
+    guards: Arc<dyn TurnGuards>,
+    hooks: Option<Arc<dyn ToolHooks>>,
+    live_cwd: Option<easyhub_agent::tools::LiveCwd>,
+    handoff_budget_tokens: u64,
+    compact_settings: Option<easyhub_agent::boundary::CompactSettings>,
+    route: Option<Arc<easyhub_core_run::run_host::route_fallback::RouteHop>>,
+    switch_bus: Option<Arc<RouteSwitchBus>>,
+    stored_rows: Arc<StoredRows>,
+    _reaction_scope: ReactionScope,
+    skill_selector: Option<Arc<dyn SkillSelector>>,
+    thread_mcp: Arc<dyn easyhub_agent::env::McpCatalog>,
+    calls: Arc<HandedCalls>,
+    held: Arc<std::sync::atomic::AtomicUsize>,
+    stopped_item: ItemId,
+    asked_at: i64,
+    report: Arc<OutsideReport>,
+    preloaded_ids: std::collections::HashSet<ItemId>,
+    turn_input: (ItemId, Value),
+    committed_after_input: Vec<(ItemId, Value)>,
+    compaction_failed: Arc<std::sync::atomic::AtomicBool>,
+    initial_history: Option<History>,
+    initial_outgoing_input: Value,
+    failover_owned: FailoverOwned,
+}
+
+async fn prepare_outside(outside: Outside) -> Result<PreparedOutside, RunOutcome> {
     let Outside {
         parts,
         agents,
@@ -1564,28 +1725,6 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
         already_carried,
     } = outside;
     let surface_now = surface.borrow().clone();
-    let assembled = parts
-        .assemble_outside(AssembleInput {
-            thread: &thread,
-            turn: &turn,
-            header: &header,
-            surface: surface_now,
-            port: &port,
-            surface_rx: surface.clone(),
-            slot: None,
-            skill_selection: skill_selection.clone(),
-            prior: &prior,
-            generation,
-            request: &request,
-            injected,
-            cancel: &cancel,
-            unattended,
-            notify,
-            progress: tool_progress,
-            agent_refusal: None,
-            guards,
-        })
-        .await;
     let OutsideAssembled {
         header,
         tools,
@@ -1614,17 +1753,36 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
         tail,
         route,
         switch_bus,
-    } = match assembled {
-        Ok(assembled) => assembled,
-        Err(error) => return OutsideOutcome::Done(RunOutcome::Failed(error)),
-    };
+    } = parts
+        .assemble_outside(AssembleInput {
+            thread: &thread,
+            turn: &turn,
+            header: &header,
+            surface: surface_now,
+            port: &port,
+            surface_rx: surface.clone(),
+            slot: None,
+            skill_selection: skill_selection.clone(),
+            prior: &prior,
+            generation,
+            request: &request,
+            injected,
+            cancel: &cancel,
+            unattended,
+            notify,
+            progress: tool_progress,
+            agent_refusal: None,
+            guards,
+        })
+        .await
+        .map_err(RunOutcome::Failed)?;
     // The turn's tools publish each edit's card diff to the turn's review, and the agent edits with tools of its own:
     // the baseline is taken over the turn's workspace before either runs.
     tool_env.review = Some(review.api());
     review.start(&worktree);
     let prompts_turn = agents.prompts(&input_body);
     let (input_body, retried) = if !already_carried && taken_over.is_none() && prompts_turn {
-        let carried = carry_turn(Carry {
+        carry_turn(Carry {
             parts: &parts,
             thread: &thread,
             header: &header,
@@ -1645,50 +1803,45 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
             rebound,
             rebind_owed,
         })
-        .await;
-        match carried {
-            Ok((input_body, retried)) => (input_body, retried),
-            Err(outcome) => return OutsideOutcome::Done(outcome),
-        }
+        .await?
     } else {
         (input_body, false)
     };
     let redactor = context.clone();
-    let turn_id = turn.clone();
-    let observer: Arc<dyn RunObserver> = Arc::new(HandedObserver { progress: progress.clone(), clock: clock.clone() });
-    let asks = easyhub_agent::handed::JudgedAsks::over(Arc::new(port.clone()));
-    let gate: Arc<dyn ToolGate> = Arc::new(ReviewGate::new(
-        review,
-        gate(GateContext { observer: observer.clone(), cancel: cancel.clone(), guards: guards.clone(), approvals: asks.clone() }),
-    ));
-    let failures = failures.map(|inner| Arc::new(SensitiveFailures { inner, context }) as Arc<dyn easyhub_agent::env::ToolFailureLog>);
-    let stored_rows = Arc::new(StoredRows::new());
-    let prior_messages: Vec<AgentMessage> = prior.iter().filter_map(|row| message_of(row).ok()).collect();
-    for msg in &prior_messages {
-        stored_rows.record_stored(msg);
-    }
-    if let Ok(input_msg) = message_of(&input_body) {
-        stored_rows.record(&input_msg, input_body.clone());
-    }
-    let reaction_targets = reaction_targets.unwrap_or_else(|| Arc::new(ReactionTargets::new()));
-    let _reaction_scope = ReactionScope::new(reaction_targets.clone(), thread.as_str());
-    let reactions: Arc<dyn Reactions> =
-        Arc::new(LoopReactions::new(thread.as_str(), reaction_targets, stored_rows.clone(), easyhub_protocol::text_class::is_internal_transcript_display_text));
-    let skill_selector: Option<Arc<dyn SkillSelector>> =
-        skills.map(|build| build(SkillContext { gate: gate.clone(), env: tool_env.clone(), cancel: cancel.clone() })).or_else(|| {
-            tools.get("Skill").map(|skill_tool| {
-                let names = Arc::new(HeaderSkillNames::from_header(&header));
-                let trusted_selection = skill_selection
-                    .clone()
-                    .or_else(|| header.get("skillSelection").or_else(|| input_body.pointer("/meta/skillSelection")).and_then(Value::as_str).map(str::to_owned));
-                Arc::new(
-                    ExplicitSkillSelector::new(names, skill_tool.clone(), gate.clone(), tool_env.clone(), cancel.clone())
-                        .with_selection(trusted_selection)
-                        .with_deliveries(None),
-                ) as Arc<dyn SkillSelector>
-            })
+    let OutsideWiring { stored_rows, prior_messages, _reaction_scope, skill_selector, thread_mcp, calls, failures } =
+        build_outside_wiring(OutsideWiringInput {
+            parts: &parts,
+            thread: &thread,
+            header: &header,
+            port: &port,
+            context,
+            surface,
+            progress: &progress,
+            cancel: &cancel,
+            review,
+            prior: &prior,
+            input_body: &input_body,
+            skill_selection: skill_selection.as_deref(),
+            slot,
+            tools,
+            tool_env,
+            gate,
+            clock: &clock,
+            guards: &guards,
+            hooks: hooks.as_ref(),
+            reuse,
+            hidden_agent,
+            live_cwd: live_cwd.as_ref(),
+            artifacts,
+            images,
+            failures,
+            repeat,
+            limits,
+            skills,
+            reaction_targets,
+            vision,
         });
-    let initial_outgoing_input = match apply_initial_skills(
+    let initial_outgoing_input = apply_initial_skills(
         InitialSkillsInput {
             already_carried,
             taken_over_present: taken_over.is_some(),
@@ -1704,48 +1857,7 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
         },
         &mut committed_after_input,
     )
-    .await
-    {
-        Ok(input) => input,
-        Err(outcome) => return OutsideOutcome::Done(outcome),
-    };
-    let limits = limits.or_else(|| limits_from_header(&header, clock.now_ms()));
-    let vision: Arc<dyn ModelVision> = match vision {
-        Some(inner) => Arc::new(BoundVision {
-            inner,
-            provider: header.get("provider").and_then(Value::as_str).unwrap_or_default().to_owned(),
-            model: header.get("model").and_then(Value::as_str).unwrap_or_default().to_owned(),
-        }),
-        None => Arc::new(OutsideVision::from_header(&header)),
-    };
-    let thread_mcp: Arc<dyn easyhub_agent::env::McpCatalog> = Arc::new(ThreadMcp { parts: parts.clone(), thread: thread.clone(), surface });
-    let header_model = header.get("model").and_then(Value::as_str).unwrap_or_default();
-    let calls = Arc::new(
-        HandedCalls::new(HandedParts {
-            tools,
-            tool_env,
-            gate,
-            hooks: hooks.clone(),
-            guards: guards.clone(),
-            reuse,
-            clock: clock.clone(),
-            observer,
-            mcp: Some(thread_mcp.clone()),
-            live_cwd: live_cwd.clone(),
-            artifacts,
-            images,
-            failures: failures.clone(),
-            repeat,
-            cancel: cancel.clone(),
-            slot,
-            asks: Some(asks),
-            limits,
-            hidden_agent,
-            vision: Some(vision),
-            reactions: Some(reactions),
-        })
-        .with_computer_coordinate_space(easyhub_core_api::domain::computer::CoordinateSpace::for_model(header_model)),
-    );
+    .await?;
     let held = Arc::new(std::sync::atomic::AtomicUsize::new(stored_ids.len()));
     let (stopped_item, ended_input) = (input_item.clone(), input_body.clone());
     let model = header.get("model").and_then(Value::as_str).unwrap_or_default().to_owned();
@@ -1762,7 +1874,7 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
     } else {
         None
     };
-    let stalled_thread = thread.clone();
+    let (turn_id, stalled_thread) = (turn.clone(), thread.clone());
     // From here the turn's stop is the agent's turn's to close, as the loop closes its own.
     asked.store(true, Ordering::SeqCst);
     handover.reached.store(true, Ordering::SeqCst);
@@ -1772,7 +1884,7 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
     let preloaded_ids: std::collections::HashSet<ItemId> = committed_after_input.iter().map(|(iid, _)| iid.clone()).collect();
     let turn_input = (input_item.clone(), input_body.clone());
     let compaction_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut initial_history = Some(History {
+    let initial_history = Some(History {
         port: port.clone(),
         context: redactor.clone(),
         rows: stored_ids.into_iter().zip(prior).collect(),
@@ -1793,6 +1905,108 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
         calls: calls.clone(),
         live_cwd: live_cwd.clone(),
     });
+    let failover_owned = FailoverOwned { watchdog, hints, ended_input, goal_reminder, notice, guards: guards.clone() };
+    Ok(PreparedOutside {
+        parts,
+        agents,
+        thread,
+        turn,
+        turn_id,
+        stalled_thread,
+        header,
+        model,
+        system,
+        tail_reminder,
+        port,
+        end_port,
+        redactor,
+        progress,
+        cancel,
+        signal,
+        transcript,
+        asked,
+        handover,
+        on_tool_result,
+        prompts_turn,
+        loop_produced,
+        hidden_agent,
+        clock,
+        guards,
+        hooks,
+        live_cwd,
+        handoff_budget_tokens,
+        compact_settings,
+        route,
+        switch_bus,
+        stored_rows,
+        _reaction_scope,
+        skill_selector,
+        thread_mcp,
+        calls,
+        held,
+        stopped_item,
+        asked_at,
+        report,
+        preloaded_ids,
+        turn_input,
+        committed_after_input,
+        compaction_failed,
+        initial_history,
+        initial_outgoing_input,
+        failover_owned,
+    })
+}
+
+async fn run_outside_rounds(prepared: PreparedOutside) -> OutsideOutcome {
+    let PreparedOutside {
+        parts,
+        agents,
+        thread,
+        turn,
+        turn_id,
+        stalled_thread,
+        header,
+        model,
+        system,
+        tail_reminder,
+        port,
+        end_port,
+        redactor,
+        progress,
+        cancel,
+        signal,
+        transcript,
+        asked,
+        handover,
+        on_tool_result,
+        prompts_turn,
+        loop_produced,
+        hidden_agent,
+        clock,
+        guards,
+        hooks,
+        live_cwd,
+        handoff_budget_tokens,
+        compact_settings,
+        route,
+        switch_bus,
+        stored_rows,
+        _reaction_scope,
+        skill_selector,
+        thread_mcp,
+        calls,
+        held,
+        stopped_item,
+        asked_at,
+        report,
+        preloaded_ids,
+        turn_input,
+        committed_after_input,
+        compaction_failed,
+        mut initial_history,
+        initial_outgoing_input,
+        failover_owned,
+    } = prepared;
     let continuation_env = ContinuationHistoryEnv {
         port: &port,
         redactor: &redactor,
@@ -1821,18 +2035,17 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
         calls: &calls,
         hooks: hooks.as_ref(),
     };
-    let mut failover_owned = Some(FailoverOwned { watchdog, hints, ended_input, goal_reminder, notice, guards: guards.clone() });
-    let mut round_header = header.clone();
+    let mut round_header = header;
     let mut current_input = initial_outgoing_input;
     let mut stop_continuations: u32 = 0;
     let mut total_tool_calls: u64 = 0;
     let mut total_iterations: u32 = 0;
     let mut completed_rounds: u32 = 0;
-    let outcome = loop {
+    let (outcome, failover_owned) = loop {
         if completed_rounds > 0 {
             match refresh_continuation_header(parts.as_ref(), &thread, &round_header, &cancel).await {
                 Ok(refreshed) => round_header = refreshed,
-                Err(outcome) => break outcome,
+                Err(outcome) => break (outcome, failover_owned),
             }
         }
         let history = match initial_history.take() {
@@ -1859,11 +2072,11 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
             report: report.clone(),
         };
         if cancel.is_cancelled() || signal.is_aborted() {
-            break RunOutcome::Interrupted;
+            break (RunOutcome::Interrupted, failover_owned);
         }
         let round_outcome = agents.run(begun).await;
         if !prompts_turn {
-            break round_outcome;
+            break (round_outcome, failover_owned);
         }
         match round_outcome {
             RunOutcome::Completed(result) => {
@@ -1872,7 +2085,7 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
                 total_iterations += result.iterations.max(1);
                 match handle_completed_round(&completed_env, result, total_tool_calls, total_iterations, &mut stop_continuations).await {
                     CompletedRoundAction::Continue(next_input) => current_input = next_input,
-                    CompletedRoundAction::Finish(outcome) => break outcome,
+                    CompletedRoundAction::Finish(outcome) => break (outcome, failover_owned),
                 }
             }
             RunOutcome::Failed(error) => {
@@ -1903,21 +2116,21 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
                         loop_produced,
                         stop_continuations,
                     },
-                    &mut failover_owned,
+                    failover_owned,
                 )
                 .await;
                 match action {
                     FailedRoundAction::Switch(switch) => return switch,
-                    FailedRoundAction::Finish(outcome) => break outcome,
+                    FailedRoundAction::Finish(outcome, failover_owned) => break (outcome, *failover_owned),
                 }
             }
             RunOutcome::Interrupted => {
                 let _ = flush_pending_final(&end_port, &end_port, &report, false).await;
-                break RunOutcome::Interrupted;
+                break (RunOutcome::Interrupted, failover_owned);
             }
         }
     };
-    let FailoverOwned { watchdog, hints, ended_input, guards, .. } = failover_owned.expect("failover state still owned on finish");
+    let FailoverOwned { watchdog, hints, ended_input, guards, .. } = failover_owned;
     drop(watchdog);
     OutsideOutcome::Done(
         finish_outside_turn(
@@ -1946,6 +2159,13 @@ pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
         )
         .await,
     )
+}
+
+pub(super) async fn drive_outside(outside: Outside) -> OutsideOutcome {
+    match prepare_outside(outside).await {
+        Ok(prepared) => run_outside_rounds(prepared).await,
+        Err(outcome) => OutsideOutcome::Done(outcome),
+    }
 }
 
 /// Refreshes the persisted session header before a continuation round so the newly persisted ACP session id is

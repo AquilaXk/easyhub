@@ -868,3 +868,86 @@ async fn a_large_scanned_pdf_goes_by_reference_before_send_even_with_auto_compac
         assert_eq!(std::fs::read(copy).unwrap(), bytes);
     }
 }
+
+/// `ReactionScope` returned by `assemble` must stay alive through the model loop so targets noted
+/// during the turn are cleared when the loop settles (not dropped prematurely at setup end).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loop_reaction_scope_clears_targets_registered_during_turn() {
+    use super::super::super::reactions::{ReactionScope, ReactionTargets};
+
+    struct NotingProvider {
+        inner: Arc<Scripted>,
+        targets: Arc<ReactionTargets>,
+        thread: ThreadId,
+    }
+
+    #[async_trait]
+    impl ProviderAdapter for NotingProvider {
+        fn release_send(&self, group: &str) {
+            self.inner.release_send(group);
+        }
+        fn id(&self) -> &ProviderId {
+            self.inner.id()
+        }
+        fn codec(&self) -> &dyn WireCodec {
+            self.inner.codec()
+        }
+        fn retry_policy(&self) -> &RetryPolicy {
+            self.inner.retry_policy()
+        }
+        fn keepalive(&self) -> &KeepaliveSchedule {
+            self.inner.keepalive()
+        }
+        async fn attempt(&self, request: Arc<ModelRequest>) -> Result<Box<dyn ModelStream>, ProviderError> {
+            self.targets.note(self.thread.as_str(), "call-during-turn", "msg-1", false);
+            assert_eq!(self.targets.held(), 1, "reaction target is live while the model loop runs");
+            self.inner.attempt(request).await
+        }
+    }
+
+    struct ScopedParts {
+        inner: Parts,
+        targets: Arc<ReactionTargets>,
+    }
+
+    #[async_trait]
+    impl RunParts for ScopedParts {
+        async fn reconcile_turn(
+            &self,
+            thread: &ThreadId,
+            header: easyhub_store::schema::record::Header,
+            conversation: bool,
+        ) -> Result<easyhub_store::schema::record::Header, TurnError> {
+            self.inner.reconcile_turn(thread, header, conversation).await
+        }
+        async fn assemble(&self, input: AssembleInput<'_>) -> Result<Assembled, TurnError> {
+            let session_id = input.thread.as_str().to_owned();
+            let mut assembled = self.inner.assemble(input).await?;
+            assembled.reaction_scope = Some(ReactionScope::new(self.targets.clone(), &session_id));
+            Ok(assembled)
+        }
+    }
+
+    let targets = Arc::new(ReactionTargets::new());
+    let id = ThreadId::from("sess_reaction_scope");
+    let provider: Arc<dyn ProviderAdapter> = Arc::new(NotingProvider { inner: scripted(&["done"]), targets: targets.clone(), thread: id.clone() });
+    let rig = Rig::new();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut deps = rig.deps_parts(rig.store.clone());
+    deps.transcript = Arc::new(easyhub_core_session::session::testing::RecordTranscript::new());
+    deps.runs = Arc::new(RunHostFactory::new(
+        easyhub_services::task_reports::runtime_state::RuntimeLiveness::new(),
+        easyhub_tools::web::NativeSearchUsageSinks::new(),
+        Arc::new(ScopedParts {
+            inner: Parts { provider, workspace: workspace.path().to_path_buf(), more: Vec::new(), settle: None, effort: None },
+            targets: targets.clone(),
+        }),
+    ));
+    let directory = SessionDirectory::new(Arc::new(deps));
+    let header = json!({ "provider": "scripted", "model": "m" }).as_object().unwrap().clone();
+    directory.create_with_id(id.clone(), header, json!({})).await.expect("the session");
+    let handle = directory.open_handle(&id, &CallContext::internal("test")).await.expect("open");
+    handle.request(request("turn/start", json!({ "threadId": id, "opId": "op-1", "input": { "prompt": "go" } }), "op-1")).await.expect("turn/start");
+    eventually_on_awaiting(|| "the turn settled".to_owned(), &[handle.stepped()], || (ended_runs(&rig, &id) == 1 && !handle.turn_busy()).then_some(())).await;
+    assert_eq!(targets.held(), 0, "ReactionScope must drop after the model loop completes and clear targets noted during the turn");
+}
