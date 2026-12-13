@@ -13,6 +13,7 @@
 //! `/admin/trace-record`) is reached through `RowSink`; easyhub-services implements it.
 
 mod builders;
+pub mod calltrace;
 mod config;
 pub mod postmortem;
 mod record;

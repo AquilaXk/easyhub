@@ -6628,3 +6628,43 @@ async fn opt_in_silence_budget_injects_ephemeral_nudge_on_fifth_silent_tool_step
     finish(hh.run(hcfg, vec![Echo::tool()], vec![AgentMessage::user("go")])).await;
     assert!(hh.provider.requests().iter().all(|r| tail_text(r).is_none()), "hidden sessions must never receive silence nudges");
 }
+
+#[tokio::test]
+async fn opt_in_turn_meter_rides_only_on_ephemeral_tail_reminder_and_never_accumulates_in_history() {
+    use easyhub_agent::tail_rules::TurnMeterConfig;
+
+    let tail_text = |req: &ModelRequest| -> Option<String> {
+        req.messages.last().filter(|m| m.source == Some(MessageSource::TailReminder)).and_then(|m| match &m.content {
+            Content::Text(t) => Some(t.to_string()),
+            _ => None,
+        })
+    };
+
+    let mut u1 = easyhub_core_api::domain::provider::Usage::default();
+    u1.input_tokens = 10_000;
+    u1.cache_read_tokens = 8_000;
+    u1.output_tokens = 100;
+    let h = Harness::new(vec![
+        turn(vec![Step::Event(StreamEvent::Usage(u1)), call("c1", "echo", json!({"text": "a"})), done(StopReason::ToolUse)]),
+        turn(vec![text("finished"), done(StopReason::EndTurn)]),
+    ]);
+    let mut cfg = config();
+    cfg.turn_meter = Some(TurnMeterConfig { enabled: true, context_window: Some(100_000), max_turns: Some(10) });
+    let out = finish(h.run(cfg, vec![Echo::tool()], vec![AgentMessage::user("go")])).await;
+    let reqs = h.provider.requests();
+    assert_eq!(reqs.len(), 2);
+
+    let first = tail_text(&reqs[0]).expect("turn 1 meter");
+    assert!(first.contains("[runtime] turn 1/10 | context ?/100000 | cache n/a | tools 0"), "{first}");
+
+    let second = tail_text(&reqs[1]).expect("turn 2 meter");
+    assert!(second.contains("[runtime] turn 2/10 | context 10000/100000 (10%) | cache 80% | tools 1"), "{second}");
+    // Prior request's meter must NOT exist anywhere in request 2's history prefix!
+    let prior_messages = easyhub_agent::kept_messages(&reqs[1]);
+    assert!(prior_messages.iter().all(|m| !format!("{:?}", m.content).contains("[runtime] turn 1")), "turn 1 meter must never accumulate in history");
+    assert!(out.last_reminder.is_none(), "turn meter must never persist into assistant.turn_reminder");
+    assert!(
+        out.transcript.iter().all(|m| !m.turn_reminder.as_deref().unwrap_or_default().contains("[runtime]")),
+        "transcript rows must never carry ephemeral turn meter"
+    );
+}

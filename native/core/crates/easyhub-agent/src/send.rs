@@ -384,13 +384,38 @@ impl Run {
         let messages = self.with_image_choices(messages);
         let messages = self.with_pii_redaction(messages);
         // The tail reminder rides on this request only; the assistant turn it
-        // produces keeps only the standing rule reminder, never one-shot ephemeral nudges.
+        // produces keeps only the standing rule reminder, never one-shot ephemeral nudges or meters.
         let base_reminder = self.env.tail.as_deref().and_then(|t| t.text(&self.model));
-        let mut extras: Vec<&str> = Vec::new();
+        let mut owned_extras: Vec<String> = Vec::new();
         if let Some(nudge) = self.active_silence_nudge {
-            extras.push(nudge);
+            owned_extras.push(nudge.to_owned());
         }
-        let wire_reminder = crate::tail_rules::merge_tail_reminders(base_reminder.as_deref(), &extras);
+        if let Some(meter) = self.config.turn_meter.filter(|m| m.enabled) {
+            let input_excludes_cache = self.input_excludes_cache();
+            let (cache_read_tokens, cache_denominator_tokens) = match self.last_usage.as_ref() {
+                Some(usage) => {
+                    let denom = if input_excludes_cache {
+                        usage.input_tokens.saturating_add(usage.cache_read_tokens).saturating_add(usage.cache_write_tokens)
+                    } else {
+                        usage.input_tokens.max(usage.cache_read_tokens)
+                    };
+                    (usage.cache_read_tokens, denom)
+                }
+                None => (0, 0),
+            };
+            let reading = crate::tail_rules::TurnMeterReading {
+                turn: self.iterations.saturating_add(1),
+                max_turns: meter.max_turns.or_else(|| self.config.limits.as_ref().and_then(|l| l.max_tool_rounds).and_then(|v| u32::try_from(v).ok())),
+                context_tokens: self.context.tokens,
+                context_window: meter.context_window.or_else(|| self.config.compact.as_ref().and_then(|c| c.context_window).filter(|w| *w > 0)),
+                cache_read_tokens,
+                cache_denominator_tokens,
+                tool_calls_total: self.tool_calls_total,
+            };
+            owned_extras.push(crate::tail_rules::format_turn_meter(&reading));
+        }
+        let extra_refs: Vec<&str> = owned_extras.iter().map(String::as_str).collect();
+        let wire_reminder = crate::tail_rules::merge_tail_reminders(base_reminder.as_deref(), &extra_refs);
         let request = wire_request(&self.model, options, messages, wire_reminder.as_deref(), self.request_tools());
         self.last_reminder = base_reminder;
         request

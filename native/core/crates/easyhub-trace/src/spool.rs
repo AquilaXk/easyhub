@@ -50,6 +50,7 @@ pub struct Warning {
 pub(crate) enum Kind {
     Trace,
     Failures,
+    Calltrace,
 }
 
 impl Kind {
@@ -57,6 +58,7 @@ impl Kind {
         match self {
             Kind::Trace => "agent-trace",
             Kind::Failures => "tool-failure-log",
+            Kind::Calltrace => "calltrace",
         }
     }
 
@@ -64,6 +66,7 @@ impl Kind {
         match self {
             Kind::Trace => ("local-spool", "local spool failed"),
             Kind::Failures => ("append", "append failed"),
+            Kind::Calltrace => ("calltrace-spool", "calltrace spool failed"),
         }
     }
 }

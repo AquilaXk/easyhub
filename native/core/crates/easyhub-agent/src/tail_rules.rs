@@ -284,6 +284,77 @@ pub fn merge_tail_reminders(base: Option<&str>, extras: &[&str]) -> Option<Strin
     (!parts.is_empty()).then(|| format!("<system-reminder>{}</system-reminder>", parts.join("\n")))
 }
 
+/// Opt-in configuration for the one-shot ephemeral turn meter appended to the outgoing
+/// tail reminder (`[runtime] turn N | context X/Y (P%) | cache H% | ...`).
+/// Never persisted into transcript history or `assistant.turn_reminder`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct TurnMeterConfig {
+    pub enabled: bool,
+    /// Optional model context window in tokens for `context X/Y (P%)`.
+    pub context_window: Option<u64>,
+    /// Optional maximum turn count for `turn N/M`.
+    pub max_turns: Option<u32>,
+}
+
+/// Snapshot of runtime counters formatted into one ephemeral turn meter line.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct TurnMeterReading {
+    pub turn: u32,
+    pub max_turns: Option<u32>,
+    pub context_tokens: Option<u64>,
+    pub context_window: Option<u64>,
+    pub cache_read_tokens: u64,
+    pub cache_denominator_tokens: u64,
+    pub tool_calls_total: u64,
+}
+
+/// Formats a compact, cache-friendly ephemeral turn meter line for the outgoing tail reminder:
+/// `[runtime] turn N | context X/Y (P%) | cache H% | tools T`.
+pub fn format_turn_meter(reading: &TurnMeterReading) -> String {
+    let turn_part = match reading.max_turns.filter(|m| *m > 0) {
+        Some(max) => format!("turn {}/{max}", reading.turn),
+        None => format!("turn {}", reading.turn),
+    };
+    let context_part = match (reading.context_tokens, reading.context_window.filter(|w| *w > 0)) {
+        (Some(used), Some(window)) => {
+            let pct = used.saturating_mul(100).checked_div(window).unwrap_or(0).min(100);
+            format!("context {used}/{window} ({pct}%)")
+        }
+        (Some(used), None) => format!("context {used}"),
+        (None, Some(window)) => format!("context ?/{window}"),
+        (None, None) => "context n/a".to_owned(),
+    };
+    let cache_part = if reading.cache_denominator_tokens > 0 {
+        let pct = reading.cache_read_tokens.saturating_mul(100).checked_div(reading.cache_denominator_tokens).unwrap_or(0).min(100);
+        format!("cache {pct}%")
+    } else {
+        "cache n/a".to_owned()
+    };
+    format!("[runtime] {turn_part} | {context_part} | {cache_part} | tools {}", reading.tool_calls_total)
+}
+
+#[cfg(test)]
+mod turn_meter_tests {
+    use super::*;
+
+    #[test]
+    fn formats_turn_meter_with_context_percentage_and_cache_hit_rate() {
+        let full = format_turn_meter(&TurnMeterReading {
+            turn: 3,
+            max_turns: Some(20),
+            context_tokens: Some(40_000),
+            context_window: Some(200_000),
+            cache_read_tokens: 85_000,
+            cache_denominator_tokens: 100_000,
+            tool_calls_total: 4,
+        });
+        assert_eq!(full, "[runtime] turn 3/20 | context 40000/200000 (20%) | cache 85% | tools 4");
+
+        let cold = format_turn_meter(&TurnMeterReading { turn: 1, ..TurnMeterReading::default() });
+        assert_eq!(cold, "[runtime] turn 1 | context n/a | cache n/a | tools 0");
+    }
+}
+
 #[cfg(test)]
 mod silence_budget_tests {
     use super::*;

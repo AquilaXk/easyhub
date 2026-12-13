@@ -121,6 +121,8 @@ pub struct RunConfig {
     pub durable_context_source: Option<std::sync::Arc<dyn crate::durable_context::DurableContextSource>>,
     /// Opt-in silence budget progress nudger (`None` disables progress nudging).
     pub silence_budget: Option<crate::tail_rules::SilenceBudgetConfig>,
+    /// Opt-in ephemeral one-shot turn meter appended to the outgoing tail reminder only.
+    pub turn_meter: Option<crate::tail_rules::TurnMeterConfig>,
 }
 
 /// Reads the session's image overlay; the text is why it could not be read.
@@ -160,6 +162,7 @@ impl RunConfig {
             durable_context_enabled: false,
             durable_context_source: None,
             silence_budget: None,
+            turn_meter: None,
         }
     }
 }
