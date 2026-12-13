@@ -51,14 +51,16 @@ pub async fn check_restore_nested_git(disk: &dyn ReviewDisk, root: &str, reject_
     let mut checked_ancestors: HashSet<PathBuf> = HashSet::new();
     let mut checked_targets: HashSet<PathBuf> = HashSet::new();
     for raw in rel_paths {
-        let rel = clean(raw).replace('\\', "/");
-        if rel.is_empty() {
+        let trimmed = clean(raw);
+        if trimmed.is_empty() {
             continue;
         }
-        let segments: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
-        if segments.iter().any(|seg| seg.eq_ignore_ascii_case(".git") || *seg == "..") {
-            return Err(ReviewError::new(format!("restore refused: path {rel} touches a .git boundary")));
-        }
+        // Fail closed on absolute paths, drive-letter prefixes, root escapes (`..`), `.`, empty
+        // segments, unsafe characters, and `.git` segments before joining onto `root_path`.
+        let Some(rel) = safe_change_path(trimmed) else {
+            return Err(ReviewError::new(format!("restore refused: path {trimmed} is outside the worktree or touches a .git boundary")));
+        };
+        let segments: Vec<&str> = rel.split('/').collect();
         // Check every intermediate ancestor directory between `root` (exclusive) and the target (exclusive).
         let mut cursor = root_path.clone();
         for seg in segments.iter().take(segments.len().saturating_sub(1)) {

@@ -178,10 +178,12 @@ struct LaneFs<'a> {
     faults: std::sync::Arc<Faults>,
 }
 
-/// `rm(path, { recursive: true, force: true })`: a folder goes with what it holds, a file goes
-/// as itself (the baselines' blobs are files), and a path that is not there is not an error.
+/// `rm(path, { recursive: true, force: true })`: a folder goes with what it holds, a file or
+/// symlink goes as itself without following links (the baselines' blobs are files), and a path
+/// that is not there is not an error.
 fn rm_recursive(lane: &InLane<easyhub_rt::DurabilityIo>, path: &Path) -> std::io::Result<()> {
-    let removed = match easyhub_statefile::metadata(lane, path) {
+    let removed = match easyhub_statefile::symlink_metadata(lane, path) {
+        Ok(meta) if meta.file_type().is_symlink() => easyhub_statefile::remove_file(lane, path),
         Ok(meta) if meta.is_dir() => easyhub_statefile::remove_dir_all(lane, path),
         Ok(_) => easyhub_statefile::remove_file(lane, path),
         Err(e) => Err(e),
@@ -388,9 +390,16 @@ impl ReviewDisk for LaneDisk {
             let mut out = Vec::new();
             for entry in easyhub_fsio::read_dir(lane, &dir)? {
                 let entry = entry?;
-                if let Ok(meta) = entry.metadata(lane) {
-                    out.push((entry.file_name().to_string_lossy().into_owned(), stamp(&meta)));
-                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                // Inspect the entry itself without following symlinks so broken symlinks are
+                // still reported and never make a non-empty directory appear empty.
+                let entry_stamp = match easyhub_fsio::symlink_metadata(lane, entry.path()) {
+                    Ok(meta) => stamp(&meta),
+                    Err(e) if missing(&e) => continue,
+                    Err(_) if entry.file_type(lane).is_ok() => FileStamp { mtime_ms: 0.0, size: 0 },
+                    Err(e) => return Err(e),
+                };
+                out.push((name, entry_stamp));
             }
             Ok(out)
         })
@@ -535,6 +544,17 @@ impl ReviewDisk for LaneDisk {
                 }
             }
             Ok(())
+        })
+        .await?
+    }
+
+    async fn remove_empty_dir(&self, dir: &Path) -> std::io::Result<()> {
+        let dir = dir.to_owned();
+        self.durable(move |lane| match easyhub_statefile::remove_dir(lane, &dir) {
+            Ok(()) => Ok(()),
+            // Only ignore NotFound: ENOTDIR / DirectoryNotEmpty must fail closed.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
         })
         .await?
     }

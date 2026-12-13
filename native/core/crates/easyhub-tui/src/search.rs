@@ -2,7 +2,7 @@
 //! cached ANSI-stripped search corpus, single-span ASCII fast-path, bounded query/match/corpus
 //! limits, `N/M` match jumping, and terminal grid highlighting.
 
-use easyhub_term::frame::{Cell, Color, Grid, Rgb, Style};
+use easyhub_term::frame::{Cell, Color, Grid, Rect, Rgb, Style};
 use easyhub_term::paint::Painter;
 use easyhub_termtext::{display_width, strip_ansi};
 use unicode_segmentation::UnicodeSegmentation;
@@ -487,16 +487,17 @@ impl TranscriptSearch {
     }
 
     /// Computes the transcript scroll offset (rows above the bottom edge) that brings the active
-    /// match's line near the vertical center of a viewport of `view_rows` rows (reserving 1 row for
-    /// the bottom Find bar when `view_rows > 1`).
+    /// match's line near the vertical center of the transcript rows below the `vp_top` Find bar
+    /// (reserving 1 row at `vp_top` when `view_rows > 1`).
     pub fn scroll_offset_for_active(&self, total_rows: usize, view_rows: usize) -> Option<usize> {
         let active = self.active_match()?;
         if total_rows <= view_rows || view_rows == 0 {
             return Some(0);
         }
         let max_scroll = total_rows - view_rows;
-        let visible_rows = view_rows.saturating_sub(1).max(1);
-        let target_top = active.line.saturating_sub(visible_rows / 2).min(max_scroll);
+        let bar_rows = usize::from(view_rows > 1);
+        let visible_rows = view_rows.saturating_sub(bar_rows).max(1);
+        let target_top = active.line.saturating_sub(bar_rows + visible_rows / 2).min(max_scroll);
         Some(max_scroll.saturating_sub(target_top))
     }
 
@@ -569,19 +570,19 @@ impl TranscriptSearch {
         }
     }
 
-    /// Paints a single-row search bar across `y` of `grid` when search is open.
+    /// Paints a single-row search bar across columns `0..width` on row `y` of `grid` when search is open.
     pub fn paint_bar(&self, grid: &mut Grid, y: u16, width: u16) {
         if !self.is_open() || y >= grid.height || width == 0 {
             return;
         }
         let style = Style { fg: Color::Literal(BAR_FG), bg: Color::Literal(BAR_BG), ..Style::default() };
+        let clamped_width = width.min(grid.width);
         let row = grid.row_mut(y);
-        let fill_width = usize::from(width).min(row.len());
-        for cell in &mut row[..fill_width] {
+        for cell in &mut row[..usize::from(clamped_width)] {
             *cell = Cell { style, ..Cell::blank() };
         }
         let text = self.bar_text();
-        let mut painter = Painter::new(grid);
+        let mut painter = Painter::clipped(grid, Rect::new(0, y, clamped_width, 1));
         painter.line(0, i32::from(y), &text, style);
     }
 
@@ -850,7 +851,7 @@ mod tests {
             AppOptions { onboarding_completed: Some(true), ..AppOptions::default() },
         );
         let _ = app.render_frame(80, 24);
-        app.on_key("f", &KeyFlags { ctrl: true, ..KeyFlags::default() });
+        app.on_key("f", &KeyFlags::CTRL);
         app.on_key("foundme", &KeyFlags::default());
         assert_eq!(app.transcript_search().matches().len(), 0);
 
@@ -866,5 +867,26 @@ mod tests {
         assert_eq!(app.transcript_search().counter_label(), "1/1");
         let any_active_bg = (0..grid.height).any(|y| grid.row(y).iter().any(|c| c.style.bg == Color::Literal(ACTIVE_MATCH_BG)));
         assert!(any_active_bg, "newly streamed match must highlight immediately");
+    }
+
+    #[test]
+    fn paint_bar_clips_to_width_and_scroll_offset_accounts_for_vp_top_bar() {
+        let mut search = TranscriptSearch::new();
+        search.open();
+        let lines: Vec<String> = (0..20).map(|i| if i == 5 { "target match line".to_owned() } else { format!("line {i}") }).collect();
+        search.sync_corpus(key(1, lines.len()), lines.iter().map(String::as_str));
+        search.set_query("target");
+
+        // Paint bar with width smaller than grid.width so rightmost scrollbar column is preserved.
+        let mut grid = Grid::new(24, 3);
+        let scrollbar_style = Style { fg: Color::Literal(Rgb::new(100, 110, 120)), ..Style::default() };
+        Painter::new(&mut grid).line(23, 0, "┃", scrollbar_style);
+        search.paint_bar(&mut grid, 0, 23);
+        assert_eq!(grid.row(0)[23].symbol.as_str(), "┃", "paint_bar must not overwrite columns >= width");
+        assert_eq!(grid.row(0)[23].style, scrollbar_style);
+
+        // With view_rows == 2, row 0 (vp_top) is the Find bar and row 1 is the only visible row;
+        // active match at line 5 must land at top == 4 (scroll_offset == 18 - 4 == 14) so line 5 sits on row 1.
+        assert_eq!(search.scroll_offset_for_active(20, 2), Some(14));
     }
 }

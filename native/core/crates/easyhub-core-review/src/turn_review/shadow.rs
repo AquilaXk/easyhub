@@ -136,15 +136,10 @@ async fn lstat_same_entry(disk: &dyn ReviewDisk, path: &Path, swapped: &Path) ->
 }
 
 /// Dynamically probes whether the filesystem at `root` ignores filename case via `lstat`, without
-/// creating or modifying any file inside `root`.
+/// creating or modifying any file inside `root`. Probes entries inside `root` before falling back
+/// to `root`'s parent directory so mount boundaries are not misclassified.
 pub(super) async fn probe_ignores_case(disk: &dyn ReviewDisk, root: &str) -> bool {
     let root_path = PathBuf::from(root);
-    if let (Some(parent), Some(name)) = (root_path.parent(), root_path.file_name().and_then(|n| n.to_str()))
-        && let Some(flipped) = flip_ascii_case(name)
-        && let Some(result) = lstat_same_entry(disk, &root_path, &parent.join(flipped)).await
-    {
-        return result;
-    }
     if let Ok(entries) = disk.list(&root_path).await {
         for (name, _) in entries.into_iter().take(64) {
             if let Some(flipped) = flip_ascii_case(&name)
@@ -153,6 +148,12 @@ pub(super) async fn probe_ignores_case(disk: &dyn ReviewDisk, root: &str) -> boo
                 return result;
             }
         }
+    }
+    if let (Some(parent), Some(name)) = (root_path.parent(), root_path.file_name().and_then(|n| n.to_str()))
+        && let Some(flipped) = flip_ascii_case(name)
+        && let Some(result) = lstat_same_entry(disk, &root_path, &parent.join(flipped)).await
+    {
+        return result;
     }
     cfg!(any(windows, target_os = "macos"))
 }
@@ -1668,7 +1669,9 @@ impl Root {
                 }
                 match self.disk().list(parent).await {
                     Ok(entries) if entries.is_empty() => {
-                        let _ = self.disk().remove_tree(parent).await;
+                        if self.disk().remove_empty_dir(parent).await.is_err() {
+                            break;
+                        }
                         dir = parent.parent();
                     }
                     _ => break,
@@ -1679,11 +1682,16 @@ impl Root {
         for rel in &present_restore {
             let full = PathBuf::from(nodepath::resolve_host(&[&self.root, rel]));
             // If an empty directory remains where a regular file is being restored (already verified
-            // free of nested `.git` above), remove it before `git checkout`.
-            if let Ok(Some(stat)) = self.disk().lstat(&full).await
-                && stat.is_dir
-            {
-                self.disk().remove_tree(&full).await.map_err(|e| SnapshotRestoreError::Review(ReviewError::new(e.to_string())))?;
+            // free of nested `.git` above), remove it with `rmdir` before `git checkout`; any
+            // non-empty directory (e.g. holding excluded >1 MiB files) fails closed.
+            match self.disk().lstat(&full).await {
+                Ok(Some(stat)) if stat.is_dir => {
+                    self.disk().remove_empty_dir(&full).await.map_err(|e| {
+                        SnapshotRestoreError::Review(ReviewError::new(format!("restore refused: directory {rel} is not empty or could not be removed: {e}")))
+                    })?;
+                }
+                Ok(Some(_)) | Ok(None) => {}
+                Err(e) => return Err(SnapshotRestoreError::Review(ReviewError::new(e.to_string()))),
             }
         }
         for chunk in present_restore.chunks(RESTORE_CHECKOUT_BATCH) {

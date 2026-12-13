@@ -471,3 +471,111 @@ async fn three_way_preserves_untouched_post_turn_files_and_handles_file_dir_repl
         assert_eq!(std::fs::read_to_string(real_plain.join("note.txt")).unwrap(), "v1\n");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restore_refuses_non_empty_directory_holding_excluded_file_and_preserves_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = PathBuf::from(plain(&dir.path().canonicalize().unwrap()));
+    let (ws, data) = (base.join("ws"), base.join("data"));
+    std::fs::create_dir_all(&ws).unwrap();
+    init_git_repo(&ws);
+    std::fs::write(ws.join("foo"), "original file content\n").unwrap();
+
+    let ws_text = plain(&ws);
+    let review = review_at(&data);
+    let tok = review.begin_turn(&ws_text, "s-dir-excl", TurnOpen { checkpoint_id: "cp-dir-excl".into() }).await.unwrap();
+
+    // Replace regular file `foo` with a directory containing an excluded (> 1 MiB) binary file.
+    std::fs::remove_file(ws.join("foo")).unwrap();
+    std::fs::create_dir_all(ws.join("foo")).unwrap();
+    let big_bytes = vec![0xABu8; MAX_UNTRACKED_FILE_BYTES + 64];
+    std::fs::write(ws.join("foo/large.bin"), &big_bytes).unwrap();
+    review.note_change(None);
+    assert!(review.complete_turn("s-dir-excl", Some(&tok)).await);
+
+    // Every restore mode must fail closed via `rmdir` instead of recursively deleting `foo/large.bin`.
+    for mode in [RestoreMode::Strict, RestoreMode::ThreeWay, RestoreMode::ForceWithBackup] {
+        let err = review.restore_turn_with_mode(&ws_text, "s-dir-excl", "cp-dir-excl", &[], mode).await.unwrap_err();
+        assert!(matches!(err, SnapshotRestoreError::Review(_)), "expected fail-closed Review error for {mode:?}, got {err:?}");
+        assert!(ws.join("foo").is_dir(), "directory foo must remain after refused {mode:?} restore");
+        assert_eq!(std::fs::read(ws.join("foo/large.bin")).unwrap(), big_bytes, "excluded file must remain intact after refused {mode:?} restore");
+    }
+
+    // Once the user removes the excluded file, leaving `foo/` empty, restore removes the empty dir and restores file `foo`.
+    std::fs::remove_file(ws.join("foo/large.bin")).unwrap();
+    let outcome = review.restore_turn_with_mode(&ws_text, "s-dir-excl", "cp-dir-excl", &[], RestoreMode::Strict).await.unwrap();
+    assert!(outcome.restored_paths.iter().any(|p| p == "foo"));
+    assert!(ws.join("foo").is_file());
+    assert_eq!(std::fs::read_to_string(ws.join("foo")).unwrap(), "original file content\n");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn parent_pruning_preserves_broken_symlink_and_rm_recursive_unlinks_dir_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = PathBuf::from(plain(&dir.path().canonicalize().unwrap()));
+    let (ws, data) = (base.join("ws"), base.join("data"));
+    std::fs::create_dir_all(&ws).unwrap();
+    init_git_repo(&ws);
+
+    let ws_text = plain(&ws);
+    let review = review_at(&data);
+    let tok = review.begin_turn(&ws_text, "s-broken-link", TurnOpen { checkpoint_id: "cp-broken".into() }).await.unwrap();
+
+    // During the turn, create a directory containing both a tracked file and an untracked broken symlink.
+    std::fs::create_dir_all(ws.join("holder")).unwrap();
+    std::fs::write(ws.join("holder/temp.txt"), "remove me\n").unwrap();
+    std::os::unix::fs::symlink(base.join("does-not-exist-target"), ws.join("holder/dangling")).unwrap();
+    review.note_change(None);
+    assert!(review.complete_turn("s-broken-link", Some(&tok)).await);
+
+    // `ReviewDisk::list` must report the broken symlink so the directory is never misclassified as empty.
+    let (_repos, disk) = shadow_repos(&data);
+    let listed = disk.list(&ws.join("holder")).await.unwrap();
+    assert!(listed.iter().any(|(name, _)| name == "dangling"), "broken symlink must appear in ReviewDisk::list: {listed:?}");
+
+    // Restoring removes `holder/temp.txt` but must NOT delete `holder/` or `holder/dangling`.
+    review.restore_turn_with_mode(&ws_text, "s-broken-link", "cp-broken", &["holder/temp.txt".to_owned()], RestoreMode::Strict).await.unwrap();
+    assert!(!ws.join("holder/temp.txt").exists(), "tracked added file should be removed");
+    assert!(ws.join("holder").is_dir(), "parent dir holding broken symlink must remain");
+    let link_meta = std::fs::symlink_metadata(ws.join("holder/dangling")).expect("broken symlink must be preserved");
+    assert!(link_meta.file_type().is_symlink());
+
+    // `remove_empty_dir` must fail closed on a directory containing only a broken symlink.
+    assert!(disk.remove_empty_dir(&ws.join("holder")).await.is_err());
+    assert!(std::fs::symlink_metadata(ws.join("holder/dangling")).is_ok());
+
+    // `remove_tree` on a symlink pointing to an external directory must unlink only the symlink, not the target dir.
+    let external = base.join("external-keep");
+    std::fs::create_dir_all(&external).unwrap();
+    std::fs::write(external.join("keep.txt"), "precious\n").unwrap();
+    let dir_link = ws.join("dir_link");
+    std::os::unix::fs::symlink(&external, &dir_link).unwrap();
+    disk.remove_tree(&dir_link).await.unwrap();
+    assert!(std::fs::symlink_metadata(&dir_link).is_err(), "symlink itself should be unlinked");
+    assert_eq!(std::fs::read_to_string(external.join("keep.txt")).unwrap(), "precious\n", "external target directory must remain intact");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn check_restore_nested_git_rejects_absolute_and_escaping_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = PathBuf::from(plain(&dir.path().canonicalize().unwrap()));
+    let (ws, data) = (base.join("ws"), base.join("data"));
+    std::fs::create_dir_all(&ws).unwrap();
+    let (_repos, disk) = shadow_repos(&data);
+    let ws_text = plain(&ws);
+
+    for bad in [
+        "/etc/passwd",
+        "/tmp/outside",
+        "C:/Windows/win.ini",
+        r"C:\Windows\win.ini",
+        "../outside.txt",
+        "sub/../../outside.txt",
+        "./relative.txt",
+        "sub//double.txt",
+    ] {
+        let err = check_restore_nested_git(disk.as_ref(), &ws_text, false, &[bad.to_owned()]).await.unwrap_err();
+        assert!(err.message.contains("restore refused"), "expected refusal for {bad:?}, got {}", err.message);
+    }
+}

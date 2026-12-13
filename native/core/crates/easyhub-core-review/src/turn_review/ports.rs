@@ -348,6 +348,9 @@ pub trait ReviewDisk: Send + Sync {
     async fn copy_file(&self, from: &Path, to: &Path) -> std::io::Result<()>;
     /// rm(dir, { recursive: true, force: true }).
     async fn remove_tree(&self, dir: &Path) -> std::io::Result<()>;
+    /// Removes an empty directory (`rmdir`); a missing directory is not an error, while a
+    /// non-empty directory or non-directory fails closed with an I/O error.
+    async fn remove_empty_dir(&self, dir: &Path) -> std::io::Result<()>;
     /// Whether `path` is a directory now (`stat(path).isDirectory()`).
     async fn is_dir(&self, path: &Path) -> bool;
     /// `currentText(root, path)`: the recorded file's text now, read only through its recorded

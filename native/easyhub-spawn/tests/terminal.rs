@@ -1516,9 +1516,11 @@ async fn detached_worker_delta_resume_fg_pgid_and_post_exit_retention() {
     let manager2 = LocalProcessManager::new(tokens2.spawn_io, ProcessConfig::default());
     let attach_handle = ProcessHandle::from("term_delta");
     let attach_req = pty_request(&attach_handle, shell("", ""), PtySize { cols: 80, rows: 24 });
-    let mut attach_opts = SpawnOptions::default();
-    attach_opts.replays_after_exit = true;
-    attach_opts.detached_worker = Some(DetachedWorkerMode::AttachFrom { config: worker_cfg.clone(), from_offset: saved_offset });
+    let attach_opts = SpawnOptions {
+        replays_after_exit: true,
+        detached_worker: Some(DetachedWorkerMode::AttachFrom { config: worker_cfg.clone(), from_offset: saved_offset }),
+        ..SpawnOptions::default()
+    };
     let (_, mut sub) = manager2.spawn_subscribed_with(attach_req, attach_opts).await.unwrap();
     let mut delta_bytes = Vec::new();
     let mut exit_seen = None;
@@ -1633,11 +1635,88 @@ async fn sandboxed_pty_refuses_detached_worker_mode() {
         rules: Vec::new(),
         denied_syscalls: Vec::new(),
     }));
-    let mut opts = SpawnOptions::default();
-    opts.detached_worker = Some(DetachedWorkerMode::Ensure(DetachedWorkerConfig { dir: dir.join("w"), program: PathBuf::from("/bin/sh"), args: Vec::new() }));
+    let opts = SpawnOptions {
+        detached_worker: Some(DetachedWorkerMode::Ensure(DetachedWorkerConfig { dir: dir.join("w"), program: PathBuf::from("/bin/sh"), args: Vec::new() })),
+        ..SpawnOptions::default()
+    };
     let err = manager.spawn_with(req, opts).await.unwrap_err();
     assert_eq!(err, ProcessError::Io { os_code: None }, "sandbox + detached worker must fail closed before launching");
     assert!(!dir.join("w").exists(), "detached worker dir must not be created when sandbox refusal triggers");
     let _ = manager.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn detached_worker_ensure_reclaims_post_exit_retained_worker_and_spawns_fresh_shell() {
+    use std::path::PathBuf;
+
+    use easyhub_spawn::ProcessConfig;
+    use easyhub_spawn::pty_worker::DetachedWorkerConfig;
+    use easyhub_spawn::pty_worker::list_live_workers;
+
+    let base = std::env::temp_dir().join(format!("eh-dw-reclaim-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let worker_dir = base.join("w");
+    let worktree = base.join("wt");
+    std::fs::create_dir_all(&worker_dir).unwrap();
+    std::fs::create_dir_all(&worktree).unwrap();
+
+    let exe = std::env::current_exe().unwrap();
+    let script = format!(
+        "EASYHUB_DETACHED_WORKER_RETENTION_MS=5000 EASYHUB_TEST_WORKER_SPEC=\"$1\" exec \"{}\" --exact detached_worker_entrypoint --nocapture",
+        exe.display()
+    );
+    let worker_cfg = DetachedWorkerConfig { dir: worker_dir.clone(), program: PathBuf::from("/bin/sh"), args: vec!["-c".into(), script, "_".into()] };
+    let _cleanup = WorkerCleanupGuard { cfg: worker_cfg.clone(), base: base.clone() };
+
+    let tokens1 = easyhub_rt::testing::tokens();
+    let manager1 = LocalProcessManager::new(tokens1.spawn_io, ProcessConfig::default());
+    let events1 = Arc::new(Events::default());
+    let mut cfg1 = TerminalConfig::new(Arc::clone(&events1) as Arc<dyn TerminalEvents>);
+    cfg1.detached_worker = Some(worker_cfg.clone());
+    let tabs1 = Arc::new(TerminalTabs::new(manager1.clone(), cfg1));
+
+    let profile = SpawnProfile { path: "/bin/sh".into(), args: Vec::new(), env: Vec::new() };
+    let req1 = EnsureRequest { cwd: Some(worktree.to_string_lossy().into_owned()), profile: Some(profile.clone()), cols: Some(80), rows: Some(24) };
+    tabs1.ensure(Some("term_reclaim"), req1).await.unwrap();
+    let _ = tabs1.write("term_reclaim", "sleep 0.12; exit 0\r");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    tabs1.detach_all();
+    let _ = manager1.shutdown().await;
+    drop(tabs1);
+    drop(manager1);
+
+    // Wait past the first shell's exit while the worker remains in post-exit retention.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let retained = list_live_workers(&worker_cfg);
+    assert_eq!(retained.len(), 1, "exited worker should be retained before Ensure reclaims it");
+    let old_pid = retained[0].pid;
+
+    // `Ensure` for the same tab_id must reclaim the exited worker and spawn a brand-new live shell.
+    let tokens2 = easyhub_rt::testing::tokens();
+    let manager2 = LocalProcessManager::new(tokens2.spawn_io, ProcessConfig::default());
+    let events2 = Arc::new(Events::default());
+    let mut cfg2 = TerminalConfig::new(Arc::clone(&events2) as Arc<dyn TerminalEvents>);
+    cfg2.detached_worker = Some(worker_cfg.clone());
+    let tabs2 = Arc::new(TerminalTabs::new(manager2.clone(), cfg2));
+
+    let req2 = EnsureRequest { cwd: Some(worktree.to_string_lossy().into_owned()), profile: Some(profile), cols: Some(80), rows: Some(24) };
+    tabs2.ensure(Some("term_reclaim"), req2).await.unwrap();
+    let _ = tabs2.write("term_reclaim", "printf 'FRESH_RECLAIMED_SHELL_OK\\n'\r");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if tabs2.snapshot("term_reclaim", None).is_some_and(|s| s.text.contains("FRESH_RECLAIMED_SHELL_OK")) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "FRESH_RECLAIMED_SHELL_OK never arrived");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let fresh = list_live_workers(&worker_cfg);
+    assert_eq!(fresh.len(), 1);
+    assert_ne!(fresh[0].pid, old_pid, "Ensure must launch a new shell rather than returning the exited worker");
+
+    tabs2.dispose("term_reclaim");
+    let _ = manager2.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
 }

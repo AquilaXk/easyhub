@@ -873,7 +873,22 @@ fn load_meta(dir: &Path, tab_id: &str) -> io::Result<WorkerMeta> {
 /// Attempts to connect to an already-running detached worker for `tab_id`, resuming output from
 /// absolute byte offset `from_offset`, and returns its live metadata, replay cursor, and PTY parts.
 pub(crate) fn attach_detached_from(config: &DetachedWorkerConfig, tab_id: &str, from_offset: u64) -> io::Result<(DetachedWorkerInfo, ReplayCursor, PtyParts)> {
+    attach_detached_inner(config, tab_id, from_offset, false, None)
+}
+
+fn attach_detached_inner(
+    config: &DetachedWorkerConfig,
+    tab_id: &str,
+    from_offset: u64,
+    reject_exited: bool,
+    expected_token: Option<&str>,
+) -> io::Result<(DetachedWorkerInfo, ReplayCursor, PtyParts)> {
     let meta = load_meta(&config.dir, tab_id)?;
+    if let Some(expected) = expected_token
+        && !ct_eq(meta.auth_token.as_bytes(), expected.as_bytes())
+    {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "detached worker metadata belongs to a previous instance"));
+    }
     let mut stream = connect_ipc(&meta.endpoint)?;
     let auth_payload = encode_auth(&meta.auth_token, from_offset);
     write_frame(&mut stream, FRAME_AUTH, &auth_payload)?;
@@ -882,6 +897,24 @@ pub(crate) fn attach_detached_from(config: &DetachedWorkerConfig, tab_id: &str, 
         return Err(io::Error::new(io::ErrorKind::InvalidData, "expected welcome frame from detached worker"));
     }
     let (pid, cols, rows, initial_exit, replay_cursor) = decode_welcome(&payload)?;
+    if reject_exited && initial_exit.is_some() {
+        // Reclaim a post-exit retained worker by draining its terminal exit delivery (which
+        // transitions the worker to stopping) and waiting briefly for it to release its endpoint.
+        let max_drain_frames = (MAX_WORKER_RING_BYTES / MAX_WORKER_FRAME_BYTES) + 4;
+        for _ in 0..max_drain_frames {
+            match read_frame(&mut stream) {
+                Ok((FRAME_EXITED, _)) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+        shutdown_ipc(&stream);
+        drop(stream);
+        let retire_deadline = Instant::now() + WORKER_CONNECT_TIMEOUT;
+        while Instant::now() < retire_deadline && probe_worker(&meta) {
+            thread::sleep(Duration::from_millis(15));
+        }
+        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "detached worker already exited"));
+    }
     // Switch to blocking reads once the handshake completes.
     let _ = stream.set_read_timeout(None);
     let mut rx_stream = stream.try_clone()?;
@@ -967,7 +1000,8 @@ fn query_foreground_pgid_endpoint(endpoint: &str, auth_token: &str) -> io::Resul
 }
 
 /// Ensures a detached worker is running for `tab_id`: reattaches if a live worker already exists,
-/// otherwise spawns a new detached worker via [`crate::detached::spawn_detached`] and attaches to it.
+/// reclaims any post-exit retained worker, otherwise spawns a new detached worker via
+/// [`crate::detached::spawn_detached`] and attaches to it.
 pub(crate) fn spawn_or_attach_detached(
     config: &DetachedWorkerConfig,
     tab_id: &str,
@@ -978,7 +1012,7 @@ pub(crate) fn spawn_or_attach_detached(
 ) -> io::Result<PtyParts> {
     validate_tab_id(tab_id)?;
     ensure_owner_dir(&config.dir)?;
-    if let Ok((_, parts)) = attach_detached(config, tab_id) {
+    if let Ok((_, _, parts)) = attach_detached_inner(config, tab_id, 0, true, None) {
         return Ok(parts);
     }
     // Remove any stale files from a dead worker before launching a new one.
@@ -1005,7 +1039,7 @@ pub(crate) fn spawn_or_attach_detached(
         env: env_pairs,
         cols: size.cols.clamp(2, 500),
         rows: size.rows.clamp(2, 200),
-        auth_token,
+        auth_token: auth_token.clone(),
         endpoint,
         meta_path: meta_path.to_string_lossy().into_owned(),
         exit_retention_ms: None,
@@ -1027,8 +1061,8 @@ pub(crate) fn spawn_or_attach_detached(
     let deadline = Instant::now() + WORKER_STARTUP_TIMEOUT;
     let mut last_err: Option<io::Error> = None;
     while Instant::now() < deadline {
-        match attach_detached(config, tab_id) {
-            Ok((_, parts)) => return Ok(parts),
+        match attach_detached_inner(config, tab_id, 0, false, Some(&auth_token)) {
+            Ok((_, _, parts)) => return Ok(parts),
             Err(err) => {
                 last_err = Some(err);
                 thread::sleep(Duration::from_millis(15));
@@ -1407,9 +1441,16 @@ fn run_terminal_worker(spec_path: &Path) -> io::Result<()> {
         }
     }
 
-    let _ = fs::remove_file(&meta_path);
+    if fs::read(&meta_path).ok().as_deref() == Some(meta_bytes.as_slice()) {
+        let _ = fs::remove_file(&meta_path);
+    }
     #[cfg(unix)]
-    let _ = fs::remove_file(&bound_endpoint);
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fs::symlink_metadata(&bound_endpoint).is_ok_and(|meta| (meta.dev(), meta.ino()) == socket_dev_ino) {
+            let _ = fs::remove_file(&bound_endpoint);
+        }
+    }
     let _ = waiter_thread.join();
     let _ = reader_thread.join();
     // Wait briefly for any in-flight IPC handler (e.g. post-exit ring + `FRAME_EXITED` delivery)

@@ -704,10 +704,7 @@ mod tests {
         let mut d = Decoder::new();
         let t = Instant::now();
         // Same chunk: Kitty 'a' followed immediately by duplicate plain 'a'.
-        assert_eq!(
-            d.feed(b"\x1b[97ua", t),
-            vec![InputEvent::Key { input: "a".to_string(), key: KeyFlags { event_type: Some(KeyEventType::Press), ..KeyFlags::default() } }]
-        );
+        assert_eq!(d.feed(b"\x1b[97ua", t), vec![InputEvent::Key { input: "a".to_string(), key: KeyFlags::EMPTY.with_event_type(Some(KeyEventType::Press)) }]);
 
         // Split across reads within dedup window: Kitty 'x' followed by plain 'xy' keeps 'y'.
         let first = d.feed(b"\x1b[120;1:1u", t);

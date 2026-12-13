@@ -230,10 +230,10 @@ mod platform {
         })?;
         let resizer = std::thread::Builder::new().name("easyhub-term-resize".into()).spawn(move || {
             for _ in signals.forever() {
-                if let Ok((columns, rows)) = console::terminal_size() {
-                    if tx.send(TermEvent::Resize(columns, rows)).is_err() {
-                        return;
-                    }
+                if let Ok((columns, rows)) = console::terminal_size()
+                    && tx.send(TermEvent::Resize(columns, rows)).is_err()
+                {
+                    return;
                 }
             }
         });
