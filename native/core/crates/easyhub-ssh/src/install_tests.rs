@@ -163,6 +163,8 @@ fn the_script_runs_the_installed_or_the_uploaded_program() {
     assert!(ensure.contains("fail install-missing"));
     assert!(ensure.ends_with("server-ensure \"$ARGS\"\n"));
     let upload = remote_program_script(&upload_args()).unwrap();
+    assert!(upload.contains("openssl dgst -sha256"));
+    assert!(upload.contains("ACTUAL=$(sha256_file \"$BUNDLE\")"));
     assert!(upload.contains(&format!("[ \"$ACTUAL\" = '{}' ]", "b".repeat(64))));
     assert!(upload.contains(r#""$WORK/easyhubd" server-ensure "$ARGS""#));
     assert!(!upload.contains("@BUNDLE_SHA256@"));

@@ -68,10 +68,25 @@ fn label_and_key_of_a_target() {
 fn exec_arguments_carry_every_mandatory_option_and_put_the_target_after_the_separator() {
     let parsed = parse_ssh_target("alice@host:2222").unwrap();
     let args = exec_args(&parsed, "sh -c true");
-    for option in ["BatchMode=yes", "ConnectTimeout=15", "ServerAliveInterval=10", "ServerAliveCountMax=3", "StrictHostKeyChecking=yes"] {
+    for option in [
+        "BatchMode=yes",
+        "ConnectTimeout=15",
+        "ServerAliveInterval=10",
+        "ServerAliveCountMax=3",
+        "StrictHostKeyChecking=yes",
+        "RemoteCommand=none",
+        "PermitLocalCommand=no",
+        "SendEnv=-*",
+        "IgnoreUnknown=KnownHostsCommand",
+        "KnownHostsCommand=none",
+        "VerifyHostKeyDNS=no",
+    ] {
         let index = args.iter().position(|arg| arg == option).unwrap();
         assert!(index > 0 && args[index - 1] == "-o", "{option}");
     }
+    let ignore_pos = args.iter().position(|arg| arg == "IgnoreUnknown=KnownHostsCommand").unwrap();
+    let known_hosts_cmd_pos = args.iter().position(|arg| arg == "KnownHostsCommand=none").unwrap();
+    assert!(ignore_pos < known_hosts_cmd_pos, "IgnoreUnknown must precede KnownHostsCommand");
     assert_eq!(args[..SSH_COMMON_OPTIONS.len()], SSH_COMMON_OPTIONS);
     let separator = args.iter().position(|arg| arg == "--").unwrap();
     assert_eq!(args[separator..], strings(&["--", "alice@host", "sh -c true"])[..]);

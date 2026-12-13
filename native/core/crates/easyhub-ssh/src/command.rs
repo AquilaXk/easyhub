@@ -20,7 +20,7 @@ pub struct SshTarget {
 /// Options every ssh spawn carries. Windows OpenSSH has no ControlMaster, so multiplexing is switched off
 /// everywhere for identical behavior. Host keys are checked strictly: a key enters known_hosts only through the
 /// pin the user confirmed, never silently from a connection.
-pub const SSH_COMMON_OPTIONS: [&str; 20] = [
+pub const SSH_COMMON_OPTIONS: [&str; 32] = [
     "-o",
     "BatchMode=yes",
     "-o",
@@ -42,6 +42,19 @@ pub const SSH_COMMON_OPTIONS: [&str; 20] = [
     "ForwardX11=no",
     "-o",
     "ForwardX11Trusted=no",
+    // Neutralize user ssh_config directives that execute hooks, leak env vars, or bypass known_hosts.
+    "-o",
+    "RemoteCommand=none",
+    "-o",
+    "PermitLocalCommand=no",
+    "-o",
+    "SendEnv=-*",
+    "-o",
+    "IgnoreUnknown=KnownHostsCommand",
+    "-o",
+    "KnownHostsCommand=none",
+    "-o",
+    "VerifyHostKeyDNS=no",
 ];
 
 /// Seconds between tunnel restarts; the last entry repeats.

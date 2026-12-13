@@ -435,16 +435,17 @@ printf 'EASYHUB_RESULT {"home":"%s","uid":%s,"installed":false}\n' "$HOME_JSON" 
 pub const REMOTE_PROGRAM: &str = r##"
 command -v gzip >/dev/null 2>&1 || fail install-failed "gzip was not found on the server." install-no-gzip
 command -v tar >/dev/null 2>&1 || fail install-failed "tar was not found on the server." install-no-tar
-if command -v sha256sum >/dev/null 2>&1; then SHA_TOOL="sha256sum"
-elif command -v shasum >/dev/null 2>&1; then SHA_TOOL="shasum -a 256"
-else fail install-failed "Neither sha256sum nor shasum was found on the server." install-no-checksum-tool; fi
+if command -v sha256sum >/dev/null 2>&1; then sha256_file() { sha256sum "$1" | cut -d' ' -f1; }
+elif command -v shasum >/dev/null 2>&1; then sha256_file() { shasum -a 256 "$1" | cut -d' ' -f1; }
+elif command -v openssl >/dev/null 2>&1; then sha256_file() { _d=$(openssl dgst -sha256 "$1") || return 1; printf '%s\n' "${_d##* }"; }
+else fail install-failed "Neither sha256sum, shasum, nor openssl was found on the server." install-no-checksum-tool; fi
 mkdir -p "$ROOT/tmp" && chmod 700 "$ROOT" "$ROOT/tmp" 2>/dev/null
 WORK="$ROOT/tmp/upload.$$"
 BUNDLE="$WORK.tgz"
 trap 'rm -rf "$WORK" "$BUNDLE"' EXIT
 trap 'exit 1' HUP INT TERM
 cat > "$BUNDLE" || fail install-failed "The uploaded files could not be stored on the server." upload-not-stored
-ACTUAL=$($SHA_TOOL "$BUNDLE" | cut -d' ' -f1)
+ACTUAL=$(sha256_file "$BUNDLE")
 [ "$ACTUAL" = @BUNDLE_SHA256@ ] || fail install-failed "The uploaded files do not match their checksum." upload-checksum-mismatch
 mkdir -m 700 "$WORK" || fail install-failed "The upload folder could not be created on the server." upload-folder-failed
 gzip -dc < "$BUNDLE" | tar -xf - -C "$WORK" || fail install-failed "The uploaded files could not be unpacked on the server." upload-not-unpacked
