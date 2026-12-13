@@ -133,9 +133,9 @@ async fn the_first_judged_step_refreshes_a_model_that_is_not_the_current_release
     let tick = StateTick::default();
     let model = judge(dir.path(), &release, &tick, false);
 
-    assert!(!model.is_available());
+    assert!(!model.is_available(&easyhub_fsio::Unlaned));
     assert!(model.probs(step()).await.is_err(), "the step does not wait for the download");
-    until(&tick, || install::install_current(dir.path(), &release) && !model.is_installing()).await;
+    until(&tick, || install::install_current(&easyhub_fsio::Unlaned, dir.path(), &release) && !model.is_installing()).await;
     assert_eq!((server.hits("/model.onnx"), server.hits("/tokenizer.json")), (1, 1));
 
     // Later steps do not look again, and the unloadable bytes do not fetch more.
@@ -250,7 +250,7 @@ async fn a_judgment_is_refused_while_installing_when_not_installed_and_after_a_l
     assert!(matches!(broken.probs(step()).await, Err(JudgeError::Load(_))));
     assert!(!broken.last_error().is_empty());
     assert!(matches!(broken.probs(step()).await, Err(JudgeError::Load(_))), "a remembered failure is not retried");
-    assert!(!broken.status().ready);
+    assert!(!broken.status(&easyhub_fsio::Unlaned).ready);
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refresh_queued_before_an_install_does_not_start_after_that_install_is_cancelled() {
@@ -365,18 +365,18 @@ async fn a_repair_decided_before_an_install_changes_nothing_after_that_install_i
     // An install of another release stalls on the damaged file and is cancelled.
     let stalled = Server::start(vec![("/model.onnx", Route::Stall), ("/tokenizer.json", Route::Body(files.tokenizer.clone()))]).await;
     install_cancelled(&model, &files.manifest(&stalled, "r2"), &tick).await;
-    assert!(install::install_current(dir.path(), &release), "the cancelled install replaced nothing");
+    assert!(install::install_current(&easyhub_fsio::Unlaned, dir.path(), &release), "the cancelled install replaced nothing");
 
     let ended = outcome_of(go, ended, &model, &tick).await;
     assert!(matches!(ended, Err(InstallError::Busy)), "{ended:?}");
-    assert!(install::install_current(dir.path(), &release), "the repair leaves the stamp");
+    assert!(install::install_current(&easyhub_fsio::Unlaned, dir.path(), &release), "the repair leaves the stamp");
     assert_eq!(server.hits("/model.onnx"), 1, "the repair downloads nothing");
     assert!(on_disk() == damaged, "the repair leaves the files");
 
     // A repair that is asked for is not held to an earlier moment.
     let repaired = model.repair(&release, None, &CancellationToken::new()).await.expect("repairs");
     assert_eq!(repaired, ["model.onnx"]);
-    assert!(on_disk() == files.model && install::install_current(dir.path(), &release));
+    assert!(on_disk() == files.model && install::install_current(&easyhub_fsio::Unlaned, dir.path(), &release));
     assert!(!model.is_installing());
 }
 #[tokio::test(flavor = "multi_thread")]

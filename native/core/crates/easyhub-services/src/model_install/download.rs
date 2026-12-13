@@ -9,13 +9,14 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use easyhub_ai::netproxy::clients::RoutedClients;
-use easyhub_rt::CpuBulk;
+use easyhub_fsio::{IoLane, WriteLane};
+use easyhub_rt::MaintenanceIo;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 use crate::model_install::fsio::{self, LaneWriter};
-use crate::model_install::{Progress, ProgressSink, run_on_lane};
+use crate::model_install::{Progress, ProgressSink, run_in_lane};
 
 const RETRIES: usize = 3;
 const MIN_PROGRESS_STEP: u64 = 64 * 1024;
@@ -65,7 +66,7 @@ async fn send(url: &str, label: &str) -> Result<reqwest::Response, DownloadError
 }
 
 #[derive(Debug, Clone)]
-pub struct Spec<'a> {
+pub struct Spec<'a, L: WriteLane = MaintenanceIo> {
     pub url: &'a str,
     pub dest: &'a Path,
     /// Largest accepted body.
@@ -74,10 +75,10 @@ pub struct Spec<'a> {
     pub expected_bytes: u64,
     pub label: &'a str,
     /// The lane the partial file is created, written and synced on.
-    pub lane: CpuBulk,
+    pub lane: L,
 }
 
-async fn attempt(spec: &Spec<'_>, progress: Option<&ProgressSink>, cancel: &CancellationToken) -> Result<u64, DownloadError> {
+async fn attempt<L: WriteLane>(spec: &Spec<'_, L>, progress: Option<&ProgressSink>, cancel: &CancellationToken) -> Result<u64, DownloadError> {
     let label = spec.label;
     let mut response = tokio::select! {
         () = cancel.cancelled() => return Err(DownloadError::Cancelled),
@@ -135,7 +136,7 @@ async fn attempt(spec: &Spec<'_>, progress: Option<&ProgressSink>, cancel: &Canc
 }
 
 /// One attempt at `spec.url`; a failed attempt leaves no file.
-pub async fn download_once(spec: &Spec<'_>, progress: Option<&ProgressSink>, cancel: &CancellationToken) -> Result<u64, DownloadError> {
+pub async fn download_once<L: WriteLane>(spec: &Spec<'_, L>, progress: Option<&ProgressSink>, cancel: &CancellationToken) -> Result<u64, DownloadError> {
     let outcome = attempt(spec, progress, cancel).await;
     if outcome.is_err() {
         let _ = fsio::remove_file(spec.lane, spec.dest).await;
@@ -144,7 +145,7 @@ pub async fn download_once(spec: &Spec<'_>, progress: Option<&ProgressSink>, can
 }
 
 /// Downloads `spec.url` to `spec.dest`; a failed download leaves no file.
-pub async fn download_to_file(spec: &Spec<'_>, progress: Option<&ProgressSink>, cancel: &CancellationToken) -> Result<u64, DownloadError> {
+pub async fn download_to_file<L: WriteLane>(spec: &Spec<'_, L>, progress: Option<&ProgressSink>, cancel: &CancellationToken) -> Result<u64, DownloadError> {
     let mut last = DownloadError::Cancelled;
     for _ in 0..=RETRIES {
         match download_once(spec, progress, cancel).await {
@@ -160,13 +161,12 @@ pub async fn download_to_file(spec: &Spec<'_>, progress: Option<&ProgressSink>, 
     Err(last)
 }
 
-/// Hex sha256 of a file, read on the CPU bulk lane.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "the file is read inside a lane job")]
-pub async fn sha256_file(lane: CpuBulk, path: &Path) -> Result<String, DownloadError> {
+/// Hex sha256 of a file, read on an I/O lane.
+pub async fn sha256_file<L: IoLane>(lane: L, path: &Path) -> Result<String, DownloadError> {
     use std::io::Read;
     let path = path.to_owned();
-    run_on_lane(lane, move || -> std::io::Result<String> {
-        let mut file = std::fs::File::open(path)?;
+    run_in_lane(lane, move |proof| -> std::io::Result<String> {
+        let mut file = easyhub_fsio::File::open(proof, path)?;
         let mut hasher = Sha256::new();
         let mut buffer = vec![0u8; 1 << 20];
         loop {

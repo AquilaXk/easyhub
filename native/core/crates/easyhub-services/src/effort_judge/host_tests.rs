@@ -61,6 +61,42 @@ fn the_benchmark_harness_requests_are_the_hosts_own() {
     assert_eq!(replies[2]["probs"], serde_json::json!([0.1, 0.2, 0.3, 0.4]));
 }
 
+/// `host::serve` reads model metadata and tokenizer on `InteractiveIo` via `rt.block_on` and reports
+/// `unsupported`, `notInstalled`, corrupt tokenizer, and overloaded-lane failures as `loadFailed`.
+#[test]
+fn serve_reads_model_files_on_interactive_io_and_reports_load_failures() {
+    let tokens = easyhub_rt::testing::tokens();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("test runtime");
+    let run = |config: &ModelConfig| -> (i32, serde_json::Value) {
+        let mut output = Vec::new();
+        let code = super::host::serve(config, tokens.judge_thread, tokens.interactive_io, rt.handle(), std::io::Cursor::new(Vec::<u8>::new()), &mut output);
+        let text = String::from_utf8(output).expect("utf-8 reply");
+        let line = text.lines().next().expect("a reply line").strip_prefix("EASYHUB-EFFORT-JUDGE ").expect("a tagged reply");
+        (code, serde_json::from_str(line).expect("json reply"))
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+
+    let unsupported = ModelConfig { dir: dir.path().to_owned(), explicit: true, ort_library: OrtRuntime::NoBinding };
+    let (code, reply) = run(&unsupported);
+    assert_eq!((code, reply["op"].as_str(), reply["kind"].as_str()), (1, Some("loadFailed"), Some("unsupported")));
+
+    let missing = ModelConfig { dir: dir.path().to_owned(), explicit: true, ort_library: OrtRuntime::Library(dir.path().join("ort")) };
+    let (code, reply) = run(&missing);
+    assert_eq!((code, reply["op"].as_str(), reply["kind"].as_str()), (1, Some("loadFailed"), Some("notInstalled")));
+
+    std::fs::write(dir.path().join("model.onnx"), b"non-empty-model").unwrap();
+    std::fs::write(dir.path().join("tokenizer.json"), b"not-json").unwrap();
+    let (code, reply) = run(&missing);
+    assert_eq!((code, reply["op"].as_str(), reply["kind"].as_str()), (1, Some("loadFailed"), Some("load")));
+    assert!(reply["message"].as_str().unwrap_or_default().contains("tokenizer.json"), "{reply}");
+
+    let _full = easyhub_rt::testing::hold_full(easyhub_rt::LaneKind::InteractiveIo);
+    let (code, reply) = run(&missing);
+    assert_eq!((code, reply["op"].as_str(), reply["kind"].as_str()), (1, Some("loadFailed"), Some("load")));
+    assert!(reply["message"].as_str().unwrap_or_default().contains("overloaded"), "{reply}");
+}
+
 /// While this file is absent the host's load never ends (a native load that hangs).
 const STALL_ENV: &str = "EASYHUB_TEST_EFFORT_JUDGE_STALL";
 /// Where the host reports: it connects, says its pid, and keeps the connection while it lives.
@@ -115,7 +151,8 @@ fn real_host_process_body() {
     let path = |name| std::path::PathBuf::from(std::env::var_os(name).expect("the launching test sets it"));
     let config = ModelConfig { dir: path(REAL_DIR_ENV), explicit: true, ort_library: OrtRuntime::Library(path(REAL_ORT_ENV)) };
     let tokens = easyhub_rt::testing::tokens();
-    let code = super::host::serve(&config, tokens.judge_thread, std::io::stdin().lock(), std::io::stdout().lock());
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("test runtime");
+    let code = super::host::serve(&config, tokens.judge_thread, tokens.interactive_io, rt.handle(), std::io::stdin().lock(), std::io::stdout().lock());
     std::process::exit(code);
 }
 
@@ -343,7 +380,7 @@ fn decided(verdict: &TurnVerdict) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn no_host_exists_before_the_first_auto_turn_nor_after_the_idle_period() {
     let Some(live) = live(KEEP_WARM).await else { return };
-    drop((live.judge.status(), live.judge.info(), live.judge.is_ready(), live.judge.supports_steps().await));
+    drop((live.judge.status(&easyhub_fsio::Unlaned), live.judge.info(&easyhub_fsio::Unlaned), live.judge.is_ready(), live.judge.supports_steps().await));
     assert_eq!(live.judge.worker().threads(), (None, 0));
     assert!(live.no_host_pending(), "no host before the first turn");
 

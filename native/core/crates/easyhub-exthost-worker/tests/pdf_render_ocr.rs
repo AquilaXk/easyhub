@@ -13,12 +13,15 @@ use serde_json::{Value, json};
 const PNG_MAGIC: [u8; 4] = [0x89, 0x50, 0x4e, 0x47];
 
 fn pool(workers: usize) -> ExtHostPool {
+    let tokens = easyhub_rt::testing::tokens();
     ExtHostPool::new(ExtHostConfig {
         program: PathBuf::from(easyhub_testkit::bin_exe!("ext_worker_dev")),
         args: Vec::new(),
         workers,
         pending_cap: 64,
-        spawn_io: easyhub_rt::testing::tokens().spawn_io,
+        spawn_io: tokens.spawn_io,
+        durability_io: tokens.durability_io,
+        maintenance_io: tokens.maintenance_io,
         render_browser: RenderBrowserConfig {
             command: None,
             profile_root: std::env::temp_dir().join("easyhub-exthost-worker-pdf-render-tests"),

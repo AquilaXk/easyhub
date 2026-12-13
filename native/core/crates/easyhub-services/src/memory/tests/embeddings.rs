@@ -13,13 +13,15 @@ use crate::memory::embed::engine::{EmbedConfig, Embedder};
 #[ignore = "integration: needs the staged ONNX Runtime (EASYHUB_ORT_LIBRARY) and network access to the model hub"]
 async fn the_shipped_model_installs_and_embeds_a_probe_string() {
     let cache = tempfile::tempdir().expect("cache");
+    let tokens = easyhub_rt::testing::tokens();
     let config = EmbedConfig {
         model_id: config::DEFAULT_MODEL_ID.to_owned(),
         cache_dir: cache.path().to_path_buf(),
         ort_library: PathBuf::from(std::env::var_os("EASYHUB_ORT_LIBRARY").expect("EASYHUB_ORT_LIBRARY names onnxruntime")),
         dtype: None,
         sessions: 1,
-        lane: easyhub_rt::testing::tokens().cpu_bulk,
+        lane: tokens.cpu_bulk,
+        io_lane: tokens.maintenance_io,
     };
     assert!(Embedder::load(config.clone()).await.is_err(), "an empty cache has no model to load");
     crate::memory::embed::install::install(&config, crate::memory::embed::install::HUB, None, &tokio_util::sync::CancellationToken::new())

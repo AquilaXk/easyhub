@@ -142,7 +142,7 @@ fn installer(data: &Path, manifest: &Value, platform: &str) -> ManagedVoiceInsta
         env_vars: Vec::new(),
         pid: std::process::id(),
         durability: tokens.durability_io,
-        bulk: tokens.cpu_bulk,
+        maintenance: tokens.maintenance_io,
         now: Arc::new(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64),
     })
 }

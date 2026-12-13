@@ -173,9 +173,8 @@ fn template_special_ids(template: &Value) -> Result<(Vec<u32>, Vec<u32>)> {
 
 impl UnigramTokenizer {
     /// Loads `tokenizer.json`; any other layout is an error.
-    #[allow(clippy::disallowed_methods, reason = "a lane-job body: the model load runs it on the lane")]
-    pub fn load(path: &Path, max_length: usize) -> Result<Self> {
-        Self::from_json(&read_json(path)?, max_length)
+    pub fn load<P: easyhub_fsio::ReadProof>(lane: &P, path: &Path, max_length: usize) -> Result<Self> {
+        Self::from_json(&read_json(lane, path)?, max_length)
     }
 
     fn from_json(json: &Value, max_length: usize) -> Result<Self> {
@@ -390,9 +389,12 @@ impl UnigramTokenizer {
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "a lane-job body: the model load runs it on the lane")]
-fn read_json(path: &Path) -> Result<Value> {
-    serde_json::from_slice(&std::fs::read(path)?).map_err(|error| MemoryError::Runtime(format!("tokenizer.json: {error}")))
+fn parse_json(bytes: &[u8]) -> Result<Value> {
+    serde_json::from_slice(bytes).map_err(|error| MemoryError::Runtime(format!("tokenizer.json: {error}")))
+}
+
+fn read_json<P: easyhub_fsio::ReadProof>(lane: &P, path: &Path) -> Result<Value> {
+    parse_json(&easyhub_fsio::read(lane, path)?)
 }
 
 /// The tokenizer a model's `tokenizer.json` describes: the Unigram one the stored vectors were made with, or a
@@ -403,13 +405,18 @@ pub enum Tokenizer {
 }
 
 impl Tokenizer {
-    /// Loads `tokenizer.json`; a layout that is neither is an error.
-    pub fn load(path: &Path, max_length: usize) -> Result<Self> {
-        let json = read_json(path)?;
+    /// Parses `tokenizer.json` bytes; a layout that is neither is an error.
+    pub fn from_bytes(bytes: &[u8], max_length: usize) -> Result<Self> {
+        let json = parse_json(bytes)?;
         if json["model"]["type"] == "BPE" {
             return Ok(Self::ByteLevelBpe(Box::new(ByteLevelBpe::from_json(&json, max_length)?)));
         }
         Ok(Self::Unigram(Box::new(UnigramTokenizer::from_json(&json, max_length)?)))
+    }
+
+    /// Loads `tokenizer.json`; a layout that is neither is an error.
+    pub fn load<P: easyhub_fsio::ReadProof>(lane: &P, path: &Path, max_length: usize) -> Result<Self> {
+        Self::from_bytes(&easyhub_fsio::read(lane, path)?, max_length)
     }
 
     pub fn encode(&self, text: &str) -> Vec<i64> {
@@ -699,7 +706,7 @@ mod bpe_tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/memory/embed/granite_fixture");
         let path = dir.join("tokenizer.json");
         let golden = serde_json::from_slice(&std::fs::read(dir.join("golden.json")).unwrap()).unwrap();
-        (Tokenizer::load(&path, 32768).unwrap(), golden, path)
+        (Tokenizer::load(&easyhub_fsio::Unlaned, &path, 32768).unwrap(), golden, path)
     }
 
     fn ids(value: &Value) -> Vec<i64> {
@@ -725,7 +732,7 @@ mod bpe_tests {
         let body = tokenizer.encode(text("bom"));
         assert_eq!(&body[1..body.len() - 1], ids(&golden["bom"]).as_slice());
         // A four-id window is cut after the template, so it ends on the last body token.
-        assert_eq!(Tokenizer::load(&path, 4).unwrap().encode(text("window4")), ids(&golden["window4"]));
+        assert_eq!(Tokenizer::load(&easyhub_fsio::Unlaned, &path, 4).unwrap().encode(text("window4")), ids(&golden["window4"]));
     }
 }
 
@@ -747,7 +754,7 @@ mod unigram_tests {
         });
         let path = std::env::temp_dir().join(format!("unigram-{}.json", std::process::id()));
         std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
-        let loaded = Tokenizer::load(&path, 5);
+        let loaded = Tokenizer::load(&easyhub_fsio::Unlaned, &path, 5);
         std::fs::remove_file(&path).unwrap();
         loaded.unwrap()
     }

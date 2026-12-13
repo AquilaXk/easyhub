@@ -21,7 +21,8 @@ use tokio::sync::oneshot;
 
 use async_trait::async_trait;
 use easyhub_agent::step_effort::{StepEffortJudge, StepInput, StepResult};
-use easyhub_rt::{CpuBulk, Gate, InteractiveIo, JudgeThread, LaneTokens, TaskClass};
+use easyhub_fsio::ReadProof;
+use easyhub_rt::{Gate, InteractiveIo, JudgeThread, LaneTokens, MaintenanceIo, TaskClass};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -123,7 +124,7 @@ pub(crate) type Script = Arc<dyn Fn() -> Result<Arc<dyn Resident>, JudgeError> +
 #[derive(Clone, Copy, Debug)]
 pub struct JudgeLanes {
     /// Installs, repairs and their hash checks: Node runs these off its judge worker too.
-    pub bulk: CpuBulk,
+    pub maintenance: MaintenanceIo,
     /// Whether the model is installed and trained on steps: byte-bounded reads a judgment answers
     /// from before it waits for the model (Node reads them inline).
     pub read: InteractiveIo,
@@ -133,7 +134,7 @@ pub struct JudgeLanes {
 
 impl JudgeLanes {
     pub fn of(tokens: &LaneTokens) -> Self {
-        Self { bulk: tokens.cpu_bulk, read: tokens.interactive_io, thread: tokens.judge_thread }
+        Self { maintenance: tokens.maintenance_io, read: tokens.interactive_io, thread: tokens.judge_thread }
     }
 }
 
@@ -457,8 +458,8 @@ impl EffortJudgeModel {
 
     /// `effortJudgeAvailable()`: the platform has a binding, the files hold
     /// data and, for a release install, it is stamped.
-    pub fn is_available(&self) -> bool {
-        self.config.runtime_supported() && available(&self.config)
+    pub fn is_available<P: ReadProof>(&self, lane: &P) -> bool {
+        self.config.runtime_supported() && available(lane, &self.config)
     }
 
     /// `effortJudgeReady()`: the model is loaded on the thread taking jobs.
@@ -489,10 +490,9 @@ impl EffortJudgeModel {
 
     /// `effortJudgeInfo()`: what the settings card shows. The installed model
     /// names its backbone in `calibration.json`; older packs predate the field.
-    #[allow(clippy::disallowed_methods, reason = "a lane-job body: the host's info reader runs `status` as a read-lane job")]
-    pub fn info(&self) -> Value {
-        let model_bytes = std::fs::metadata(self.config.dir.join("model.onnx")).map_or(0, |m| m.len());
-        let backbone = std::fs::read(self.config.dir.join("calibration.json"))
+    pub fn info<P: ReadProof>(&self, lane: &P) -> Value {
+        let model_bytes = easyhub_fsio::metadata(lane, self.config.dir.join("model.onnx")).map_or(0, |m| m.len());
+        let backbone = easyhub_fsio::read(lane, self.config.dir.join("calibration.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .and_then(|json| json["backbone"].as_str().filter(|s| !s.is_empty()).map(str::to_owned))
@@ -518,13 +518,13 @@ impl EffortJudgeModel {
         *self.steps.get_or_init(|| steps)
     }
 
-    pub fn status(&self) -> JudgeStatus {
+    pub fn status<P: ReadProof>(&self, lane: &P) -> JudgeStatus {
         JudgeStatus {
-            available: self.is_available(),
+            available: self.is_available(lane),
             installing: self.is_installing(),
             ready: self.is_ready(),
             last_error: self.last_error(),
-            info: self.info(),
+            info: self.info(lane),
         }
     }
 
@@ -864,8 +864,8 @@ impl EffortJudgeModel {
             // Read on the lane, off the step's path.
             let current = async {
                 Ok::<_, InstallError>(
-                    available_on(this.lanes.bulk, &this.config).await?
-                        && install::install_current_on(this.lanes.bulk, &this.config.dir, &this.manifest).await?,
+                    available_on(this.lanes.maintenance, &this.config).await?
+                        && install::install_current_on(this.lanes.maintenance, &this.config.dir, &this.manifest).await?,
                 )
             };
             match current.await {
@@ -882,7 +882,7 @@ impl EffortJudgeModel {
                 .replacing_files(
                     Some(decided),
                     &this.cancel,
-                    install::ensure_installed(&this.config, &this.manifest, this.lanes.bulk, this.progress.as_ref(), &this.cancel),
+                    install::ensure_installed(&this.config, &this.manifest, this.lanes.maintenance, this.progress.as_ref(), &this.cancel),
                 )
                 .await;
             if let Err(error) = &installed {
@@ -963,7 +963,7 @@ impl EffortJudgeModel {
 
     /// Installs or updates the model unless it is already the current release.
     pub async fn install(&self, manifest: &Manifest, progress: Option<&ProgressSink>, cancel: &CancellationToken) -> Result<(), InstallError> {
-        self.replacing_files(None, cancel, install::ensure_installed(&self.config, manifest, self.lanes.bulk, progress, cancel)).await
+        self.replacing_files(None, cancel, install::ensure_installed(&self.config, manifest, self.lanes.maintenance, progress, cancel)).await
     }
 
     /// Re-verifies the files against the manifest and fetches only the damaged
@@ -984,9 +984,9 @@ impl EffortJudgeModel {
         if self.config.explicit {
             return Ok(Vec::new());
         }
-        let bad = install::damaged(&self.config.dir, manifest, self.lanes.bulk).await?;
+        let bad = install::damaged(&self.config.dir, manifest, self.lanes.maintenance).await?;
         if !bad.is_empty() {
-            self.replacing_files(decided, cancel, install::reinstall(&self.config.dir, manifest, self.lanes.bulk, progress, cancel)).await?;
+            self.replacing_files(decided, cancel, install::reinstall(&self.config.dir, manifest, self.lanes.maintenance, progress, cancel)).await?;
         }
         Ok(bad)
     }

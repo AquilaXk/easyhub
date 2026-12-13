@@ -125,13 +125,15 @@ async fn a_finished_sweep_is_one_step() {
 // ── over a temp Postgres, with the real model ──────────────────────────────
 
 fn provider() -> Arc<EmbeddingProvider> {
+    let tokens = easyhub_rt::testing::tokens();
     Arc::new(EmbeddingProvider::new(EmbedConfig {
         model_id: crate::memory::embed::config::DEFAULT_MODEL_ID.into(),
         cache_dir: PathBuf::from(std::env::var_os("EASYHUB_MEMORY_MODELS").expect("EASYHUB_MEMORY_MODELS")),
         ort_library: PathBuf::from(std::env::var_os("EASYHUB_ORT_LIBRARY").expect("EASYHUB_ORT_LIBRARY")),
         dtype: None,
         sessions: 2,
-        lane: easyhub_rt::testing::tokens().cpu_bulk,
+        lane: tokens.cpu_bulk,
+        io_lane: tokens.maintenance_io,
     }))
 }
 

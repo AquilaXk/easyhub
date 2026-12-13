@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use easyhub_rt::CpuBulk;
+use easyhub_fsio::IoLane;
 use futures::future::BoxFuture;
 
 use crate::tidy::process::{Processes, RunOptions};
@@ -33,14 +33,13 @@ pub fn model_cache_path(cache_dir: &Path, model_id: &str) -> Result<PathBuf, Str
 }
 
 /// `compressEmbeddingModelCache`: `Ok(None)` off Windows (nothing touched), `Ok(Some(dir))` once compressed.
-pub async fn compress_model_cache(windows: bool, lane: CpuBulk, cache_dir: &Path, model_id: &str, compact: &Compact) -> Result<Option<PathBuf>, String> {
+pub async fn compress_model_cache<L: IoLane>(windows: bool, lane: L, cache_dir: &Path, model_id: &str, compact: &Compact) -> Result<Option<PathBuf>, String> {
     if !windows {
         return Ok(None);
     }
     let dir = model_cache_path(cache_dir, model_id)?;
     let probe = dir.clone();
-    #[allow(clippy::disallowed_methods, reason = "a lane-job body")]
-    crate::lane::on_lane(lane, move || std::fs::metadata(&probe).map(|_| ())).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+    crate::lane::in_lane(lane, move |proof| easyhub_fsio::metadata(proof, &probe).map(|_| ())).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
     let shown = dir.display().to_string();
     compact(vec!["/c".into(), format!("/s:{shown}"), "/i".into(), "/q".into(), "/exe:lzx".into(), format!("{shown}{}*", std::path::MAIN_SEPARATOR)]).await?;
     Ok(Some(dir))
@@ -76,7 +75,7 @@ mod tests {
     }
 
     async fn compress(windows: bool, cache: &Path, id: &str, compact: &Compact) -> Result<Option<PathBuf>, String> {
-        compress_model_cache(windows, easyhub_rt::testing::tokens().cpu_bulk, cache, id, compact).await
+        compress_model_cache(windows, easyhub_rt::testing::tokens().maintenance_io, cache, id, compact).await
     }
 
     #[tokio::test]

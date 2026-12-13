@@ -6,7 +6,10 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use easyhub_rt::DurabilityIo;
+use easyhub_rt::JobDropped;
 use easyhub_rt::LaneToken;
+use easyhub_rt::MaintenanceIo;
 use easyhub_rt::SpawnIo;
 use easyhub_rt::TaskClass;
 use tokio::io::AsyncBufReadExt;
@@ -20,7 +23,6 @@ use tokio_util::sync::CancellationToken;
 use crate::exits::ChildExits;
 use crate::owner;
 use crate::owner::Kill;
-use crate::process::Proc;
 use crate::process::ProcOps;
 use crate::process::spawn_browser_command;
 
@@ -76,10 +78,17 @@ impl Drop for Running {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct BrowserLanes {
+    pub(crate) spawn_io: SpawnIo,
+    pub(crate) durability_io: DurabilityIo,
+    pub(crate) maintenance_io: MaintenanceIo,
+}
+
 #[derive(Clone)]
 struct Launcher {
     config: RenderBrowserConfig,
-    spawn_io: SpawnIo,
+    lanes: BrowserLanes,
     rt: Handle,
     launches: Arc<AtomicU64>,
     exits: ChildExits,
@@ -105,8 +114,6 @@ async fn watch_stderr(stderr: ChildStderr, ws_tx: oneshot::Sender<String>) {
         }
     }
 }
-
-type Spawned = (Proc, PathBuf);
 
 fn browser_args(profile: &std::path::Path, no_sandbox: bool) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
@@ -215,18 +222,9 @@ mod tests {
             profile_root: std::env::temp_dir().join("easyhub-exthost-idle-tests"),
             no_sandbox: false,
         };
-        (
-            start_with_idle(
-                config,
-                easyhub_rt::testing::tokens().spawn_io,
-                Handle::current(),
-                launches.clone(),
-                ChildExits::watch().unwrap(),
-                IDLE,
-                clock.clone(),
-            ),
-            clock,
-        )
+        let tokens = easyhub_rt::testing::tokens();
+        let lanes = BrowserLanes { spawn_io: tokens.spawn_io, durability_io: tokens.durability_io, maintenance_io: tokens.maintenance_io };
+        (start_with_idle(config, lanes, Handle::current(), launches.clone(), ChildExits::watch().unwrap(), IDLE, clock.clone()), clock)
     }
     /// A browser that starts and never publishes an endpoint is given up on at Puppeteer's 30 s, with its text, and is ended;
     /// the next request launches again.
@@ -241,9 +239,11 @@ mod tests {
             no_sandbox: false,
         };
         let launches = Arc::new(AtomicU64::new(0));
+        let tokens = easyhub_rt::testing::tokens();
+        let lanes = BrowserLanes { spawn_io: tokens.spawn_io, durability_io: tokens.durability_io, maintenance_io: tokens.maintenance_io };
         let browser = start_with_idle(
             config,
-            easyhub_rt::testing::tokens().spawn_io,
+            lanes,
             Handle::current(),
             launches.clone(),
             ChildExits::watch().unwrap(),
@@ -273,9 +273,11 @@ mod tests {
             no_sandbox: false,
         };
         let launches = Arc::new(AtomicU64::new(0));
+        let tokens = easyhub_rt::testing::tokens();
+        let lanes = BrowserLanes { spawn_io: tokens.spawn_io, durability_io: tokens.durability_io, maintenance_io: tokens.maintenance_io };
         let browser = start_with_idle(
             config,
-            easyhub_rt::testing::tokens().spawn_io,
+            lanes,
             Handle::current(),
             launches.clone(),
             ChildExits::watch().unwrap(),
@@ -372,6 +374,52 @@ mod tests {
         assert_eq!(launches.load(Ordering::Relaxed), 2);
         browser.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn a_failed_browser_spawn_removes_the_profile_directory_before_returning() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = easyhub_fsio::remove_dir_all(&easyhub_fsio::Unlaned, &self.0);
+            }
+        }
+        let scratch = Scratch(std::env::temp_dir().join(format!("easyhub-exthost-failed-spawn-{}", std::process::id())));
+        let _ = easyhub_fsio::remove_dir_all(&easyhub_fsio::Unlaned, &scratch.0);
+        let profile_root = scratch.0.join("profiles");
+        let config = RenderBrowserConfig {
+            command: Some((scratch.0.join("no-such-render-browser"), Vec::new())),
+            profile_root: profile_root.clone(),
+            no_sandbox: false,
+        };
+        let tokens = easyhub_rt::testing::tokens();
+        let lanes = BrowserLanes { spawn_io: tokens.spawn_io, durability_io: tokens.durability_io, maintenance_io: tokens.maintenance_io };
+        let browser = start_with_idle(
+            config,
+            lanes,
+            Handle::current(),
+            Arc::new(AtomicU64::new(0)),
+            ChildExits::watch().unwrap(),
+            IDLE,
+            Arc::new(SystemIdleClock { origin: tokio::time::Instant::now() }),
+        );
+        let error = browser.endpoint().await.expect_err("a missing binary fails to spawn");
+        assert!(matches!(error, BrowserError::Launch(ref msg) if msg.contains("render browser launch failed")), "{error}");
+        let entries: Vec<_> = easyhub_fsio::read_dir(&easyhub_fsio::Unlaned, &profile_root).unwrap().collect();
+        assert!(entries.is_empty(), "failed spawn must remove its profile dir before returning: {entries:?}");
+        browser.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_browser_launch_does_not_wait_on_maintenance_io() {
+        let full = easyhub_rt::testing::hold_full(easyhub_rt::LaneKind::MaintenanceIo);
+        let launches = Arc::new(AtomicU64::new(0));
+        let (browser, _clock) = service(&launches);
+        let ws = browser.endpoint().await.expect("launch creates its profile on durability_io, not maintenance_io");
+        // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket test: loopback fake DevTools endpoint
+        assert!(ws.starts_with("ws://"));
+        drop(full);
+        browser.shutdown().await;
+    }
 }
 
 #[derive(Clone)]
@@ -446,8 +494,8 @@ fn idle_period() -> Duration {
     idle_period_from(std::env::var("PUPPETEER_POOL_IDLE_MS").ok().as_deref())
 }
 /// `launches` counts every browser launch, so the owner can observe reuse.
-pub(crate) fn start(config: RenderBrowserConfig, spawn_io: SpawnIo, rt: Handle, launches: Arc<AtomicU64>, exits: ChildExits) -> BrowserHandle {
-    start_with_idle(config, spawn_io, rt, launches, exits, idle_period(), Arc::new(SystemIdleClock { origin: tokio::time::Instant::now() }))
+pub(crate) fn start(config: RenderBrowserConfig, lanes: BrowserLanes, rt: Handle, launches: Arc<AtomicU64>, exits: ChildExits) -> BrowserHandle {
+    start_with_idle(config, lanes, rt, launches, exits, idle_period(), Arc::new(SystemIdleClock { origin: tokio::time::Instant::now() }))
 }
 
 /// The clock the idle timer reads: time since its own origin, and a wait until a reading of it.
@@ -469,7 +517,7 @@ impl IdleClock for SystemIdleClock {
 }
 pub(crate) fn start_with_idle(
     config: RenderBrowserConfig,
-    spawn_io: SpawnIo,
+    lanes: BrowserLanes,
     rt: Handle,
     launches: Arc<AtomicU64>,
     exits: ChildExits,
@@ -477,7 +525,7 @@ pub(crate) fn start_with_idle(
     clock: Arc<dyn IdleClock>,
 ) -> BrowserHandle {
     let (requests, inbox) = mpsc::unbounded_channel::<Request>();
-    let launcher = Launcher { config, spawn_io, rt, launches, exits };
+    let launcher = Launcher { config, lanes, rt, launches, exits };
     easyhub_rt::spawn("exthost.browser", TaskClass::Work, serve(launcher, inbox, idle, clock));
     BrowserHandle { requests }
 }
@@ -648,16 +696,63 @@ impl Launcher {
         // Counted from here, so the spawn is within it.
         let deadline = easyhub_rt::time::Instant::now() + LAUNCH_TIMEOUT;
         let launch = self.launches.fetch_add(1, Ordering::Relaxed);
-        let config = self.config.clone();
-        let rt = self.rt.clone();
-        let spawned = self
-            .spawn_io
-            .submit(&CancellationToken::new(), move |_lane| spawn_browser(&config, launch, &rt))
+        let (program, mut args) = match &self.config.command {
+            Some((program, leading)) => (program.clone(), leading.clone()),
+            None => {
+                let program = self
+                    .lanes
+                    .spawn_io
+                    .submit(cancel, |lane| find_browser(lane).ok_or_else(|| "no Chrome, Chromium or Edge found".to_owned()))
+                    .map_err(|full| BrowserError::Launch(full.to_string()))?
+                    .await
+                    .map_err(|dropped| match dropped {
+                        JobDropped::Cancelled => BrowserError::Stopped,
+                        other => BrowserError::Launch(other.to_string()),
+                    })?
+                    .map_err(BrowserError::Launch)?;
+                (program, Vec::new())
+            }
+        };
+        let profile = self.config.profile_root.join(format!("render-browser-{}-{launch}", std::process::id()));
+        let create_profile = profile.clone();
+        self.lanes
+            .durability_io
+            .submit(cancel, move |lane| easyhub_fsio::create_dir_all(lane, &create_profile))
             .map_err(|full| BrowserError::Launch(full.to_string()))?
             .await
-            .map_err(|dropped| BrowserError::Launch(dropped.to_string()))?
-            .map_err(BrowserError::Launch)?;
-        let (mut proc, profile) = spawned;
+            .map_err(|dropped| match dropped {
+                JobDropped::Cancelled => BrowserError::Stopped,
+                other => BrowserError::Launch(other.to_string()),
+            })?
+            .map_err(|e| BrowserError::Launch(format!("render browser profile: {e}")))?;
+        let remove_profile_now = |durability_io: DurabilityIo, dir: PathBuf| async move {
+            if let Ok(job) = durability_io.submit(&CancellationToken::new(), move |lane| {
+                let _ = easyhub_fsio::remove_dir_all(lane, dir);
+            }) {
+                let _ = job.await;
+            }
+        };
+        if cancel.is_cancelled() {
+            remove_profile_now(self.lanes.durability_io, profile).await;
+            return Err(BrowserError::Stopped);
+        }
+        args.extend(browser_args(&profile, self.config.no_sandbox));
+        let rt = self.rt.clone();
+        let spawned = match self.lanes.spawn_io.submit(&CancellationToken::new(), move |_lane| spawn_browser_command(&program, &args, &[], &rt)) {
+            Ok(job) => match job.await {
+                Ok(Ok(proc)) => Ok(proc),
+                Ok(Err(error)) => Err(format!("render browser launch failed: {error}")),
+                Err(dropped) => Err(dropped.to_string()),
+            },
+            Err(full) => Err(full.to_string()),
+        };
+        let mut proc = match spawned {
+            Ok(proc) => proc,
+            Err(error) => {
+                remove_profile_now(self.lanes.durability_io, profile).await;
+                return Err(BrowserError::Launch(error));
+            }
+        };
         let stderr = proc.child.stderr.take();
         // Waiting on a tokio child closes its stdin; the browser keeps its stdin open for as long
         // as it runs, so the owner task holds it.
@@ -666,7 +761,7 @@ impl Launcher {
         let (ws_tx, ws_rx) = oneshot::channel();
         let (gone_tx, gone) = oneshot::channel::<()>();
         let alive_flag = alive.clone();
-        let cleanup = self.spawn_io;
+        let cleanup = self.lanes.maintenance_io;
         // The browser exists from here on, and its owner from this line: nothing below can leave
         // it without the owner signalling and reaping it.
         let (mut owner, kill) = owner::owner(ProcOps::new(proc, self.exits.clone()));
@@ -695,9 +790,8 @@ impl Launcher {
             alive_flag.store(false, Ordering::Release);
             // The owner has signalled and reaped: whoever waits on `gone` may proceed.
             drop(gone_tx);
-            let _ = cleanup.submit(&CancellationToken::new(), move |_lane| {
-                #[allow(clippy::disallowed_methods, reason = "runs as a spawn-io lane job")]
-                let _ = std::fs::remove_dir_all(profile);
+            let _ = cleanup.submit(&CancellationToken::new(), move |lane| {
+                let _ = easyhub_fsio::remove_dir_all(lane, profile);
             });
         });
         // No `?` between here and the end: every outcome that does not keep the browser takes the
@@ -723,30 +817,14 @@ impl Launcher {
         }
     }
 }
-#[allow(clippy::disallowed_methods, reason = "called only from a spawn-io lane job")]
-fn spawn_browser(config: &RenderBrowserConfig, launch: u64, rt: &Handle) -> Result<Spawned, String> {
-    let (program, mut args) = match &config.command {
-        Some((program, leading)) => (program.clone(), leading.clone()),
-        None => (find_browser().ok_or("no Chrome, Chromium or Edge found")?, Vec::new()),
-    };
-    let profile = config.profile_root.join(format!("render-browser-{}-{launch}", std::process::id()));
-    std::fs::create_dir_all(&profile).map_err(|e| format!("render browser profile: {e}"))?;
-    args.extend(browser_args(&profile, config.no_sandbox));
-    let proc = spawn_browser_command(&program, &args, &[], rt).map_err(|e| {
-        let _ = std::fs::remove_dir_all(&profile);
-        format!("render browser launch failed: {e}")
-    })?;
-    Ok((proc, profile))
-}
-#[allow(clippy::disallowed_methods, reason = "called only from a spawn-io lane job")]
-fn find_browser() -> Option<PathBuf> {
+fn find_browser<P: easyhub_fsio::ReadProof>(lane: &P) -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PUPPETEER_EXECUTABLE_PATH") {
         let explicit = PathBuf::from(explicit);
-        if explicit.exists() {
+        if easyhub_fsio::exists(lane, &explicit).unwrap_or(false) {
             return Some(explicit);
         }
     }
-    install_locations().into_iter().find(|path| path.exists())
+    install_locations().into_iter().find(|path| easyhub_fsio::exists(lane, path).unwrap_or(false))
 }
 #[cfg(windows)]
 fn install_locations() -> Vec<PathBuf> {

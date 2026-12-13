@@ -44,7 +44,7 @@ fn manifest(version: &str, url: Option<String>, digest: String) -> Value {
 fn fetcher(dir: &Path, manifest: Value, bytes: &[u8]) -> (GraphBinary, Arc<Served>) {
     let served = Arc::new(Served { bytes: bytes.to_vec(), downloads: AtomicUsize::new(0), urls: Mutex::default() });
     let tokens = easyhub_rt::testing::tokens();
-    (GraphBinary::new(dir.to_owned(), manifest, tokens.durability_io, tokens.cpu_bulk, served.clone(), Arc::new(|| 1_800_000_000_000)), served)
+    (GraphBinary::new(dir.to_owned(), manifest, tokens.durability_io, tokens.maintenance_io, served.clone(), Arc::new(|| 1_800_000_000_000)), served)
 }
 
 fn installed(dir: &Path, version: &str) -> PathBuf {

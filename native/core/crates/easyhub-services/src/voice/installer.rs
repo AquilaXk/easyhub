@@ -41,7 +41,7 @@ use tokio_util::sync::CancellationToken;
 use super::runtime::has_data;
 use super::setup::{Missing, VoiceInstaller};
 use crate::lane::in_lane;
-use crate::model_install::{DownloadError, Progress, ProgressSink, Spec, download_once, run_on_lane, sha256_file};
+use crate::model_install::{DownloadError, Progress, ProgressSink, Spec, download_once, run_in_lane, sha256_file};
 use crate::tidy::extract::extract_zip;
 
 const LOCK_MAX_AGE_MS: i64 = 30 * 60 * 1000;
@@ -142,7 +142,7 @@ pub struct InstallerParts {
     /// `process.pid`: names the staging directory and the install lock.
     pub pid: u32,
     pub durability: DurabilityIo,
-    pub bulk: easyhub_rt::CpuBulk,
+    pub maintenance: easyhub_rt::MaintenanceIo,
     pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
@@ -629,7 +629,7 @@ impl Steps for ManagedVoiceInstaller {
         if expected == 0 {
             return Err(format!("[voice-runtime] manifest entry for {phase} is missing a positive size ({url})"));
         }
-        let spec = Spec { url, dest, max_bytes: expected, expected_bytes: expected, label: "voice runtime download", lane: self.parts.bulk };
+        let spec = Spec { url, dest, max_bytes: expected, expected_bytes: expected, label: "voice runtime download", lane: self.parts.maintenance };
         let outcome = easyhub_rt::time::timeout(timeout, download_once(&spec, sink.as_ref(), &CancellationToken::new())).await;
         match outcome {
             Ok(Ok(_)) => Ok(()),
@@ -644,7 +644,7 @@ impl Steps for ManagedVoiceInstaller {
 
     /// `verifySha256File`.
     async fn verify(&self, path: &Path, expected: &str) -> Result<(), String> {
-        let actual = sha256_file(self.parts.bulk, path).await.map_err(|e| e.to_string())?;
+        let actual = sha256_file(self.parts.maintenance, path).await.map_err(|e| e.to_string())?;
         if actual == expected {
             return Ok(());
         }
@@ -655,8 +655,8 @@ impl Steps for ManagedVoiceInstaller {
         let (archive, dest) = (archive.to_owned(), dest.to_owned());
         // Node names the tool it spawned; the tool's own stderr is not reproducible here.
         let tool = if cfg!(target_os = "linux") { "unzip" } else { "tar" };
-        run_on_lane(self.parts.bulk, move || {
-            extract_zip(&easyhub_fsio::Unlaned, &archive, &dest, |_| false).map(drop).map_err(|e| format!("[voice-runtime] zip extract failed via {tool}: {e}"))
+        run_in_lane(self.parts.maintenance, move |proof| {
+            extract_zip(proof, &archive, &dest, |_| false).map(drop).map_err(|e| format!("[voice-runtime] zip extract failed via {tool}: {e}"))
         })
         .await?
     }
@@ -849,7 +849,7 @@ impl Steps for ManagedVoiceInstaller {
         if !exists {
             return Ok(false);
         }
-        let actual = sha256_file(self.parts.bulk, path).await.map_err(|e| e.to_string())?;
+        let actual = sha256_file(self.parts.maintenance, path).await.map_err(|e| e.to_string())?;
         if actual == expected {
             return Ok(true);
         }

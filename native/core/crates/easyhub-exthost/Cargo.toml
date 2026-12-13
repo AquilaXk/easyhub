@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 easyhub-agent = { workspace = true }
 easyhub-core-api = { workspace = true }
+easyhub-fsio = { workspace = true }
 easyhub-js = { workspace = true }
 easyhub-protocol = { workspace = true }
 easyhub-rt = { workspace = true }

@@ -66,6 +66,7 @@ async fn host_process_body() {
             dtype: (!dtype.is_empty()).then_some(dtype),
             sessions: 1,
             lane: tokens.cpu_bulk,
+            io_lane: tokens.maintenance_io,
         };
         // The production host runs outside a runtime; this harness has one.
         tokio::task::block_in_place(|| serve(config, &tokio::runtime::Handle::current(), std::io::stdin().lock(), std::io::stdout().lock()))
@@ -176,13 +177,15 @@ async fn fixture_with_first_limit(first_limit: Limits) -> Fixture {
 async fn fixture_for(model_id: &str, first_limit: Limits, held_load: Option<(usize, Arc<tokio::sync::Notify>)>) -> Fixture {
     let cache = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tokens = easyhub_rt::testing::tokens();
     let config = EmbedConfig {
         model_id: model_id.to_owned(),
         cache_dir: cache.path().to_owned(),
         ort_library: "unused".into(),
         dtype: None,
         sessions: 1,
-        lane: easyhub_rt::testing::tokens().cpu_bulk,
+        lane: tokens.cpu_bulk,
+        io_lane: tokens.maintenance_io,
     };
     let mut launch = test_launch("scripted");
     launch.env.push((REPORT.into(), listener.local_addr().unwrap().to_string()));
@@ -511,13 +514,15 @@ async fn a_host_that_never_answers_is_ended_at_its_request_limit_and_the_next_re
 #[tokio::test(flavor = "multi_thread")]
 async fn a_host_still_loading_is_given_the_cold_limit_not_the_request_limit() {
     let cache = tempfile::tempdir().unwrap();
+    let tokens = easyhub_rt::testing::tokens();
     let config = EmbedConfig {
         model_id: config::DEFAULT_MODEL_ID.to_owned(),
         cache_dir: cache.path().to_owned(),
         ort_library: "unused".into(),
         dtype: None,
         sessions: 1,
-        lane: easyhub_rt::testing::tokens().cpu_bulk,
+        lane: tokens.cpu_bulk,
+        io_lane: tokens.maintenance_io,
     };
     let began = std::time::Instant::now();
     let failure = easyhub_rt::time::timeout(

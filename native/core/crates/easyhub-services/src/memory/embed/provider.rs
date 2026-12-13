@@ -382,7 +382,7 @@ impl EmbeddingProvider {
                         && !started.swap(true, std::sync::atomic::Ordering::AcqRel)
                     {
                         easyhub_rt::spawn("embedding-model-compress", easyhub_rt::TaskClass::Work, async move {
-                            match compress::compress_model_cache(cfg!(windows), config.lane, &config.cache_dir, js_trim(&config.model_id), &compact).await {
+                            match compress::compress_model_cache(cfg!(windows), config.io_lane, &config.cache_dir, js_trim(&config.model_id), &compact).await {
                                 Ok(Some(dir)) => tracing::info!("[embed-worker] model cache LZX compressed: {}", dir.display()),
                                 Ok(None) => {}
                                 Err(error) => tracing::info!("[embed-worker] model cache LZX compression skipped: {error}"),
@@ -522,13 +522,15 @@ impl EmbeddingProvider {
         model_id: &str,
         load: impl Fn() -> Pin<Box<dyn Future<Output = Result<Embedder, String>> + Send>> + Send + Sync + 'static,
     ) -> Self {
+        let tokens = easyhub_rt::testing::tokens();
         let config = EmbedConfig {
             model_id: model_id.to_owned(),
             cache_dir: cache.to_path_buf(),
             ort_library: std::path::PathBuf::new(),
             dtype: None,
             sessions: 1,
-            lane: easyhub_rt::testing::tokens().cpu_bulk,
+            lane: tokens.cpu_bulk,
+            io_lane: tokens.maintenance_io,
         };
         let graph = install::required_files(&config).graph;
         for (file, body) in [("tokenizer.json", "{}"), ("tokenizer_config.json", "{}"), (graph.as_str(), "graph")] {

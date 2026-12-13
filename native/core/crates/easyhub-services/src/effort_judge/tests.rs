@@ -88,9 +88,9 @@ async fn a_platform_without_a_binding_answers_unsupported_and_never_loads() {
     let dir = tempfile::tempdir().unwrap();
     let config = ModelConfig { dir: dir.path().to_owned(), explicit: true, ort_library: OrtRuntime::NoBinding };
     assert!(!config.runtime_supported());
-    assert!(matches!(JudgeModel::load(&config, lane().thread), Err(crate::effort_judge::error::JudgeError::Unsupported)));
+    assert!(matches!(JudgeModel::load(&easyhub_fsio::Unlaned, &config, lane().thread), Err(crate::effort_judge::error::JudgeError::Unsupported)));
     let judge = EffortJudgeModel::new(config, lane()).unwrap();
-    assert!(!judge.is_available());
+    assert!(!judge.is_available(&easyhub_fsio::Unlaned));
 }
 /// A known library on a platform that has a binding: the judge is supported and reaches the model files.
 #[tokio::test]
@@ -99,6 +99,6 @@ async fn a_known_library_leaves_the_judge_to_the_installed_files() {
     let config = ModelConfig { dir: dir.path().to_owned(), explicit: true, ort_library: OrtRuntime::Library(dir.path().join("ort")) };
     assert_eq!(config.runtime_supported(), crate::tool_state::onnx_runtime_supported());
     if config.runtime_supported() {
-        assert!(matches!(JudgeModel::load(&config, lane().thread), Err(crate::effort_judge::error::JudgeError::NotInstalled(_))));
+        assert!(matches!(JudgeModel::load(&easyhub_fsio::Unlaned, &config, lane().thread), Err(crate::effort_judge::error::JudgeError::NotInstalled(_))));
     }
 }

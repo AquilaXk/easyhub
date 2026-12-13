@@ -14,7 +14,7 @@ mod tar;
 
 use std::path::{Path, PathBuf};
 
-use easyhub_rt::{CpuBulk, DurabilityIo, InLane, LaneToken};
+use easyhub_rt::{DurabilityIo, InLane, LaneToken, MaintenanceIo};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
@@ -64,7 +64,7 @@ pub struct InstallOptions {
     /// The lane the runtime directory's files are read and written on.
     pub durability: DurabilityIo,
     /// The lane the archive is hashed on and the download is written on.
-    pub bulk: CpuBulk,
+    pub maintenance: MaintenanceIo,
     pub now: NowMs,
     pub progress: Option<ProgressSink>,
 }
@@ -212,7 +212,7 @@ fn download_failure(error: DownloadError) -> RuntimeInstallError {
 
 /// One candidate: downloaded to `tar_path` within the manifest's size, then checked against its sha256.
 async fn fetch_one(options: &InstallOptions, asset: &Asset, url: &str, tar_path: &Path, cancel: &CancellationToken) -> Result<(), RuntimeInstallError> {
-    let spec = Spec { url, dest: tar_path, max_bytes: asset.size, expected_bytes: asset.size, label: DOWNLOAD_LABEL, lane: options.bulk };
+    let spec = Spec { url, dest: tar_path, max_bytes: asset.size, expected_bytes: asset.size, label: DOWNLOAD_LABEL, lane: options.maintenance };
     retry::with_retry(
         || download_once(&spec, options.progress.as_ref(), cancel),
         || async {
@@ -225,7 +225,7 @@ async fn fetch_one(options: &InstallOptions, asset: &Asset, url: &str, tar_path:
     )
     .await
     .map_err(download_failure)?;
-    let actual = sha256_file(options.bulk, tar_path).await.map_err(download_failure)?;
+    let actual = sha256_file(options.maintenance, tar_path).await.map_err(download_failure)?;
     if actual != asset.sha256 {
         return Err(RuntimeInstallError::Text(format!(
             "[runtime-fetcher] sha256 mismatch for {}: expected {}, got {actual}",

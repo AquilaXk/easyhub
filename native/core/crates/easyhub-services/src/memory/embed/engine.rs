@@ -32,8 +32,10 @@ pub struct EmbedConfig {
     pub dtype: Option<String>,
     /// Graph sessions kept so concurrent embeds do not queue on one another.
     pub sessions: usize,
-    /// The lane model loading and inference run on.
+    /// The lane model inference runs on.
     pub lane: easyhub_rt::CpuBulk,
+    /// The lane model file checks, downloads, and reads run on.
+    pub io_lane: easyhub_rt::MaintenanceIo,
 }
 
 fn runtime_error(what: &str, error: impl std::fmt::Display) -> MemoryError {
@@ -121,8 +123,8 @@ fn pool_and_normalize(data: &[f32], dims: usize, tokens: usize, pooling: Pooling
 }
 
 /// Tokenizer and graph sessions, built on the model lane.
-fn open_sessions(tokenizer_path: &Path, max_length: usize, library: &Path, graph: &Path, count: usize, gpu: bool) -> Result<(Tokenizer, Vec<Session>)> {
-    let tokenizer = Tokenizer::load(tokenizer_path, max_length)?;
+fn open_sessions(tokenizer_bytes: &[u8], max_length: usize, library: &Path, graph: &Path, count: usize, gpu: bool) -> Result<(Tokenizer, Vec<Session>)> {
+    let tokenizer = Tokenizer::from_bytes(tokenizer_bytes, max_length)?;
     let environment = ort_environment(library)?;
     let mut sessions = Vec::new();
     for _ in 0..count {
@@ -194,16 +196,17 @@ impl Embedder {
         let tokenizer_path = install::model_path(&config.cache_dir, &model_id, "tokenizer.json");
         let tokenizer_config = install::model_path(&config.cache_dir, &model_id, "tokenizer_config.json");
         let graph = install::model_path(&config.cache_dir, &model_id, &files.graph);
-        let max_length = serde_json::from_slice::<serde_json::Value>(&fsio::read(config.lane, &tokenizer_config).await?)
+        let max_length = serde_json::from_slice::<serde_json::Value>(&fsio::read(config.io_lane, &tokenizer_config).await?)
             .ok()
             .and_then(|json| json["model_max_length"].as_u64())
             .filter(|n| *n > 0)
             .unwrap_or(512) as usize;
+        let tokenizer_bytes = fsio::read(config.io_lane, &tokenizer_path).await?;
         // The worker's loadExtractor: DirectML is asked for by name and a failure to register it fails the load.
         let gpu = config::prefers_gpu(&model_id, std::env::var("EASYHUB_MEMORY_EMBED_DEVICE").ok().as_deref(), cfg!(windows));
         let count = config.sessions.max(1);
         let library = config.ort_library.clone();
-        let (tokenizer, sessions) = run_on_lane(config.lane, move || open_sessions(&tokenizer_path, max_length, &library, &graph, count, gpu))
+        let (tokenizer, sessions) = run_on_lane(config.lane, move || open_sessions(&tokenizer_bytes, max_length, &library, &graph, count, gpu))
             .await
             .map_err(|error| runtime_error("embedding load", error))??;
         let with_type_ids = sessions[0].inputs().iter().any(|input| input.name() == "token_type_ids");

@@ -143,7 +143,7 @@ impl ToolModulesHost for ServicesToolModulesHost {
                     },
                     |embedder| embedder.info(),
                 ),
-                judge.status(),
+                judge.status(lane),
                 easyhub_scm::git_launch::git_on_path(lane, None),
             )
         });

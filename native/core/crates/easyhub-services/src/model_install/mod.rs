@@ -10,7 +10,8 @@ pub mod fsio;
 use std::path::Path;
 use std::sync::Arc;
 
-use easyhub_rt::{CpuBulk, LaneToken};
+use easyhub_fsio::WriteLane;
+use easyhub_rt::{CpuBulk, InLane, LaneToken};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
@@ -54,12 +55,13 @@ impl InstallError {
     }
 }
 
-/// Runs `job` on the CPU bulk lane. The job is cancelled when the returned
+/// Runs `job` on `lane`, passing its lane proof. The job is cancelled when the returned
 /// future is dropped.
-pub async fn run_on_lane<R, F>(lane: CpuBulk, job: F) -> Result<R, String>
+pub async fn run_in_lane<L, R, F>(lane: L, job: F) -> Result<R, String>
 where
+    L: LaneToken,
     R: Send + 'static,
-    F: FnOnce() -> R + Send + 'static,
+    F: FnOnce(&InLane<L>) -> R + Send + 'static,
 {
     struct CancelOnDrop(CancellationToken);
     impl Drop for CancelOnDrop {
@@ -69,12 +71,22 @@ where
     }
     let token = CancellationToken::new();
     let _cancel = CancelOnDrop(token.clone());
-    let handle = lane.submit(&token, move |_| job()).map_err(|e| e.to_string())?;
+    let handle = lane.submit(&token, job).map_err(|e| e.to_string())?;
     handle.await.map_err(|_| "the lane job ended without an answer".to_owned())
 }
 
+/// Runs `job` on the CPU bulk lane. The job is cancelled when the returned
+/// future is dropped.
+pub async fn run_on_lane<R, F>(lane: CpuBulk, job: F) -> Result<R, String>
+where
+    R: Send + 'static,
+    F: FnOnce() -> R + Send + 'static,
+{
+    run_in_lane(lane, move |_| job()).await
+}
+
 /// Writes `bytes` to `path` through a sibling temp file, flushed to disk before the rename.
-pub async fn write_file_atomic<L: LaneToken>(lane: L, path: &Path, bytes: &[u8]) -> Result<(), InstallError> {
+pub async fn write_file_atomic<L: WriteLane>(lane: L, path: &Path, bytes: &[u8]) -> Result<(), InstallError> {
     let partial = path.with_extension(format!("{}.part", std::process::id()));
     let result = async {
         let mut file = fsio::LaneWriter::create(lane, &partial).await?;

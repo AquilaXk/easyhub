@@ -7,12 +7,12 @@
 
 use std::path::{Path, PathBuf};
 
-use easyhub_rt::CpuBulk;
+use easyhub_fsio::{IoLane, ReadProof, WriteLane};
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::effort_judge::model::{ModelConfig, available_on};
-use crate::lane::on_lane;
+use crate::lane::in_lane;
 use crate::model_install::{InstallError, ProgressSink, Spec, download_to_file, fsio, sha256_file, write_file_atomic};
 
 const STAMP: &str = "install.json";
@@ -68,12 +68,8 @@ impl Manifest {
 
 /// The release named by the stamp; empty when it is missing or damaged, so a
 /// damaged stamp reads as not installed.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "a lane-job body: async callers go through `install_current_on`, the host's info reader runs it as a read-lane job"
-)]
-pub fn stamped_release(dir: &Path) -> String {
-    std::fs::read(dir.join(STAMP))
+pub fn stamped_release<P: ReadProof>(lane: &P, dir: &Path) -> String {
+    easyhub_fsio::read(lane, dir.join(STAMP))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         .and_then(|json| json["release"].as_str().map(str::to_owned))
@@ -81,25 +77,25 @@ pub fn stamped_release(dir: &Path) -> String {
 }
 
 /// A complete install of some release (stamped).
-pub fn install_stamped(dir: &Path) -> bool {
-    !stamped_release(dir).is_empty()
+pub fn install_stamped<P: ReadProof>(lane: &P, dir: &Path) -> bool {
+    !stamped_release(lane, dir).is_empty()
 }
 
 /// The install is the release the manifest names.
-pub fn install_current(dir: &Path, manifest: &Manifest) -> bool {
-    stamped_release(dir) == manifest.release
+pub fn install_current<P: ReadProof>(lane: &P, dir: &Path, manifest: &Manifest) -> bool {
+    stamped_release(lane, dir) == manifest.release
 }
 
 /// [`install_current`] as a job on `lane`.
-pub async fn install_current_on(lane: CpuBulk, dir: &Path, manifest: &Manifest) -> Result<bool, InstallError> {
+pub async fn install_current_on<L: IoLane>(lane: L, dir: &Path, manifest: &Manifest) -> Result<bool, InstallError> {
     let (dir, release) = (dir.to_owned(), manifest.release.clone());
-    on_lane(lane, move || stamped_release(&dir) == release).await.map_err(InstallError::io)
+    in_lane(lane, move |proof| stamped_release(proof, &dir) == release).await.map_err(InstallError::io)
 }
 
 /// Files in `dir` that are missing or differ from the manifest sha256 (a crash
 /// can leave a stamped model with its tail zeroed: same size, wrong hash).
 /// Changes nothing.
-pub async fn damaged(dir: &Path, manifest: &Manifest, lane: CpuBulk) -> Result<Vec<String>, InstallError> {
+pub async fn damaged<L: IoLane>(dir: &Path, manifest: &Manifest, lane: L) -> Result<Vec<String>, InstallError> {
     let mut bad = Vec::new();
     for (name, file) in manifest.files() {
         let target = dir.join(name);
@@ -113,10 +109,10 @@ pub async fn damaged(dir: &Path, manifest: &Manifest, lane: CpuBulk) -> Result<V
 
 /// Fetches again what differs from the manifest. The stamp is removed first, so
 /// the folder reads as not installed until the files are whole.
-pub async fn reinstall(
+pub async fn reinstall<L: WriteLane>(
     dir: &Path,
     manifest: &Manifest,
-    lane: CpuBulk,
+    lane: L,
     progress: Option<&ProgressSink>,
     cancel: &CancellationToken,
 ) -> Result<(), InstallError> {
@@ -126,10 +122,9 @@ pub async fn reinstall(
 
 /// `rmSync(path, { force: true })` on `lane`: the shared forced removal (an absent file is fine,
 /// any other failure, a directory included, is the error).
-async fn remove_forced(lane: CpuBulk, path: &Path) -> Result<(), InstallError> {
+async fn remove_forced<L: WriteLane>(lane: L, path: &Path) -> Result<(), InstallError> {
     let path = path.to_owned();
-    // Runs on a CpuBulk lane job (which does not yet carry an easyhub_fsio WriteProof).
-    on_lane(lane, move || easyhub_core_base::support::remove_file_forced(&easyhub_fsio::Unlaned, &path))
+    in_lane(lane, move |proof| easyhub_core_base::support::remove_file_forced(proof, &path))
         .await
         .map_err(InstallError::io)?
         .map_err(|failure| InstallError::io(failure.error))
@@ -142,10 +137,10 @@ fn partial_path(target: &Path) -> PathBuf {
 }
 
 /// Downloads what is missing or different, then stamps the release.
-pub async fn install_model(
+pub async fn install_model<L: WriteLane>(
     dir: &Path,
     manifest: &Manifest,
-    lane: CpuBulk,
+    lane: L,
     progress: Option<&ProgressSink>,
     cancel: &CancellationToken,
 ) -> Result<(), InstallError> {
@@ -191,10 +186,10 @@ pub async fn install_model(
 
 /// Installs or updates the model unless it is already the current release. An
 /// explicitly named folder is used as it is and only has to hold the files.
-pub async fn ensure_installed(
+pub async fn ensure_installed<L: WriteLane>(
     config: &ModelConfig,
     manifest: &Manifest,
-    lane: CpuBulk,
+    lane: L,
     progress: Option<&ProgressSink>,
     cancel: &CancellationToken,
 ) -> Result<(), InstallError> {
@@ -209,10 +204,10 @@ pub async fn ensure_installed(
 
 /// After a load failure: re-verifies the files against the manifest hashes and
 /// fetches only the damaged ones. Returns the repaired file names.
-pub async fn repair(
+pub async fn repair<L: WriteLane>(
     config: &ModelConfig,
     manifest: &Manifest,
-    lane: CpuBulk,
+    lane: L,
     progress: Option<&ProgressSink>,
     cancel: &CancellationToken,
 ) -> Result<Vec<String>, InstallError> {

@@ -866,15 +866,14 @@ const LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 
 /// `rotateLogIfNeeded` (`supervisor.mjs:92-108`), which `_startFresh` runs before every fresh start (`:359`), never on an attach: a log larger than
 /// 10 MB is renamed to `<log>.1`, the one archive kept (an older archive is removed first); a missing log, or any failure, leaves things as they are.
-#[allow(clippy::disallowed_methods, reason = "the call is a lane job")]
 async fn rotate_log_if_needed(lane: DurabilityIo, log: &Path) {
     let log = log.to_owned();
-    let _ = crate::lane::io_on_lane(lane, move || {
-        if std::fs::metadata(&log)?.len() > LOG_MAX_BYTES {
+    let _ = crate::lane::io_in_lane(lane, move |proof| {
+        if easyhub_fsio::metadata(proof, &log)?.len() > LOG_MAX_BYTES {
             let mut archive = log.clone().into_os_string();
             archive.push(".1");
-            let _ = std::fs::remove_file(&archive);
-            std::fs::rename(&log, archive)?;
+            let _ = easyhub_fsio::remove_file(proof, &archive);
+            easyhub_fsio::rename(proof, &log, archive)?;
         }
         Ok(())
     })

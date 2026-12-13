@@ -27,7 +27,9 @@ use easyhub_core_api::domain::ext::ExtWorkerId;
 use easyhub_core_api::domain::ext::ExtWorkerState;
 use easyhub_core_api::domain::ext::ExtWorkerStatus;
 use easyhub_protocol::ThreadId;
+use easyhub_rt::DurabilityIo;
 use easyhub_rt::LaneToken;
+use easyhub_rt::MaintenanceIo;
 use easyhub_rt::SpawnIo;
 use easyhub_rt::TaskClass;
 use tokio::runtime::Handle;
@@ -88,6 +90,8 @@ pub struct ExtHostConfig {
     pub workers: usize,
     pub pending_cap: usize,
     pub spawn_io: SpawnIo,
+    pub durability_io: DurabilityIo,
+    pub maintenance_io: MaintenanceIo,
     pub render_browser: RenderBrowserConfig,
 }
 
@@ -137,7 +141,8 @@ impl ExtHostPool {
         let dispatcher_status = status.clone();
         let rt = Handle::current();
         let browser_launches = Arc::new(AtomicU64::new(0));
-        let browser = browser::start(config.render_browser.clone(), config.spawn_io, rt.clone(), browser_launches.clone(), exits.clone());
+        let lanes = browser::BrowserLanes { spawn_io: config.spawn_io, durability_io: config.durability_io, maintenance_io: config.maintenance_io };
+        let browser = browser::start(config.render_browser.clone(), lanes, rt.clone(), browser_launches.clone(), exits.clone());
         let dispatcher_browser = browser.clone();
         easyhub_rt::spawn("exthost.dispatch", TaskClass::Work, async move {
             let dispatcher = Dispatcher::new(config, rt, dispatcher_events, dispatcher_browser, dispatcher_status, exits, grace);
@@ -652,7 +657,8 @@ pub(crate) mod tests {
     /// Drives a dispatcher by hand so the order of events is the test's, not the scheduler's.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stop_that_arrives_while_the_worker_is_spawning_is_applied_when_it_exists() {
-        let spawn_io = easyhub_rt::testing::tokens().spawn_io;
+        let tokens = easyhub_rt::testing::tokens();
+        let (spawn_io, durability_io, maintenance_io) = (tokens.spawn_io, tokens.durability_io, tokens.maintenance_io);
         let render_browser = RenderBrowserConfig { command: None, profile_root: std::env::temp_dir().join("easyhub-exthost-unit"), no_sandbox: false };
         let config = ExtHostConfig {
             program: fake_binary("ext_fake_worker"),
@@ -660,12 +666,20 @@ pub(crate) mod tests {
             workers: 1,
             pending_cap: 4,
             spawn_io,
+            durability_io,
+            maintenance_io,
             render_browser: render_browser.clone(),
         };
         let (events, mut inbox) = mpsc::unbounded_channel();
         let status = Arc::new(ArcSwap::from_pointee(Vec::new()));
         let exits = ChildExits::watch().unwrap();
-        let browser = browser::start(render_browser, spawn_io, Handle::current(), Arc::new(AtomicU64::new(0)), exits.clone());
+        let browser = browser::start(
+            render_browser,
+            browser::BrowserLanes { spawn_io, durability_io, maintenance_io },
+            Handle::current(),
+            Arc::new(AtomicU64::new(0)),
+            exits.clone(),
+        );
         let mut dispatcher = Dispatcher::new(config, Handle::current(), events, browser, status.clone(), exits, timer_grace());
 
         dispatcher.spawn_worker();
@@ -699,7 +713,8 @@ pub(crate) mod tests {
     async fn a_worker_that_ignores_idle_bye_is_reaped_and_replaced() {
         use std::time::Duration;
 
-        let spawn_io = easyhub_rt::testing::tokens().spawn_io;
+        let tokens = easyhub_rt::testing::tokens();
+        let (spawn_io, durability_io, maintenance_io) = (tokens.spawn_io, tokens.durability_io, tokens.maintenance_io);
         let render_browser = RenderBrowserConfig {
             command: None,
             profile_root: std::env::temp_dir(), // No call leases a browser.
@@ -711,12 +726,15 @@ pub(crate) mod tests {
             workers: 1,
             pending_cap: 4,
             spawn_io,
+            durability_io,
+            maintenance_io,
             render_browser: render_browser.clone(),
         };
         let (events, mut inbox) = mpsc::unbounded_channel();
         let status = Arc::new(ArcSwap::from_pointee(Vec::new()));
         let exits = ChildExits::watch().unwrap();
-        let browser = browser::start(render_browser, spawn_io, Handle::current(), Arc::default(), exits.clone());
+        let browser =
+            browser::start(render_browser, browser::BrowserLanes { spawn_io, durability_io, maintenance_io }, Handle::current(), Arc::default(), exits.clone());
         let mut dispatcher = Dispatcher::new(config, Handle::current(), events, browser, status, exits, timer_grace());
         let watchdog = Duration::from_secs(30);
         dispatcher.spawn_worker();
@@ -785,7 +803,8 @@ pub(crate) mod tests {
     async fn unloading_a_pinned_thread_arms_retirement_and_exits_the_worker() {
         use std::time::Duration;
 
-        let spawn_io = easyhub_rt::testing::tokens().spawn_io;
+        let tokens = easyhub_rt::testing::tokens();
+        let (spawn_io, durability_io, maintenance_io) = (tokens.spawn_io, tokens.durability_io, tokens.maintenance_io);
         let render_browser = RenderBrowserConfig { command: None, profile_root: std::env::temp_dir(), no_sandbox: false };
         let config = ExtHostConfig {
             program: fake_binary("ext_fake_worker"),
@@ -793,12 +812,15 @@ pub(crate) mod tests {
             workers: 1,
             pending_cap: 4,
             spawn_io,
+            durability_io,
+            maintenance_io,
             render_browser: render_browser.clone(),
         };
         let (events, mut inbox) = mpsc::unbounded_channel();
         let status = Arc::new(ArcSwap::from_pointee(Vec::new()));
         let exits = ChildExits::watch().unwrap();
-        let browser = browser::start(render_browser, spawn_io, Handle::current(), Arc::default(), exits.clone());
+        let browser =
+            browser::start(render_browser, browser::BrowserLanes { spawn_io, durability_io, maintenance_io }, Handle::current(), Arc::default(), exits.clone());
         let mut dispatcher = Dispatcher::new(config, Handle::current(), events, browser, status, exits, timer_grace());
         let watchdog = Duration::from_secs(30);
         let thread = ThreadId::from("pinned-thread");

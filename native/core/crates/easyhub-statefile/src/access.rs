@@ -109,8 +109,8 @@ fn secure_private_dir_platform<P: WriteProof>(proof: &P, path: &Path) -> io::Res
 }
 
 #[cfg(windows)]
-fn secure_private_dir_platform<P: WriteProof>(_proof: &P, path: &Path) -> io::Result<()> {
-    owner_only::secure_dir(path)
+fn secure_private_dir_platform<P: WriteProof>(proof: &P, path: &Path) -> io::Result<()> {
+    owner_only::secure_dir(proof, path)
 }
 
 #[cfg(unix)]
@@ -341,8 +341,7 @@ mod owner_only {
 
     /// `secure_private_dir`: the directory's DACL becomes the owner-only entry (inherited by what it holds, which the system
     /// propagates), and each file directly in it is given an empty unprotected DACL, so it inherits only that entry.
-    #[allow(clippy::disallowed_methods, reason = "synchronous file-state step: its callers run it as a lane job, like the rest of this crate")]
-    pub fn secure_dir(path: &Path) -> io::Result<()> {
+    pub fn secure_dir<P: easyhub_fsio::ReadProof>(proof: &P, path: &Path) -> io::Result<()> {
         let sddl = wide(std::ffi::OsStr::new(&owner_only_sddl(true)?));
         let mut descriptor = null_mut();
         // SAFETY: `sddl` is NUL-terminated; the descriptor is freed below.
@@ -362,9 +361,9 @@ mod owner_only {
         if unsafe { InitializeAcl(empty.as_mut_ptr().cast(), 8, ACL_REVISION) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        for entry in std::fs::read_dir(path)? {
+        for entry in easyhub_fsio::read_dir(proof, path)? {
             let entry = entry?;
-            if entry.file_type()?.is_file() {
+            if entry.file_type(proof)?.is_file() {
                 set_dacl(&entry.path(), empty.as_mut_ptr().cast(), false)?;
             }
         }

@@ -146,12 +146,15 @@ fn fake_browser(mode: &str, pid_file: Option<&Path>) -> (PathBuf, Vec<std::ffi::
     (easyhub_testkit::bin_exe!("ext_fake_browser").into(), args)
 }
 fn config(workers: usize, extra: &[&str]) -> ExtHostConfig {
+    let tokens = easyhub_rt::testing::tokens();
     ExtHostConfig {
         program: easyhub_testkit::bin_exe!("ext_fake_worker").into(),
         args: extra.iter().map(Into::into).collect(),
         workers,
         pending_cap: 64,
-        spawn_io: easyhub_rt::testing::tokens().spawn_io,
+        spawn_io: tokens.spawn_io,
+        durability_io: tokens.durability_io,
+        maintenance_io: tokens.maintenance_io,
         render_browser: RenderBrowserConfig {
             command: Some(fake_browser("endpoint", None)),
             profile_root: std::env::temp_dir().join("easyhub-exthost-tests"),

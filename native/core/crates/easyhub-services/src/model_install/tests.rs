@@ -120,8 +120,8 @@ fn the_bundled_manifest_is_valid() {
     assert_eq!(m.files().count(), 3);
 }
 
-pub(super) fn lane() -> easyhub_rt::CpuBulk {
-    easyhub_rt::testing::tokens().cpu_bulk
+pub(super) fn lane() -> easyhub_rt::MaintenanceIo {
+    easyhub_rt::testing::tokens().maintenance_io
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn download_reports_bytes_checks_size_and_leaves_nothing_on_failure() {
@@ -193,10 +193,10 @@ async fn judge_install_verifies_stamps_skips_and_repairs() {
     let cancel = CancellationToken::new();
     let (sink, log) = recorder();
 
-    assert!(!crate::effort_judge::model::available(&cfg));
+    assert!(!crate::effort_judge::model::available(&easyhub_fsio::Unlaned, &cfg));
     install::ensure_installed(&cfg, &m, lane(), Some(&sink), &cancel).await.expect("installs");
-    assert!(crate::effort_judge::model::available(&cfg));
-    assert!(install::install_stamped(&target) && install::install_current(&target, &m));
+    assert!(crate::effort_judge::model::available(&easyhub_fsio::Unlaned, &cfg));
+    assert!(install::install_stamped(&easyhub_fsio::Unlaned, &target) && install::install_current(&easyhub_fsio::Unlaned, &target, &m));
     assert_eq!(std::fs::read(target.join("model.onnx")).expect("model"), model);
     assert!(log.lock().expect("log").iter().any(|p| p.label.ends_with("model.onnx") && p.downloaded == p.total));
     assert!(std::fs::read_dir(&target).expect("dir").all(|e| !e.expect("entry").file_name().to_string_lossy().ends_with(".part")));
@@ -213,7 +213,7 @@ async fn judge_install_verifies_stamps_skips_and_repairs() {
     let repaired = install::repair(&cfg, &m, lane(), None, &cancel).await.expect("repairs");
     assert_eq!(repaired, ["model.onnx"]);
     assert_eq!((server.hits("/model.onnx"), server.hits("/tokenizer.json")), (2, 1));
-    assert!(install::install_current(&target, &m));
+    assert!(install::install_current(&easyhub_fsio::Unlaned, &target, &m));
     assert_eq!(std::fs::read(target.join("model.onnx")).expect("model"), model);
 
     // A newer release downloads only what changed.
@@ -222,7 +222,7 @@ async fn judge_install_verifies_stamps_skips_and_repairs() {
     let files2: [(&str, &[u8]); 3] = [("model.onnx", &model), ("tokenizer.json", &tokenizer), ("calibration.json", &calibration2)];
     let m2 = manifest(&server2, "v2", &files2);
     install::ensure_installed(&cfg, &m2, lane(), None, &cancel).await.expect("updates");
-    assert_eq!(install::stamped_release(&target), "v2");
+    assert_eq!(install::stamped_release(&easyhub_fsio::Unlaned, &target), "v2");
     assert_eq!(server2.hits("/calibration.json"), 1);
     assert_eq!(std::fs::read(target.join("calibration.json")).expect("cal"), calibration2);
 }
@@ -237,7 +237,7 @@ async fn a_hash_mismatch_never_replaces_a_working_file() {
     let error = install::install_model(dir.path(), &m, lane(), None, &CancellationToken::new()).await.expect_err("mismatch");
     assert!(matches!(error, InstallError::Hash { .. }), "{error}");
     assert_eq!(std::fs::read(dir.path().join("model.onnx")).expect("kept"), b"previous working model");
-    assert!(!install::install_stamped(dir.path()));
+    assert!(!install::install_stamped(&easyhub_fsio::Unlaned, dir.path()));
 }
 /// The staged ONNX Runtime, for the integration tests that run real inference
 /// (those are `#[ignore]`d with the reason; run them with `--ignored`).
@@ -245,13 +245,15 @@ pub(super) fn real_ort() -> PathBuf {
     PathBuf::from(std::env::var_os("EASYHUB_ORT_LIBRARY").expect("EASYHUB_ORT_LIBRARY names the staged onnxruntime"))
 }
 pub(super) fn embed_config_with(cache: &Path, ort_library: PathBuf) -> EmbedConfig {
+    let tokens = easyhub_rt::testing::tokens();
     EmbedConfig {
         model_id: crate::memory::embed::config::DEFAULT_MODEL_ID.into(),
         cache_dir: cache.to_owned(),
         ort_library,
         dtype: None,
         sessions: 1,
-        lane: lane(),
+        lane: tokens.cpu_bulk,
+        io_lane: tokens.maintenance_io,
     }
 }
 #[tokio::test(flavor = "multi_thread")]

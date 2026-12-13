@@ -160,12 +160,11 @@ pub(crate) async fn stop_part<T>(what: &'static str, part: impl std::future::Fut
     part.await
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs as a durability-lane job")]
 pub(crate) async fn create_dir(tokens: &LaneTokens, path: PathBuf) -> std::io::Result<()> {
     use easyhub_rt::LaneToken;
     let job = tokens
         .durability_io
-        .submit(&tokio_util::sync::CancellationToken::new(), move |_lane| std::fs::create_dir_all(path))
+        .submit(&tokio_util::sync::CancellationToken::new(), move |lane| easyhub_fsio::create_dir_all(lane, path))
         .map_err(|_| std::io::Error::other("the durability lane is full"))?;
     job.await.map_err(std::io::Error::other)?
 }
@@ -307,6 +306,8 @@ pub fn ext_host_config(js: &JsRuntime, data_dir: &Path, tokens: &LaneTokens) -> 
         workers: worker_count(None, std::thread::available_parallelism().map_or(1, |n| n.get())),
         pending_cap: DEFAULT_PENDING_CAP,
         spawn_io: tokens.spawn_io,
+        durability_io: tokens.durability_io,
+        maintenance_io: tokens.maintenance_io,
         render_browser: RenderBrowserConfig { command: None, profile_root: data_dir.join("render-browser"), no_sandbox: false },
     }
 }
@@ -943,6 +944,7 @@ pub(crate) fn build_models(tokens: &LaneTokens, data_dir: &Path, ort_library: Or
                     dtype: embed_env.dtype.clone(),
                     sessions: EMBED_SESSIONS,
                     lane: tokens.cpu_bulk,
+                    io_lane: tokens.maintenance_io,
                 },
                 tick.clone(),
             )

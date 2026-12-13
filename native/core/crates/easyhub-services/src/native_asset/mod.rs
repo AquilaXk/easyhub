@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use easyhub_rt::{CpuBulk, DurabilityIo};
+use easyhub_rt::{DurabilityIo, MaintenanceIo};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -48,7 +48,7 @@ pub trait AssetDownloader: Send + Sync {
 /// `createBinaryDownloader({ name: 'graph' })`: `downloadToFileWithRetry` with the native binary
 /// size limit, on Node's timed retry schedule.
 pub struct ReleaseDownloader {
-    pub bulk: CpuBulk,
+    pub maintenance: MaintenanceIo,
     pub durability: DurabilityIo,
 }
 
@@ -56,7 +56,7 @@ pub struct ReleaseDownloader {
 impl AssetDownloader for ReleaseDownloader {
     async fn download(&self, url: &str, dest: &Path) -> Result<(), String> {
         let cancel = CancellationToken::new();
-        let spec = Spec { url, dest, max_bytes: MAX_BINARY_BYTES, expected_bytes: 0, label: "graph binary download", lane: self.bulk };
+        let spec = Spec { url, dest, max_bytes: MAX_BINARY_BYTES, expected_bytes: 0, label: "graph binary download", lane: self.maintenance };
         with_retry(
             || download_once(&spec, None, &cancel),
             || async {
@@ -107,7 +107,7 @@ pub struct GraphBinary {
     data_dir: PathBuf,
     manifest: Value,
     durability: DurabilityIo,
-    bulk: CpuBulk,
+    maintenance: MaintenanceIo,
     downloader: Arc<dyn AssetDownloader>,
     now: NowMs,
     flight: tokio::sync::Semaphore,
@@ -117,8 +117,15 @@ pub struct GraphBinary {
 
 impl GraphBinary {
     /// `manifest` is [`bundled_manifest`] in the product.
-    pub fn new(data_dir: PathBuf, manifest: Value, durability: DurabilityIo, bulk: CpuBulk, downloader: Arc<dyn AssetDownloader>, now: NowMs) -> Self {
-        Self { data_dir, manifest, durability, bulk, downloader, now, flight: tokio::sync::Semaphore::new(1), platforms: platform_key_candidates() }
+    pub fn new(
+        data_dir: PathBuf,
+        manifest: Value,
+        durability: DurabilityIo,
+        maintenance: MaintenanceIo,
+        downloader: Arc<dyn AssetDownloader>,
+        now: NowMs,
+    ) -> Self {
+        Self { data_dir, manifest, durability, maintenance, downloader, now, flight: tokio::sync::Semaphore::new(1), platforms: platform_key_candidates() }
     }
 
     /// The fetcher as it runs on a host whose `std::env::consts` are `os` and `arch`.
@@ -153,7 +160,7 @@ impl GraphBinary {
         if !fsio::exists(self.durability, &path).await.ok()? {
             return None;
         }
-        (sha256_file(self.bulk, &path).await.ok()? == sha256.to_lowercase()).then_some(path)
+        (sha256_file(self.maintenance, &path).await.ok()? == sha256.to_lowercase()).then_some(path)
     }
 
     /// `ensureGraphBinary`: the verified binary's path, downloaded first when it is not installed.
@@ -172,13 +179,14 @@ impl GraphBinary {
         let file_name = self.file_name();
         let dest = dir.join(&file_name);
         let expected = sha256.to_lowercase();
-        if fsio::exists(self.durability, &dest).await.map_err(|e| e.to_string())? && sha256_file(self.bulk, &dest).await.is_ok_and(|actual| actual == expected)
+        if fsio::exists(self.durability, &dest).await.map_err(|e| e.to_string())?
+            && sha256_file(self.maintenance, &dest).await.is_ok_and(|actual| actual == expected)
         {
             return Ok(dest);
         }
         let tmp = dir.join(format!("{file_name}.tmp-{}-{}", std::process::id(), (self.now)()));
         self.downloader.download(url, &tmp).await?;
-        let actual = sha256_file(self.bulk, &tmp).await.map_err(|e| e.to_string())?;
+        let actual = sha256_file(self.maintenance, &tmp).await.map_err(|e| e.to_string())?;
         if actual != expected {
             let _ = fsio::remove_file(self.durability, &tmp).await;
             return Err(format!("{LABEL} sha256 mismatch for {key}: expected {sha256}, got {actual}"));

@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use easyhub_agent::step_effort::StepInput;
-use easyhub_rt::{JudgeThread, LaneToken, ThreadToken};
+use easyhub_fsio::{IoLane, ReadProof};
+use easyhub_rt::{JudgeThread, ThreadToken};
 use ort::environment::ThreadManager;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::{RunOptions, Session};
@@ -18,7 +19,7 @@ use ort::value::Tensor;
 use crate::effort_judge::error::JudgeError;
 use crate::effort_judge::input::{InputFormat, TurnInput, pack_ids, step_judge_text, turn_text};
 use crate::effort_judge::tokenizer::BpeTokenizer;
-use crate::lane::on_lane;
+use crate::lane::in_lane;
 use crate::memory::embed::engine::ort_environment;
 use crate::memory::embed::install::holds_data;
 use crate::model_install::InstallError;
@@ -82,34 +83,32 @@ pub fn bind_exec_judge_dir(dir: PathBuf) -> bool {
     EXEC_JUDGE_DIR.set(dir).is_ok()
 }
 
-#[allow(clippy::disallowed_methods, reason = "a lane-job body, reached through `available`")]
-fn stamped(dir: &Path) -> bool {
-    let Ok(bytes) = std::fs::read(dir.join("install.json")) else { return false };
+fn stamped<P: ReadProof>(lane: &P, dir: &Path) -> bool {
+    let Ok(bytes) = easyhub_fsio::read(lane, dir.join("install.json")) else { return false };
     serde_json::from_slice::<serde_json::Value>(&bytes).ok().and_then(|json| json["release"].as_str().map(|release| !release.is_empty())).unwrap_or(false)
 }
 
 /// Whether the model is installed: both files hold data, and a release install is stamped.
 /// Reads files: async callers use [`available_on`].
-pub fn available(config: &ModelConfig) -> bool {
-    MODEL_FILES.iter().all(|file| holds_data(&config.dir.join(file))) && (config.explicit || stamped(&config.dir))
+pub fn available<P: ReadProof>(lane: &P, config: &ModelConfig) -> bool {
+    MODEL_FILES.iter().all(|file| holds_data(lane, &config.dir.join(file))) && (config.explicit || stamped(lane, &config.dir))
 }
 
 /// [`available`] as a job on `lane`.
-pub async fn available_on<L: LaneToken>(lane: L, config: &ModelConfig) -> Result<bool, InstallError> {
+pub async fn available_on<L: IoLane>(lane: L, config: &ModelConfig) -> Result<bool, InstallError> {
     let config = config.clone();
-    on_lane(lane, move || available(&config)).await.map_err(InstallError::io)
+    in_lane(lane, move |proof| available(proof, &config)).await.map_err(InstallError::io)
 }
 
-struct Calibration {
+pub(crate) struct Calibration {
     temperature: f64,
     max_tokens: usize,
     steps: bool,
     input_format: InputFormat,
 }
 
-#[allow(clippy::disallowed_methods, reason = "runs inside the load job on the lane")]
-fn calibration(dir: &Path) -> Calibration {
-    let raw: serde_json::Value = std::fs::read(dir.join("calibration.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+fn calibration<P: ReadProof>(lane: &P, dir: &Path) -> Calibration {
+    let raw: serde_json::Value = easyhub_fsio::read(lane, dir.join("calibration.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let temperature = raw["temperature"].as_f64().filter(|t| *t > 0.0).unwrap_or(1.0);
     let max_tokens = raw["maxTokens"].as_f64().filter(|n| *n > 2.0).map_or(DEFAULT_MAX_TOKENS, |n| n as usize);
     let input_format = InputFormat::named(raw["inputFormat"].as_str().unwrap_or_default());
@@ -118,9 +117,9 @@ fn calibration(dir: &Path) -> Calibration {
 
 /// `effortJudgeSupportsSteps`: whether `calibration.json` in `dir` says `steps: 1`.
 /// A missing or unreadable file is `false`.
-pub async fn steps_in<L: LaneToken>(lane: L, dir: &Path) -> Result<bool, InstallError> {
+pub async fn steps_in<L: IoLane>(lane: L, dir: &Path) -> Result<bool, InstallError> {
     let dir = dir.to_owned();
-    on_lane(lane, move || calibration(&dir).steps).await.map_err(InstallError::io)
+    in_lane(lane, move |proof| calibration(proof, &dir).steps).await.map_err(InstallError::io)
 }
 
 pub struct JudgeModel {
@@ -155,17 +154,27 @@ impl ThreadManager for OrtThreads {
     }
 }
 
+/// The tokenizer and calibration files read on a lane before the ONNX session loads.
+pub(crate) struct LoadedFiles {
+    tokenizer: BpeTokenizer,
+    settings: Calibration,
+}
+
 impl JudgeModel {
-    /// Loads the tokenizer and session, then runs one warm-up judgment: the
-    /// first run allocates buffers and is several times slower than the rest.
-    /// `threads` starts the session's intra-op threads.
-    #[allow(clippy::disallowed_methods, reason = "runs on the judge's own thread: `ensure_loaded` sends it there")]
-    pub fn load(config: &ModelConfig, threads: JudgeThread) -> Result<Self, JudgeError> {
-        let OrtRuntime::Library(library) = &config.ort_library else { return Err(JudgeError::Unsupported) };
-        if !available(config) {
+    /// Checks availability and reads `tokenizer.json` and `calibration.json` on `lane`.
+    pub(crate) fn load_files<P: ReadProof>(lane: &P, config: &ModelConfig) -> Result<LoadedFiles, JudgeError> {
+        let OrtRuntime::Library(_) = &config.ort_library else { return Err(JudgeError::Unsupported) };
+        if !available(lane, config) {
             return Err(JudgeError::NotInstalled(config.dir.display().to_string()));
         }
-        let tokenizer = BpeTokenizer::load(&config.dir.join("tokenizer.json"))?;
+        let tokenizer = BpeTokenizer::load(lane, &config.dir.join("tokenizer.json"))?;
+        let settings = calibration(lane, &config.dir);
+        Ok(LoadedFiles { tokenizer, settings })
+    }
+
+    /// Builds the ONNX session from pre-read files and runs one warm-up judgment.
+    pub(crate) fn load_from(config: &ModelConfig, threads: JudgeThread, files: LoadedFiles) -> Result<Self, JudgeError> {
+        let OrtRuntime::Library(library) = &config.ort_library else { return Err(JudgeError::Unsupported) };
         let environment = ort_environment(library).map_err(|e| JudgeError::Load(e.message()))?;
         let session = (|| -> ort::Result<Session> {
             let mut builder = Session::builder(environment)?
@@ -176,19 +185,26 @@ impl JudgeModel {
         })()
         .map_err(|e| JudgeError::Load(format!("onnxruntime session: {e}")))?;
         let stop = RunOptions::new().map_err(|e| JudgeError::Load(format!("onnxruntime run options: {e}")))?;
-        let settings = calibration(&config.dir);
         let model = Self {
-            tokenizer,
+            tokenizer: files.tokenizer,
             session: Mutex::new(session),
             stop: Arc::new(stop),
-            temperature: settings.temperature,
-            max_tokens: settings.max_tokens,
-            steps: settings.steps,
-            input_format: settings.input_format,
+            temperature: files.settings.temperature,
+            max_tokens: files.settings.max_tokens,
+            steps: files.settings.steps,
+            input_format: files.settings.input_format,
         };
         let warm = model.turn_ids(&TurnInput { request: "warm up".into(), ..TurnInput::default() });
         model.run(&warm).map_err(|e| JudgeError::Load(e.to_string()))?;
         Ok(model)
+    }
+
+    /// Loads the tokenizer and session, then runs one warm-up judgment: the
+    /// first run allocates buffers and is several times slower than the rest.
+    /// `threads` starts the session's intra-op threads.
+    pub fn load<P: ReadProof>(lane: &P, config: &ModelConfig, threads: JudgeThread) -> Result<Self, JudgeError> {
+        let files = Self::load_files(lane, config)?;
+        Self::load_from(config, threads, files)
     }
 
     fn ids_of_text(&self, text: &str) -> Vec<i64> {

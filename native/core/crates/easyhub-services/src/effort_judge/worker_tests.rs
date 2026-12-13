@@ -535,13 +535,13 @@ async fn a_load_cut_short_by_shutdown_stores_nothing_and_holds_no_exit() {
             async move { judge.judge_turn(turn("t"), PATIENT).await }
         });
         let loader = rig.next_load().await;
-        let before = judge.status();
+        let before = judge.status(&easyhub_fsio::Unlaned);
         easyhub_rt::time::timeout(HANG, judge.shutdown()).await.expect("shutdown waits for no load");
         assert_eq!(easyhub_rt::time::timeout(HANG, verdict).await.expect("the turn answers at once").unwrap(), TurnVerdict::Skipped("warming".into()));
         assert_eq!(rig.threads(), (None, 1), "the loading thread is counted, not waited for");
         rig.finish_load(outcome);
         rig.threads_become((None, 0)).await;
-        let after = judge.status();
+        let after = judge.status(&easyhub_fsio::Unlaned);
         assert!(!after.ready && after.last_error.is_empty() && before.last_error.is_empty(), "{outcome:?}: {}", after.last_error);
         if outcome.is_ok() {
             assert_eq!(rig.dropped_on(), [loader], "the late model is dropped on its own thread");

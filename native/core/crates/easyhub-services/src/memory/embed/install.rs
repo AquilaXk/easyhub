@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 
 use tokio_util::sync::CancellationToken;
 
-use crate::lane::on_lane;
+use crate::lane::in_lane;
 use crate::memory::embed::config;
 use crate::memory::embed::engine::EmbedConfig;
 use crate::model_install::{DownloadError, InstallError, ProgressSink, Spec, download_once, fsio};
-use easyhub_rt::CpuBulk;
+use easyhub_fsio::{IoLane, ReadProof};
+use easyhub_rt::MaintenanceIo;
 
 pub const HUB: &str = "https://huggingface.co";
 const PROBE_BYTES: usize = 4096;
@@ -36,22 +37,20 @@ pub fn model_path(cache_dir: &Path, model_id: &str, file: &str) -> PathBuf {
 
 /// A file counts as present when its first bytes hold data: empty or
 /// NUL-filled (a crash that committed the size but not the bytes) is absent.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "a lane-job body: async callers go through the `_on` forms")]
-pub(crate) fn holds_data(path: &Path) -> bool {
+pub(crate) fn holds_data<P: ReadProof>(lane: &P, path: &Path) -> bool {
     use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let Ok(mut file) = easyhub_fsio::File::open(lane, path) else { return false };
     let mut head = vec![0u8; PROBE_BYTES];
     let read = file.read(&mut head).unwrap_or(0);
     head[..read].iter().any(|byte| *byte != 0)
 }
 
-#[allow(clippy::disallowed_methods, reason = "a lane-job body, reached through `missing`")]
-fn usable(path: &Path) -> bool {
-    if !holds_data(path) {
+fn usable<P: ReadProof>(lane: &P, path: &Path) -> bool {
+    if !holds_data(lane, path) {
         return false;
     }
     if path.extension().is_some_and(|ext| ext == "json") {
-        return std::fs::read(path).ok().is_some_and(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).is_ok());
+        return easyhub_fsio::read(lane, path).ok().is_some_and(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).is_ok());
     }
     true
 }
@@ -61,46 +60,45 @@ fn weights_of(graph: &Path) -> PathBuf {
 }
 
 /// The first required file that is absent or damaged. Reads files: a lane-job body.
-#[allow(clippy::disallowed_methods, reason = "a lane-job body: async callers use `missing_on`")]
-pub fn missing(config: &EmbedConfig) -> Option<String> {
+pub fn missing<P: ReadProof>(lane: &P, config: &EmbedConfig) -> Option<String> {
     let model_id = js_trim(&config.model_id);
     let graph = required_files(config).graph;
     for file in ["tokenizer.json", "tokenizer_config.json"] {
-        if !usable(&model_path(&config.cache_dir, model_id, file)) {
+        if !usable(lane, &model_path(&config.cache_dir, model_id, file)) {
             return Some(file.to_owned());
         }
     }
     let graph_path = model_path(&config.cache_dir, model_id, &graph);
-    if !holds_data(&graph_path) {
+    if !holds_data(lane, &graph_path) {
         return Some(graph);
     }
     let weights = weights_of(&graph_path);
-    (weights.exists() && !holds_data(&weights)).then(|| format!("{graph}_data"))
+    (easyhub_fsio::exists(lane, &weights).unwrap_or(false) && !holds_data(lane, &weights)).then(|| format!("{graph}_data"))
 }
 
-pub fn installed(config: &EmbedConfig) -> bool {
-    missing(config).is_none()
+pub fn installed<P: ReadProof>(lane: &P, config: &EmbedConfig) -> bool {
+    missing(lane, config).is_none()
 }
 
-/// [`missing`] as a job on the config's lane.
+/// [`missing`] as a job on the config's I/O lane.
 pub async fn missing_on(config: &EmbedConfig) -> Result<Option<String>, InstallError> {
     let owned = config.clone();
-    on_lane(config.lane, move || missing(&owned)).await.map_err(InstallError::io)
+    in_lane(config.io_lane, move |proof| missing(proof, &owned)).await.map_err(InstallError::io)
 }
 
-async fn holds_data_on(lane: CpuBulk, path: &Path) -> Result<bool, InstallError> {
+async fn holds_data_on<L: IoLane>(lane: L, path: &Path) -> Result<bool, InstallError> {
     let path = path.to_owned();
-    on_lane(lane, move || holds_data(&path)).await.map_err(InstallError::io)
+    in_lane(lane, move |proof| holds_data(proof, &path)).await.map_err(InstallError::io)
 }
 
-async fn usable_on(lane: CpuBulk, path: &Path) -> Result<bool, InstallError> {
+async fn usable_on<L: IoLane>(lane: L, path: &Path) -> Result<bool, InstallError> {
     let path = path.to_owned();
-    on_lane(lane, move || usable(&path)).await.map_err(InstallError::io)
+    in_lane(lane, move |proof| usable(proof, &path)).await.map_err(InstallError::io)
 }
 
 /// Where model files are fetched from: the hub, and where the bytes and the cancel go.
 pub struct Hub<'a> {
-    pub lane: CpuBulk,
+    pub lane: MaintenanceIo,
     /// The hub's origin ([`HUB`] outside tests).
     pub url: &'a str,
     pub progress: Option<&'a ProgressSink>,
@@ -159,7 +157,7 @@ pub async fn ensure_model_graph(hub: &Hub<'_>, cache_dir: &Path, model_id: &str,
 /// (`embedding-worker.mjs`): the tokenizer files, then the graph.
 pub async fn install(config: &EmbedConfig, hub: &str, progress: Option<&ProgressSink>, cancel: &CancellationToken) -> Result<(), InstallError> {
     let model_id = js_trim(&config.model_id);
-    let hub = Hub { lane: config.lane, url: hub, progress, cancel };
+    let hub = Hub { lane: config.io_lane, url: hub, progress, cancel };
     for file in ["tokenizer.json", "tokenizer_config.json"] {
         ensure_model_file(&hub, &config.cache_dir, model_id, file).await?;
     }

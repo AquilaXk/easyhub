@@ -15,7 +15,7 @@ use std::time::Duration;
 pub(crate) use crate::model_host::HostLaunch;
 use crate::model_host::Pipes;
 use easyhub_agent::step_effort::{StepCall, StepInput};
-use easyhub_rt::JudgeThread;
+use easyhub_rt::{InteractiveIo, JudgeThread, LaneToken};
 use serde::{Deserialize, Serialize};
 
 use crate::effort_judge::error::JudgeError;
@@ -148,10 +148,30 @@ pub fn end_with_parent() {
 }
 
 /// `easyhubd effort-judge-host`: the real model over the process's stdin and stdout. `threads` starts
-/// the session's intra-op threads.
-pub fn serve(config: &ModelConfig, threads: JudgeThread, input: impl BufRead, output: impl Write) -> i32 {
+/// the session's intra-op threads and `read_lane` reads the model's tokenizer and calibration files.
+pub fn serve(
+    config: &ModelConfig,
+    threads: JudgeThread,
+    read_lane: InteractiveIo,
+    rt: &tokio::runtime::Handle,
+    input: impl BufRead,
+    output: impl Write,
+) -> i32 {
     end_with_parent();
-    serve_resident(|| JudgeModel::load(config, threads).map(|model| Arc::new(model) as Arc<dyn Resident>), input, output)
+    serve_resident(
+        || {
+            let owned = config.clone();
+            let files = rt.block_on(async move {
+                let job = read_lane
+                    .submit(&easyhub_rt::CancellationToken::new(), move |proof| JudgeModel::load_files(proof, &owned))
+                    .map_err(|error| JudgeError::Load(error.to_string()))?;
+                job.await.map_err(|error| JudgeError::Load(error.to_string()))?
+            })?;
+            JudgeModel::load_from(config, threads, files).map(|model| Arc::new(model) as Arc<dyn Resident>)
+        },
+        input,
+        output,
+    )
 }
 
 impl HostLaunch {

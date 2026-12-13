@@ -82,13 +82,16 @@ impl Drop for Scratch {
 }
 
 fn pool(scratch: &Scratch, workers: usize) -> Arc<ExtHostPool> {
+    let tokens = easyhub_rt::testing::tokens();
     Arc::new(
         ExtHostPool::new(ExtHostConfig {
             program: easyhub_testkit::bin_exe!("ext_fake_worker").into(),
             args: vec!["g8".into()],
             workers,
             pending_cap: 64,
-            spawn_io: easyhub_rt::testing::tokens().spawn_io,
+            spawn_io: tokens.spawn_io,
+            durability_io: tokens.durability_io,
+            maintenance_io: tokens.maintenance_io,
             render_browser: RenderBrowserConfig {
                 command: Some((easyhub_testkit::bin_exe!("ext_fake_browser").into(), vec!["endpoint".into()])),
                 profile_root: scratch.0.join("browsers"),
