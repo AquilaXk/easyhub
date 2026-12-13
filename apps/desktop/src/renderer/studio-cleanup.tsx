@@ -14,7 +14,10 @@ interface StudioCleanupFilter {
   all?: boolean;
 }
 
-export type StudioCleanupRequest = (filter: StudioCleanupFilter, confirmText: (total: number) => string) => void;
+export type StudioCleanupRequest = (
+  filter: StudioCleanupFilter,
+  confirmText: (total: number) => string
+) => Promise<void>;
 
 const DAY_MS = 24 * 60 * 60 * 1_000;
 const AGE_PRESETS = [7, 30, 90] as const;
@@ -184,9 +187,9 @@ export function StudioCleanupBar({
 
   if (selecting) return null;
 
-  const run = (action: () => void) => {
+  const run = (filter: StudioCleanupFilter, confirmText: (total: number) => string) => {
     setOpen(false);
-    action();
+    void onCleanUp(filter, confirmText).catch(() => undefined);
   };
   return (
     <div className="studio-cleanup" ref={menuNode}>
@@ -213,13 +216,11 @@ export function StudioCleanupBar({
               role="menuitem"
               className="studio-cleanup-danger"
               onClick={() =>
-                run(() =>
-                  onCleanUp({ before: Date.now() - days * DAY_MS }, (total) =>
-                    t("Delete {{total}} items older than {{days}} days? This can't be undone.", {
-                      total,
-                      days,
-                    })
-                  )
+                run({ before: Date.now() - days * DAY_MS }, (total) =>
+                  t("Delete {{total}} items older than {{days}} days? This can't be undone.", {
+                    total,
+                    days,
+                  })
                 )
               }
             >
@@ -231,9 +232,7 @@ export function StudioCleanupBar({
             type="button"
             role="menuitem"
             className="studio-cleanup-danger"
-            onClick={() =>
-              run(() => onCleanUp({ missing: true }, (total) => t('Remove {{total}} missing items?', { total })))
-            }
+            onClick={() => run({ missing: true }, (total) => t('Remove {{total}} missing items?', { total }))}
           >
             <ImageOff size={14} aria-hidden="true" />
             {t('Remove missing items')}
@@ -243,10 +242,8 @@ export function StudioCleanupBar({
             role="menuitem"
             className="studio-cleanup-danger"
             onClick={() =>
-              run(() =>
-                onCleanUp({ all: true }, (total) =>
-                  t("Delete all {{total}} items in this tab? This can't be undone.", { total })
-                )
+              run({ all: true }, (total) =>
+                t("Delete all {{total}} items in this tab? This can't be undone.", { total })
               )
             }
           >

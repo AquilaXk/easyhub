@@ -24,7 +24,7 @@ export function fakeIndexedDB() {
     const run = (apply) => {
       const request = {};
       pending += 1;
-      turn.then(() =>
+      void turn.then(() =>
         later(() => {
           request.result = apply();
           request.onsuccess?.();

@@ -1,7 +1,7 @@
 name: SonarCloud
 
 # Needs the SONAR_TOKEN repository secret. Without it (for example on fork pull requests, where
-# GitHub withholds secrets) the job passes and skips the analysis.
+# GitHub withholds secrets) the workflow passes and skips coverage collection and analysis.
 
 on:
   push:
@@ -17,21 +17,212 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
+env:
+  ONNXRUNTIME_NODE_INSTALL: skip
+
 jobs:
-  sonarcloud:
-    name: sonarcloud
+  prep:
+    name: prep
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 5
+    outputs:
+      has_sonar: ${{ steps.check.outputs.has_sonar }}
     env:
       HAS_SONAR: ${{ secrets.SONAR_TOKEN != '' }}
-      ONNXRUNTIME_NODE_INSTALL: skip
     steps:
-      - name: Skip without SONAR_TOKEN
-        if: ${{ env.HAS_SONAR != 'true' }}
-        run: echo "::notice title=SonarCloud skipped::SONAR_TOKEN is not set for this run (it is also withheld from fork pull requests)."
+      - name: Check SONAR_TOKEN availability
+        id: check
+        shell: bash
+        run: |
+          if [ "${HAS_SONAR}" = "true" ]; then
+            echo "has_sonar=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_sonar=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=SonarCloud skipped::SONAR_TOKEN is not set for this run (it is also withheld from fork pull requests)."
+          fi
 
+  coverage-root:
+    name: coverage-root
+    needs: prep
+    if: needs.prep.outputs.has_sonar == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
       - name: Checkout
-        if: ${{ env.HAS_SONAR == 'true' }}
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: Setup Node
+        uses: ./.github/actions/setup-node-ci
+
+      - name: Install Office text-metrics fonts
+        uses: ./.github/actions/apt-packages
+        with:
+          packages: fonts-liberation fonts-crosextra-carlito fonts-nanum
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm_ci() {
+            local attempt
+            for attempt in 1 2 3; do
+              npm ci "$@" --prefer-offline --no-audit --no-fund && return 0
+              echo "npm ci $* failed (attempt ${attempt}/3)" >&2
+              sleep $((attempt * 10))
+            done
+            return 1
+          }
+          npm_ci --ignore-scripts
+          npm_ci --prefix apps/mobile
+          npm_ci --prefix apps/relay
+
+      - name: Provision Noto Office fonts
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            node --input-type=module <<'NODE' && exit 0
+          import { NOTO_FONT_DEFINITIONS, prepareOfficeFonts } from './src/runtime/office/portable/font-provisioner.mjs';
+          const ids = new Set(['noto-sans-latin', 'noto-sans-kr', 'noto-sans-jp']);
+          const results = await prepareOfficeFonts({ targets: NOTO_FONT_DEFINITIONS.filter((font) => ids.has(font.id)) });
+          console.log(JSON.stringify(results, null, 2));
+          if (!Object.values(results).every((font) => font.installed)) process.exit(1);
+          NODE
+            echo "Noto font provisioning failed (attempt ${attempt}/3)" >&2
+            sleep $((attempt * 10))
+          done
+          exit 1
+
+      - name: Collect root, docs-site, mobile, and relay LCOV
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm test -- --lcov .runtime/coverage/root.lcov
+          test -s .runtime/coverage/root.lcov
+          node scripts/ci/sonar-lcov.mjs collect --runner docs --out .runtime/coverage/docs.lcov
+          node scripts/ci/sonar-lcov.mjs collect --runner mobile --allow-test-failures --out .runtime/coverage/mobile.lcov
+          node scripts/ci/sonar-lcov.mjs collect --runner relay --allow-test-failures --out .runtime/coverage/relay.lcov
+
+      - name: Upload root LCOV artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sonar-lcov-root
+          path: .runtime/coverage/*.lcov
+          retention-days: 1
+          if-no-files-found: error
+
+  coverage-desktop:
+    name: coverage-desktop (${{ matrix.shard }}/3)
+    needs: prep
+    if: needs.prep.outputs.has_sonar == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: Setup Node
+        uses: ./.github/actions/setup-node-ci
+
+      - name: Read the repository Rust toolchain
+        id: rust-pin
+        shell: bash
+        run: echo "version=$(sed -n 's/^channel = "\([^" ]*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: ${{ steps.rust-pin.outputs.version }}
+
+      - name: Resolve Electron download key
+        id: electron-key
+        shell: bash
+        run: |
+          key=$(node scripts/dependency-lock-cache-key.mjs apps/desktop/package-lock.json)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the Electron download
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/electron
+            ~/Library/Caches/electron
+            ~/AppData/Local/electron/Cache
+          key: electron-${{ runner.os }}-${{ runner.arch }}-${{ steps.electron-key.outputs.key }}
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm_ci() {
+            local attempt
+            for attempt in 1 2 3; do
+              npm ci "$@" --prefer-offline --no-audit --no-fund && return 0
+              echo "npm ci $* failed (attempt ${attempt}/3)" >&2
+              sleep $((attempt * 10))
+            done
+            return 1
+          }
+          { npm_ci --prefix apps/desktop && node apps/desktop/node_modules/electron/install.js; } &
+          desktop_pid=$!
+          npm_ci --ignore-scripts &
+          root_pid=$!
+          status=0
+          wait "$desktop_pid" || status=1
+          wait "$root_pid" || status=1
+          exit "$status"
+
+      - name: Resolve the version-neutral main-native Cargo key
+        id: main-native-key
+        shell: bash
+        run: |
+          key=$(node scripts/cargo-cache-key.mjs native/core/Cargo.toml native/easyhub-main-native/Cargo.lock)
+          test -n "$key"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the compiled main native module
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/easyhub-main-native/target
+          key: main-native-cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-pin.outputs.version }}-${{ steps.main-native-key.outputs.key }}-${{ hashFiles('native/easyhub-main-native/Cargo.toml', 'native/easyhub-main-native/.cargo/config.toml') }}-${{ hashFiles('native/easyhub-main-native/src/**', 'native/core/crates/easyhub-browser-rules/**', 'native/core/crates/easyhub-js/**', 'native/core/vendor/icu_collator/**') }}
+          restore-keys: main-native-cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust-pin.outputs.version }}-${{ steps.main-native-key.outputs.key }}-${{ hashFiles('native/easyhub-main-native/Cargo.toml', 'native/easyhub-main-native/.cargo/config.toml') }}-
+
+      - name: Build main native test module
+        shell: bash
+        run: node apps/desktop/scripts/build-test-native.mjs
+
+      - name: Collect desktop fast LCOV (shard ${{ matrix.shard }}/3)
+        shell: bash
+        run: node scripts/ci/sonar-lcov.mjs collect --runner desktop --shard ${{ matrix.shard }}/3 --allow-test-failures --out .runtime/coverage/desktop-${{ matrix.shard }}.lcov
+
+      - name: Upload desktop shard LCOV artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sonar-lcov-desktop-${{ matrix.shard }}
+          path: .runtime/coverage/desktop-${{ matrix.shard }}.lcov
+          retention-days: 1
+          if-no-files-found: error
+
+  sonarcloud:
+    name: sonarcloud
+    needs: [prep, coverage-root, coverage-desktop]
+    if: needs.prep.outputs.has_sonar == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
           fetch-depth: 0
@@ -39,50 +230,36 @@ jobs:
           submodules: false
 
       - name: Setup Node
-        if: ${{ env.HAS_SONAR == 'true' }}
         uses: ./.github/actions/setup-node-ci
 
-      - name: Install Office text-metrics fonts
-        if: ${{ env.HAS_SONAR == 'true' }}
-        uses: ./.github/actions/apt-packages
+      - name: Download LCOV artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          packages: fonts-liberation fonts-crosextra-carlito fonts-nanum
+          pattern: sonar-lcov-*
+          path: .runtime/coverage-parts
 
-      - name: Install dependencies
-        if: ${{ env.HAS_SONAR == 'true' }}
+      - name: Merge LCOV reports
         shell: bash
         run: |
           set -euo pipefail
-          for attempt in 1 2 3; do
-            npm ci --ignore-scripts --prefer-offline --no-audit --no-fund && exit 0
-            echo "npm ci failed (attempt ${attempt}/3)" >&2
-            sleep $((attempt * 10))
-          done
-          exit 1
-
-      - name: Generate JS/TS LCOV coverage
-        if: ${{ env.HAS_SONAR == 'true' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          npm test -- --lcov .runtime/coverage/lcov.info
+          node scripts/ci/sonar-lcov.mjs merge --out .runtime/coverage/lcov.info .runtime/coverage-parts/*/*.lcov
           test -s .runtime/coverage/lcov.info
 
       - name: Read package version
         id: version
-        if: ${{ env.HAS_SONAR == 'true' }}
+        shell: bash
         run: |
           version="$(jq -er .version package.json)"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
 
       # Pass package.json version so SonarCloud's previous_version New Code Period advances on
-      # releases instead of staying pinned to the initial scan. JS/TS LCOV is uploaded via
-      # sonar.javascript.lcov.reportPaths=.runtime/coverage/lcov.info; keep sonar.qualitygate.wait=true
-      # off until the first live upload confirms the Quality Gate verdict across JS/TS and Rust new code.
+      # releases instead of staying pinned to the initial scan. Merged JS/TS LCOV is declared in
+      # sonar-project.properties (sonar.javascript.lcov.reportPaths=.runtime/coverage/lcov.info).
       - name: SonarCloud scan
-        if: ${{ env.HAS_SONAR == 'true' }}
         uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
         with:
-          args: -Dsonar.projectVersion=${{ steps.version.outputs.version }}
+          args: >
+            -Dsonar.projectVersion=${{ steps.version.outputs.version }}
+            -Dsonar.qualitygate.wait=true
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}

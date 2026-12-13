@@ -59,7 +59,11 @@ function laneHasTranscript(sessionId: string): boolean {
 
 /** A pane can open a session the Agents surface already observes, without changing the visible subscription set. */
 export function recoverCachedSessionFrame(sessionId: string): void {
-  if (!authoritativeLane(sessionId)) window.easyhubDesktop?.resyncSessionState?.(sessionId, { cachedOnly: true });
+  if (!authoritativeLane(sessionId)) {
+    void Promise.resolve(window.easyhubDesktop?.resyncSessionState?.(sessionId, { cachedOnly: true })).catch(
+      () => undefined
+    );
+  }
 }
 
 function linkSyncPending(): boolean {
@@ -171,11 +175,9 @@ async function fetchSessionWithRetries(
     }
     if (accepted) {
       if (!authoritativeLane(sessionId)) {
-        try {
-          window.easyhubDesktop?.resyncSessionState?.(sessionId);
-        } catch {
-          // A closed bridge remains recoverable through the pane's Retry UI.
-        }
+        // A closed bridge remains recoverable through the pane's Retry UI.
+        const resync = async (): Promise<unknown> => window.easyhubDesktop?.resyncSessionState?.(sessionId);
+        void resync().catch(() => undefined);
       }
       return true;
     }

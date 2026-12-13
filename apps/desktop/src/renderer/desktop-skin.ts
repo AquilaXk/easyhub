@@ -491,7 +491,7 @@ function extractColors(image: HTMLImageElement): {
   }
   const binColor = (bin: (typeof bins)[number]) =>
     hslToHex(bin.h / bin.weight, Math.max(0.55, Math.min(0.85, bin.s / bin.weight)), 0.55);
-  const best = bins.reduce((top, bin) => (bin.weight > top.weight ? bin : top));
+  const best = bins.reduce((top, bin) => (bin.weight > top.weight ? bin : top), bins[0]);
   const accent = best.weight === 0 ? FALLBACK_ACCENT : binColor(best);
   // Up to four distinct hues, strongest first; the first is the accent.
   const swatches = bins

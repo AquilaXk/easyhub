@@ -724,9 +724,7 @@ function StudioPaneSurface({
                   <StudioCleanupBar
                     selecting={selecting}
                     visibleCount={visibleAssets.length}
-                    onCleanUp={(filter, confirmText) =>
-                      void Promise.resolve(cleanUp(filter, confirmText)).then(recountBoards)
-                    }
+                    onCleanUp={(filter, confirmText) => cleanUp(filter, confirmText).then(recountBoards)}
                   />
                 }
                 modelLabel={modelLabelOf}

@@ -420,7 +420,7 @@ export function parseSessionDiff(
       parsedResults.set(key, parsed);
       return parsed;
     });
-    running.finally(() => parsing.delete(key));
+    void running.finally(() => parsing.delete(key)).catch(() => undefined);
     parsing.set(key, running);
   }
   return running;

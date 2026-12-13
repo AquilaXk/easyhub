@@ -245,7 +245,7 @@ export function useSessionPrefetch(
       requestIdleCallback?: (callback: () => void, options?: { timeout?: number }) => number;
       cancelIdleCallback?: (handle: number) => void;
     };
-    const warm = () => sessionIds.forEach(requestPrefetch);
+    const warm = () => sessionIds.forEach((sessionId) => requestPrefetch(sessionId));
     const idle = host.requestIdleCallback?.(warm, { timeout: 800 });
     const timer = idle === undefined ? window.setTimeout(warm, 160) : 0;
     return () => {

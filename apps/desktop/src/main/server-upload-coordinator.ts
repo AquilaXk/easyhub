@@ -262,21 +262,17 @@ export class ServerUploadCoordinator {
         reject(new Error('The server did not answer an upload request in time.'));
       }, this.#deadlineMs);
       gen.calls.add(sent);
-      try {
-        gen.client.call(method, params).then(
-          (value) => {
-            sent.end();
-            resolve(value);
-          },
-          (error: unknown) => {
-            sent.end();
-            reject(error);
-          }
-        );
-      } catch (error) {
-        sent.end();
-        reject(error);
-      }
+      const invoke = async (): Promise<unknown> => gen.client.call(method, params);
+      void invoke().then(
+        (value) => {
+          sent.end();
+          resolve(value);
+        },
+        (error: unknown) => {
+          sent.end();
+          reject(error);
+        }
+      );
     });
     return sent;
   }

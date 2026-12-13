@@ -158,7 +158,7 @@ export function capturedGeometry(
       const bestRatio = best.width / Math.max(1, best.height);
       const bestError = Math.abs(bestRatio - actualAspectRatio) / Math.max(0.0001, bestRatio);
       return candidateError < bestError ? candidate : best;
-    });
+    }, geometry);
   }
   return { ...geometry };
 }

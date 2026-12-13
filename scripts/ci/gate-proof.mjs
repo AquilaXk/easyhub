@@ -43,7 +43,7 @@ const VERSIONED = new Set([
 const CHANGELOG = /^(?:CHANGELOG\.md|changelog\/[^/]+\.md)$/;
 // A manifest's version line may carry a comment, which compiles to nothing.
 const VERSION_LINE = /^(?:\s*"version": "\d+\.\d+\.\d+",?|version = "\d+\.\d+\.\d+"(?: #.*)?)$/;
-const CHANGELOG_LINE = /^(?:|## Unreleased|## v\d+\.\d+\.\d+ - \d{4}-\d{2}-\d{2})$/;
+const CHANGELOG_LINE = /^(?:## Unreleased|## v\d+\.\d+\.\d+ - \d{4}-\d{2}-\d{2})?$/;
 
 /**
  * Why the difference between two commits is more than a release stamp; none when it is one.

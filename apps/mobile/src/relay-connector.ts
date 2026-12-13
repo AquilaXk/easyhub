@@ -153,7 +153,7 @@ export function createRelayConnector(deps: RelayConnectorDeps): RelayConnector {
     silentFor: (windowMs) => state.current?.silentFor(windowMs) ?? true,
     suspend: () => {
       suspended = true;
-      hold();
+      void hold();
       state.current?.suspend();
       // A socket parked on `desktop-gone` has no session; the background ends it too.
       closeParked(state, CLOSE_NORMAL, 'background');
@@ -171,7 +171,7 @@ export function createRelayConnector(deps: RelayConnectorDeps): RelayConnector {
         state.parked = null;
         const ws = reuse?.ws ?? deps.createSocket(deps.socketUrl(target));
         ws.binaryType = 'arraybuffer';
-        new RelaySession({ state, deps, ws, pairing: deps.pairing(target), reuse, sink, resolve, reject });
+        RelaySession.start({ state, deps, ws, pairing: deps.pairing(target), reuse, sink, resolve, reject });
       });
     },
   };

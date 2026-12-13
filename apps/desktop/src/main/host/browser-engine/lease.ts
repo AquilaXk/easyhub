@@ -293,7 +293,7 @@ export function createLeases(
 
     onUserInput(pageId, reason) {
       // Like the queue's interrupt: an input other than the pointer's own lets go of a pressed pointer.
-      if (!closed) take(pageId, reason, false);
+      if (!closed) void take(pageId, reason, false);
     },
 
     executeLocal(pageId, operation, options) {
@@ -341,7 +341,7 @@ export function createLeases(
     },
 
     hold(pageId, reason) {
-      take(pageId, reason, false);
+      void take(pageId, reason, false);
       const page = state(pageId);
       page.holds += 1;
       let released = false;

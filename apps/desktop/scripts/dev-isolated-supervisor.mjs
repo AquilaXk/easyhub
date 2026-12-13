@@ -706,7 +706,7 @@ async function main() {
     const controlPort = controlServer.address().port;
 
     // Event-driven lifecycle bounds: idle timeout, TTL, owner-process exit, session scratch removal.
-    resetIdle();
+    await resetIdle();
     if (Number.isFinite(ttlMs) && ttlMs > 0) {
       ttlTimer = setTimeout(() => void shutdown('ttl-expired'), ttlMs);
       ttlTimer.unref?.();

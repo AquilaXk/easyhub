@@ -150,7 +150,7 @@ function rustListingProblems({ manifest, plan, rustLists, byName, listings, expe
           ...testAts,
           ...Object.values(variant.profileLegs ?? {})
             .flat()
-            .map(at),
+            .map((ref) => at(ref)),
         ]),
       ].sort();
       consider(
@@ -372,7 +372,7 @@ function runsReplacementProblems({ tuple, key, passed, plan, context, at, fail }
  */
 function runOf(plan, at, where) {
   const variant = (plan.rust?.variants ?? []).find((entry) => entry.testLegs.map(at).includes(where));
-  return variant ? [...variant.testLegs, ...Object.values(variant.profileLegs ?? {}).flat()].map(at) : [where];
+  return variant ? [...variant.testLegs, ...Object.values(variant.profileLegs ?? {}).flat()].map((ref) => at(ref)) : [where];
 }
 
 /** The case is a child process of these tests: each must pass in the run that reported the child. */

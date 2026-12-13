@@ -93,7 +93,7 @@ export function planShards(lanes, budget) {
       estimate: 0,
     }));
     for (const item of items) {
-      const bin = bins.reduce((least, candidate) => (candidate.estimate < least.estimate ? candidate : least));
+      const bin = bins.reduce((least, candidate) => (candidate.estimate < least.estimate ? candidate : least), bins[0]);
       bin.files.push(...item.files);
       bin.estimate += item.estimate;
     }

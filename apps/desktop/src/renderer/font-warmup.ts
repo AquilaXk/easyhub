@@ -8,12 +8,12 @@ const LOCAL_WARMUP_BATCH = 12;
 // The first screen's own transfers own the link until then.
 const REMOTE_WARMUP_DELAY_MS = 3_000;
 
-function loadFace(face: FontFace): Promise<unknown> {
+async function loadFace(face: FontFace): Promise<unknown> {
   try {
-    return face.load().catch(() => undefined);
+    return await face.load();
   } catch {
     // A single broken face must not stop the warmup.
-    return Promise.resolve();
+    return undefined;
   }
 }
 

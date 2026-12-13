@@ -165,6 +165,12 @@ export default function RichMarkdownEditor(props: RichMarkdownEditorProps) {
   };
 
   function liveHandlers() {
+    const scheduleBubbleHide = () => {
+      if (hoverTimer.current) clearTimeout(hoverTimer.current);
+      hoverTimer.current = setTimeout(() => {
+        setLinkBubble((current) => (current?.source === 'hover' ? null : current));
+      }, HOVER_HIDE_MS);
+    };
     return {
       refreshHistory,
       reportUnsupported: (reason: string) => props.onUnsupported(reason),
@@ -228,15 +234,10 @@ export default function RichMarkdownEditor(props: RichMarkdownEditorProps) {
       },
       unhover(event: MouseEvent): boolean {
         if (!(event.target as Element | null)?.closest?.('a[href]')) return false;
-        this.scheduleBubbleHide();
+        scheduleBubbleHide();
         return false;
       },
-      scheduleBubbleHide() {
-        if (hoverTimer.current) clearTimeout(hoverTimer.current);
-        hoverTimer.current = setTimeout(() => {
-          setLinkBubble((current) => (current?.source === 'hover' ? null : current));
-        }, HOVER_HIDE_MS);
-      },
+      scheduleBubbleHide,
       // Every edit reaches the model at once: nothing waits in the editor for
       // a change made elsewhere to overwrite, and the dirty state is current.
       update(transaction: Transaction) {

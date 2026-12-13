@@ -308,7 +308,9 @@ export const buildModelProviderItems = (models, currentRoute = null, providerNam
   return orderedProviders.map((provider) => {
     const providerModels = providers.get(provider) || [];
     const currentModel =
-      currentRoute?.provider === provider ? providerModels.find((model) => model.id === currentRoute.model) : null;
+      currentRoute && currentRoute.provider === provider
+        ? providerModels.find((model) => model.id === currentRoute.model)
+        : null;
     return {
       value: `provider:${provider}`,
       label: resolveProviderDisplayName(provider, providerNames),

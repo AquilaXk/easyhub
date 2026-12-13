@@ -186,7 +186,10 @@ function stepTicks(from: number, to: number, step: AxisStep, limit = Number.POSI
   };
   while (phase() % step.size) advance(1);
   const times: number[] = [];
-  for (; date.getTime() < to && times.length <= limit; advance(step.size)) times.push(date.getTime());
+  while (date.getTime() < to && times.length <= limit) {
+    times.push(date.getTime());
+    advance(step.size);
+  }
   return times;
 }
 

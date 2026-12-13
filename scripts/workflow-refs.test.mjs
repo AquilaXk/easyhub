@@ -135,8 +135,10 @@ test('sonarcloud.yml pins every action by commit hash, disables npm download cac
   const props = read('sonar-project.properties');
   const lcovPath = /^sonar\.javascript\.lcov\.reportPaths=(.+)$/m.exec(props)?.[1]?.trim();
   assert.ok(lcovPath, 'sonar-project.properties sets sonar.javascript.lcov.reportPaths');
+  assert.match(workflow, /prepareOfficeFonts/, 'sonarcloud.yml provisions Noto Office fonts for Office text-metrics tests');
   assert.ok(
-    workflow.includes(`npm test -- --lcov ${lcovPath}`) && workflow.includes(`test -s ${lcovPath}`),
+    (workflow.includes(`npm test -- --lcov ${lcovPath}`) || workflow.includes(`sonar-lcov.mjs merge --out ${lcovPath}`)) &&
+      workflow.includes(`test -s ${lcovPath}`),
     `sonarcloud.yml generates and checks non-empty ${lcovPath}`
   );
 });

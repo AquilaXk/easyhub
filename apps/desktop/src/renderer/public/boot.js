@@ -501,9 +501,14 @@ if (easyhubInstalledApp) {
           const failedUrl = String(target.src || target.href);
           if (sessionStorage.getItem('easyhub.shell-recovered') !== failedUrl && window.caches) {
             sessionStorage.setItem('easyhub.shell-recovered', failedUrl);
-            caches.delete('easyhub-shell-v1').then(() => {
-              location.reload();
-            });
+            void caches.delete('easyhub-shell-v1').then(
+              () => {
+                location.reload();
+              },
+              () => {
+                location.reload();
+              }
+            );
             return;
           }
         } catch (recoveryError) {

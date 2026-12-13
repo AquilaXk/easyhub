@@ -50,7 +50,7 @@ export const DEVELOPER_SECTIONS = Object.freeze([
 
 function findOption(matches) {
   for (const section of DEVELOPER_SECTIONS) {
-    const option = section.options.find(matches);
+    const option = section.options.find((entry) => matches(entry));
     if (option) return option;
   }
   return null;

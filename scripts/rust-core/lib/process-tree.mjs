@@ -138,7 +138,7 @@ export function spawnTree(program, args, options = {}) {
   if (signal) {
     const abort = () =>
       endTree(child).catch((error) => child.emit('error', Object.assign(error, { code: 'ETREEHELPER' })));
-    if (signal.aborted) abort();
+    if (signal.aborted) void abort();
     else {
       signal.addEventListener('abort', abort, { once: true });
       child.once('close', () => signal.removeEventListener('abort', abort));
@@ -202,8 +202,9 @@ export async function endTree(child, { deadlineMs = KILL_DEADLINE_MS } = {}) {
         ),
       deadlineMs
     );
-    Promise.all([gone(child) || new Promise((resolveExit) => child.once('exit', resolveExit)), child.treeRecord]).then(
-      resolveFinished
+    void Promise.all([gone(child) || new Promise((resolveExit) => child.once('exit', resolveExit)), child.treeRecord]).then(
+      resolveFinished,
+      reject
     );
   }).finally(() => clearTimeout(timer));
   try {
@@ -347,7 +348,7 @@ export function runTree(
     try {
       onSpawn?.(child);
     } catch (error) {
-      fail(`${label}: the onSpawn callback threw: ${error.message}`);
+      void fail(`${label}: the onSpawn callback threw: ${error.message}`);
     }
     if (deadlineAfter && !ending) {
       try {
@@ -355,7 +356,7 @@ export function runTree(
           fail(`${label}: deadline trigger failed: ${error.message}`)
         );
       } catch (error) {
-        fail(`${label}: deadline trigger failed: ${error.message}`);
+        void fail(`${label}: deadline trigger failed: ${error.message}`);
       }
     }
   });

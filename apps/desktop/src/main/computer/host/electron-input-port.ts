@@ -101,11 +101,10 @@ async function attachedOperation<T>(
       held.delete(identity);
       drained.add(identity);
       if (!contents.isDestroyed()) {
-        try {
-          handOver(receipt.method, receipt.release);
-        } catch {
-          // A renderer whose debugger is gone holds nothing any more.
-        }
+        // A renderer whose debugger is gone holds nothing any more.
+        // Run handOver synchronously so its reply is added to `pending` before `Promise.all(pending)` / `cdp.detach()`.
+        const releaseHeld = async (): Promise<unknown> => handOver(receipt.method, receipt.release);
+        void releaseHeld().catch(() => undefined);
       }
     }
   };

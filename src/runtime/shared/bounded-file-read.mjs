@@ -132,7 +132,7 @@ export function readBoundedFile(
       reason,
       ...meta,
       size,
-      limit: reason === 'budget' ? budget.total : maxBytes,
+      limit: reason === 'budget' && budget ? budget.total : maxBytes,
     });
     if (fstat.size > maxBytes) return omitted('oversized');
     if (!classifyOnly && budget && fstat.size > budget.remaining) return omitted('budget');

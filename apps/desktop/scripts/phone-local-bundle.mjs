@@ -102,10 +102,12 @@ async function session(target, reload) {
       waiting.delete(m.id);
       return;
     }
-    if (m.method === 'Fetch.requestPaused') handle(m);
+    if (m.method === 'Fetch.requestPaused') void handle(m).catch(() => {});
     if (m.method === 'Target.attachedToTarget') {
       const sid = m.params.sessionId;
-      send('Fetch.enable', { patterns: [pattern] }, sid).then(() => send('Runtime.runIfWaitingForDebugger', {}, sid));
+      void send('Fetch.enable', { patterns: [pattern] }, sid)
+        .then(() => send('Runtime.runIfWaitingForDebugger', {}, sid))
+        .catch(() => {});
     }
   });
   const closed = new Promise((r) => ws.addEventListener('close', r, { once: true }));

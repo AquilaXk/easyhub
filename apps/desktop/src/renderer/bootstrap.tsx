@@ -77,19 +77,17 @@ defaultSessionLaneStore.start();
 holdStartupReads();
 
 const nativeDesktop = isNativeDesktopWindow();
-let criticalFontsReady: Promise<unknown> = Promise.resolve();
-try {
-  criticalFontsReady = Promise.allSettled([
-    // Pretendard's dynamic subset splits Hangul away from its Latin face.
-    // Supplying Korean text starts a Hangul range before React's first layout.
-    document.fonts.load('400 15px "Pretendard Variable"', '한글'),
-    // The mono face is part of every first paint (code, terminal), so browsers
-    // start it here too.
-    document.fonts.load('400 13px "JetBrains Mono Variable"'),
-  ]);
-} catch {
-  /* font swap stays a cosmetic fallback */
-}
+const loadCriticalFont = async (font: string, text?: string): Promise<unknown> =>
+  text === undefined ? document.fonts.load(font) : document.fonts.load(font, text);
+/* font swap stays a cosmetic fallback */
+const criticalFontsReady: Promise<unknown> = Promise.allSettled([
+  // Pretendard's dynamic subset splits Hangul away from its Latin face.
+  // Supplying Korean text starts a Hangul range before React's first layout.
+  loadCriticalFont('400 15px "Pretendard Variable"', '한글'),
+  // The mono face is part of every first paint (code, terminal), so browsers
+  // start it here too.
+  loadCriticalFont('400 13px "JetBrains Mono Variable"'),
+]);
 
 // Hand the browser's pre-React gate to the same in-app boot cover as Desktop.
 // A timer or navigation signal must not expose unfinished catalogs, layout or

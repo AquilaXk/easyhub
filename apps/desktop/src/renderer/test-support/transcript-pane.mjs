@@ -76,7 +76,7 @@ export async function mountTranscriptPane(t) {
         () => undefined
       );
       reading.add(tracked);
-      tracked.finally(() => reading.delete(tracked));
+      void tracked.finally(() => reading.delete(tracked));
       return read;
     },
     visualizeCommand: async () => undefined,

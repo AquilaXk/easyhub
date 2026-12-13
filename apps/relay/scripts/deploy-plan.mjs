@@ -13,7 +13,7 @@ const defaultStatePath = join(relayDir, '.cache', 'deploy-state.json');
 const defaultPlanPath = join(relayDir, '.cache', 'deploy-plan.json');
 const desktopPackageManifest = join(desktopDir, 'package.json');
 const ignoredSource =
-  /(?:^|[\\/])(?:node_modules|out|dist|target|\.cache|\.runtime)(?:[\\/]|$)|(?:^|[\\/]).*\.(?:test|spec)\.[^.]+$/i;
+  /(?:^|[\\/])(?:node_modules|out|dist|target|\.cache|\.runtime)(?:[\\/]|$)|(?:(?:^|[\\/]).*\.(?:test|spec)\.[^.]+$)/i;
 
 export const rendererInputs = [
   join(desktopDir, 'src', 'renderer'),

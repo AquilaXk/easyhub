@@ -139,4 +139,4 @@ function isMain() {
   }
 }
 
-if (isMain()) main();
+if (isMain()) await main();

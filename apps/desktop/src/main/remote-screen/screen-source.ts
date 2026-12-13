@@ -733,7 +733,7 @@ export function createRemoteScreenSource(deps: ScreenSourceDeps): RemoteScreenSo
         // Release step still running (the host is still the session's):
         // a hung helper is killed, every pending send abandoned.
         if (host) {
-          host.kill();
+          void Promise.resolve(host.kill()).catch(() => undefined);
           router.abandon();
         }
         for (const wake of [...deadline.waiters]) wake();

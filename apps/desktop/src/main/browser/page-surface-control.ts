@@ -26,7 +26,7 @@ function requestLeave(
   repeat?: () => boolean | Promise<boolean>
 ): void {
   if (host.leave) host.leave.request(guest, run, repeat);
-  else run();
+  else void Promise.resolve(run()).catch(() => undefined);
 }
 
 /** Step back (-1) or forward (1) in the page's history; false when there is

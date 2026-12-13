@@ -3,7 +3,6 @@
 - Publish the `effort-judge-v7` model release assets (`model.onnx`, `tokenizer.json`, `calibration.json` referenced by `src/runtime/effort-judge/model-manifest.json`) and set repository variable `CHECK_EFFORT_JUDGE=true` when shipping the effort-judge model.
 - Keep the push Release Gate on `main` green so a Deploy reuses its verdict (the gate proof) and runs only the release jobs instead of the whole 2-3 hour gate.
 - Run a Deploy rehearsal (`rehearsal=true`) before each release that changes the release workflows or native assets; it publishes nothing.
-- Confirm live SonarCloud `new_coverage > 0%` from the `.runtime/coverage/lcov.info` upload in `.github/workflows/sonarcloud.yml` (and tune coverage scope or add Rust/desktop LCOV if the Quality Gate stays below threshold), then enable `-Dsonar.qualitygate.wait=true`.
 - Compile-verify `EasyHubDownloadHandler` in `apps/mobile/ios/App/App/EasyHubNativeBridge.swift` in Xcode once Apple signing is set up.
 - Give the darwin-x64 lanes a new runner before GitHub retires `macos-15-intel` (`release.yml:781,796`, `build-runtime.yml:109`, and `smoke-runtime.yml:51`).
 - Add the Apple (`MAC_CERTIFICATE_*`, `APPLE_API_*`, `IOS_DIST_*`) and Firebase secrets, then ship the mobile apps with Deploy `mobile=auto`; the first release skips mobile and packages macOS unsigned.

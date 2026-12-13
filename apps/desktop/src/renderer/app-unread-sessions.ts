@@ -193,11 +193,9 @@ export function useUnreadSessions({
   const publishRead = useCallback((row: DesktopSessionSummary, messageCount: number, consumedUnread: boolean) => {
     const markSessionRead = window.easyhubDesktop?.markSessionRead;
     if (typeof markSessionRead !== 'function' || !shouldPublishSessionRead(row, messageCount, consumedUnread)) return;
-    try {
-      void Promise.resolve(markSessionRead(row.id, messageCount, consumedUnread)).catch(() => undefined);
-    } catch {
-      // The local cursor remains the fallback when the host lane is unavailable.
-    }
+    // The local cursor remains the fallback when the host lane is unavailable.
+    const invoke = async (): Promise<unknown> => markSessionRead(row.id, messageCount, consumedUnread);
+    void invoke().catch(() => undefined);
   }, []);
 
   const reconcileUnreadSessions = useCallback(

@@ -877,7 +877,7 @@ impl McpServerConfig {
     /// credentials: what must never reach a model-visible message or a log.
     pub fn secret_values(&self) -> Vec<String> {
         static CREDENTIAL_NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"(?i)auth|cookie|token|secret|pass(word|wd)?|api[-_]?key|private[-_]?key|signature|credential|session|(^|[-_])key$")
+            regex::Regex::new(r"(?i)auth|cookie|token|secret|pass(word|wd)?|api[-_]?key|private[-_]?key|signature|credential|session|(?:(?:^|[-_])key$)")
                 .expect("a valid pattern")
         });
         let mut out = Vec::new();

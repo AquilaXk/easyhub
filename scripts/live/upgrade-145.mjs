@@ -131,7 +131,7 @@ export function loadVector(dir, { exists = existsSync, read = readJson } = {}) {
     const hosts = read(join(profile, 'remote-hosts.json')).hosts;
     if (!Array.isArray(hosts))
       throw new Error('synthetic remote-hosts.json: hosts must be an array to derive expectations');
-    expect.remoteHostRecords = hosts.map(expectedRemoteHost);
+    expect.remoteHostRecords = hosts.map((row, index) => expectedRemoteHost(row, index));
   }
   if (!expect.restore && exists(join(profile, 'server-windows.json')))
     expect.restore = { enabled: read(join(profile, 'server-windows.json')).enabled !== false };

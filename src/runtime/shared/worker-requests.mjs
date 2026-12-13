@@ -214,7 +214,7 @@ export function createWorkerRequestPool(url, { size, idleExitMs = 0, ...options 
     unanswered: 0,
   }));
   function request(payload, requestOptions) {
-    const member = members.reduce((best, next) => (next.unanswered < best.unanswered ? next : best));
+    const member = members.reduce((best, next) => (next.unanswered < best.unanswered ? next : best), members[0]);
     member.unanswered += 1;
     return member.request(payload, requestOptions).finally(() => {
       member.unanswered -= 1;

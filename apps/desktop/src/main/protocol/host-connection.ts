@@ -88,12 +88,8 @@ export function createHostConnection(source: Source, onFault: HostFault = () => 
       // Answered only on the connection that asked, while the request still runs there.
       const answering = (): boolean => !abort.signal.aborted && source.client() === live;
       // A handler that throws before it returns its promise failed as one that rejects does: the request is answered.
-      let running: Promise<unknown>;
-      try {
-        running = Promise.resolve(handler(params, abort.signal));
-      } catch (error) {
-        running = Promise.reject(error);
-      }
+      const invoke = async (): Promise<unknown> => handler(params, abort.signal);
+      const running = invoke();
       void running
         .then(
           (result) => {

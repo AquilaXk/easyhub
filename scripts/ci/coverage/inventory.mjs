@@ -35,7 +35,7 @@ const PY_NAME = /(?:^|\/)test_[^/]*\.py$|_test\.py$/;
 // Diagnostic only (docs/testing.md): the source with comments removed, searched for a direct load of a test runner.
 const LOADS_RUNNER = {
   node: {
-    comments: /\/\*[\s\S]*?\*\/|(?<![:'"`\\])\/\/.*$/gm,
+    comments: /\/\*[\s\S]*?\*\/|(?:(?<![:'"`\\])\/\/.*$)/gm,
     loads:
       /(?:from|import)\s+['"](?:node:)?test['"]|require\(\s*['"](?:node:)?test['"]\s*\)|import\(\s*['"](?:node:)?test['"]\s*\)/,
   },

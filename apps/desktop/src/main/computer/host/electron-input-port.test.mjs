@@ -282,3 +282,52 @@ test("the desktop host's endpoint latches: one kept across Off and On refuses, a
   assert.deepEqual(contents.inserted, ['new']);
   kept.close();
 });
+
+test('exit drain awaits asynchronous release replies before detaching the debugger', async () => {
+  const events = [];
+  let attached = false;
+  const contents = {
+    isDestroyed: () => false,
+    insertText: async () => undefined,
+    debugger: {
+      isAttached: () => attached,
+      attach() {
+        attached = true;
+        events.push('attach');
+      },
+      detach() {
+        attached = false;
+        events.push('detach');
+      },
+      sendCommand(_method, params) {
+        events.push(`send-start:${params.type}`);
+        return new Promise((resolve) =>
+          setTimeout(() => {
+            events.push(`send-done:${params.type}`);
+            resolve(undefined);
+          }, 10)
+        );
+      },
+    },
+  };
+  const endpoint = scope();
+  await runRendererInput(contents, endpoint, async ({ send }) => {
+    await send(contents, 'Input.dispatchKeyEvent', {
+      type: 'rawKeyDown',
+      key: 'Shift',
+      code: 'ShiftLeft',
+      windowsVirtualKeyCode: 16,
+      nativeVirtualKeyCode: 16,
+      modifiers: 0,
+    });
+  });
+  assert.equal(attached, false);
+  assert.deepEqual(events, [
+    'attach',
+    'send-start:rawKeyDown',
+    'send-done:rawKeyDown',
+    'send-start:keyUp',
+    'send-done:keyUp',
+    'detach',
+  ]);
+});

@@ -89,24 +89,24 @@ thread_local! {
     static CODEX_PROBE: std::cell::RefCell<Option<CapturedVersion>> = const { std::cell::RefCell::new(None) };
 }
 
-struct SourceProbe(Option<CapturedVersion>);
+struct SourceProbe(Option<Option<CapturedVersion>>);
 
 impl SourceProbe {
     fn enter() -> Self {
-        Self(CODEX_PROBE.with(|slot| slot.borrow_mut().replace(None)))
+        Self(Some(CODEX_PROBE.with(|slot| slot.borrow_mut().replace(None))))
     }
 
     fn finish(mut self) -> CapturedVersion {
-        let previous = self.0.take();
-        let captured = CODEX_PROBE.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), previous)).flatten();
-        std::mem::forget(self);
-        captured
+        let previous = self.0.take().unwrap_or(None);
+        CODEX_PROBE.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), previous)).flatten()
     }
 }
 
 impl Drop for SourceProbe {
     fn drop(&mut self) {
-        CODEX_PROBE.with(|slot| *slot.borrow_mut() = self.0.take());
+        if let Some(previous) = self.0.take() {
+            CODEX_PROBE.with(|slot| *slot.borrow_mut() = previous);
+        }
     }
 }
 

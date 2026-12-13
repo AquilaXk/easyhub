@@ -56,7 +56,7 @@ function parseArgs(argv) {
     if (value === undefined || value.startsWith('--')) throw new Error(`--${name} needs a value`);
     out[name] = value;
   }
-  if (!out.core === !out.easyhubd) throw new Error('give exactly one of --core and --easyhubd');
+  if (Boolean(out.core) === Boolean(out.easyhubd)) throw new Error('give exactly one of --core and --easyhubd');
   return out;
 }
 

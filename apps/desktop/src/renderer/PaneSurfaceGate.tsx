@@ -121,7 +121,7 @@ export function scheduleStableSurfaceCommit(commit: () => void): () => void {
     if (cancelled) return;
     try {
       const fontsReady = document.fonts?.ready;
-      if (fontsReady) {
+      if (fontsReady != null) {
         await Promise.race([
           Promise.resolve(fontsReady).catch(() => undefined),
           new Promise<void>((resolve) => {

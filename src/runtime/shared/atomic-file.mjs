@@ -75,9 +75,9 @@ function _drainAdaptiveFileIo() {
     const clock = _ioClock;
     const startedAt = clock.now();
     const loopActiveAt = clock.loopActiveMs();
-    Promise.resolve()
+    void Promise.resolve()
       .then(item.run)
-      .then(item.resolve, item.reject)
+      .then(item.resolve, (error) => item.reject(error))
       .finally(() => {
         const elapsed = clock.now() - startedAt;
         const loopBusy = clock.loopActiveMs() - loopActiveAt;

@@ -382,7 +382,7 @@ function summarizeWebToolArgs(normalized, a, max) {
       return quoted(a.query || a.keywords || '', max);
     case 'load_tool': {
       const selected = [...splitToolSearchSelection(a.names), ...splitToolSearchSelection(a.select)];
-      if (selected.length) return truncateToolText(selected.map(displayToolSearchTarget).join(', '), max);
+      if (selected.length) return truncateToolText(selected.map((item) => displayToolSearchTarget(item)).join(', '), max);
       return quoted(firstText(a.query, a.q, a.text), max);
     }
     case 'web_fetch':
@@ -559,8 +559,8 @@ export function toolLoadingTargets(name, args = {}) {
   if (!parsed || typeof parsed !== 'object') return [];
   let selected = [];
   if (normalized === 'load_tool') {
-    selected = [...splitToolSearchSelection(parsed.names), ...splitToolSearchSelection(parsed.select)].map(
-      displayToolSearchTarget
+    selected = [...splitToolSearchSelection(parsed.names), ...splitToolSearchSelection(parsed.select)].map((item) =>
+      displayToolSearchTarget(item)
     );
   } else if (['skill', 'skill_execute', 'skill_view', 'use_skill'].includes(normalized)) {
     selected = [

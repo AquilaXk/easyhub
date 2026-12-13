@@ -476,28 +476,24 @@ let terminalMonoRefreshArmed = false;
 function armTerminalMonoRefresh() {
   if (terminalMonoRefreshArmed) return;
   terminalMonoRefreshArmed = true;
-  try {
-    void document.fonts
-      .load('400 13px "JetBrains Mono Variable"')
-      .then(() => {
-        for (const view of terminalViews.values()) {
-          try {
-            view.webgl?.clearTextureAtlas();
-          } catch {
-            /* atlas rebuilds lazily */
-          }
-          try {
-            if (!view.followSize) view.fit.fit();
-            view.term.refresh(0, Math.max(0, view.term.rows - 1));
-          } catch {
-            /* a detached terminal refits on its next mount */
-          }
+  void Promise.resolve()
+    .then(() => document.fonts?.load('400 13px "JetBrains Mono Variable"'))
+    .then(() => {
+      for (const view of terminalViews.values()) {
+        try {
+          view.webgl?.clearTextureAtlas();
+        } catch {
+          /* atlas rebuilds lazily */
         }
-      })
-      .catch(() => undefined);
-  } catch {
-    /* font readiness stays cosmetic */
-  }
+        try {
+          if (!view.followSize) view.fit.fit();
+          view.term.refresh(0, Math.max(0, view.term.rows - 1));
+        } catch {
+          /* a detached terminal refits on its next mount */
+        }
+      }
+    })
+    .catch(() => undefined);
 }
 
 /** True when the tab's terminal paints complete in its mount frame: this renderer holds its fully written screen, or the tab never ran. */

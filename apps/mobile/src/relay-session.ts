@@ -175,6 +175,10 @@ export class RelaySession {
   private inbound: Promise<void> = Promise.resolve();
   private outbound: Promise<void> = Promise.resolve();
 
+  static start(init: RelaySessionInit): RelaySession {
+    return new RelaySession(init);
+  }
+
   constructor(init: RelaySessionInit) {
     this.state = init.state;
     this.deps = init.deps;
@@ -633,7 +637,7 @@ export class RelaySession {
         if (this.peer) {
           // Admission resolves here, so later frames keep their order; the departure follows on its own.
           const { departed } = await this.peer.sendDeparting(request);
-          if (left) departed.then(left, notLeft);
+          if (left) void departed.then(left, (error: unknown) => notLeft?.(error as Error));
         } else {
           const limit = this.binaryFrames ? this.legacyCeilings.binary : this.legacyCeilings.text;
           let sealed: string | Uint8Array<ArrayBuffer>;
@@ -685,7 +689,9 @@ export class RelaySession {
           // The leg may have ended while the frame was sealing: it never reaches the relay, and its call is not told it left.
           if (this.finished) return notLeft?.(new Error(FRAME_NOT_SENT_MESSAGE));
           this.sendPlain(sealed);
-          if (left) this.wsDeparture.since(this.wsDeparture.position()).then(left, notLeft);
+          if (left) {
+            void this.wsDeparture.since(this.wsDeparture.position()).then(left, (error: unknown) => notLeft?.(error as Error));
+          }
         }
       })
       .catch((error: unknown) => {

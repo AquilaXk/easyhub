@@ -129,7 +129,7 @@ export function useCodexResetCredit(api: UsageApi, dashboard: unknown, sidebarOp
   const credits = resetCredits(subscriptionRow(dashboard, SUBSCRIPTIONS[0]));
   const count = availableResetCount(credits);
   const rows = availableResetCredits(credits);
-  const keys = rows.map(resetCreditKey);
+  const keys = rows.map((credit, index) => resetCreditKey(credit, index));
   const keySignature = keys.join('\u0000');
   const offer = String(credits.offerRevision || '');
   // biome-ignore lint/correctness/useExhaustiveDependencies: keySignature is the stable string form of keys, so the effect re-runs only when the key set changes

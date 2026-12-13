@@ -2117,7 +2117,7 @@ function waitForLockReleaseOrHolderExit(
     const recheckLock = () => {
       if (settled || checking) return;
       checking = true;
-      readJson(file)
+      void readJson(file)
         .catch(() => null)
         .then((current) => {
           checking = false;

@@ -157,11 +157,11 @@ export function StudioPaneDock({
               }
               onDownload={() => void downloadChecked()}
               onDelete={() =>
-                void Promise.resolve(
-                  cleanUp({ ids: [...checkedIds] }, (total) =>
-                    t("Delete {{total}} selected items? This can't be undone.", { total })
-                  )
-                ).then(recountBoards)
+                void cleanUp({ ids: [...checkedIds] }, (total) =>
+                  t("Delete {{total}} selected items? This can't be undone.", { total })
+                )
+                  .then(recountBoards)
+                  .catch(() => undefined)
               }
               onExit={exitSelection}
             />

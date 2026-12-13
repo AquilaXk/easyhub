@@ -146,7 +146,7 @@ export function useStudioPaneAttachments({
   const keptItems: StudioKeptItem[] = [
     ...currentAttachments.keptPictures.map((picture) => ({ input: 'image' as const, look: picture.url })),
     ...[...currentAttachments.keptVideos, ...currentAttachments.keptAudios]
-      .map(withPoster)
+      .map((clip) => withPoster(clip))
       .map((clip) => ({ input: clip.kind, look: clip.poster, seconds: clip.seconds })),
   ].map((item) => {
     // The way that sends it: one taking more of its kind than the way in use, which holds it back.

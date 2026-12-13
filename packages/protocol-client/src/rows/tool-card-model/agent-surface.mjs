@@ -22,7 +22,12 @@ export function titleizeAgentName(value) {
   if (!text) return '';
   const key = text.toLowerCase().replace(/[\s_]+/g, '-');
   if (AGENT_DISPLAY_NAMES.has(key)) return AGENT_DISPLAY_NAMES.get(key);
-  return text.replace(/[_-]+/g, ' ').split(/\s+/).filter(Boolean).map(titleWord).join(' ');
+  return text
+    .replace(/[_-]+/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((word) => titleWord(word))
+    .join(' ');
 }
 
 // The agent a status/read envelope names on its `agent:` line.

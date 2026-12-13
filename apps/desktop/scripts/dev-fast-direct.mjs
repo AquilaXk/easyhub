@@ -206,7 +206,7 @@ export function coreInputs(root) {
 }
 
 const ignoredSource =
-  /(?:^|[\\/])(?:node_modules|out|dist|target|\.cache|\.runtime)(?:[\\/]|$)|(?:^|[\\/]).*\.(?:test|spec)\.[^.]+$/i;
+  /(?:^|[\\/])(?:node_modules|out|dist|target|\.cache|\.runtime)(?:[\\/]|$)|(?:(?:^|[\\/]).*\.(?:test|spec)\.[^.]+$)/i;
 /** The files `import.meta.glob('changelog/*.md')` (changelog-source.ts) bundles: direct children only, so drafts
  *  in subfolders or under other extensions do not invalidate the renderer. */
 function rendererChangelogFiles() {

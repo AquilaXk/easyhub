@@ -33,6 +33,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -81,7 +82,7 @@ final class EasyHubAppUpdater {
   // One release lookup per process, whichever updater instance (activity
   // recreation) asked; its result goes to the newest instance.
   private static final AtomicBoolean LOOKUP_RUNNING = new AtomicBoolean(false);
-  private static volatile EasyHubAppUpdater active = null;
+  private static final AtomicReference<EasyHubAppUpdater> ACTIVE = new AtomicReference<>(null);
 
   private static final ScheduledExecutorService WORK =
       Executors.newSingleThreadScheduledExecutor(
@@ -168,7 +169,7 @@ final class EasyHubAppUpdater {
     } else if (prefs.getLong(PREF_LAST_CHECK, 0) > 0) {
       status = "up-to-date";
     }
-    active = this;
+    ACTIVE.set(this);
     WORK.execute(this::startupCleanup);
   }
 
@@ -427,7 +428,7 @@ final class EasyHubAppUpdater {
             ok = false;
           }
           LOOKUP_RUNNING.set(false);
-          EasyHubAppUpdater latest = active;
+          EasyHubAppUpdater latest = ACTIVE.get();
           if (latest != null) latest.finishLookup(found, ok);
         });
   }
@@ -594,6 +595,23 @@ final class EasyHubAppUpdater {
     }
   }
 
+  /** Matches `\\d+(\\.\\d+)*` linearly with a length bound to avoid recursive regex backtracking. */
+  static boolean isDottedVersion(String version) {
+    if (version == null || version.isEmpty() || version.length() > 64) return false;
+    boolean sawDigit = false;
+    for (int i = 0; i < version.length(); i++) {
+      char c = version.charAt(i);
+      if (c >= '0' && c <= '9') {
+        sawDigit = true;
+      } else if (c == '.' && sawDigit) {
+        sawDigit = false;
+      } else {
+        return false;
+      }
+    }
+    return sawDigit;
+  }
+
   /** The newest published `mobile-v*` release with a GitHub-hosted APK that is newer than the installed version. */
   static Release pick(JSONArray releases, String installedVersion) {
     Release best = null;
@@ -603,7 +621,7 @@ final class EasyHubAppUpdater {
       String tag = release.optString("tag_name", "");
       if (!tag.startsWith(TAG_PREFIX)) continue;
       String version = tag.substring(TAG_PREFIX.length());
-      if (!version.matches("\\d+(\\.\\d+)*")) continue;
+      if (!isDottedVersion(version)) continue;
       JSONObject apk = null;
       JSONArray assets = release.optJSONArray("assets");
       for (int j = 0; assets != null && j < assets.length() && apk == null; j++) {

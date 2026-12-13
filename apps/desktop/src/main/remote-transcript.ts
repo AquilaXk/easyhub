@@ -40,7 +40,7 @@ const HISTORY_OUTPUT_LINES = REMOTE_TOOL_OUTPUT_DISPLAY.lines;
 const HISTORY_COMMAND_LINES = 6;
 const HISTORY_COMMAND_TOOLS = new Set(['shell', 'bash', 'bash_session', 'shell_command']);
 const HISTORY_WHOLE_OUTPUT =
-  /^\s*(?:\{|\[\s*(?:[[{"\]\d-]|true|false|null)|background tasks?\b|agent task:|User (?:has answered|replied in chat))|task-notification>/i;
+  /(?:^\s*(?:\{|\[\s*(?:[[{"\]\d-]|true|false|null)|background tasks?\b|agent task:|User (?:has answered|replied in chat)))|task-notification>/i;
 /** Set on a capped tool row: the length of its longest output before the cut. */
 export const REMOTE_OUTPUT_TRUNCATED_FIELD = 'remoteOutputTruncated';
 /** Set on a row whose `uiDiff` the phone's copy replaced with per-section digests. */

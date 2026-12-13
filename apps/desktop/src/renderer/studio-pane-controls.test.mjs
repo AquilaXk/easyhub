@@ -13,14 +13,16 @@ installTestDom(null, {
 });
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
+const { overrideConfirmAction } = await import('./app-confirm.tsx');
 const { DESKTOP_TOAST_EVENT } = await import('./desktop-toasts.tsx');
-const { StudioSelectionBar } = await import('./studio-cleanup.tsx');
+const { StudioCleanupBar, StudioSelectionBar } = await import('./studio-cleanup.tsx');
 const { StudioDetailStage } = await import('./studio-detail-stage.tsx');
 const { useStudioMediaUrls } = await import('./studio-media-urls.ts');
 const { groupStudioGalleryAssets } = await import('./studio-pane-layout.ts');
 const { createStudioMediaActions } = await import('./studio-pane-media-actions.ts');
 const { StudioPaneOverlays } = await import('./studio-pane-overlays.tsx');
 const { useStudioSelectedPreview } = await import('./studio-pane-preview.ts');
+const { useStudioSelection } = await import('./studio-pane-selection.ts');
 
 const dispatchEscape = (target) => {
   const event = new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
@@ -782,6 +784,221 @@ test('StudioDetailStage renders no empty src attribute on video or audio when th
     assert.equal(readyVideo.getAttribute('src'), 'easyhub-media://asset/vid-no-lane?variant=original');
     assert.equal(readyVideo.getAttribute('poster'), 'easyhub-media://asset/vid-no-lane?variant=thumb');
   } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});
+
+test('useStudioSelection cleanUp resolves only after deletion and reload finish so chained board recounts stay fresh', async () => {
+  const events = [];
+  const errors = [];
+  let releaseDelete = () => {};
+  let releaseReload = () => {};
+  const deletePending = new Promise((resolve) => {
+    releaseDelete = resolve;
+  });
+  const reloadPending = new Promise((resolve) => {
+    releaseReload = resolve;
+  });
+
+  const api = {
+    invokeCapability: async ({ capability, args = [] }) => {
+      const payload = args[0] ?? {};
+      if (capability === 'deleteMediaAssets' && payload.dryRun) {
+        events.push('dry-run');
+        return { value: { ids: ['asset-1', 'asset-2'] }, snapshot: null };
+      }
+      if (capability === 'deleteMediaAssets') {
+        events.push('delete-start');
+        await deletePending;
+        events.push('delete-done');
+        return { value: { ids: payload.ids }, snapshot: null };
+      }
+      throw new Error(`unexpected capability: ${capability}`);
+    },
+  };
+
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  let selection = null;
+  function Probe() {
+    selection = useStudioSelection({
+      api,
+      boardId: 'board-1',
+      kind: 'image',
+      referenceStore: undefined,
+      reloadAssetKind: async (_kind, removedIds) => {
+        events.push(`reload-start:${removedIds.join(',')}`);
+        await reloadPending;
+        events.push('reload-done');
+      },
+      selected: null,
+      setError: (notice) => errors.push(notice),
+      setHoverId: () => {},
+      setJobs: () => {},
+      setSelected: () => {},
+    });
+    return null;
+  }
+
+  overrideConfirmAction(async () => {
+    events.push('confirm');
+    return true;
+  });
+
+  try {
+    await act(async () => {
+      root.render(React.createElement(Probe));
+    });
+    const pending = selection.cleanUp({ all: true }, (total) => `Delete ${total}?`);
+    assert.ok(pending && typeof pending.then === 'function', 'cleanUp must return a Promise');
+
+    let recounted = false;
+    const chained = pending.then(() => {
+      recounted = true;
+      events.push('recount');
+    });
+
+    // Wait for dry-run, confirmation, and actual delete start.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(events, ['dry-run', 'confirm', 'delete-start']);
+    assert.equal(recounted, false, 'recountBoards must not run before deletion completes');
+
+    await act(async () => {
+      releaseDelete();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    assert.deepEqual(events, ['dry-run', 'confirm', 'delete-start', 'delete-done', 'reload-start:asset-1,asset-2']);
+    assert.equal(recounted, false, 'recountBoards must wait for reloadAssetKind to settle');
+
+    await act(async () => {
+      releaseReload();
+      await chained;
+    });
+    assert.equal(recounted, true);
+    assert.deepEqual(events, [
+      'dry-run',
+      'confirm',
+      'delete-start',
+      'delete-done',
+      'reload-start:asset-1,asset-2',
+      'reload-done',
+      'recount',
+    ]);
+    assert.deepEqual(errors, []);
+
+    // Canceled confirmation resolves without invoking deletion or reload.
+    events.length = 0;
+    overrideConfirmAction(async () => {
+      events.push('confirm-cancel');
+      return false;
+    });
+    await selection.cleanUp({ all: true }, (total) => `Delete ${total}?`);
+    assert.deepEqual(events, ['dry-run', 'confirm-cancel']);
+    assert.deepEqual(errors, []);
+
+    // Rejected capability call reports error and resolves cleanly without rejecting the caller.
+    events.length = 0;
+    const origInvoke = api.invokeCapability;
+    api.invokeCapability = async () => {
+      throw new Error('delete failed');
+    };
+    try {
+      await selection.cleanUp({ all: true }, (total) => `Delete ${total}?`);
+      assert.equal(errors.length, 1);
+      assert.match(String(errors[0]?.error), /delete failed/);
+    } finally {
+      api.invokeCapability = origInvoke;
+    }
+  } finally {
+    overrideConfirmAction(null);
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});
+
+test('StudioCleanupBar invokes async onCleanUp, closes its menu, and absorbs rejections without unhandledRejection', async () => {
+  const calls = [];
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+
+  try {
+    await act(async () => {
+      root.render(
+        React.createElement(StudioCleanupBar, {
+          selecting: false,
+          visibleCount: 3,
+          onCleanUp: async (filter, confirmText) => {
+            calls.push({ filter, prompt: confirmText(3) });
+          },
+        })
+      );
+    });
+    const trigger = host.querySelector('.studio-cleanup-trigger');
+    assert.ok(trigger, 'cleanup trigger renders');
+    await act(async () => {
+      trigger.click();
+    });
+    let menuItems = host.querySelectorAll('[role="menuitem"]');
+    assert.equal(menuItems.length, 5);
+    await act(async () => {
+      menuItems[4].click();
+    });
+    assert.equal(host.querySelector('[role="menu"]'), null, 'clicking an action closes the cleanup menu');
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].filter, { all: true });
+    assert.match(calls[0].prompt, /3/);
+
+    // Age preset and missing-items buttons also invoke onCleanUp and close the menu.
+    await act(async () => {
+      trigger.click();
+    });
+    menuItems = host.querySelectorAll('[role="menuitem"]');
+    await act(async () => {
+      menuItems[0].click();
+    });
+    assert.equal(host.querySelector('[role="menu"]'), null);
+    assert.equal(typeof calls[1].filter.before, 'number');
+    assert.match(calls[1].prompt, /7/);
+
+    await act(async () => {
+      trigger.click();
+    });
+    menuItems = host.querySelectorAll('[role="menuitem"]');
+    await act(async () => {
+      menuItems[3].click();
+    });
+    assert.equal(host.querySelector('[role="menu"]'), null);
+    assert.deepEqual(calls[2].filter, { missing: true });
+
+    // A rejecting onCleanUp must not leak an unhandled rejection.
+    await act(async () => {
+      root.render(
+        React.createElement(StudioCleanupBar, {
+          selecting: false,
+          visibleCount: 3,
+          onCleanUp: async () => {
+            throw new Error('cleanup rejected');
+          },
+        })
+      );
+    });
+    await act(async () => {
+      host.querySelector('.studio-cleanup-trigger').click();
+    });
+    await act(async () => {
+      host.querySelectorAll('[role="menuitem"]')[4].click();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    assert.equal(host.querySelector('[role="menu"]'), null);
+    assert.deepEqual(unhandled, [], 'StudioCleanupBar must absorb rejected onCleanUp promises');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
     await act(async () => root.unmount());
     host.remove();
   }
