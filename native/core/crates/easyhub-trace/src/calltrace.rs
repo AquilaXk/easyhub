@@ -12,10 +12,12 @@
 //!   per-payload, per-session entry, and total byte caps (Fail-Closed).
 
 use std::collections::HashSet;
+use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use easyhub_fsio::ReadProof;
 use easyhub_fsio::WriteProof;
 use serde_json::Map;
 use serde_json::Value;
@@ -113,8 +115,68 @@ pub struct DeltaCallEntry {
     pub wire_bytes: usize,
 }
 
+fn normalize_lexical(path: &Path) -> Result<PathBuf, CalltraceError> {
+    let abs = std::path::absolute(path).map_err(|_| CalltraceError::InsideWorkingDirectory)?;
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    Ok(out)
+}
+
+fn canonicalize_deepest_existing<P: ReadProof>(proof: &P, normalized: &Path) -> PathBuf {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = normalized;
+    loop {
+        if let Ok(canon) = easyhub_fsio::canonicalize(proof, cursor) {
+            let mut full = canon;
+            for seg in tail.into_iter().rev() {
+                full.push(seg);
+            }
+            return full;
+        }
+        let Some(name) = cursor.file_name() else {
+            return normalized.to_path_buf();
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return normalized.to_path_buf();
+        };
+        cursor = parent;
+    }
+}
+
+/// Verifies via filesystem canonicalization (symlink-aware) that `target` does not resolve
+/// inside `workspace_cwd`.
+pub fn verify_calltrace_outside_workspace<P: ReadProof>(proof: &P, target: &Path, workspace_cwd: &Path) -> Result<(), CalltraceError> {
+    if workspace_cwd.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let norm_target = normalize_lexical(target)?;
+    let norm_cwd = normalize_lexical(workspace_cwd)?;
+    if norm_target.starts_with(&norm_cwd) {
+        return Err(CalltraceError::InsideWorkingDirectory);
+    }
+    let real_target = canonicalize_deepest_existing(proof, &norm_target);
+    let real_cwd = canonicalize_deepest_existing(proof, &norm_cwd);
+    if real_target.starts_with(&real_cwd) {
+        return Err(CalltraceError::InsideWorkingDirectory);
+    }
+    Ok(())
+}
+
 /// Resolves a diagnostic calltrace path under `data_dir/diagnostics/calltrace/<session>.jsonl`,
-/// rejecting unsafe session ids and refusing any path inside `workspace_cwd` (Fail-Closed).
+/// rejecting unsafe session ids and refusing any path lexically inside `workspace_cwd` (Fail-Closed).
 pub fn resolve_calltrace_path(data_dir: &Path, session_id: &str, workspace_cwd: Option<&Path>) -> Result<PathBuf, CalltraceError> {
     if session_id.is_empty()
         || session_id.len() > MAX_SESSION_ID_LEN
@@ -124,14 +186,30 @@ pub fn resolve_calltrace_path(data_dir: &Path, session_id: &str, workspace_cwd: 
     {
         return Err(CalltraceError::InvalidSessionId);
     }
-    let abs_data = std::path::absolute(data_dir).map_err(|_| CalltraceError::InsideWorkingDirectory)?;
+    let abs_data = normalize_lexical(data_dir)?;
     let target = abs_data.join("diagnostics").join("calltrace").join(format!("{session_id}.jsonl"));
     if let Some(cwd) = workspace_cwd
         && !cwd.as_os_str().is_empty()
-        && let Ok(abs_cwd) = std::path::absolute(cwd)
-        && target.starts_with(&abs_cwd)
     {
-        return Err(CalltraceError::InsideWorkingDirectory);
+        let abs_cwd = normalize_lexical(cwd)?;
+        if target.starts_with(&abs_cwd) {
+            return Err(CalltraceError::InsideWorkingDirectory);
+        }
+    }
+    Ok(target)
+}
+
+/// Resolves and canonicalizes (symlink-aware) a calltrace path, rejecting any symlinked ancestor
+/// that resolves inside `workspace_cwd`.
+pub fn resolve_calltrace_path_checked<P: ReadProof>(
+    proof: &P,
+    data_dir: &Path,
+    session_id: &str,
+    workspace_cwd: Option<&Path>,
+) -> Result<PathBuf, CalltraceError> {
+    let target = resolve_calltrace_path(data_dir, session_id, workspace_cwd)?;
+    if let Some(cwd) = workspace_cwd {
+        verify_calltrace_outside_workspace(proof, &target, cwd)?;
     }
     Ok(target)
 }
@@ -254,6 +332,7 @@ struct RecorderState {
 /// Content-addressed delta HTTP calltrace writer backed by a rotating mode-0600 [`Spool`].
 pub struct DeltaCalltrace {
     path: PathBuf,
+    workspace_cwd: Option<PathBuf>,
     limits: CalltraceLimits,
     spool: Spool,
     state: Mutex<RecorderState>,
@@ -264,8 +343,15 @@ impl DeltaCalltrace {
     /// refusing any output path inside `workspace_cwd`.
     pub fn new(data_dir: &Path, session_id: &str, workspace_cwd: Option<&Path>, limits: CalltraceLimits) -> Result<Self, CalltraceError> {
         let path = resolve_calltrace_path(data_dir, session_id, workspace_cwd)?;
+        let workspace_cwd = workspace_cwd.filter(|cwd| !cwd.as_os_str().is_empty()).map(normalize_lexical).transpose()?;
         let spool = Spool::new(path.clone(), 32, 3, 60_000, true, Kind::Calltrace);
-        Ok(Self { path, limits, spool, state: Mutex::new(RecorderState { seq: 0, total_bytes: 0, emitted_frames: HashSet::new(), prev_messages: Vec::new() }) })
+        Ok(Self {
+            path,
+            workspace_cwd,
+            limits,
+            spool,
+            state: Mutex::new(RecorderState { seq: 0, total_bytes: 0, emitted_frames: HashSet::new(), prev_messages: Vec::new() }),
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -377,8 +463,14 @@ impl DeltaCalltrace {
         Ok((DeltaCallEntry { seq, frame_hash, frame_emitted: should_emit_frame, keep, add, cache_points, wire_sha256, wire_bytes: wire_bytes.len() }, due))
     }
 
-    /// Flushes queued delta lines to disk via `proof`.
+    /// Flushes queued delta lines to disk via `proof`, verifying on disk that symlinks have not
+    /// redirected the output path inside `workspace_cwd`.
     pub fn flush<P: WriteProof>(&self, proof: &P, now_ms: i64) -> Vec<Warning> {
+        if let Some(cwd) = self.workspace_cwd.as_deref()
+            && let Err(err) = verify_calltrace_outside_workspace(proof, &self.path, cwd)
+        {
+            return vec![Warning { key: "calltrace-workspace-guard".into(), message: err.to_string() }];
+        }
         self.spool.flush(proof, now_ms)
     }
 }
@@ -391,7 +483,8 @@ pub struct ReplayedCall {
     pub cache_points: Vec<Value>,
 }
 
-/// Reconstructs normalized message arrays from recorded delta JSONL lines (for replay/diagnostics).
+/// Reconstructs normalized message arrays from recorded delta JSONL lines (for replay/diagnostics),
+/// enforcing [`MAX_CALLTRACE_ENTRIES`], [`MAX_CALLTRACE_MESSAGES`], and [`MAX_CACHE_POINTS`].
 pub fn replay_calltrace_messages(jsonl: &str) -> Result<Vec<ReplayedCall>, CalltraceError> {
     let mut prev: Vec<Value> = Vec::new();
     let mut calls = Vec::new();
@@ -400,14 +493,25 @@ pub fn replay_calltrace_messages(jsonl: &str) -> Result<Vec<ReplayedCall>, Callt
         if row.get("kind").and_then(Value::as_str) != Some("call") {
             continue;
         }
+        if calls.len() >= MAX_CALLTRACE_ENTRIES {
+            return Err(CalltraceError::EntryLimitExceeded { max: MAX_CALLTRACE_ENTRIES });
+        }
         let frame_hash = row.get("frame_hash").and_then(Value::as_str).ok_or(CalltraceError::InvalidJson)?.to_owned();
         let keep = row.get("keep").and_then(Value::as_u64).and_then(|v| usize::try_from(v).ok()).ok_or(CalltraceError::InvalidJson)?;
         let add = row.get("add").and_then(Value::as_array).ok_or(CalltraceError::InvalidJson)?;
         let cache_points = row.get("cache_points").and_then(Value::as_array).cloned().unwrap_or_default();
+        if cache_points.len() > MAX_CACHE_POINTS {
+            return Err(CalltraceError::CachePointLimitExceeded { max: MAX_CACHE_POINTS });
+        }
         if keep > prev.len() {
             return Err(CalltraceError::InvalidJson);
         }
-        let mut rebuilt = prev[..keep].to_vec();
+        let next_len = keep.saturating_add(add.len());
+        if next_len > MAX_CALLTRACE_MESSAGES {
+            return Err(CalltraceError::TooManyMessages { count: next_len, max: MAX_CALLTRACE_MESSAGES });
+        }
+        let mut rebuilt = Vec::with_capacity(next_len);
+        rebuilt.extend_from_slice(&prev[..keep]);
         rebuilt.extend(add.iter().cloned());
         prev = rebuilt.clone();
         calls.push(ReplayedCall { frame_hash, messages: rebuilt, cache_points });
@@ -424,7 +528,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("repo");
         let data = dir.path().join("data");
-        std::fs::create_dir_all(&workspace).unwrap();
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, &workspace).unwrap();
 
         let recorder = DeltaCalltrace::new(&data, "sess_1", Some(&workspace), CalltraceLimits::default()).expect("valid path");
 
@@ -475,7 +579,7 @@ mod tests {
         // Flush to disk and verify replay reconstructs full normalized message sequences.
         let warnings = recorder.flush(&easyhub_fsio::Unlaned, 2000);
         assert!(warnings.is_empty(), "{warnings:?}");
-        let raw = std::fs::read_to_string(recorder.path()).unwrap();
+        let raw = easyhub_fsio::read_to_string(&easyhub_fsio::Unlaned, recorder.path()).unwrap();
         let replayed = replay_calltrace_messages(&raw).unwrap();
         assert_eq!(replayed.len(), 2);
         assert_eq!(replayed[0].messages.len(), 1);
@@ -489,11 +593,42 @@ mod tests {
         let workspace = dir.path().join("repo");
         let inside = workspace.join(".easyhub");
 
-        // Refuses path inside working directory.
+        // Refuses path inside working directory (including lexical `..` traversal).
         assert_eq!(resolve_calltrace_path(&inside, "s1", Some(&workspace)), Err(CalltraceError::InsideWorkingDirectory));
+        let dotdot_inside = dir.path().join("other").join("..").join("repo").join(".easyhub");
+        assert_eq!(resolve_calltrace_path(&dotdot_inside, "s1", Some(&workspace)), Err(CalltraceError::InsideWorkingDirectory));
         // Refuses path traversal in session id.
         assert_eq!(resolve_calltrace_path(dir.path(), "../escape", None), Err(CalltraceError::InvalidSessionId));
         assert_eq!(resolve_calltrace_path(dir.path(), "", None), Err(CalltraceError::InvalidSessionId));
+
+        // Symlinked data_dir resolving inside workspace_cwd is blocked by canonical check and flush.
+        #[cfg(unix)]
+        {
+            easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, &workspace).unwrap();
+            let linked_data = dir.path().join("linked-data");
+            easyhub_fsio::symlink_dir(&easyhub_fsio::Unlaned, &workspace, &linked_data).unwrap();
+            assert_eq!(
+                resolve_calltrace_path_checked(&easyhub_fsio::Unlaned, &linked_data, "s1", Some(&workspace)),
+                Err(CalltraceError::InsideWorkingDirectory)
+            );
+            let sneaky = DeltaCalltrace::new(&linked_data, "s1", Some(&workspace), CalltraceLimits::default()).unwrap();
+            sneaky.record_wire_request(br#"{"model":"m","messages":[]}"#, 1).unwrap();
+            let warnings = sneaky.flush(&easyhub_fsio::Unlaned, 2);
+            assert!(warnings.iter().any(|w| w.key == "calltrace-workspace-guard"), "{warnings:?}");
+            assert!(!easyhub_fsio::exists(&easyhub_fsio::Unlaned, sneaky.path()).unwrap_or(false));
+        }
+
+        // Enforces replay bounds against adversarial JSONL.
+        let huge_add = vec![json!({"role": "user", "content": "x"}); MAX_CALLTRACE_MESSAGES + 1];
+        let bad_replay = serde_json::to_string(&json!({
+            "kind": "call",
+            "frame_hash": "abc",
+            "keep": 0,
+            "add": huge_add,
+            "cache_points": []
+        }))
+        .unwrap();
+        assert!(matches!(replay_calltrace_messages(&bad_replay), Err(CalltraceError::TooManyMessages { .. })));
 
         // Enforces payload, entry, and total byte caps fail-closed.
         let limits = CalltraceLimits { max_wire_bytes: 128, max_entries: 1, max_total_bytes: 4096, max_frames: 4 };

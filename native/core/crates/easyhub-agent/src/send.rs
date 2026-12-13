@@ -405,9 +405,15 @@ impl Run {
             };
             let reading = crate::tail_rules::TurnMeterReading {
                 turn: self.iterations.saturating_add(1),
-                max_turns: meter.max_turns.or_else(|| self.config.limits.as_ref().and_then(|l| l.max_tool_rounds).and_then(|v| u32::try_from(v).ok())),
+                max_turns: meter
+                    .max_turns
+                    .filter(|m| *m > 0)
+                    .or_else(|| self.config.limits.as_ref().and_then(|l| l.max_tool_rounds).and_then(|v| u32::try_from(v).ok())),
                 context_tokens: self.context.tokens,
-                context_window: meter.context_window.or_else(|| self.config.compact.as_ref().and_then(|c| c.context_window).filter(|w| *w > 0)),
+                context_window: meter
+                    .context_window
+                    .filter(|w| *w > 0)
+                    .or_else(|| self.config.compact.as_ref().and_then(|c| c.context_window).filter(|w| *w > 0)),
                 cache_read_tokens,
                 cache_denominator_tokens,
                 tool_calls_total: self.tool_calls_total,
@@ -573,6 +579,8 @@ impl Run {
     /// is whole; a retry never leaks a dead attempt's output.
     pub(crate) async fn send_provider_request(&mut self) -> Result<SendResult, AgentError> {
         let result = self.send_attempts().await;
+        // One-shot ephemeral nudge belongs strictly to this logical send, regardless of outcome.
+        self.active_silence_nudge = None;
         // sideQuestion.settle(response) on a proceed, discard() on anything else.
         if let Some(ticket) = self.side_ticket.take() {
             match &result {

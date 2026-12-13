@@ -155,40 +155,30 @@ fn abandoned_rows_on(c: &Connection, lineage: &[LineageLevel], cut: Option<u64>,
         }
         let remaining = (cap - found.len()) as i64;
         let mut stmt = c.prepare_cached(
-            "SELECT ordinal, iid, file_no, frame_offset, frame_len, amend_ordinal FROM history
-             WHERE session = ?1 AND model = 1 AND ordinal >= ?2 AND ordinal < ?3
-               AND (superseded_rev IS NULL OR superseded_rev >= ?4)
-             ORDER BY ordinal DESC LIMIT ?5",
+            "SELECT h.ordinal, h.iid, h.file_no, h.frame_offset, h.frame_len,
+                    a.ordinal, a.file_no, a.frame_offset, a.frame_len
+             FROM history h
+             LEFT JOIN amends a
+               ON a.session = h.session AND a.ordinal = h.amend_ordinal
+               AND (a.superseded_rev IS NULL OR a.superseded_rev >= ?4)
+             WHERE h.session = ?1 AND h.model = 1 AND h.ordinal >= ?2 AND h.ordinal < ?3
+               AND (h.superseded_rev IS NULL OR h.superseded_rev >= ?4)
+             ORDER BY h.ordinal DESC LIMIT ?5",
         )?;
-        let rows = stmt
-            .query_map(params![entry.session, bound(ordinal), bound(below), floor, remaining], |row| {
-                Ok((
-                    row.get::<_, i64>(0)? as u64,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)? as u32,
-                    row.get::<_, i64>(3)? as u64,
-                    row.get::<_, i64>(4)? as u64,
-                    row.get::<_, Option<i64>>(5)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (row_ordinal, iid, file_no, offset, frame_len, amend_ordinal) in rows {
-            let amend = match amend_ordinal {
-                Some(amend_ord) => c
-                    .prepare_cached(
-                        "SELECT file_no, frame_offset, frame_len FROM amends
-                         WHERE session = ?1 AND ordinal = ?2 AND (superseded_rev IS NULL OR superseded_rev >= ?3)",
-                    )?
-                    .query_row(params![entry.session, amend_ord, floor], |r| {
-                        Ok((
-                            FramePos { file_no: r.get::<_, i64>(0)? as u32, offset: r.get::<_, i64>(1)? as u64, ordinal: amend_ord as u64 },
-                            r.get::<_, i64>(2)? as u64,
-                        ))
-                    })
-                    .optional()?,
+        let rows = stmt.query_map(params![entry.session, bound(ordinal), bound(below), floor, remaining], |row| {
+            let row_ordinal = row.get::<_, i64>(0)? as u64;
+            let iid = row.get::<_, String>(1)?;
+            let file_no = row.get::<_, i64>(2)? as u32;
+            let offset = row.get::<_, i64>(3)? as u64;
+            let frame_len = row.get::<_, i64>(4)? as u64;
+            let amend = match row.get::<_, Option<i64>>(5)? {
+                Some(amend_ord) => Some((
+                    FramePos { file_no: row.get::<_, i64>(6)? as u32, offset: row.get::<_, i64>(7)? as u64, ordinal: amend_ord as u64 },
+                    row.get::<_, i64>(8)? as u64,
+                )),
                 None => None,
             };
-            found.push(AbandonedBranchRow {
+            Ok(AbandonedBranchRow {
                 level,
                 session: entry.session.clone(),
                 ordinal: row_ordinal,
@@ -196,7 +186,10 @@ fn abandoned_rows_on(c: &Connection, lineage: &[LineageLevel], cut: Option<u64>,
                 pos: FramePos { file_no, offset, ordinal: row_ordinal },
                 frame_len,
                 amend,
-            });
+            })
+        })?;
+        for row in rows {
+            found.push(row?);
         }
     }
     Ok(found)

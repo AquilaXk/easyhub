@@ -259,7 +259,8 @@ impl SilenceBudget {
 }
 
 fn unwrap_reminder_tag(text: &str) -> &str {
-    text.strip_prefix("<system-reminder>").and_then(|inner| inner.strip_suffix("</system-reminder>")).unwrap_or(text)
+    let trimmed = text.trim();
+    trimmed.strip_prefix("<system-reminder>").and_then(|inner| inner.strip_suffix("</system-reminder>")).unwrap_or(trimmed)
 }
 
 /// Combines a standing rule tail reminder (which may already be wrapped in `<system-reminder>`)

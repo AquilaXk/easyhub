@@ -204,9 +204,10 @@ impl DagCheckpointSnapshot {
         None
     }
 
-    /// Marks `node_key` as completed (idempotent).
+    /// Marks `node_key` as completed (idempotent; ignores keys not belonging to `self.waves`).
     pub fn mark_completed(&mut self, node_key: &str) {
-        if !self.completed.iter().any(|k| k == node_key) {
+        let known = self.waves.iter().any(|wave| wave.iter().any(|k| k == node_key));
+        if known && !self.completed.iter().any(|k| k == node_key) {
             self.completed.push(node_key.to_owned());
         }
     }
@@ -235,9 +236,15 @@ impl DagCheckpointSnapshot {
             return Err(format!("DAG checkpoint payload {} bytes exceeds limit {MAX_DAG_CHECKPOINT_BYTES}", raw.len()));
         }
         let parsed: Self = serde_json::from_str(raw).map_err(|e| format!("corrupt DAG checkpoint payload: {e}"))?;
+        if parsed.waves.len() > MAX_DAG_NODES {
+            return Err(format!("DAG checkpoint has {} waves, exceeding limit {MAX_DAG_NODES}", parsed.waves.len()));
+        }
         let total_nodes: usize = parsed.waves.iter().map(Vec::len).sum();
         if total_nodes > MAX_DAG_NODES {
             return Err(format!("DAG checkpoint has {total_nodes} nodes, exceeding limit {MAX_DAG_NODES}"));
+        }
+        if parsed.completed.len() > MAX_DAG_NODES {
+            return Err(format!("DAG checkpoint has {} completed entries, exceeding limit {MAX_DAG_NODES}", parsed.completed.len()));
         }
         Ok(parsed)
     }
@@ -335,7 +342,12 @@ mod tests {
 
         let serialized = snapshot.to_payload_json().expect("serializes");
         let mut restored = DagCheckpointSnapshot::from_payload_json(&serialized).expect("deserializes");
-        restored.apply_recovered_memo_keys(&[DagCheckpointSnapshot::memo_key_for_node("build"), DagCheckpointSnapshot::memo_key_for_node("docs")]);
+        restored.apply_recovered_memo_keys(&[
+            DagCheckpointSnapshot::memo_key_for_node("build"),
+            DagCheckpointSnapshot::memo_key_for_node("docs"),
+            DagCheckpointSnapshot::memo_key_for_node("unknown_extra"),
+        ]);
+        assert_eq!(restored.completed, vec!["build".to_owned(), "docs".to_owned()]);
         assert_eq!(restored.next_pending_wave(), Some(vec!["test".to_owned()]));
 
         restored.mark_completed("test");
@@ -345,5 +357,12 @@ mod tests {
 
         let oversized = "x".repeat(MAX_DAG_CHECKPOINT_BYTES + 1);
         assert!(DagCheckpointSnapshot::from_payload_json(&oversized).is_err());
+
+        let too_many_empty_waves = serde_json::json!({ "waves": vec![Vec::<String>::new(); MAX_DAG_NODES + 1], "completed": [] }).to_string();
+        assert!(DagCheckpointSnapshot::from_payload_json(&too_many_empty_waves).is_err());
+
+        let too_many_completed =
+            serde_json::json!({ "waves": [["a"]], "completed": (0..=MAX_DAG_NODES).map(|i| format!("n{i}")).collect::<Vec<_>>() }).to_string();
+        assert!(DagCheckpointSnapshot::from_payload_json(&too_many_completed).is_err());
     }
 }

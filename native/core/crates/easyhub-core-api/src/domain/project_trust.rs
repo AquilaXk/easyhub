@@ -7,7 +7,9 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::path::Component;
 use std::path::Path;
+use std::path::PathBuf;
 
 use easyhub_fsio::ReadProof;
 use easyhub_js::js_trim;
@@ -82,14 +84,40 @@ pub enum ProjectTrustVerdict {
     Deny,
 }
 
-/// Normalizes a project directory path into a canonical lookup key.
-/// Strips trailing path separators (preserving filesystem roots) and folds case on Windows.
-pub fn normalize_project_key(path: &Path) -> Option<String> {
+/// Lexically normalizes an absolute path by collapsing `.` and `..` components without
+/// touching the filesystem.
+fn normalize_absolute_path(path: &Path) -> Option<PathBuf> {
     let absolute = std::path::absolute(path).ok()?;
-    let raw = absolute.to_string_lossy();
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Only pop normal directory segments; never pop past prefix or root.
+                if matches!(normalized.components().next_back(), Some(Component::Normal(_))) {
+                    normalized.pop();
+                }
+            }
+            Component::Normal(seg) => normalized.push(seg),
+        }
+    }
+    Some(normalized)
+}
+
+fn key_from_normalized(normalized: &Path) -> String {
+    let raw = normalized.to_string_lossy();
     let trimmed = if raw.len() > 1 { raw.trim_end_matches(['/', '\\']) } else { raw.as_ref() };
     let key = if trimmed.is_empty() { raw.as_ref() } else { trimmed };
-    if cfg!(windows) { Some(key.to_lowercase()) } else { Some(key.to_owned()) }
+    if cfg!(windows) { key.to_lowercase() } else { key.to_owned() }
+}
+
+/// Normalizes a project directory path into a canonical lookup key.
+/// Collapses `.` and `..` components, strips trailing path separators (preserving filesystem roots),
+/// and folds case on Windows.
+pub fn normalize_project_key(path: &Path) -> Option<String> {
+    normalize_absolute_path(path).map(|p| key_from_normalized(&p))
 }
 
 /// In-memory map of normalized project path -> [`ProjectTrustDecision`].
@@ -103,27 +131,21 @@ impl ProjectTrustStore {
         Self::default()
     }
 
-    /// Inserts or merges a decision for `path`. `Never` dominates `Always` (fail-closed) when
-    /// combining multiple config sources.
+    /// Inserts or merges a decision for `path`. `Never` dominates `Ask` which dominates `Always`
+    /// (commutative fail-closed precedence) when combining multiple config sources. Updating an
+    /// already-present entry always succeeds even when at `MAX_TRUST_ENTRIES`.
     pub fn set_decision(&mut self, path: &Path, decision: ProjectTrustDecision) {
-        if self.decisions.len() >= MAX_TRUST_ENTRIES {
-            return;
-        }
         let Some(key) = normalize_project_key(path) else { return };
         self.merge_key(key, decision);
     }
 
     fn merge_key(&mut self, key: String, decision: ProjectTrustDecision) {
         if let Some(existing) = self.decisions.get_mut(&key) {
-            // Fail-closed precedence: Never > Ask > Always when merging conflicting sources,
-            // except an explicit Always upgrades an implicit/prior Ask.
+            // Commutative fail-closed precedence: Never > Ask > Always.
             *existing = match (*existing, decision) {
                 (ProjectTrustDecision::Never, _) | (_, ProjectTrustDecision::Never) => ProjectTrustDecision::Never,
-                (ProjectTrustDecision::Always, ProjectTrustDecision::Always) | (ProjectTrustDecision::Ask, ProjectTrustDecision::Always) => {
-                    ProjectTrustDecision::Always
-                }
-                (ProjectTrustDecision::Always, ProjectTrustDecision::Ask) => ProjectTrustDecision::Ask,
-                (ProjectTrustDecision::Ask, ProjectTrustDecision::Ask) => ProjectTrustDecision::Ask,
+                (ProjectTrustDecision::Ask, _) | (_, ProjectTrustDecision::Ask) => ProjectTrustDecision::Ask,
+                (ProjectTrustDecision::Always, ProjectTrustDecision::Always) => ProjectTrustDecision::Always,
             };
         } else if self.decisions.len() < MAX_TRUST_ENTRIES {
             self.decisions.insert(key, decision);
@@ -136,9 +158,6 @@ impl ProjectTrustStore {
     pub fn merge_json(&mut self, parsed: &Value) {
         let legacy_list = parsed.get("trustedProjects").filter(|v| !v.is_null()).or_else(|| parsed.pointer("/hooks/trustedProjects"));
         for item in legacy_list.and_then(Value::as_array).into_iter().flatten() {
-            if self.decisions.len() >= MAX_TRUST_ENTRIES {
-                break;
-            }
             if let Some(raw) = item.as_str() {
                 let raw = js_trim(raw);
                 if !raw.is_empty()
@@ -161,9 +180,6 @@ impl ProjectTrustStore {
         let trust_map = parsed.get("projectTrust").filter(|v| !v.is_null()).or_else(|| parsed.pointer("/hooks/projectTrust"));
         if let Some(map) = trust_map.and_then(Value::as_object) {
             for (raw_path, val) in map {
-                if self.decisions.len() >= MAX_TRUST_ENTRIES {
-                    break;
-                }
                 let raw_path = js_trim(raw_path);
                 let Some(decision) = val.as_str().and_then(ProjectTrustDecision::parse) else { continue };
                 if !raw_path.is_empty()
@@ -197,21 +213,46 @@ impl ProjectTrustStore {
     }
 
     /// Evaluates trust for a directory inside an optional git repository root.
-    /// An explicit `Never` on `cwd` always wins; otherwise an `Always` on `cwd` or on `repo_root`
-    /// (when `cwd` is inside `repo_root`) allows loading.
+    /// Walks lexically normalized ancestors from `cwd` up to `repo_root` (inclusive):
+    /// - Any explicit `Never` along `cwd..=repo_root` immediately denies (fail-closed).
+    /// - Otherwise the most specific explicit decision (`Ask` or `Always`) applies.
     pub fn evaluate_with_repo_root(&self, cwd: &Path, repo_root: Option<&Path>, context: ProjectTrustContext) -> ProjectTrustVerdict {
-        match self.decision_for(cwd) {
-            ProjectTrustDecision::Never => return ProjectTrustVerdict::Deny,
-            ProjectTrustDecision::Always => return ProjectTrustVerdict::Allow,
-            ProjectTrustDecision::Ask => {}
+        let Some(norm_cwd) = normalize_absolute_path(cwd) else {
+            return if context.headless { ProjectTrustVerdict::Deny } else { ProjectTrustVerdict::PromptRequired };
+        };
+        let cwd_key = key_from_normalized(&norm_cwd);
+        let root_key = repo_root
+            .and_then(normalize_absolute_path)
+            .map(|root| key_from_normalized(&root))
+            .filter(|rk| cwd_key == *rk || cwd_key.starts_with(&format!("{rk}/")) || cwd_key.starts_with(&format!("{rk}\\")));
+
+        let mut nearest: Option<ProjectTrustDecision> = None;
+        let mut cursor = Some(norm_cwd.as_path());
+        while let Some(dir) = cursor {
+            let key = key_from_normalized(dir);
+            if let Some(decision) = self.decisions.get(&key).copied() {
+                if decision == ProjectTrustDecision::Never {
+                    return ProjectTrustVerdict::Deny;
+                }
+                nearest.get_or_insert(decision);
+            }
+            match root_key.as_deref() {
+                Some(rk) if key != rk => cursor = dir.parent(),
+                _ => break,
+            }
         }
-        if let Some(root) = repo_root
-            && let (Some(cwd_key), Some(root_key)) = (normalize_project_key(cwd), normalize_project_key(root))
-            && (cwd_key == root_key || cwd_key.starts_with(&format!("{root_key}/")) || cwd_key.starts_with(&format!("{root_key}\\")))
-        {
-            return self.evaluate(root, context);
+
+        match nearest.unwrap_or(ProjectTrustDecision::Ask) {
+            ProjectTrustDecision::Always => ProjectTrustVerdict::Allow,
+            ProjectTrustDecision::Never => ProjectTrustVerdict::Deny,
+            ProjectTrustDecision::Ask => {
+                if context.headless {
+                    ProjectTrustVerdict::Deny
+                } else {
+                    ProjectTrustVerdict::PromptRequired
+                }
+            }
         }
-        if context.headless { ProjectTrustVerdict::Deny } else { ProjectTrustVerdict::PromptRequired }
     }
 
     /// Returns all normalized project keys whose decision is [`ProjectTrustDecision::Always`].
@@ -231,6 +272,9 @@ pub fn read_project_trust<P: ReadProof>(proof: &P, data_dir: &Path) -> ProjectTr
             continue;
         }
         let Ok(text) = easyhub_fsio::read_to_string(proof, &path) else { continue };
+        if text.len() > MAX_TRUST_CONFIG_BYTES {
+            continue;
+        }
         let Ok(parsed) = serde_json::from_str::<Value>(&text) else { continue };
         store.merge_json(&parsed);
     }
@@ -299,5 +343,44 @@ mod tests {
             store.evaluate_with_repo_root(Path::new("/work/repo2"), Some(Path::new("/work/repo")), ProjectTrustContext::HEADLESS),
             ProjectTrustVerdict::Deny
         );
+        // Lexical `..` traversal escaping repo root must never inherit trust from repo root.
+        assert_eq!(
+            store.evaluate_with_repo_root(Path::new("/work/repo/../evil"), Some(Path::new("/work/repo")), ProjectTrustContext::HEADLESS),
+            ProjectTrustVerdict::Deny
+        );
+        // Descendant of an explicitly denied intermediate directory must also be denied.
+        assert_eq!(
+            store.evaluate_with_repo_root(Path::new("/work/repo/untrusted_sub/deep/child"), Some(Path::new("/work/repo")), ProjectTrustContext::HEADLESS),
+            ProjectTrustVerdict::Deny
+        );
+    }
+
+    #[test]
+    fn explicit_ask_is_not_upgraded_by_other_files_legacy_trusted_projects() {
+        let mut store = ProjectTrustStore::new();
+        // Order A: explicit Ask first (config.json), legacy Always second (settings.json).
+        store.merge_json(&json!({ "projectTrust": { "/repo/a": "ask" } }));
+        store.merge_json(&json!({ "trustedProjects": ["/repo/a"] }));
+        assert_eq!(store.decision_for(Path::new("/repo/a")), ProjectTrustDecision::Ask);
+        assert_eq!(store.evaluate(Path::new("/repo/a"), ProjectTrustContext::HEADLESS), ProjectTrustVerdict::Deny);
+
+        // Order B: legacy Always first, explicit Ask second -> identical fail-closed result.
+        let mut store_rev = ProjectTrustStore::new();
+        store_rev.merge_json(&json!({ "trustedProjects": ["/repo/a"] }));
+        store_rev.merge_json(&json!({ "projectTrust": { "/repo/a": "ask" } }));
+        assert_eq!(store_rev.decision_for(Path::new("/repo/a")), ProjectTrustDecision::Ask);
+    }
+
+    #[test]
+    fn never_override_still_applies_to_existing_entry_at_max_trust_entries() {
+        let mut store = ProjectTrustStore::new();
+        let list: Vec<String> = (0..MAX_TRUST_ENTRIES).map(|i| format!("/repo/p{i}")).collect();
+        store.merge_json(&json!({
+            "trustedProjects": list,
+            "projectTrust": { "/repo/p0": "never" }
+        }));
+        assert_eq!(store.decision_for(Path::new("/repo/p0")), ProjectTrustDecision::Never);
+        store.set_decision(Path::new("/repo/p1"), ProjectTrustDecision::Never);
+        assert_eq!(store.decision_for(Path::new("/repo/p1")), ProjectTrustDecision::Never);
     }
 }

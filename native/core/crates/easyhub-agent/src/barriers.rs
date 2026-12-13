@@ -20,7 +20,7 @@ use tokio::sync::watch;
 
 const MCP_TOOL_PREFIX: &str = "mcp__plugin_easyhub_easyhub__";
 
-fn bare(name: &str) -> &str {
+pub(crate) fn bare(name: &str) -> &str {
     name.strip_prefix(MCP_TOOL_PREFIX).unwrap_or(name)
 }
 
@@ -401,7 +401,7 @@ fn strip_patch_metadata(raw: &str) -> String {
     text.trim_matches(['"', '\'']).replace('\\', "/")
 }
 
-fn patch_touched_paths(patch: &str) -> Vec<String> {
+pub(crate) fn patch_touched_paths(patch: &str) -> Vec<String> {
     let text = patch.strip_prefix('\u{FEFF}').unwrap_or(patch).replace("\r\n", "\n");
     let lines: Vec<&str> = text.split('\n').collect();
     let mut out = Vec::new();

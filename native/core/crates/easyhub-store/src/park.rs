@@ -149,6 +149,7 @@ impl ParkState {
 pub enum ParkError {
     InvalidId(&'static str),
     InvalidSignal(&'static str),
+    InvalidPayload(&'static str),
     TooManyWaitSignals { count: usize, max: usize },
     PayloadTooLarge { bytes: usize, max: usize },
     MemoLimitExceeded { max: usize },
@@ -168,6 +169,7 @@ impl fmt::Display for ParkError {
         match self {
             Self::InvalidId(msg) => write!(f, "invalid checkpoint or memo id: {msg}"),
             Self::InvalidSignal(msg) => write!(f, "invalid wait signal: {msg}"),
+            Self::InvalidPayload(msg) => write!(f, "invalid JSON payload: {msg}"),
             Self::TooManyWaitSignals { count, max } => write!(f, "wait signal count {count} exceeds limit {max}"),
             Self::PayloadTooLarge { bytes, max } => write!(f, "payload size {bytes} bytes exceeds limit {max}"),
             Self::MemoLimitExceeded { max } => write!(f, "checkpoint memo count exceeds limit {max}"),
@@ -266,6 +268,7 @@ fn validate_payload(payload_json: &str, max: usize) -> Result<(), ParkError> {
     if payload_json.len() > max {
         return Err(ParkError::PayloadTooLarge { bytes: payload_json.len(), max });
     }
+    serde_json::from_str::<serde_json::Value>(payload_json).map_err(|_| ParkError::InvalidPayload("payload must be valid JSON"))?;
     Ok(())
 }
 
@@ -386,22 +389,27 @@ pub(crate) fn transition_checkpoint(tx: &Transaction<'_>, req: &ParkTransition) 
     }
 
     let signals_json = serde_json::to_string(&wait_signals).map_err(|e| ParkError::CorruptRow(e.to_string()))?;
-    let next_generation = current.generation.saturating_add(1);
-    tx.prepare_cached(
-        "UPDATE park_checkpoints
-         SET state = ?2, wake_at_ms = ?3, wait_signals_json = ?4, payload_json = ?5, updated_at_ms = ?6, generation = ?7
-         WHERE checkpoint_id = ?1 AND generation = ?8",
-    )?
-    .execute(params![
-        req.checkpoint_id,
-        req.next_state.as_str(),
-        wake_at_ms,
-        signals_json,
-        current.payload_json,
-        req.now_ms,
-        next_generation,
-        req.expected_generation
-    ])?;
+    let next_generation =
+        current.generation.checked_add(1).ok_or(ParkError::GenerationMismatch { expected: req.expected_generation, actual: current.generation })?;
+    let updated = tx
+        .prepare_cached(
+            "UPDATE park_checkpoints
+             SET state = ?2, wake_at_ms = ?3, wait_signals_json = ?4, payload_json = ?5, updated_at_ms = ?6, generation = ?7
+             WHERE checkpoint_id = ?1 AND generation = ?8",
+        )?
+        .execute(params![
+            req.checkpoint_id,
+            req.next_state.as_str(),
+            wake_at_ms,
+            signals_json,
+            current.payload_json,
+            req.now_ms,
+            next_generation,
+            req.expected_generation
+        ])?;
+    if updated == 0 {
+        return Err(ParkError::GenerationMismatch { expected: req.expected_generation, actual: current.generation });
+    }
 
     current.state = req.next_state;
     current.wake_at_ms = wake_at_ms;
@@ -421,8 +429,8 @@ pub(crate) fn deliver_signal(
     now_ms: i64,
 ) -> Result<ParkCheckpoint, ParkError> {
     let signal = signal.trim();
-    if signal.is_empty() || signal.len() > MAX_PARK_SIGNAL_NAME_BYTES {
-        return Err(ParkError::InvalidSignal("signal name is empty or exceeds limit"));
+    if signal.is_empty() || signal.len() > MAX_PARK_SIGNAL_NAME_BYTES || signal.bytes().any(|b| b.is_ascii_control()) {
+        return Err(ParkError::InvalidSignal("signal name must be non-empty bounded printable text"));
     }
     let current = get_checkpoint(tx, checkpoint_id)?.ok_or_else(|| ParkError::NotFound(checkpoint_id.to_owned()))?;
     if current.state != ParkState::Waiting {
@@ -489,6 +497,11 @@ pub(crate) fn put_memo_idempotent(
     validate_key(checkpoint_id, MAX_CHECKPOINT_ID_BYTES, "checkpoint_id")?;
     validate_key(memo_key, MAX_MEMO_KEY_BYTES, "memo_key")?;
     validate_payload(payload_json, MAX_MEMO_PAYLOAD_BYTES)?;
+
+    let checkpoint = get_checkpoint(tx, checkpoint_id)?.ok_or_else(|| ParkError::NotFound(checkpoint_id.to_owned()))?;
+    if checkpoint.state == ParkState::Terminal {
+        return Err(ParkError::InvalidTransition { from: ParkState::Terminal, to: ParkState::Terminal });
+    }
 
     if let Some(existing) = get_memo(tx, checkpoint_id, memo_key)? {
         return Ok(MemoPutOutcome::AlreadyRecorded(existing));
@@ -651,6 +664,30 @@ mod tests {
         let huge_memo = "m".repeat(MAX_MEMO_PAYLOAD_BYTES + 1);
         let memo_err = state.write_park(move |tx| tx.put_park_memo_idempotent("ask:1", "step:1", &huge_memo, 140)).await.unwrap_err();
         assert!(matches!(memo_err, ParkError::PayloadTooLarge { .. }));
+
+        // Malformed JSON payloads rejected fail-closed.
+        let bad_cp_json = state
+            .write_park(|tx| {
+                tx.create_park_checkpoint(&NewParkCheckpoint {
+                    checkpoint_id: "ask:badjson".into(),
+                    kind: ParkKind::AskUser,
+                    payload_json: "{not valid json".into(),
+                    now_ms: 145,
+                })
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(bad_cp_json, ParkError::InvalidPayload(_)));
+        let bad_memo_json = state.write_park(|tx| tx.put_park_memo_idempotent("ask:1", "step:bad", "not-json", 146)).await.unwrap_err();
+        assert!(matches!(bad_memo_json, ParkError::InvalidPayload(_)));
+
+        // Orphan memo for nonexistent checkpoint rejected fail-closed.
+        let orphan_err = state.write_park(|tx| tx.put_park_memo_idempotent("missing:cp", "step:1", "{}", 147)).await.unwrap_err();
+        assert!(matches!(orphan_err, ParkError::NotFound(_)));
+
+        // Control characters in signal rejected fail-closed.
+        let ctrl_sig = state.write_park(|tx| tx.deliver_park_signal("ask:1", "bad\nsig", None, 148)).await.unwrap_err();
+        assert!(matches!(ctrl_sig, ParkError::InvalidSignal(_)));
 
         state.close();
     }
@@ -850,6 +887,8 @@ mod tests {
 
         assert!(restarted.recoverable_park_checkpoints().await.unwrap().is_empty(), "all checkpoints reached Terminal");
         assert_eq!(restarted.park_memos("dag:release").await.unwrap().len(), 3);
+        let terminal_memo = restarted.write_park(|tx| tx.put_park_memo_idempotent("dag:release", "dag:late", "{}", 5_300)).await.unwrap_err();
+        assert!(matches!(terminal_memo, ParkError::InvalidTransition { from: ParkState::Terminal, to: ParkState::Terminal }));
         restarted.close();
     }
 }

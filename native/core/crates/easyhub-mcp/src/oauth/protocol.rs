@@ -123,15 +123,21 @@ fn issuers_match(advertised: &str, expected: &Url) -> bool {
 /// Validates an OAuth Client ID Metadata Document (CIMD) URL per
 /// draft-ietf-oauth-client-id-metadata-document §4.1 and EasyHub's SSRF guard:
 /// - Must be `https://` with a public host (no private/loopback/link-local/metadata IPs or special hostnames).
-/// - Must not carry userinfo, fragment, or dot-segments (`.` / `..`).
+/// - Must not carry userinfo, fragment, backslashes, or dot-segments (`.` / `..`, including `%2e` variants).
 /// - Must have a non-root path component and fit within [`MAX_CIMD_URL_BYTES`].
 pub fn validate_cimd_client_id_url(raw: &str) -> Result<Url, &'static str> {
     let trimmed = easyhub_js::js_trim(raw);
     if trimmed.is_empty() || trimmed.len() > MAX_CIMD_URL_BYTES {
         return Err("CIMD client_id URL is empty or exceeds maximum length");
     }
-    if trimmed.bytes().any(|b| b.is_ascii_control() || b == b' ') {
-        return Err("CIMD client_id URL contains invalid control or whitespace characters");
+    if trimmed.bytes().any(|b| b.is_ascii_control() || b == b' ' || b == b'\\') {
+        return Err("CIMD client_id URL contains invalid control, whitespace, or backslash characters");
+    }
+    let Some((raw_scheme, after_scheme)) = trimmed.split_once("://") else {
+        return Err("CIMD client_id URL must use https://");
+    };
+    if !raw_scheme.eq_ignore_ascii_case("https") {
+        return Err("CIMD client_id URL must use https");
     }
     let url = Url::parse(trimmed).map_err(|_| "CIMD client_id is not a valid URL")?;
     if url.scheme() != "https" {
@@ -140,14 +146,17 @@ pub fn validate_cimd_client_id_url(raw: &str) -> Result<Url, &'static str> {
     if !is_trusted_oauth_url(&url, false) {
         return Err("CIMD client_id URL failed SSRF/host/userinfo/fragment policy");
     }
-    // Check raw path before URL normalization so `/./` and `/../` dot-segments cannot slip past `Url::parse`.
-    let after_scheme = trimmed.strip_prefix("https://").or_else(|| trimmed.get(8..)).unwrap_or_default();
+    // Check raw path before URL normalization so `/./`, `/../`, `/.%2e/`, and `/%2e./` dot-segments cannot slip past `Url::parse`.
     let raw_path_and_more = after_scheme.find('/').map_or("", |i| &after_scheme[i..]);
     let raw_path = raw_path_and_more.split(['?', '#']).next().unwrap_or_default();
     if raw_path.is_empty() || raw_path == "/" {
         return Err("CIMD client_id URL must include a non-root path component");
     }
-    if raw_path.split('/').any(|seg| matches!(seg, "." | "..") || seg.eq_ignore_ascii_case("%2e") || seg.eq_ignore_ascii_case("%2e%2e")) {
+    let is_dot_segment = |seg: &str| {
+        let decoded = seg.replace("%2e", ".").replace("%2E", ".");
+        matches!(decoded.as_str(), "." | "..")
+    };
+    if raw_path.split('/').any(is_dot_segment) {
         return Err("CIMD client_id URL must not contain dot-segments");
     }
     if url.path().is_empty() || url.path() == "/" {
@@ -307,6 +316,18 @@ impl Discovery {
     /// Expected `iss` callback parameter when RFC 9207 enforcement is active for this server.
     pub fn expected_callback_issuer(&self) -> Option<String> {
         self.supports_iss_parameter().then(|| self.expected_issuer()).flatten()
+    }
+
+    /// Builds the fail-closed [`crate::oauth::callback::IssuerExpectation`] for this discovery:
+    /// whenever the AS advertises `authorization_response_iss_parameter_supported: true`, this
+    /// always returns `Required(...)` (even with an empty string if issuer metadata is missing,
+    /// which fails closed instead of silently disabling RFC 9207 verification).
+    pub fn callback_issuer_expectation(&self) -> crate::oauth::callback::IssuerExpectation {
+        if self.supports_iss_parameter() {
+            crate::oauth::callback::IssuerExpectation::Required(self.expected_issuer().unwrap_or_default())
+        } else {
+            crate::oauth::callback::IssuerExpectation::NotRequired
+        }
     }
 
     /// Whether the authorization server advertises Client ID Metadata Document (CIMD) support.
@@ -802,6 +823,10 @@ mod tests {
             "https://client.example.com/a/../client.json",
             "https://client.example.com/./client.json",
             "https://client.example.com/%2e%2e/client.json",
+            "https://client.example.com/a/.%2e/client.json",
+            "https://client.example.com/a/%2E./client.json",
+            "https://client.example.com/a/..\\client.json",
+            "https:/client.example.com/client.json",
             "https://127.0.0.1/client.json",
             "https://169.254.169.254/latest/meta-data",
             "https://localhost/client.json",
@@ -830,6 +855,16 @@ mod tests {
             ..Discovery::default()
         };
         assert_eq!(dcr_disabled_with_cimd.expected_callback_issuer().as_deref(), Some("https://as.example"));
+        assert_eq!(dcr_disabled_with_cimd.callback_issuer_expectation(), crate::oauth::callback::IssuerExpectation::Required("https://as.example".into()));
+        // Fail-closed: if AS claims RFC 9207 support but issuer is missing/empty, expectation MUST stay Required (never NotRequired).
+        let iss_supported_missing_issuer = Discovery {
+            authorization_server_url: String::new(),
+            authorization_server_metadata: Some(json!({ "authorization_response_iss_parameter_supported": true })),
+            ..Discovery::default()
+        };
+        assert_eq!(iss_supported_missing_issuer.callback_issuer_expectation(), crate::oauth::callback::IssuerExpectation::Required(String::new()));
+        assert!(!crate::oauth::callback::verify_callback_issuer(&[], &iss_supported_missing_issuer.callback_issuer_expectation()));
+        assert!(!crate::oauth::callback::verify_callback_issuer(&[String::new()], &iss_supported_missing_issuer.callback_issuer_expectation()));
         assert!(dcr_disabled_with_cimd.supports_client_id_metadata_document());
 
         // Valid CIMD URL succeeds without DCR.

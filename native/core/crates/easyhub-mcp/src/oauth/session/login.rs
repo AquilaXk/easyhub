@@ -644,7 +644,7 @@ impl Run<'_> {
             self.save(cache, false, |c| c.client_information = Some(info)).await?;
         }
         self.browser_opened = true;
-        let expected_issuer = discovery.expected_callback_issuer().map_or(IssuerExpectation::NotRequired, IssuerExpectation::Required);
+        let expected_issuer = discovery.callback_issuer_expectation();
         *self.expected_issuer.lock().unwrap_or_else(|e| e.into_inner()) = expected_issuer.clone();
         *self.ctl.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(Pending {
             redirect_url: self.redirect_url.clone(),
