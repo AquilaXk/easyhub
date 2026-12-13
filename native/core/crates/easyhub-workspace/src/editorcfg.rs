@@ -586,7 +586,7 @@ mod tests {
     #[test]
     fn a_backup_holding_half_an_emoji_is_read_not_deleted() {
         let dir = tempfile::tempdir().unwrap();
-        let backups = Backups::new(dir.path());
+        let backups = Backups::with_clock(dir.path(), || 1_794_355_203_000);
         let source = dir.path().join("notes.md").to_string_lossy().into_owned();
         let path = backups.path_of(&source).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
