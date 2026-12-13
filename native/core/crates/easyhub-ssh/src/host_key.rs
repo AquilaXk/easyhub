@@ -380,6 +380,11 @@ async fn scan_in(env: &SshEnv, ctx: &AttemptContext, target: &SshTarget, scope: 
             "  BatchMode yes",
             "  ForwardAgent no",
             "  ClearAllForwardings yes",
+            "  RemoteCommand none",
+            "  PermitLocalCommand no",
+            "  IgnoreUnknown KnownHostsCommand",
+            "  KnownHostsCommand none",
+            "  VerifyHostKeyDNS no",
             "  LogLevel ERROR",
             "",
         ]
@@ -387,7 +392,7 @@ async fn scan_in(env: &SshEnv, ctx: &AttemptContext, target: &SshTarget, scope: 
         .map(|line| (*line).to_owned()),
     );
     lines.push(format!("Include {}", word(&env.home.join(".ssh").join("config").to_string_lossy())));
-    lines.push(String::new());
+    lines.push(crate::easyhub_config::CLEAR_SEND_ENV_BLOCK.to_owned());
     write(&config, lines.join("\n"))?;
     let mut args = vec!["-F".to_owned(), config.to_string_lossy().into_owned(), "-o".to_owned(), "ConnectTimeout=10".to_owned()];
     if let Some(via) = &scope.via {

@@ -758,7 +758,11 @@ async fn the_proxy_read_switches_the_login_off_for_the_server_being_read_only_an
     ));
     assert!(hop_text.contains("Host *\n  UserKnownHostsFile \""));
     assert!(hop_text.contains("\n  GlobalKnownHostsFile none\n  StrictHostKeyChecking yes\n"));
-    assert!(hop_text.contains("\nInclude \"/home/tester/.ssh/config\"\n"));
+    assert!(
+        hop_text
+            .contains("\n  RemoteCommand none\n  PermitLocalCommand no\n  IgnoreUnknown KnownHostsCommand\n  KnownHostsCommand none\n  VerifyHostKeyDNS no\n")
+    );
+    assert!(hop_text.contains("\nInclude \"/home/tester/.ssh/config\"\nHost *\n  SendEnv -*\n"));
     assert_eq!(hop_known, "bastion ssh-ed25519 AAAA\n", "the trusted hops are seeded");
     assert!(hop_args.join(" ").contains("-o ProxyJump=ops@bastion:2200"));
     let (command_args, command_text, _) = &seen[1];

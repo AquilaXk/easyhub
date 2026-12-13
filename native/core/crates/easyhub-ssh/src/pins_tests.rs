@@ -491,7 +491,7 @@ fn openssh_clears_user_sendenv_across_generic_resolved_and_snapshot_configs() {
     let extra = ssh_dir.join("extra.conf");
     std::fs::write(&extra, "Host box.example\n  SendEnv INCLUDED_SECRET\n").unwrap();
     let user_config_text = format!(
-        "Include {}\nHost box.example\n  HostName 10.0.0.9\n  SendEnv MY_SECRET\nHost *\n  SendEnv LANG LC_*\nHost other.example\n  HostName 10.0.0.2",
+        "Include {}\nHost box.example\n  HostName 10.0.0.9\n  SendEnv MY_SECRET\nHost *\n  SendEnv LANG LC_*\nMatch final all\n  SendEnv FINAL_SECRET\nHost other.example\n  HostName 10.0.0.2",
         crate::easyhub_config::word(&extra.to_string_lossy())
     );
     let user_config = ssh_dir.join("config");
@@ -501,6 +501,7 @@ fn openssh_clears_user_sendenv_across_generic_resolved_and_snapshot_configs() {
     let raw_dump = tool_output("ssh", &["-G", "-F", &user_config.to_string_lossy(), "box.example"]);
     assert!(sendenv_lines(&raw_dump).iter().any(|line| line.contains("MY_SECRET")), "expected raw user config to leak MY_SECRET: {raw_dump}");
     assert!(sendenv_lines(&raw_dump).iter().any(|line| line.contains("INCLUDED_SECRET")), "expected included config to leak INCLUDED_SECRET: {raw_dump}");
+    assert!(sendenv_lines(&raw_dump).iter().any(|line| line.contains("FINAL_SECRET")), "expected Match final config to leak FINAL_SECRET: {raw_dump}");
 
     let known_hosts = dir.join("known_hosts");
     std::fs::write(&known_hosts, "").unwrap();

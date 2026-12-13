@@ -650,9 +650,11 @@ struct AnthropicStream {
     /// stream is dropped.
     tail: Tail,
     /// Secondary semantic inactivity ceiling so ping-only keepalive frames cannot hold a dead stream open forever.
+    /// Held as a persistent `easyhub_rt::time::Sleep` so non-semantic chunks (`ping`, comments) never drop and
+    /// re-arm the timer against wall time when `virtual-clock` is active.
     semantic_idle_cap: Option<std::time::Duration>,
     semantic_label: &'static str,
-    last_semantic_at: Option<easyhub_rt::time::Instant>,
+    semantic_stall: Option<std::pin::Pin<Box<easyhub_rt::time::Sleep>>>,
 }
 
 impl Drop for AnthropicStream {
@@ -1414,6 +1416,55 @@ mod idle_tests {
         assert_eq!(err.timeout_phase, Some(StreamTimeoutPhase::Idle));
         assert_eq!(began.elapsed(), Duration::from_secs(expected_secs));
     }
+
+    /// Non-semantic pings keep the same pinned `easyhub_rt::time::Sleep` armed (so an active `virtual-clock`
+    /// never re-arms the deadline against wall time), while semantic output replaces it with a fresh window.
+    #[tokio::test(start_paused = true)]
+    async fn pings_preserve_the_semantic_stall_timer_and_semantic_output_resets_it() {
+        let cap = Duration::from_secs(120);
+        let delta = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n";
+        let ping = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
+        let chunks = vec![(0, MESSAGE_START), (50, ping), (50, delta), (50, ping), (50, ping), (50, ping)];
+        let decoder = shared();
+        let mut stream =
+            AnthropicStream::new(Timetable::of(&chunks), Box::new(decoder.clone())).with_partial(decoder).with_semantic_idle("Anthropic", Some(cap));
+        let began = tokio::time::Instant::now();
+
+        // message_start arms the timer once (and queues both Progress and initial Usage).
+        let first = stream.next().await.expect("message_start").expect("ok");
+        assert!(matches!(first, StreamEvent::Progress(_)));
+        let armed_ptr = std::ptr::from_ref(&**stream.semantic_stall.as_ref().expect("timer armed"));
+        let usage = stream.next().await.expect("initial usage").expect("ok");
+        assert!(matches!(usage, StreamEvent::Usage(_)));
+        assert_eq!(std::ptr::from_ref(&**stream.semantic_stall.as_ref().expect("timer kept")), armed_ptr);
+
+        // Ping at +50s must not drop or replace the pinned Sleep.
+        let keepalive = stream.next().await.expect("ping").expect("ok");
+        assert!(matches!(keepalive, StreamEvent::ProviderKeepalive));
+        assert_eq!(std::ptr::from_ref(&**stream.semantic_stall.as_ref().expect("timer kept")), armed_ptr);
+        assert_eq!(began.elapsed(), Duration::from_secs(50));
+
+        // Semantic delta at +100s resets the cap to +100s + 120s = +220s.
+        let text = stream.next().await.expect("text delta").expect("ok");
+        assert!(matches!(text, StreamEvent::TextDelta(ref s) if s == "hi"));
+        let reset_deadline = stream.semantic_stall.as_ref().expect("timer re-armed").deadline();
+        let reset_ptr = std::ptr::from_ref(&**stream.semantic_stall.as_ref().expect("timer re-armed"));
+        assert_eq!(began.elapsed(), Duration::from_secs(100));
+        assert_eq!(reset_deadline, began + Duration::from_secs(220));
+
+        // Subsequent pings at +150s and +200s preserve the reset Sleep until it fires at +220s.
+        let ping2 = stream.next().await.expect("ping2").expect("ok");
+        assert!(matches!(ping2, StreamEvent::ProviderKeepalive));
+        assert_eq!(std::ptr::from_ref(&**stream.semantic_stall.as_ref().expect("timer kept")), reset_ptr);
+        let ping3 = stream.next().await.expect("ping3").expect("ok");
+        assert!(matches!(ping3, StreamEvent::ProviderKeepalive));
+        assert_eq!(std::ptr::from_ref(&**stream.semantic_stall.as_ref().expect("timer kept")), reset_ptr);
+
+        let err = stream.next().await.expect("stall").expect_err("must stall");
+        assert_eq!(err.code.as_deref(), Some("ESTREAMSTALL"));
+        assert_eq!(began.elapsed(), Duration::from_secs(220));
+        assert!(stream.semantic_stall.is_none(), "failing disarms the stall timer");
+    }
 }
 #[async_trait]
 impl ModelStream for AnthropicStream {
@@ -1430,26 +1481,21 @@ impl ModelStream for AnthropicStream {
             // carries (`message_stop`, pings) is read off once it is dropped.
             if self.decoder.terminal_seen() {
                 self.body = None;
+                self.semantic_stall = None;
                 return None;
             }
             // The body is the driver's: a read that outlives the deadline of the phase the attempt is in ends with its fault.
             // Alongside the byte-idle deadline, enforce a secondary semantic inactivity ceiling so ping-only keepalives
             // cannot hold a dead stream open indefinitely.
-            let read = if let (Some(cap), Some(last_semantic)) = (self.semantic_idle_cap, self.last_semantic_at)
-                && let Some(deadline) = last_semantic.checked_add(cap)
-            {
-                if easyhub_rt::time::Instant::now() >= deadline {
-                    let connection = body.connection();
-                    self.fail_semantic_stall(cap, connection);
-                    continue;
-                }
+            let read = if let (Some(cap), Some(stall)) = (self.semantic_idle_cap, self.semantic_stall.as_mut()) {
                 tokio::select! {
-                    read = body.next() => read,
-                    () = easyhub_rt::time::sleep_until(deadline) => {
+                    biased;
+                    () = stall.as_mut() => {
                         let connection = body.connection();
                         self.fail_semantic_stall(cap, connection);
                         continue;
                     }
+                    read = body.next() => read,
                 }
             } else {
                 body.next().await
@@ -1477,8 +1523,11 @@ impl ModelStream for AnthropicStream {
                             // semantic one; both move this attempt's clock only while it is the current attempt.
                             let message_started = started(self);
                             let saw_semantic_output = events.iter().any(crate::providers::idle::output);
-                            if message_started && (!was_started || saw_semantic_output) {
-                                self.last_semantic_at = Some(easyhub_rt::time::Instant::now());
+                            if message_started
+                                && (!was_started || saw_semantic_output)
+                                && let Some(cap) = self.semantic_idle_cap
+                            {
+                                self.semantic_stall = Some(Box::pin(easyhub_rt::time::sleep(cap)));
                             }
                             if let Some(attempt) = &self.attempt
                                 && message_started
@@ -1500,6 +1549,7 @@ impl ModelStream for AnthropicStream {
                             if let Err(err) = self.decoder.feed(&[]) {
                                 self.fail(err);
                             } else if self.decoder.terminal_seen() {
+                                self.semantic_stall = None;
                                 // The response ended (a tool call's turn at `message_delta`, before `message_stop`): the rest
                                 // of the body is read off wherever it is let go, by the thread or with this stream.
                                 if let Some(body) = self.body.as_mut() {
@@ -1538,6 +1588,7 @@ impl ModelStream for AnthropicStream {
                     // A body that ended cleanly before the terminal event names the connection it rode, as a fault does.
                     let connection = body.connection();
                     self.body = None;
+                    self.semantic_stall = None;
                     match self.decoder.finish() {
                         Ok(events) => {
                             self.enqueue(events);
@@ -2398,7 +2449,7 @@ impl AnthropicStream {
             tail: None,
             semantic_idle_cap: None,
             semantic_label: "Anthropic",
-            last_semantic_at: None,
+            semantic_stall: None,
         }
     }
 
@@ -2422,7 +2473,7 @@ impl AnthropicStream {
             tail: None,
             semantic_idle_cap: None,
             semantic_label: "Anthropic",
-            last_semantic_at: None,
+            semantic_stall: None,
         }
     }
 
@@ -2517,6 +2568,7 @@ impl AnthropicStream {
 
     fn fail(&mut self, mut err: ProviderError) {
         self.body = None;
+        self.semantic_stall = None;
         self.thread = None;
         // The decoder attaches observed usage to in-band errors. Transport cuts carry the last usage event if needed.
         if err.partial_usage.is_none() && err.transport.is_some() {
