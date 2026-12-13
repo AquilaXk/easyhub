@@ -147,4 +147,209 @@ impl TailReminder for RuleTailReminder {
     fn text(&self, model: &str) -> Option<String> {
         match_tail_reminder(&self.context, model, self.rules)
     }
+
+    fn role(&self) -> Option<TailRole> {
+        Some(self.context.role)
+    }
+}
+
+// WHY: Default silence threshold (5 silent tool steps without user-visible text) matches the
+// interactive progress cadence before nudging the model to report status.
+pub const DEFAULT_SILENCE_MAX_STEPS: u32 = 5;
+// WHY: Default silence duration (60 seconds) bounds long silent tool phases even when step count is low.
+pub const DEFAULT_SILENCE_MAX_MS: i64 = 60_000;
+// WHY: Caps progress nudges per run so the tail reminder never nags repeatedly on long autonomous tasks.
+pub const DEFAULT_SILENCE_MAX_NUDGES: u32 = 3;
+
+/// One-sentence progress nudge appended to the ephemeral tail reminder when the silence budget triggers.
+pub const SILENCE_PROGRESS_NUDGE: &str =
+    "Give the user a brief one-sentence progress update on what you have found and what you are doing next before continuing tool calls.";
+
+/// Opt-in configuration for [`SilenceBudget`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SilenceBudgetConfig {
+    /// Consecutive tool-only turns without user-visible text before nudging (`0` disables step trigger).
+    pub max_silent_steps: u32,
+    /// Elapsed milliseconds without user-visible text before nudging (`<= 0` disables time trigger).
+    pub max_silent_ms: i64,
+    /// Maximum number of nudges injected in one run (`0` disables nudging).
+    pub max_nudges: u32,
+}
+
+impl Default for SilenceBudgetConfig {
+    fn default() -> Self {
+        Self { max_silent_steps: DEFAULT_SILENCE_MAX_STEPS, max_silent_ms: DEFAULT_SILENCE_MAX_MS, max_nudges: DEFAULT_SILENCE_MAX_NUDGES }
+    }
+}
+
+/// Tracks silent tool-execution stretches inside a single [`crate::Run`] and emits a one-sentence
+/// ephemeral tail reminder nudge without spending an extra LLM turn.
+#[derive(Clone, Debug)]
+pub struct SilenceBudget {
+    config: SilenceBudgetConfig,
+    disabled: bool,
+    silent_steps: u32,
+    anchor_ms: Option<i64>,
+    nudges_sent: u32,
+}
+
+impl SilenceBudget {
+    /// Creates a new silence budget tracker. Worker and hidden sessions must pass `disabled = true`.
+    pub fn new(config: SilenceBudgetConfig, disabled: bool) -> Self {
+        Self { config, disabled, silent_steps: 0, anchor_ms: None, nudges_sent: 0 }
+    }
+
+    /// Anchors the elapsed-time clock on the first send of a run.
+    pub fn arm_if_unarmed(&mut self, now_ms: i64) {
+        if !self.disabled {
+            self.anchor_ms.get_or_insert(now_ms);
+        }
+    }
+
+    /// Updates counters after a model turn settles.
+    pub fn note_assistant_turn(&mut self, has_visible_text: bool, has_tool_calls: bool, now_ms: i64) {
+        if self.disabled {
+            return;
+        }
+        if has_visible_text {
+            self.silent_steps = 0;
+            self.anchor_ms = Some(now_ms);
+        } else if has_tool_calls {
+            self.silent_steps = self.silent_steps.saturating_add(1);
+            self.anchor_ms.get_or_insert(now_ms);
+        } else {
+            self.anchor_ms.get_or_insert(now_ms);
+        }
+    }
+
+    /// Returns whether the next outgoing request should carry a progress nudge.
+    pub fn should_nudge(&self, now_ms: i64) -> bool {
+        if self.disabled || self.nudges_sent >= self.config.max_nudges {
+            return false;
+        }
+        let steps_reached = self.config.max_silent_steps > 0 && self.silent_steps >= self.config.max_silent_steps;
+        let elapsed_reached = self.config.max_silent_ms > 0 && self.anchor_ms.is_some_and(|anchor| now_ms.saturating_sub(anchor) >= self.config.max_silent_ms);
+        steps_reached || elapsed_reached
+    }
+
+    /// Consumes a progress nudge if due, immediately re-arming both the silent step counter and
+    /// elapsed-time anchor at dispatch time (`now_ms`).
+    pub fn take_nudge(&mut self, now_ms: i64) -> Option<&'static str> {
+        self.arm_if_unarmed(now_ms);
+        if !self.should_nudge(now_ms) {
+            return None;
+        }
+        self.silent_steps = 0;
+        self.anchor_ms = Some(now_ms);
+        self.nudges_sent = self.nudges_sent.saturating_add(1);
+        Some(SILENCE_PROGRESS_NUDGE)
+    }
+
+    pub fn nudges_sent(&self) -> u32 {
+        self.nudges_sent
+    }
+
+    pub fn silent_steps(&self) -> u32 {
+        self.silent_steps
+    }
+
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+}
+
+fn unwrap_reminder_tag(text: &str) -> &str {
+    text.strip_prefix("<system-reminder>").and_then(|inner| inner.strip_suffix("</system-reminder>")).unwrap_or(text)
+}
+
+/// Combines a standing rule tail reminder (which may already be wrapped in `<system-reminder>`)
+/// with one-shot ephemeral tail snippets into a single `<system-reminder>...</system-reminder>` block.
+pub fn merge_tail_reminders(base: Option<&str>, extras: &[&str]) -> Option<String> {
+    if extras.iter().all(|s| s.trim().is_empty()) {
+        return base.map(str::to_owned);
+    }
+    let mut parts: Vec<&str> = Vec::with_capacity(extras.len() + usize::from(base.is_some()));
+    if let Some(base) = base {
+        let inner = unwrap_reminder_tag(base).trim();
+        if !inner.is_empty() {
+            parts.push(inner);
+        }
+    }
+    for extra in extras {
+        let trimmed = unwrap_reminder_tag(extra).trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed);
+        }
+    }
+    (!parts.is_empty()).then(|| format!("<system-reminder>{}</system-reminder>", parts.join("\n")))
+}
+
+#[cfg(test)]
+mod silence_budget_tests {
+    use super::*;
+
+    #[test]
+    fn silence_budget_triggers_at_step_or_elapsed_threshold_rearms_and_caps_at_max() {
+        let mut budget = SilenceBudget::new(SilenceBudgetConfig::default(), false);
+        assert_eq!(budget.take_nudge(1_000), None, "first send arms clock without nudging");
+
+        // 4 silent steps under 60s -> no nudge.
+        for step in 1..=4 {
+            budget.note_assistant_turn(false, true, 1_000 + step * 5_000);
+            assert_eq!(budget.take_nudge(1_000 + step * 5_000), None, "step {step} below threshold");
+        }
+        // 5th silent step -> fires nudge #1 and immediately re-arms counter & timer.
+        budget.note_assistant_turn(false, true, 26_000);
+        assert_eq!(budget.take_nudge(26_000), Some(SILENCE_PROGRESS_NUDGE));
+        assert_eq!(budget.nudges_sent(), 1);
+        assert_eq!(budget.silent_steps(), 0);
+        assert_eq!(budget.take_nudge(26_000), None, "re-armed immediately at dispatch");
+
+        // Time threshold (60s since re-arm at 26_000 -> 86_000) fires nudge #2 even with 0 silent steps.
+        assert_eq!(budget.take_nudge(85_999), None);
+        assert_eq!(budget.take_nudge(86_000), Some(SILENCE_PROGRESS_NUDGE));
+        assert_eq!(budget.nudges_sent(), 2);
+
+        // Visible text resets both silent steps and elapsed anchor.
+        for _ in 0..4 {
+            budget.note_assistant_turn(false, true, 90_000);
+        }
+        budget.note_assistant_turn(true, true, 100_000);
+        assert_eq!(budget.silent_steps(), 0);
+        assert_eq!(budget.take_nudge(159_999), None);
+
+        // 3rd nudge fires at 160_000, reaching max_nudges=3.
+        assert_eq!(budget.take_nudge(160_000), Some(SILENCE_PROGRESS_NUDGE));
+        assert_eq!(budget.nudges_sent(), 3);
+
+        // After 3 nudges, neither steps nor elapsed time fires again.
+        for _ in 0..10 {
+            budget.note_assistant_turn(false, true, 500_000);
+        }
+        assert_eq!(budget.take_nudge(500_000), None);
+        assert_eq!(budget.nudges_sent(), 3);
+    }
+
+    #[test]
+    fn disabled_silence_budget_never_nudges() {
+        let mut budget = SilenceBudget::new(SilenceBudgetConfig::default(), true);
+        assert!(budget.is_disabled());
+        for i in 0..10 {
+            budget.note_assistant_turn(false, true, i * 100_000);
+        }
+        assert_eq!(budget.take_nudge(1_000_000), None);
+        assert_eq!(budget.nudges_sent(), 0);
+    }
+
+    #[test]
+    fn merge_tail_reminders_preserves_base_and_combines_ephemeral_extras() {
+        let base = "<system-reminder>Write in Korean.</system-reminder>";
+        assert_eq!(merge_tail_reminders(Some(base), &[]), Some(base.to_owned()));
+        assert_eq!(merge_tail_reminders(None, &[]), None);
+        assert_eq!(
+            merge_tail_reminders(Some(base), &[SILENCE_PROGRESS_NUDGE]),
+            Some(format!("<system-reminder>Write in Korean.\n{SILENCE_PROGRESS_NUDGE}</system-reminder>"))
+        );
+        assert_eq!(merge_tail_reminders(None, &[SILENCE_PROGRESS_NUDGE]), Some(format!("<system-reminder>{SILENCE_PROGRESS_NUDGE}</system-reminder>")));
+    }
 }

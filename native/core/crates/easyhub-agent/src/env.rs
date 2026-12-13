@@ -1161,6 +1161,11 @@ pub trait Reactions: Send + Sync {
 /// matches. It is appended to the request only and never stored as a message.
 pub trait TailReminder: Send + Sync {
     fn text(&self, model: &str) -> Option<String>;
+
+    /// Session role associated with this tail reminder source, when known.
+    fn role(&self) -> Option<crate::tail_rules::TailRole> {
+        None
+    }
 }
 
 /// The run's session MCP catalog (Node `refreshDeferredMcpToolCatalog(session)`): the connected names,

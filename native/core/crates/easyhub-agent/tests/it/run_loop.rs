@@ -6565,3 +6565,66 @@ async fn a_worker_turn_whose_compactor_fails_keeps_the_cause_on_the_task() {
     assert!(task_error.contains(cause), "task error must keep compaction cause, got: {task_error:?}");
     assert_ne!(task_error, "Compact failed.");
 }
+
+#[tokio::test]
+async fn opt_in_silence_budget_injects_ephemeral_nudge_on_fifth_silent_tool_step_and_excludes_worker_and_hidden() {
+    use easyhub_agent::tail_rules::{SILENCE_PROGRESS_NUDGE, SilenceBudgetConfig, TailContext, TailLanguage, TailRole};
+
+    let tail_text = |req: &ModelRequest| -> Option<String> {
+        req.messages.last().filter(|m| m.source == Some(MessageSource::TailReminder)).and_then(|m| match &m.content {
+            Content::Text(t) => Some(t.to_string()),
+            _ => None,
+        })
+    };
+
+    // 5 silent tool turns followed by a final reply (6 requests total = 0 extra LLM turns).
+    let turns = |n_silent: usize| {
+        let mut out: Vec<_> = (0..n_silent).map(|i| turn(vec![call(&format!("c{i}"), "echo", json!({"text": i})), done(StopReason::ToolUse)])).collect();
+        out.push(turn(vec![text("done"), done(StopReason::EndTurn)]));
+        out
+    };
+
+    // 1. Lead session with standing Korean reminder + opt-in silence budget:
+    //    requests 0..=4 carry only the Korean reminder; request 5 carries Korean + silence nudge;
+    //    neither transcript rows nor output.last_reminder store the ephemeral nudge.
+    let lead_ctx =
+        TailContext { provider: "anthropic-oauth".into(), language: Some(TailLanguage { id: "ko".into(), name: "Korean".into() }), role: TailRole::Lead };
+    let h = Harness::new(turns(5)).with_tail(lead_ctx);
+    let mut cfg = config();
+    cfg.model = "claude-opus-5-5".into();
+    cfg.silence_budget = Some(SilenceBudgetConfig::default());
+    let out = finish(h.run(cfg, vec![Echo::tool()], vec![AgentMessage::user("go")])).await;
+    let reqs = h.provider.requests();
+    assert_eq!(reqs.len(), 6, "no extra LLM turn added");
+    for (idx, req) in reqs[..5].iter().enumerate() {
+        let t = tail_text(req).expect("standing reminder");
+        assert!(!t.contains(SILENCE_PROGRESS_NUDGE), "request {idx} should not carry nudge yet: {t}");
+    }
+    let sixth = tail_text(&reqs[5]).expect("merged reminder on 6th request");
+    assert!(sixth.contains("Write all user-facing text in Korean."), "keeps standing rule: {sixth}");
+    assert!(sixth.contains(SILENCE_PROGRESS_NUDGE), "appends silence nudge: {sixth}");
+    assert!(
+        !out.last_reminder.as_deref().unwrap_or_default().contains(SILENCE_PROGRESS_NUDGE),
+        "ephemeral nudge must not persist into assistant.turn_reminder"
+    );
+    assert!(
+        out.transcript.iter().all(|m| !m.turn_reminder.as_deref().unwrap_or_default().contains(SILENCE_PROGRESS_NUDGE)),
+        "transcript rows must never accumulate silence nudges"
+    );
+
+    // 2. Worker session excluded even when silence_budget is configured.
+    let worker_ctx = TailContext { provider: "anthropic-oauth".into(), language: None, role: TailRole::Worker };
+    let hw = Harness::new(turns(6)).with_tail(worker_ctx);
+    let mut wcfg = config();
+    wcfg.silence_budget = Some(SilenceBudgetConfig::default());
+    finish(hw.run(wcfg, vec![Echo::tool()], vec![AgentMessage::user("go")])).await;
+    assert!(hw.provider.requests().iter().all(|r| tail_text(r).is_none()), "worker sessions must never receive silence nudges");
+
+    // 3. Hidden agent session excluded even when silence_budget is configured.
+    let hh = Harness::new(turns(6));
+    let mut hcfg = config();
+    hcfg.hidden_agent = true;
+    hcfg.silence_budget = Some(SilenceBudgetConfig::default());
+    finish(hh.run(hcfg, vec![Echo::tool()], vec![AgentMessage::user("go")])).await;
+    assert!(hh.provider.requests().iter().all(|r| tail_text(r).is_none()), "hidden sessions must never receive silence nudges");
+}

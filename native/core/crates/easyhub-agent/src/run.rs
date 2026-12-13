@@ -119,6 +119,8 @@ pub struct RunConfig {
     pub durable_context_enabled: bool,
     /// Optional runtime state supplier used when `durable_context_enabled` is `true`.
     pub durable_context_source: Option<std::sync::Arc<dyn crate::durable_context::DurableContextSource>>,
+    /// Opt-in silence budget progress nudger (`None` disables progress nudging).
+    pub silence_budget: Option<crate::tail_rules::SilenceBudgetConfig>,
 }
 
 /// Reads the session's image overlay; the text is why it could not be read.
@@ -157,6 +159,7 @@ impl RunConfig {
             pii_redaction: None,
             durable_context_enabled: false,
             durable_context_source: None,
+            silence_budget: None,
         }
     }
 }
@@ -680,6 +683,10 @@ pub struct Run {
     pub(crate) receipts: easyhub_tools::orch::receipts::ReceiptLedger,
     /// Recorded shell command outputs captured for deterministic `tests_passed:` acceptance checks.
     pub(crate) recorded_commands: Vec<easyhub_tools::orch::acceptance::RecordedCommand>,
+    /// Opt-in silence budget tracker; `None` when disabled or not configured.
+    pub(crate) silence_budget: Option<crate::tail_rules::SilenceBudget>,
+    /// One-shot silence progress nudge armed for the active logical send (cleared on settle).
+    pub(crate) active_silence_nudge: Option<&'static str>,
 }
 
 /// ``reasoningUsage(usage)``: the generation tokens the provider reported, ``None`` when it reported
@@ -752,6 +759,8 @@ impl Run {
             carry.durable_history_start = 0;
         }
         let durable_planner = crate::durable_context::DurableContextPlanner::from_snapshot(carry.durable_snapshot.clone());
+        let is_worker_tail = env.tail.as_deref().and_then(crate::env::TailReminder::role) == Some(crate::tail_rules::TailRole::Worker);
+        let silence_budget = config.silence_budget.map(|cfg| crate::tail_rules::SilenceBudget::new(cfg, config.hidden_agent || is_worker_tail));
         // The transcript can say more than the session kept (a rewrite whose save failed before a restart, a copied
         // conversation): the session counts no lower from here on.
         if call_epoch > env.sink.call_epoch() {
@@ -842,6 +851,8 @@ impl Run {
             skipped_fallbacks: Vec::new(),
             receipts: easyhub_tools::orch::receipts::ReceiptLedger::new(),
             recorded_commands: Vec::new(),
+            silence_budget,
+            active_silence_nudge: None,
         }
     }
 
@@ -1173,6 +1184,12 @@ impl Run {
         self.emit(RunEvent::Usage { iteration: self.iterations, usage: response.usage.clone(), delta });
         self.served_model = (!response.model.is_empty()).then(|| response.model.clone());
         self.response = Some(response.clone());
+        self.active_silence_nudge = None;
+        if let Some(budget) = self.silence_budget.as_mut() {
+            let has_visible_text = !response.content.trim().is_empty();
+            let has_tool_calls = !response.tool_calls.is_empty();
+            budget.note_assistant_turn(has_visible_text, has_tool_calls, self.env.clock.now_ms());
+        }
         Ok(())
     }
 

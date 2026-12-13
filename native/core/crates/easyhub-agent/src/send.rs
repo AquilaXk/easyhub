@@ -384,9 +384,15 @@ impl Run {
         let messages = self.with_image_choices(messages);
         let messages = self.with_pii_redaction(messages);
         // The tail reminder rides on this request only; the assistant turn it
-        // produces keeps its text.
-        let (request, reminder) = assemble_request(&self.model, options, messages, self.env.tail.as_deref(), self.request_tools());
-        self.last_reminder = reminder;
+        // produces keeps only the standing rule reminder, never one-shot ephemeral nudges.
+        let base_reminder = self.env.tail.as_deref().and_then(|t| t.text(&self.model));
+        let mut extras: Vec<&str> = Vec::new();
+        if let Some(nudge) = self.active_silence_nudge {
+            extras.push(nudge);
+        }
+        let wire_reminder = crate::tail_rules::merge_tail_reminders(base_reminder.as_deref(), &extras);
+        let request = wire_request(&self.model, options, messages, wire_reminder.as_deref(), self.request_tools());
+        self.last_reminder = base_reminder;
         request
     }
 
@@ -607,6 +613,11 @@ impl Run {
         self.outage_since_ms = None;
         self.request_started_ms = self.env.clock.now_ms();
         self.send_started_ms = self.request_started_ms;
+        if self.active_silence_nudge.is_none()
+            && let Some(budget) = self.silence_budget.as_mut()
+        {
+            self.active_silence_nudge = budget.take_nudge(self.request_started_ms);
+        }
         self.send_identity = Default::default();
         self.reissue = None;
         self.emit(RunEvent::ProviderSendStarted);
