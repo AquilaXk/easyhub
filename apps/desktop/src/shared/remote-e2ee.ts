@@ -1,3 +1,4 @@
+import { base64UrlToBytes, bytesToBase64Url } from './base64';
 import {
   MAX_E2EE_PLAINTEXT_BYTES,
   packPlaintext,
@@ -146,29 +147,20 @@ function cryptoApi(): Crypto {
 }
 
 export function base64UrlEncode(bytes: Uint8Array): string {
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
-  }
-  return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/u, '');
+  return bytesToBase64Url(bytes);
 }
 
-function base64UrlDecode(value: string): Uint8Array {
-  if (!/^[A-Za-z0-9_-]+$/u.test(value)) throw new Error('Invalid base64url value.');
-  const padded = value.replaceAll('-', '+').replaceAll('_', '/') + '='.repeat((4 - (value.length % 4)) % 4);
-  const binary = atob(padded);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
-  return bytes;
+function base64UrlDecode(value: string): Uint8Array<ArrayBuffer> {
+  return base64UrlToBytes(value);
 }
 
-function randomBytes(length: number): Uint8Array {
+function randomBytes(length: number): Uint8Array<ArrayBuffer> {
   return cryptoApi().getRandomValues(new Uint8Array(length));
 }
 
-function arrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  return bytes.slice().buffer as ArrayBuffer;
+function bufferSource(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  if (bytes.buffer instanceof ArrayBuffer) return bytes as Uint8Array<ArrayBuffer>;
+  return bytes.slice();
 }
 
 export function binaryBytes(value: unknown): Uint8Array | null {
@@ -181,27 +173,53 @@ export function binaryBytes(value: unknown): Uint8Array | null {
 
 function encodeBinaryBox(sequence: number, nonce: Uint8Array, ciphertext: Uint8Array): Uint8Array<ArrayBuffer> {
   const output = new Uint8Array(E2EE_BINARY_HEADER_BYTES + ciphertext.byteLength);
-  output.set(E2EE_BINARY_MAGIC, 0);
-  new DataView(output.buffer).setBigUint64(4, BigInt(sequence), false);
+  output[0] = E2EE_BINARY_MAGIC[0];
+  output[1] = E2EE_BINARY_MAGIC[1];
+  output[2] = E2EE_BINARY_MAGIC[2];
+  output[3] = E2EE_BINARY_MAGIC[3];
+  const hi = Math.floor(sequence / 0x100000000);
+  const lo = sequence >>> 0;
+  output[4] = (hi >>> 24) & 0xff;
+  output[5] = (hi >>> 16) & 0xff;
+  output[6] = (hi >>> 8) & 0xff;
+  output[7] = hi & 0xff;
+  output[8] = (lo >>> 24) & 0xff;
+  output[9] = (lo >>> 16) & 0xff;
+  output[10] = (lo >>> 8) & 0xff;
+  output[11] = lo & 0xff;
   output.set(nonce, 12);
   output.set(ciphertext, E2EE_BINARY_HEADER_BYTES);
   return output;
 }
 
-function decodeBinaryBox(value: unknown): {
+function decodeBinaryBox(
+  value: unknown,
+  magic: Uint8Array = E2EE_BINARY_MAGIC
+): {
   sequence: number;
   nonce: Uint8Array;
   ciphertext: Uint8Array;
 } | null {
   const bytes = binaryBytes(value);
   if (!bytes || bytes.byteLength < E2EE_BINARY_HEADER_BYTES + 16) return null;
-  if (E2EE_BINARY_MAGIC.some((byte, index) => bytes[index] !== byte)) return null;
-  const rawSequence = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(4, false);
-  if (rawSequence < 1n || rawSequence > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+  if (
+    bytes[0] !== magic[0] ||
+    bytes[1] !== magic[1] ||
+    bytes[2] !== magic[2] ||
+    bytes[3] !== magic[3]
+  ) {
+    return null;
+  }
+  const hi = ((bytes[4] << 24) | (bytes[5] << 16) | (bytes[6] << 8) | bytes[7]) >>> 0;
+  const lo = ((bytes[8] << 24) | (bytes[9] << 16) | (bytes[10] << 8) | bytes[11]) >>> 0;
+  // Number.MAX_SAFE_INTEGER is 0x001fffff_ffffffff.
+  if (hi > 0x001fffff) return null;
+  const sequence = hi * 0x100000000 + lo;
+  if (sequence < 1) return null;
   return {
-    sequence: Number(rawSequence),
-    nonce: bytes.slice(12, 24),
-    ciphertext: bytes.slice(E2EE_BINARY_HEADER_BYTES),
+    sequence,
+    nonce: bytes.subarray(12, 24),
+    ciphertext: bytes.subarray(E2EE_BINARY_HEADER_BYTES),
   };
 }
 
@@ -239,7 +257,7 @@ async function handshakeTranscript(challenge: object, hello: object): Promise<st
   delete unsigned.proof;
   const digest = await cryptoApi().subtle.digest(
     'SHA-256',
-    arrayBuffer(encoder.encode(`${E2EE_CONTEXT}\0transcript\0${canonicalJson(challenge)}\0${canonicalJson(unsigned)}`))
+    bufferSource(encoder.encode(`${E2EE_CONTEXT}\0transcript\0${canonicalJson(challenge)}\0${canonicalJson(unsigned)}`))
   );
   return base64UrlEncode(new Uint8Array(digest));
 }
@@ -247,7 +265,7 @@ async function handshakeTranscript(challenge: object, hello: object): Promise<st
 async function importHmacKey(secret: string): Promise<CryptoKey> {
   return cryptoApi().subtle.importKey(
     'raw',
-    arrayBuffer(base64UrlDecode(secret)),
+    bufferSource(base64UrlDecode(secret)),
     { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign', 'verify']
@@ -264,7 +282,7 @@ async function helloProof(
   const signature = await cryptoApi().subtle.sign(
     'HMAC',
     await importHmacKey(secret),
-    arrayBuffer(proofPayload(challenge, serverPublicKey, clientPublicKey, transcript))
+    bufferSource(proofPayload(challenge, serverPublicKey, clientPublicKey, transcript))
   );
   return base64UrlEncode(new Uint8Array(signature));
 }
@@ -277,8 +295,8 @@ async function verifyHelloProof(
   return cryptoApi().subtle.verify(
     'HMAC',
     await importHmacKey(identity.pairingSecret),
-    arrayBuffer(base64UrlDecode(hello.proof)),
-    arrayBuffer(proofPayload(hello.challenge, identity.serverPublicKey, hello.clientPublicKey, transcript))
+    bufferSource(base64UrlDecode(hello.proof)),
+    bufferSource(proofPayload(hello.challenge, identity.serverPublicKey, hello.clientPublicKey, transcript))
   );
 }
 
@@ -287,7 +305,7 @@ const ECDH_P256 = { name: 'ECDH', namedCurve: 'P-256' } as const;
 async function importPublicKey(raw: string): Promise<CryptoKey> {
   const bytes = base64UrlDecode(raw);
   if (bytes.byteLength !== 65 || bytes[0] !== 4) throw new Error('Invalid P-256 public key.');
-  return cryptoApi().subtle.importKey('raw', arrayBuffer(bytes), ECDH_P256, false, []);
+  return cryptoApi().subtle.importKey('raw', bufferSource(bytes), ECDH_P256, false, []);
 }
 
 async function importEcdhPrivateKey(jwk: JsonWebKey, extractable: boolean): Promise<CryptoKey> {
@@ -316,7 +334,7 @@ async function deriveAesGcmKey(
   );
   const keyMaterial = await cryptoApi().subtle.importKey('raw', sharedBits, 'HKDF', false, ['deriveKey']);
   return cryptoApi().subtle.deriveKey(
-    { name: 'HKDF', hash: 'SHA-256', salt: arrayBuffer(salt), info: arrayBuffer(info) },
+    { name: 'HKDF', hash: 'SHA-256', salt: bufferSource(salt), info: bufferSource(info) },
     keyMaterial,
     { name: 'AES-GCM', length: 256 },
     false,
@@ -589,8 +607,8 @@ export class RelayE2EEChannel {
     );
   }
 
-  private encrypt(
-    value: unknown,
+  private encryptSerialized(
+    serialized: string,
     binary: boolean,
     maxWireBytes?: number
   ): Promise<string | Uint8Array<ArrayBuffer>> {
@@ -598,7 +616,7 @@ export class RelayE2EEChannel {
       this.assertSendable();
       // Everything that can refuse (serialization, plaintext bound, compression, wire ceiling) runs
       // BEFORE the sequence is assigned, so a refusal never leaves a hole in the stream.
-      const body = encoder.encode(JSON.stringify(value));
+      const body = encoder.encode(serialized);
       if (this.transport && body.byteLength > RELAY_E2EE_TRANSPORT_MAX_PLAINTEXT_BYTES) {
         throw new RangeError(`Relay transport record exceeds ${RELAY_E2EE_TRANSPORT_MAX_PLAINTEXT_BYTES} bytes.`);
       }
@@ -616,11 +634,11 @@ export class RelayE2EEChannel {
         ciphertext = await cryptoApi().subtle.encrypt(
           {
             name: 'AES-GCM',
-            iv: arrayBuffer(nonce),
-            additionalData: arrayBuffer(this.appAad(this.direction(true), sequence)),
+            iv: nonce,
+            additionalData: bufferSource(this.appAad(this.direction(true), sequence)),
           },
           this.transport ? this.transport.appSend : this.key,
-          arrayBuffer(packed)
+          bufferSource(packed)
         );
       } catch (error) {
         if (this.transport) this.sendBroken = true;
@@ -641,6 +659,14 @@ export class RelayE2EEChannel {
     return turn.result;
   }
 
+  private encrypt(
+    value: unknown,
+    binary: boolean,
+    maxWireBytes?: number
+  ): Promise<string | Uint8Array<ArrayBuffer>> {
+    return this.encryptSerialized(JSON.stringify(value), binary, maxWireBytes);
+  }
+
   encryptJson(value: unknown, maxWireBytes?: number): Promise<string> {
     return this.encrypt(value, false, maxWireBytes) as Promise<string>;
   }
@@ -649,8 +675,18 @@ export class RelayE2EEChannel {
     return this.encrypt(value, true, maxWireBytes) as Promise<Uint8Array<ArrayBuffer>>;
   }
 
-  decryptJson(raw: unknown): Promise<unknown> {
-    const turn = runInTurn(this.receiveQueue, async (): Promise<unknown> => {
+  /** Seals an already-serialized JSON string as a text box (avoids redundant JSON round-trips). */
+  encryptSerializedJson(serialized: string, maxWireBytes?: number): Promise<string> {
+    return this.encryptSerialized(serialized, false, maxWireBytes) as Promise<string>;
+  }
+
+  /** Seals an already-serialized JSON string as a binary box (avoids redundant JSON round-trips). */
+  encryptSerializedBinary(serialized: string, maxWireBytes?: number): Promise<Uint8Array<ArrayBuffer>> {
+    return this.encryptSerialized(serialized, true, maxWireBytes) as Promise<Uint8Array<ArrayBuffer>>;
+  }
+
+  private decryptFrame<T>(raw: unknown, decode: (text: string) => T): Promise<T> {
+    const turn = runInTurn(this.receiveQueue, async (): Promise<T> => {
       const maxBoxBytes = this.transport ? RELAY_E2EE_TRANSPORT_MAX_BOX_BYTES : RELAY_E2EE_LEGACY_MAX_BOX_BYTES;
       const maxCiphertextBytes = maxBoxBytes - E2EE_BINARY_HEADER_BYTES;
       const maxCiphertextB64 = maxBase64UrlLength(maxCiphertextBytes);
@@ -691,26 +727,34 @@ export class RelayE2EEChannel {
       const plaintext = await cryptoApi().subtle.decrypt(
         {
           name: 'AES-GCM',
-          iv: arrayBuffer(nonce),
-          additionalData: arrayBuffer(this.appAad(this.direction(false), sequence)),
+          iv: bufferSource(nonce),
+          additionalData: bufferSource(this.appAad(this.direction(false), sequence)),
         },
         this.transport ? this.transport.appReceive : this.key,
-        arrayBuffer(ciphertext)
+        bufferSource(ciphertext)
       );
       // Compression is decided per frame by the sender, so the encoding is
       // read off the plaintext rather than assumed from the handshake.
-      const value = JSON.parse(
-        decoder.decode(
-          this.transport
-            ? await unpackPlaintext(new Uint8Array(plaintext), RELAY_E2EE_TRANSPORT_MAX_PLAINTEXT_BYTES)
-            : await unpackPlaintext(new Uint8Array(plaintext))
-        )
-      ) as unknown;
+      const text = decoder.decode(
+        this.transport
+          ? await unpackPlaintext(new Uint8Array(plaintext), RELAY_E2EE_TRANSPORT_MAX_PLAINTEXT_BYTES)
+          : await unpackPlaintext(new Uint8Array(plaintext))
+      );
+      const result = decode(text);
       this.receiveSequence = sequence;
-      return value;
+      return result;
     });
     this.receiveQueue = turn.next;
     return turn.result;
+  }
+
+  /** Decrypts a relay frame to its UTF-8 JSON text without parsing (avoids redundant JSON round-trips). */
+  decryptText(raw: unknown): Promise<string> {
+    return this.decryptFrame(raw, (text) => text);
+  }
+
+  decryptJson(raw: unknown): Promise<unknown> {
+    return this.decryptFrame(raw, (text) => JSON.parse(text) as unknown);
   }
 
   private transportKeys(): RelayE2EETransportKeys {
@@ -718,8 +762,8 @@ export class RelayE2EEChannel {
     return this.transport;
   }
 
-  private controlAad(direction: Direction, lane: RelayE2EEControlLane, sequence: number): ArrayBuffer {
-    return arrayBuffer(
+  private controlAad(direction: Direction, lane: RelayE2EEControlLane, sequence: number): Uint8Array<ArrayBuffer> {
+    return bufferSource(
       encoder.encode(`${E2EE_CONTEXT}\0control\0${direction}\0${controlLaneLabel(lane)}\0${sequence}`)
     );
   }
@@ -792,11 +836,11 @@ export class RelayE2EEChannel {
     const sealing = cryptoApi().subtle.encrypt(
       {
         name: 'AES-GCM',
-        iv: arrayBuffer(nonce),
+        iv: bufferSource(nonce),
         additionalData: this.controlAad(this.direction(true), lane, sequence),
       },
       keys.controlSend,
-      arrayBuffer(body)
+      bufferSource(body)
     );
     // Observed here so a failure is never unhandled while it waits its turn.
     sealing.catch(() => undefined);
@@ -827,12 +871,7 @@ export class RelayE2EEChannel {
     if (bytes.byteLength > RELAY_E2EE_CONTROL_MAX_BOX_BYTES) {
       throw new Error('Relay transport control box exceeds its bound.');
     }
-    if (E2EE_CONTROL_MAGIC.some((byte, index) => bytes[index] !== byte)) {
-      throw new Error('Expected a transport control box.');
-    }
-    const copy = bytes.slice();
-    copy.set(E2EE_BINARY_MAGIC, 0);
-    const box = decodeBinaryBox(copy);
+    const box = decodeBinaryBox(bytes, E2EE_CONTROL_MAGIC);
     if (!box) throw new Error('Expected a transport control box.');
     const { sequence } = box;
     const state = this.laneState(lane);
@@ -840,11 +879,11 @@ export class RelayE2EEChannel {
     const plaintext = await cryptoApi().subtle.decrypt(
       {
         name: 'AES-GCM',
-        iv: arrayBuffer(box.nonce),
+        iv: bufferSource(box.nonce),
         additionalData: this.controlAad(this.direction(false), lane, sequence),
       },
       keys.controlReceive,
-      arrayBuffer(box.ciphertext)
+      bufferSource(box.ciphertext)
     );
     const value = JSON.parse(decoder.decode(new Uint8Array(plaintext))) as unknown;
     // The lane may have been retired while this decrypted.
@@ -994,9 +1033,9 @@ export async function sealRelayE2EEPairingMaterial(
   const nonce = randomBytes(12);
   const ciphertext = new Uint8Array(
     await cryptoApi().subtle.encrypt(
-      { name: 'AES-GCM', iv: arrayBuffer(nonce) },
+      { name: 'AES-GCM', iv: bufferSource(nonce) },
       key,
-      arrayBuffer(
+      bufferSource(
         encoder.encode(
           JSON.stringify({
             version: material.version,
@@ -1050,9 +1089,9 @@ export async function openSealedRelayE2EEPairingMaterial(
       ephemeralPublicKey: box.ephemeralPublicKey,
     });
     const plaintext = await cryptoApi().subtle.decrypt(
-      { name: 'AES-GCM', iv: arrayBuffer(base64UrlDecode(box.nonce)) },
+      { name: 'AES-GCM', iv: bufferSource(base64UrlDecode(box.nonce)) },
       key,
-      arrayBuffer(base64UrlDecode(box.ciphertext as string))
+      bufferSource(base64UrlDecode(box.ciphertext as string))
     );
     const parsed = JSON.parse(decoder.decode(new Uint8Array(plaintext))) as Partial<RelayE2EEPairingMaterial>;
     if (
@@ -1120,9 +1159,9 @@ export async function sealRelayWebPushKeys(
   const nonce = randomBytes(12);
   const ciphertext = new Uint8Array(
     await cryptoApi().subtle.encrypt(
-      { name: 'AES-GCM', iv: arrayBuffer(nonce), additionalData: arrayBuffer(encoder.encode(endpoint)) },
+      { name: 'AES-GCM', iv: bufferSource(nonce), additionalData: bufferSource(encoder.encode(endpoint)) },
       key,
-      arrayBuffer(encoder.encode(JSON.stringify({ p256dh: keys.p256dh, auth: keys.auth })))
+      bufferSource(encoder.encode(JSON.stringify({ p256dh: keys.p256dh, auth: keys.auth })))
     )
   );
   return {
@@ -1160,11 +1199,11 @@ export async function openRelayWebPushKeys(
     const plaintext = await cryptoApi().subtle.decrypt(
       {
         name: 'AES-GCM',
-        iv: arrayBuffer(base64UrlDecode(box.nonce)),
-        additionalData: arrayBuffer(encoder.encode(endpoint)),
+        iv: bufferSource(base64UrlDecode(box.nonce)),
+        additionalData: bufferSource(encoder.encode(endpoint)),
       },
       key,
-      arrayBuffer(base64UrlDecode(box.ciphertext as string))
+      bufferSource(base64UrlDecode(box.ciphertext as string))
     );
     const parsed = JSON.parse(decoder.decode(new Uint8Array(plaintext))) as Partial<RelayWebPushKeys>;
     const p256dh = String(parsed.p256dh || '');

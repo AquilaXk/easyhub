@@ -1,3 +1,4 @@
+import { bytesToBase64 } from '../shared/base64';
 import {
   FileDownloadError,
   fileDownloadErrorReason,
@@ -583,14 +584,6 @@ function probeSink(): Promise<FileSaveSink> {
   );
 }
 
-function bytesBase64(bytes: Uint8Array): string {
-  let binary = '';
-  for (let index = 0; index < bytes.length; index += 0x8000) {
-    binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
-  }
-  return btoa(binary);
-}
-
 /** What happened to bytes handed to this device: `saved` and `shared` are
  *  confirmed; `dismissed` is the user backing out of the sheet or dialog. */
 export type DeviceSaveResult = BrowserDelivery;
@@ -615,7 +608,7 @@ export async function saveBlobWithSink(
     let written = 0;
     while (written < blob.size) {
       const end = Math.min(written + NATIVE_FILE_SAVE_MAX_CHUNK_BYTES, blob.size);
-      const data = bytesBase64(new Uint8Array(await blob.slice(written, end).arrayBuffer()));
+      const data = bytesToBase64(new Uint8Array(await blob.slice(written, end).arrayBuffer()));
       const ack = await nativeStep(call, 'fileSaveWrite', { handle, offset: written, data });
       if (ack.written !== end) throw new FileSaveError('device', 'offset-mismatch');
       written = end;

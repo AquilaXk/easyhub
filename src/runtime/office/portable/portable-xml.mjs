@@ -35,32 +35,140 @@ export const DRAWING_MAIN_NS = 'http://schemas.openxmlformats.org/drawingml/2006
 export const OFFICE_RELATIONSHIP_BASE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 
 export function xmlDecode(value = '') {
-  return String(value)
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(Number.parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, decimal) => String.fromCodePoint(Number.parseInt(decimal, 10)))
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&amp;/g, '&');
+  const text = String(value);
+  let amp = text.indexOf('&');
+  if (amp === -1) return text;
+  let out = '';
+  let last = 0;
+  const len = text.length;
+  while (amp !== -1) {
+    const semi = text.indexOf(';', amp + 1);
+    if (semi !== -1 && semi - amp <= 12) {
+      let decoded = null;
+      const bodyLen = semi - amp - 1;
+      if (bodyLen >= 2 && text.charCodeAt(amp + 1) === 35) {
+        // Numeric character reference: &#...; or &#x...;
+        const c2 = text.charCodeAt(amp + 2);
+        if (c2 === 120 || c2 === 88) {
+          // hex: &#x...;
+          let cp = 0;
+          let valid = bodyLen > 2;
+          for (let j = amp + 3; j < semi; j += 1) {
+            const code = text.charCodeAt(j);
+            let digit;
+            if (code >= 48 && code <= 57) digit = code - 48;
+            else if (code >= 65 && code <= 70) digit = code - 55;
+            else if (code >= 97 && code <= 102) digit = code - 87;
+            else {
+              valid = false;
+              break;
+            }
+            cp = cp * 16 + digit;
+            if (cp > 0x10ffff) {
+              valid = false;
+              break;
+            }
+          }
+          if (valid) decoded = String.fromCodePoint(cp);
+        } else {
+          // decimal: &#...;
+          let cp = 0;
+          let valid = true;
+          for (let j = amp + 2; j < semi; j += 1) {
+            const code = text.charCodeAt(j);
+            if (code < 48 || code > 57) {
+              valid = false;
+              break;
+            }
+            cp = cp * 10 + (code - 48);
+            if (cp > 0x10ffff) {
+              valid = false;
+              break;
+            }
+          }
+          if (valid) decoded = String.fromCodePoint(cp);
+        }
+      } else if (bodyLen === 2) {
+        const c1 = text.charCodeAt(amp + 1);
+        const c2 = text.charCodeAt(amp + 2);
+        if (c1 === 108 && c2 === 116) decoded = '<'; // lt
+        else if (c1 === 103 && c2 === 116) decoded = '>'; // gt
+      } else if (bodyLen === 3) {
+        if (text.startsWith('amp', amp + 1)) decoded = '&';
+      } else if (bodyLen === 4) {
+        if (text.startsWith('quot', amp + 1)) decoded = '"';
+        else if (text.startsWith('apos', amp + 1)) decoded = "'";
+      }
+      if (decoded !== null) {
+        if (amp > last) out += text.slice(last, amp);
+        out += decoded;
+        last = semi + 1;
+        amp = text.indexOf('&', last);
+        continue;
+      }
+    }
+    amp = text.indexOf('&', amp + 1);
+  }
+  if (last === 0) return text;
+  return last < len ? out + text.slice(last) : out;
 }
 
 export function xmlEncode(value = '') {
-  return String(value)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
+  const text = String(value);
+  let out = '';
+  let last = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    let entity;
+    switch (text.charCodeAt(i)) {
+      case 38:
+        entity = '&amp;';
+        break;
+      case 60:
+        entity = '&lt;';
+        break;
+      case 62:
+        entity = '&gt;';
+        break;
+      case 34:
+        entity = '&quot;';
+        break;
+      case 39:
+        entity = '&apos;';
+        break;
+      default:
+        continue;
+    }
+    if (i > last) out += text.slice(last, i);
+    out += entity;
+    last = i + 1;
+  }
+  if (last === 0) return text;
+  return last < text.length ? out + text.slice(last) : out;
 }
 
 export function tagPattern(tag) {
   return tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+const TEXT_NODE_REGEX_CACHE = new Map();
+// WHY: OOXML uses a small fixed set of text tags (`w:t`, `a:t`, `t`); bounding at 64 prevents unbounded growth.
+const MAX_TEXT_NODE_REGEX_CACHE = 64;
+
+function textNodeRegex(tag) {
+  let regex = TEXT_NODE_REGEX_CACHE.get(tag);
+  if (!regex) {
+    const escaped = tagPattern(tag);
+    // nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp the interpolated text is regex-escaped
+    regex = new RegExp(`<${escaped}(\\s[^>]*)?>([\\s\\S]*?)</${escaped}>`, 'g');
+    if (TEXT_NODE_REGEX_CACHE.size >= MAX_TEXT_NODE_REGEX_CACHE) TEXT_NODE_REGEX_CACHE.clear();
+    TEXT_NODE_REGEX_CACHE.set(tag, regex);
+  }
+  regex.lastIndex = 0;
+  return regex;
+}
+
 export function textNodes(xml, tag) {
-  // nosemgrep: javascript.lang.security.audit.detect-non-literal-regexp.detect-non-literal-regexp the interpolated text is regex-escaped
-  const regex = new RegExp(`<${tagPattern(tag)}(\\s[^>]*)?>([\\s\\S]*?)</${tagPattern(tag)}>`, 'g');
+  const regex = textNodeRegex(tag);
   const nodes = [];
   for (let match = regex.exec(xml); match; match = regex.exec(xml)) {
     nodes.push({
@@ -89,22 +197,40 @@ export function rebuildTextNodes(xml, tag, nodes) {
   return chunks.join('');
 }
 
-function nodeAtOffset(nodes, offset, usePreviousAtBoundary = false) {
-  let current = 0;
-  for (let index = 0; index < nodes.length; index += 1) {
-    const next = current + nodes[index].text.length;
-    if (offset < next || (usePreviousAtBoundary && offset === next && next > current)) {
-      return { index, offset: Math.max(0, offset - current) };
+function nodeAtOffset(nodes, starts, offset, usePreviousAtBoundary = false) {
+  const count = nodes.length;
+  if (count === 0) return null;
+  let low = 0;
+  let high = count;
+  if (usePreviousAtBoundary && offset > 0) {
+    // First index with starts[index + 1] >= offset (guarantees starts[index] < offset <= starts[index + 1]).
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (starts[mid + 1] < offset) low = mid + 1;
+      else high = mid;
     }
-    current = next;
+  } else {
+    // First index with starts[index + 1] > offset.
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (starts[mid + 1] <= offset) low = mid + 1;
+      else high = mid;
+    }
   }
-  return nodes.length ? { index: nodes.length - 1, offset: nodes.at(-1).text.length } : null;
+  if (low < count) {
+    return { index: low, offset: Math.max(0, offset - starts[low]) };
+  }
+  return { index: count - 1, offset: nodes[count - 1].text.length };
 }
 
 export function replaceAcrossRuns(xml, tag, find, replacement) {
   if (!find) throw new Error('replace_text requires non-empty find');
   const nodes = textNodes(xml, tag);
   if (!nodes.length) return { xml, count: 0 };
+  const starts = new Int32Array(nodes.length + 1);
+  for (let index = 0; index < nodes.length; index += 1) {
+    starts[index + 1] = starts[index] + nodes[index].text.length;
+  }
   const joined = nodes.map((node) => node.text).join('');
   const occurrences = [];
   let cursor = 0;
@@ -115,8 +241,8 @@ export function replaceAcrossRuns(xml, tag, find, replacement) {
     cursor = index + Math.max(1, find.length);
   }
   for (let occurrence = occurrences.length - 1; occurrence >= 0; occurrence -= 1) {
-    const start = nodeAtOffset(nodes, occurrences[occurrence]);
-    const end = nodeAtOffset(nodes, occurrences[occurrence] + find.length, true);
+    const start = nodeAtOffset(nodes, starts, occurrences[occurrence]);
+    const end = nodeAtOffset(nodes, starts, occurrences[occurrence] + find.length, true);
     if (!start || !end) continue;
     if (start.index === end.index) {
       const source = nodes[start.index].text;

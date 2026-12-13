@@ -108,14 +108,21 @@ fn straight_rgba(pixels: &mut [u8]) {
     }
 }
 
-/// EncodePixels (WindowGraphicsCapture.cs:60-83).
-fn encode(mut pixels: Vec<u8>, width: i32, height: i32) -> Result<Vec<u8>, String> {
+/// Validates dimensions and converts premultiplied BGRA to straight RGBA.
+fn to_rgba(mut pixels: Vec<u8>, width: i32, height: i32) -> Result<Vec<u8>, String> {
     let area = i64::from(width) * i64::from(height);
     if width <= 0 || height <= 0 || area > native::PIXEL_BUDGET || pixels.len() as i64 != area * 4 {
         return Err("capture_geometry_invalid|invalid BGRA surface dimensions".into());
     }
     straight_rgba(&mut pixels);
-    native::encode_png(&pixels, width, height)
+    Ok(pixels)
+}
+
+#[cfg(test)]
+/// EncodePixels (WindowGraphicsCapture.cs:60-83).
+fn encode(pixels: Vec<u8>, width: i32, height: i32) -> Result<Vec<u8>, String> {
+    let rgba = to_rgba(pixels, width, height)?;
+    native::encode_png(&rgba, width, height)
 }
 
 /// Runs every closer in order, whatever the earlier ones answered
@@ -331,9 +338,9 @@ fn run(handle: Wid, budget: &Budget, held: &mut Resources) -> Result<Surface, Ca
     expect_size(content.Width.into(), content.Height.into(), &target, "window resized while awaiting its compositor frame")?;
     let pixels = read_frame(frame, &device, &context, &target, budget, &mut held.cancellation)?;
     native::assert_capture_stable(handle, &target)?;
-    let png = encode(pixels, target.width, target.height)?;
+    let rgba = to_rgba(pixels, target.width, target.height)?;
     budget.remaining()?;
-    Ok(Surface { png, x: target.x, y: target.y, width: target.width, height: target.height, print_window_flags: None })
+    Ok(Surface { png: Vec::new(), rgba: Some(rgba), x: target.x, y: target.y, width: target.width, height: target.height, print_window_flags: None })
 }
 
 /// The window's composited rendering, within `work_ms` of work

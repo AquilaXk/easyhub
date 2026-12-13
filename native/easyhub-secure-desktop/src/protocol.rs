@@ -231,32 +231,29 @@ pub enum Decoded {
     Video(FrameHeader, Vec<u8>),
 }
 
-fn wrap(payload: Vec<u8>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + payload.len());
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    out.extend_from_slice(&payload);
-    out
-}
-
 /// Serialize a control message into a complete wire frame.
 pub fn encode_control(message: &Message) -> Vec<u8> {
     let json = serde_json::to_vec(message).expect("control messages always serialize");
-    let mut payload = Vec::with_capacity(1 + json.len());
-    payload.push(KIND_CONTROL);
-    payload.extend_from_slice(&json);
-    wrap(payload)
+    let body_len = 1 + json.len();
+    let mut out = Vec::with_capacity(4 + body_len);
+    out.extend_from_slice(&(body_len as u32).to_le_bytes());
+    out.push(KIND_CONTROL);
+    out.extend_from_slice(&json);
+    out
 }
 
 /// Serialize a video frame (header + raw BGRA pixels) into a complete wire
 /// frame. The caller guarantees `pixels.len() == header.stride * header.height`.
 pub fn encode_video(header: &FrameHeader, pixels: &[u8]) -> Vec<u8> {
     let json = serde_json::to_vec(header).expect("frame headers always serialize");
-    let mut payload = Vec::with_capacity(1 + 4 + json.len() + pixels.len());
-    payload.push(KIND_VIDEO);
-    payload.extend_from_slice(&(json.len() as u32).to_le_bytes());
-    payload.extend_from_slice(&json);
-    payload.extend_from_slice(pixels);
-    wrap(payload)
+    let body_len = 1 + 4 + json.len() + pixels.len();
+    let mut out = Vec::with_capacity(4 + body_len);
+    out.extend_from_slice(&(body_len as u32).to_le_bytes());
+    out.push(KIND_VIDEO);
+    out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    out.extend_from_slice(&json);
+    out.extend_from_slice(pixels);
+    out
 }
 
 /// Read exactly one wire frame from a blocking byte stream and decode it.
@@ -332,7 +329,10 @@ pub fn write_all<W: Write>(writer: &mut W, frame: &[u8]) -> io::Result<()> {
 #[derive(Default)]
 pub struct FrameAccumulator {
     buffer: Vec<u8>,
-    /// When the first byte of the frame at the front of `buffer` arrived.
+    /// Read offset into `buffer`; avoids O(N) `drain(..total)` memmoves when
+    /// multiple frames arrive in a single read.
+    cursor: usize,
+    /// When the first byte of the frame at `cursor` arrived.
     frame_started: Option<std::time::Instant>,
     /// When the most recent bytes arrived (the start of any frame that begins
     /// right after one completed in the same feed).
@@ -344,14 +344,30 @@ impl FrameAccumulator {
         FrameAccumulator::default()
     }
 
+    fn compact_if_needed(&mut self) {
+        let remaining = self.buffer.len() - self.cursor;
+        if remaining == 0 {
+            self.buffer.clear();
+            self.cursor = 0;
+        } else if self.cursor > 0 && (self.cursor >= 4096 || self.cursor >= remaining) {
+            self.buffer.copy_within(self.cursor.., 0);
+            self.buffer.truncate(remaining);
+            self.cursor = 0;
+        }
+    }
+
     /// Append bytes read at `now`. A frame that starts in this feed is timed
     /// from `now`.
     pub fn extend(&mut self, bytes: &[u8], now: std::time::Instant) {
         if bytes.is_empty() {
             return;
         }
-        if self.buffer.is_empty() {
+        if !self.pending() {
+            self.buffer.clear();
+            self.cursor = 0;
             self.frame_started = Some(now);
+        } else {
+            self.compact_if_needed();
         }
         self.last_extend = Some(now);
         self.buffer.extend_from_slice(bytes);
@@ -359,7 +375,7 @@ impl FrameAccumulator {
 
     /// True while some bytes of an incomplete frame are buffered.
     pub fn pending(&self) -> bool {
-        !self.buffer.is_empty()
+        self.cursor < self.buffer.len()
     }
 
     /// True when an incomplete frame has been arriving for longer than `limit`
@@ -378,10 +394,11 @@ impl FrameAccumulator {
     /// is never executed — a late frame cannot slip through because its last
     /// byte happened to arrive.
     pub fn next_frame(&mut self, now: std::time::Instant, limit: std::time::Duration) -> Result<Option<Decoded>, String> {
-        if self.buffer.len() < 4 {
+        let unread = &self.buffer[self.cursor..];
+        if unread.len() < 4 {
             return Ok(None);
         }
-        let body_len = u32::from_le_bytes([self.buffer[0], self.buffer[1], self.buffer[2], self.buffer[3]]) as usize;
+        let body_len = u32::from_le_bytes([unread[0], unread[1], unread[2], unread[3]]) as usize;
         if body_len == 0 {
             return Err("empty frame".into());
         }
@@ -389,7 +406,7 @@ impl FrameAccumulator {
             return Err("frame exceeds the maximum size".into());
         }
         let total = 4 + body_len;
-        if self.buffer.len() < total {
+        if unread.len() < total {
             return Ok(None);
         }
         // The frame is complete; its first-byte time decides whether it may be
@@ -397,11 +414,20 @@ impl FrameAccumulator {
         if self.frame_overdue(now, limit) {
             return Err("inbound frame deadline exceeded".into());
         }
-        let decoded = decode_body(&self.buffer[4..total])?;
-        self.buffer.drain(..total);
-        // Frames are drained after every feed, so the bytes left behind began
-        // arriving in the latest feed: time the next frame from there.
-        self.frame_started = if self.buffer.is_empty() { None } else { self.last_extend };
+        let decoded = decode_body(&unread[4..total])?;
+        self.cursor += total;
+        if self.cursor == self.buffer.len() {
+            self.buffer.clear();
+            self.cursor = 0;
+            self.frame_started = None;
+        } else {
+            // Frames are drained after every feed, so the bytes left behind began
+            // arriving in the latest feed: time the next frame from there.
+            self.frame_started = self.last_extend;
+            if self.cursor >= 64 * 1024 && self.cursor * 2 >= self.buffer.len() {
+                self.compact_if_needed();
+            }
+        }
         Ok(Some(decoded))
     }
 }

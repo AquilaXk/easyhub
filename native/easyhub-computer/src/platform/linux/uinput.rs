@@ -80,11 +80,17 @@ pub struct Device {
     origin: (i32, i32),
 }
 
+pub(crate) const EVENT_BYTES: usize = std::mem::size_of::<InputEvent>();
+
 /// One input event's bytes, as the kernel reads them.
-pub(crate) fn event_bytes(kind: u16, code: u16, value: i32) -> Vec<u8> {
+pub(crate) fn event_bytes(kind: u16, code: u16, value: i32) -> [u8; EVENT_BYTES] {
     let event = InputEvent { seconds: 0, microseconds: 0, kind, code, value };
-    // SAFETY: InputEvent is plain data; its bytes are what the kernel reads.
-    unsafe { std::slice::from_raw_parts(&event as *const InputEvent as *const u8, std::mem::size_of::<InputEvent>()).to_vec() }
+    let mut out = [0u8; EVENT_BYTES];
+    // SAFETY: InputEvent is #[repr(C)] plain data with fixed size equal to EVENT_BYTES.
+    unsafe {
+        std::ptr::copy_nonoverlapping((&event as *const InputEvent).cast::<u8>(), out.as_mut_ptr(), EVENT_BYTES);
+    }
+    out
 }
 
 fn ioctl(file: &File, request: libc::c_ulong, argument: libc::c_ulong) -> Result<(), String> {

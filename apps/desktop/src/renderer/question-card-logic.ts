@@ -1,5 +1,7 @@
 import type { DesktopPromptContent, DesktopSubmitOptions } from '../shared/contract';
 
+const utf8Encoder = new TextEncoder();
+
 /** Pure state rules of the ask_user question card. */
 export type QuestionOption = { label: string; description: string };
 export type Question = {
@@ -274,7 +276,7 @@ export function approvalFields(args: unknown): FormField[] | null {
       ...(placeholder ? { placeholder } : {}),
     });
   }
-  const serializedBytes = new TextEncoder().encode(JSON.stringify(out)).byteLength;
+  const serializedBytes = utf8Encoder.encode(JSON.stringify(out)).byteLength;
   if (serializedBytes > MAX_FORM_SERIALIZED_BYTES) return null;
   return out;
 }

@@ -62,7 +62,8 @@ float causticField(vec2 coord, float phase) {
       sumInv += 1.0 / max(d8 * d8, 1e-12);
     }
   }
-  return 1.0 - pow(sumInv, -0.125);
+  // Three chained inversesqrt calls compute sumInv^(-1/8) = pow(sumInv, -0.125) without exp2/log2.
+  return 1.0 - inversesqrt(inversesqrt(inversesqrt(sumInv)));
 }
 
 void main() {
@@ -71,12 +72,14 @@ void main() {
 
   // Confine shimmer to the bright shallow lagoon band, fading cleanly before the upper headline.
   float envelope = (1.0 - smoothstep(0.46, 0.80, v)) * smoothstep(0.0, 0.04, v);
-#ifdef CAUSTIC_OVERLAY
   if (envelope <= 0.001) {
+#ifdef CAUSTIC_OVERLAY
     outColor = vec4(0.0);
+#else
+    outColor = vec4(mix(DAY_BASE, NIGHT_BASE, uNightMix), 1.0);
+#endif
     return;
   }
-#endif
 
   float majorAxis = max(uViewport.x, uViewport.y);
   float perspective = 1.0 + v * 1.35;
@@ -135,7 +138,22 @@ void main() {
 		private elapsedSeconds = 0;
 		private lastTickMs = 0;
 		private frameHandle = 0;
+		private resizeFrameHandle = 0;
 		private inViewport = true;
+		private resizeObserver: ResizeObserver | null = null;
+		private intersectionObserver: IntersectionObserver | null = null;
+		private readonly onContextLost = (event: Event) => {
+			event.preventDefault();
+			this.pause();
+		};
+		private readonly onContextRestored = () => {
+			if (this.gl && this.buildPipeline(this.gl)) {
+				this.width = 0;
+				this.height = 0;
+				this.syncSize();
+				this.syncPlayback();
+			}
+		};
 
 		constructor(host: HTMLElement) {
 			this.host = host;
@@ -157,31 +175,29 @@ void main() {
 
 			if (!this.buildPipeline(gl)) return false;
 
-			this.canvas.addEventListener('webglcontextlost', (event) => {
-				event.preventDefault();
-				this.pause();
-			});
-			this.canvas.addEventListener('webglcontextrestored', () => {
-				if (this.gl && this.buildPipeline(this.gl)) {
-					this.width = 0;
-					this.height = 0;
-					this.syncSize();
-					this.syncPlayback();
-				}
-			});
+			this.canvas.addEventListener('webglcontextlost', this.onContextLost);
+			this.canvas.addEventListener('webglcontextrestored', this.onContextRestored);
 
 			this.host.appendChild(this.canvas);
 			this.host.dataset.cloudReady = '';
 			this.syncSize();
 
-			new ResizeObserver(() => requestAnimationFrame(() => this.syncSize())).observe(this.host);
-			new IntersectionObserver(
+			this.resizeObserver = new ResizeObserver(() => {
+				if (this.resizeFrameHandle !== 0) return;
+				this.resizeFrameHandle = requestAnimationFrame(() => {
+					this.resizeFrameHandle = 0;
+					this.syncSize();
+				});
+			});
+			this.resizeObserver.observe(this.host);
+			this.intersectionObserver = new IntersectionObserver(
 				(entries) => {
 					this.inViewport = entries[0]?.isIntersecting ?? true;
 					this.syncPlayback();
 				},
 				{ rootMargin: '160px' },
-			).observe(this.host);
+			);
+			this.intersectionObserver.observe(this.host);
 
 			this.syncPlayback();
 			return true;
@@ -306,6 +322,20 @@ void main() {
 			cancelAnimationFrame(this.frameHandle);
 			this.frameHandle = 0;
 		}
+
+		destroy(): void {
+			this.pause();
+			if (this.resizeFrameHandle !== 0) {
+				cancelAnimationFrame(this.resizeFrameHandle);
+				this.resizeFrameHandle = 0;
+			}
+			this.resizeObserver?.disconnect();
+			this.resizeObserver = null;
+			this.intersectionObserver?.disconnect();
+			this.intersectionObserver = null;
+			this.canvas.removeEventListener('webglcontextlost', this.onContextLost);
+			this.canvas.removeEventListener('webglcontextrestored', this.onContextRestored);
+		}
 	}
 
 	const surfaces: CausticSurface[] = [];
@@ -315,16 +345,29 @@ void main() {
 	});
 
 	if (surfaces.length > 0) {
-		document.addEventListener('visibilitychange', () => {
+		const onVisibilityChange = () => {
 			for (const surface of surfaces) surface.syncPlayback();
-		});
-		reducedMotionQuery.addEventListener('change', () => {
+		};
+		const onReducedMotionChange = () => {
 			for (const surface of surfaces) surface.syncPlayback();
-		});
-		new MutationObserver(() => {
+		};
+		document.addEventListener('visibilitychange', onVisibilityChange);
+		reducedMotionQuery.addEventListener('change', onReducedMotionChange);
+		const themeObserver = new MutationObserver(() => {
 			const nextMix = currentNightMix();
 			const snap = docEl.dataset.themeVt !== undefined;
 			for (const surface of surfaces) surface.onThemeChanged(nextMix, snap);
-		}).observe(docEl, { attributeFilter: ['data-theme'] });
+		});
+		themeObserver.observe(docEl, { attributeFilter: ['data-theme'] });
+
+		const teardown = () => {
+			document.removeEventListener('visibilitychange', onVisibilityChange);
+			reducedMotionQuery.removeEventListener('change', onReducedMotionChange);
+			themeObserver.disconnect();
+			for (const surface of surfaces) surface.destroy();
+			surfaces.length = 0;
+		};
+		window.addEventListener('pagehide', teardown, { once: true });
+		document.addEventListener('astro:before-swap', teardown, { once: true });
 	}
 </script>

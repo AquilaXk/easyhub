@@ -1,3 +1,4 @@
+import { base64ToBytes, bytesToBase64Url } from '../shared/base64';
 import type { DesktopApi } from '../shared/contract';
 import { sealRelayWebPushKeys, type RelayE2EEPairingMaterial } from '../shared/remote-e2ee';
 import { isRemoteClientCredential, normalizeRemoteRelayOrigin, remotePairingKeys } from './remote-pairing-recovery';
@@ -71,20 +72,15 @@ function base64Url(value: ArrayBuffer | ArrayBufferView | string | null | undefi
     value instanceof ArrayBuffer
       ? new Uint8Array(value)
       : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-  let binary = '';
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return base64Url(btoa(binary));
+  return bytesToBase64Url(bytes);
 }
 
 export function bufferFromBase64Url(value: string): ArrayBuffer {
   const normalized = String(value || '')
     .replace(/-/gu, '+')
     .replace(/_/gu, '/');
-  const raw = atob(normalized + '='.repeat((4 - (normalized.length % 4)) % 4));
-  const buffer = new ArrayBuffer(raw.length);
-  const bytes = new Uint8Array(buffer);
-  for (let index = 0; index < raw.length; index += 1) bytes[index] = raw.charCodeAt(index);
-  return buffer;
+  if (!normalized) return new ArrayBuffer(0);
+  return base64ToBytes(normalized + '='.repeat((4 - (normalized.length % 4)) % 4)).buffer;
 }
 
 /** The relay's Web Push key; null when this relay predates it (legacy path).

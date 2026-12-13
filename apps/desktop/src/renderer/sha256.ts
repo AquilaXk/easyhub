@@ -13,64 +13,107 @@ const K = new Uint32Array([
   0xc67178f2,
 ]);
 
+const utf8Encoder = new TextEncoder();
+const HEX_LUT = Array.from({ length: 256 }, (_, byte) => byte.toString(16).padStart(2, '0'));
+
 const rotr = (value: number, bits: number) => (value >>> bits) | (value << (32 - bits));
+
+function compressBlock(block: Uint8Array, offset: number, hash: Uint32Array, w: Uint32Array): void {
+  for (let index = 0; index < 16; index += 1) {
+    const p = offset + (index << 2);
+    w[index] = ((block[p] << 24) | (block[p + 1] << 16) | (block[p + 2] << 8) | block[p + 3]) >>> 0;
+  }
+  for (let index = 16; index < 64; index += 1) {
+    const w15 = w[index - 15];
+    const w2 = w[index - 2];
+    const s0 = rotr(w15, 7) ^ rotr(w15, 18) ^ (w15 >>> 3);
+    const s1 = rotr(w2, 17) ^ rotr(w2, 19) ^ (w2 >>> 10);
+    w[index] = (w[index - 16] + s0 + w[index - 7] + s1) >>> 0;
+  }
+  let a = hash[0];
+  let b = hash[1];
+  let c = hash[2];
+  let d = hash[3];
+  let e = hash[4];
+  let f = hash[5];
+  let g = hash[6];
+  let h = hash[7];
+  for (let index = 0; index < 64; index += 1) {
+    const t1 = (h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + K[index] + w[index]) >>> 0;
+    const t2 = ((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) >>> 0;
+    h = g;
+    g = f;
+    f = e;
+    e = (d + t1) >>> 0;
+    d = c;
+    c = b;
+    b = a;
+    a = (t1 + t2) >>> 0;
+  }
+  hash[0] += a;
+  hash[1] += b;
+  hash[2] += c;
+  hash[3] += d;
+  hash[4] += e;
+  hash[5] += f;
+  hash[6] += g;
+  hash[7] += h;
+}
 
 /** The SHA-256 digest of `bytes`, as 32 bytes. */
 export function sha256Bytes(bytes: Uint8Array): Uint8Array {
-  const bitLength = bytes.length * 8;
-  const padded = new Uint8Array((((bytes.length + 9 + 63) >> 6) << 6) >>> 0);
-  padded.set(bytes);
-  padded[bytes.length] = 0x80;
-  const view = new DataView(padded.buffer);
-  view.setUint32(padded.length - 8, Math.floor(bitLength / 0x100000000));
-  view.setUint32(padded.length - 4, bitLength >>> 0);
   const hash = new Uint32Array([
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
   ]);
   const w = new Uint32Array(64);
-  for (let offset = 0; offset < padded.length; offset += 64) {
-    for (let index = 0; index < 16; index += 1) w[index] = view.getUint32(offset + index * 4);
-    for (let index = 16; index < 64; index += 1) {
-      const s0 = rotr(w[index - 15], 7) ^ rotr(w[index - 15], 18) ^ (w[index - 15] >>> 3);
-      const s1 = rotr(w[index - 2], 17) ^ rotr(w[index - 2], 19) ^ (w[index - 2] >>> 10);
-      w[index] = (w[index - 16] + s0 + w[index - 7] + s1) >>> 0;
-    }
-    let [a, b, c, d, e, f, g, h] = hash;
-    for (let index = 0; index < 64; index += 1) {
-      const t1 = (h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + K[index] + w[index]) >>> 0;
-      const t2 = ((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) >>> 0;
-      h = g;
-      g = f;
-      f = e;
-      e = (d + t1) >>> 0;
-      d = c;
-      c = b;
-      b = a;
-      a = (t1 + t2) >>> 0;
-    }
-    hash[0] += a;
-    hash[1] += b;
-    hash[2] += c;
-    hash[3] += d;
-    hash[4] += e;
-    hash[5] += f;
-    hash[6] += g;
-    hash[7] += h;
+  const len = bytes.length;
+  const fullEnd = len & ~63;
+  for (let offset = 0; offset < fullEnd; offset += 64) {
+    compressBlock(bytes, offset, hash, w);
   }
+  const rem = len - fullEnd;
+  const tailLen = rem >= 56 ? 128 : 64;
+  const tail = new Uint8Array(tailLen);
+  if (rem > 0) tail.set(bytes.subarray(fullEnd, len), 0);
+  tail[rem] = 0x80;
+  // Bit length = len * 8: high word is floor(len / 2^29), low word is (len << 3) >>> 0.
+  const bitHi = Math.floor(len / 0x20000000);
+  const bitLo = (len << 3) >>> 0;
+  tail[tailLen - 8] = (bitHi >>> 24) & 0xff;
+  tail[tailLen - 7] = (bitHi >>> 16) & 0xff;
+  tail[tailLen - 6] = (bitHi >>> 8) & 0xff;
+  tail[tailLen - 5] = bitHi & 0xff;
+  tail[tailLen - 4] = (bitLo >>> 24) & 0xff;
+  tail[tailLen - 3] = (bitLo >>> 16) & 0xff;
+  tail[tailLen - 2] = (bitLo >>> 8) & 0xff;
+  tail[tailLen - 1] = bitLo & 0xff;
+  compressBlock(tail, 0, hash, w);
+  if (tailLen === 128) compressBlock(tail, 64, hash, w);
+
   const out = new Uint8Array(32);
-  const outView = new DataView(out.buffer);
-  for (let index = 0; index < 8; index += 1) outView.setUint32(index * 4, hash[index]);
+  for (let index = 0; index < 8; index += 1) {
+    const word = hash[index];
+    const p = index << 2;
+    out[p] = (word >>> 24) & 0xff;
+    out[p + 1] = (word >>> 16) & 0xff;
+    out[p + 2] = (word >>> 8) & 0xff;
+    out[p + 3] = word & 0xff;
+  }
   return out;
 }
 
-const hex = (bytes: Uint8Array) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+function hex(bytes: Uint8Array): string {
+  let out = '';
+  for (let index = 0; index < bytes.length; index += 1) out += HEX_LUT[bytes[index]];
+  return out;
+}
 
 /** SHA-256 of a string's UTF-8 bytes, as hex: Web Crypto when the context
  *  has it, else the plain-JS digest above. Never rejects — a Web Crypto
  *  failure falls back too, so a digest started and not yet awaited can never
  *  surface as an unhandled rejection. */
 export function sha256Hex(value: string): Promise<string> {
-  const bytes = new TextEncoder().encode(value);
+  const bytes = utf8Encoder.encode(value);
   const subtle = globalThis.crypto?.subtle;
   if (!subtle) return Promise.resolve(hex(sha256Bytes(bytes)));
   return subtle.digest('SHA-256', bytes).then(

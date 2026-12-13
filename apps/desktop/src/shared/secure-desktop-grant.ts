@@ -19,7 +19,10 @@
  * Pure Web Crypto, so it runs in the phone's browser and in Node tests alike.
  */
 
+import { base64ToBytes, bytesToBase64, bytesToBase64Url } from './base64';
+
 export const SECURE_DESKTOP_GRANT_CONTEXT = 'easyhub-secure-desktop-grant-v1';
+const SECURE_DESKTOP_GRANT_CONTEXT_BYTES = new TextEncoder().encode(SECURE_DESKTOP_GRANT_CONTEXT);
 
 /** Raw (uncompressed) P-256 public key length, and the signature length. */
 const PUBLIC_KEY_BYTES = 65;
@@ -34,28 +37,11 @@ function cryptoApi(): Crypto {
   return value;
 }
 
-function decodeBase64(value: string): Uint8Array {
-  const binary = atob(value);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
-  return bytes;
-}
-
-function encodeBase64(bytes: Uint8Array): string {
-  let binary = '';
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary);
-}
-
-function encodeBase64Url(bytes: Uint8Array): string {
-  return encodeBase64(bytes).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/u, '');
-}
-
 /** A 16-byte base64 value (the helper's nonce / challenge encoding). */
 function decodeNonce(value: string, name: string): Uint8Array {
   let bytes: Uint8Array;
   try {
-    bytes = decodeBase64(value);
+    bytes = base64ToBytes(value);
   } catch {
     throw new Error(`Invalid grant ${name}.`);
   }
@@ -66,12 +52,22 @@ function decodeNonce(value: string, name: string): Uint8Array {
 /** The exact bytes a grant signs (see the header). */
 export function secureDesktopGrantPayload(nonce: string, challenge: string, epoch: number): Uint8Array<ArrayBuffer> {
   if (!Number.isSafeInteger(epoch) || epoch < 0) throw new Error('Invalid grant epoch.');
-  const context = new TextEncoder().encode(SECURE_DESKTOP_GRANT_CONTEXT);
+  const context = SECURE_DESKTOP_GRANT_CONTEXT_BYTES;
   const payload = new Uint8Array(context.byteLength + 1 + 2 * NONCE_BYTES + 8);
   payload.set(context, 0);
   payload.set(decodeNonce(nonce, 'nonce'), context.byteLength + 1);
   payload.set(decodeNonce(challenge, 'challenge'), context.byteLength + 1 + NONCE_BYTES);
-  new DataView(payload.buffer).setBigUint64(payload.byteLength - 8, BigInt(epoch), false);
+  const hi = Math.floor(epoch / 0x100000000);
+  const lo = epoch >>> 0;
+  const base = payload.byteLength - 8;
+  payload[base] = (hi >>> 24) & 0xff;
+  payload[base + 1] = (hi >>> 16) & 0xff;
+  payload[base + 2] = (hi >>> 8) & 0xff;
+  payload[base + 3] = hi & 0xff;
+  payload[base + 4] = (lo >>> 24) & 0xff;
+  payload[base + 5] = (lo >>> 16) & 0xff;
+  payload[base + 6] = (lo >>> 8) & 0xff;
+  payload[base + 7] = lo & 0xff;
   return payload;
 }
 
@@ -87,14 +83,14 @@ export interface SecureDesktopControllerKey {
 export async function generateSecureDesktopControllerKey(): Promise<SecureDesktopControllerKey> {
   const pair = (await cryptoApi().subtle.generateKey(ECDSA_P256, false, ['sign', 'verify'])) as CryptoKeyPair;
   const raw = new Uint8Array(await cryptoApi().subtle.exportKey('raw', pair.publicKey));
-  return { publicKey: encodeBase64Url(raw), privateKey: pair.privateKey };
+  return { publicKey: bytesToBase64Url(raw), privateKey: pair.privateKey };
 }
 
 /** Whether `value` is an enrollable public key (unpadded base64url of an
  *  uncompressed P-256 point). */
 export function isSecureDesktopControllerKey(value: unknown): value is string {
   if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{87}$/u.test(value)) return false;
-  const bytes = decodeBase64(`${value.replaceAll('-', '+').replaceAll('_', '/')}=`);
+  const bytes = base64ToBytes(`${value.replaceAll('-', '+').replaceAll('_', '/')}=`);
   return bytes.byteLength === PUBLIC_KEY_BYTES && bytes[0] === 4;
 }
 
@@ -107,5 +103,5 @@ export async function signSecureDesktopGrant(
 ): Promise<string> {
   const payload = secureDesktopGrantPayload(challenge.nonce, challenge.challenge, epoch);
   const signature = new Uint8Array(await cryptoApi().subtle.sign(ECDSA_SHA256, privateKey, payload));
-  return encodeBase64(signature);
+  return bytesToBase64(signature);
 }

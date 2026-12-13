@@ -1,3 +1,4 @@
+import { bytesToBase64 } from '../shared/base64';
 import { REMOTE_PAGE_MAX_BYTES } from '../shared/visualize';
 import { concat, readRemoteFile, type Call } from './remote-file-range';
 import { mappedSpecifier, moduleSpecifiers, RELATIVE_SPECIFIER } from './remote-page-module-specifiers';
@@ -47,20 +48,18 @@ export function resolvePageReference(pagePath: string, reference: string): strin
   return segments.join('/');
 }
 
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
+
 function dataUrl(parts: Uint8Array[], mime: string): string {
-  let binary = '';
-  for (const part of parts) {
-    for (let index = 0; index < part.length; index += 0x8000) {
-      binary += String.fromCharCode(...part.subarray(index, index + 0x8000));
-    }
-  }
-  return `data:${mime};base64,${btoa(binary)}`;
+  const bytes = parts.length === 1 ? parts[0] : concat(parts);
+  return `data:${mime};base64,${bytesToBase64(bytes)}`;
 }
 
 const assetUrl = (file: PageAsset): string => dataUrl(file.parts, file.mime);
-const textDataUrl = (text: string, mime: string): string => dataUrl([new TextEncoder().encode(text)], mime);
+const textDataUrl = (text: string, mime: string): string => dataUrl([utf8Encoder.encode(text)], mime);
 
-const textOfParts = (parts: Uint8Array[]): string => new TextDecoder().decode(concat(parts));
+const textOfParts = (parts: Uint8Array[]): string => utf8Decoder.decode(concat(parts));
 
 /** `text` with every match replaced by `replace` (awaited in order, so asset
  *  loads stay sequential and inside the budget). */

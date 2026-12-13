@@ -572,6 +572,7 @@ pub(super) fn assert_capture_stable(handle: Wid, before: &Target) -> Result<(), 
 }
 
 /// Straight RGBA as a PNG.
+#[cfg(test)]
 pub(super) fn encode_png(rgba: &[u8], width: i32, height: i32) -> Result<Vec<u8>, String> {
     let mut png = Vec::new();
     let mut encoder = png::Encoder::new(&mut png, width as u32, height as u32);
@@ -625,8 +626,7 @@ pub fn window_surface(handle: Wid) -> Result<Surface, String> {
         pixel.swap(0, 2);
         pixel[3] = 255;
     }
-    let png = encode_png(&bgra, width_px, height_px)?;
-    Ok(Surface { png, x, y, width: width_px, height: height_px, print_window_flags: Some(flags) })
+    Ok(Surface { png: Vec::new(), rgba: Some(bgra), x, y, width: width_px, height: height_px, print_window_flags: Some(flags) })
 }
 
 /// The window's BGRA pixels as it renders itself into a bitmap of `before`'s size, and the PrintWindow flags that produced them.

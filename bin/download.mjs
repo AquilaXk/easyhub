@@ -91,6 +91,9 @@ function settle(socket, event, timeoutMs, what) {
 
 const tlsTo = (host, options) => ({ ...options, servername: net.isIP(host) ? undefined : host, ALPNProtocols: ['http/1.1'] });
 
+// WHY: HTTP proxy CONNECT responses contain only a status line and headers; 64 KiB caps untrusted proxy buffering fail-closed.
+const MAX_PROXY_CONNECT_HEADER_BYTES = 64 * 1024;
+
 /** A CONNECT tunnel to `host:port` through `proxy`. */
 async function tunnel(proxy, host, port, { ca, timeoutMs }) {
   const proxyHost = bareHost(proxy);
@@ -104,7 +107,10 @@ async function tunnel(proxy, host, port, { ca, timeoutMs }) {
   socket.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n${auth}\r\n`);
   // The origin speaks only after this side does, so the answer is the whole of what arrives first.
   const { head, rest } = await new Promise((resolve, reject) => {
-    let received = Buffer.alloc(0);
+    const chunks = [];
+    let totalBytes = 0;
+    // Tracks progress through `\r\n\r\n` across arbitrary chunk boundaries without re-scanning or O(N^2) Buffer.concat.
+    let crlfState = 0;
     const done = (settled) => {
       socket.off('data', onData);
       socket.off('error', onError);
@@ -114,9 +120,38 @@ async function tunnel(proxy, host, port, { ca, timeoutMs }) {
       settled();
     };
     const onData = (chunk) => {
-      received = Buffer.concat([received, chunk]);
-      const end = received.indexOf('\r\n\r\n');
-      if (end !== -1) done(() => resolve({ head: received.subarray(0, end).toString('latin1'), rest: received.length - end - 4 }));
+      const prevTotal = totalBytes;
+      totalBytes += chunk.length;
+      let headerEnd = -1;
+      for (let i = 0; i < chunk.length; i += 1) {
+        const byte = chunk[i];
+        if (byte === 13) {
+          crlfState = crlfState === 2 ? 3 : 1;
+        } else if (byte === 10) {
+          if (crlfState === 1) {
+            crlfState = 2;
+          } else if (crlfState === 3) {
+            headerEnd = prevTotal + i - 3;
+            break;
+          } else {
+            crlfState = 0;
+          }
+        } else {
+          crlfState = 0;
+        }
+      }
+      if ((headerEnd === -1 ? totalBytes : headerEnd + 4) > MAX_PROXY_CONNECT_HEADER_BYTES) {
+        done(() => {
+          socket.destroy();
+          reject(new Error(`the proxy ${proxy.host} sent CONNECT headers exceeding ${MAX_PROXY_CONNECT_HEADER_BYTES} bytes`));
+        });
+        return;
+      }
+      chunks.push(chunk);
+      if (headerEnd !== -1) {
+        const received = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalBytes);
+        done(() => resolve({ head: received.subarray(0, headerEnd).toString('latin1'), rest: received.length - headerEnd - 4 }));
+      }
     };
     const onError = (error) => done(() => reject(error));
     const onEnd = () => done(() => reject(new Error(`the proxy ${proxy.host} closed the connection before it answered CONNECT`)));

@@ -95,6 +95,9 @@ export function remoteAttachmentSizeError(
   });
 }
 
+const utf8Encoder = new TextEncoder();
+const latin1Decoder = new TextDecoder('latin1');
+
 /** Why `attachment` cannot join `currentAttachments` ('' when it can), and whether the reason is its size: a file that is
  *  only too large can still go by its path. */
 export function attachmentPolicy(
@@ -105,7 +108,7 @@ export function attachmentPolicy(
   const remoteError = remoteAttachmentSizeError(
     attachment.name,
     attachment.kind === 'text'
-      ? new TextEncoder().encode(attachment.data).length
+      ? utf8Encoder.encode(attachment.data).length
       : Math.ceil((attachment.data.length * 3) / 4)
   );
   if (remoteError) return refused(remoteError, true);
@@ -387,10 +390,7 @@ async function pdfAttachment({
  * tree in compressed object streams; the runtime counts it exactly at intake.
  */
 export function pdfPageCount(bytes: Uint8Array): number {
-  let text = '';
-  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
-    text += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
-  }
+  const text = latin1Decoder.decode(bytes);
   let treeCount = 0;
   for (const match of text.matchAll(
     /\/Type\s*\/Pages\b[^>]*?\/Count\s+(\d+)|\/Count\s+(\d+)[^>]*?\/Type\s*\/Pages\b/g

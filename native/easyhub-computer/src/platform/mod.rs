@@ -95,7 +95,11 @@ impl Integrity {
 
 /// A window's own rendering, read without touching the screen.
 pub struct Surface {
+    /// Pre-encoded PNG bytes (populated by fixtures or lazily on fallback).
     pub png: Vec<u8>,
+    /// Straight 8-bit RGBA pixels (`width * height * 4` bytes) when captured
+    /// natively, avoiding PNG encode followed by double PNG decode.
+    pub rgba: Option<Vec<u8>>,
     pub x: i32,
     pub y: i32,
     pub width: i32,

@@ -877,6 +877,8 @@ final class EasyHubAppUpdater {
     return list == null ? new HashSet<>() : new HashSet<>(Arrays.asList(list));
   }
 
+  private static final char[] HEX_DIGITS = "0123456789abcdef".toCharArray();
+
   private static String sha256(File file) throws Exception {
     MessageDigest digest = MessageDigest.getInstance("SHA-256");
     try (InputStream in = new FileInputStream(file)) {
@@ -884,8 +886,13 @@ final class EasyHubAppUpdater {
       int n;
       while ((n = in.read(buffer)) > 0) digest.update(buffer, 0, n);
     }
-    StringBuilder hex = new StringBuilder();
-    for (byte b : digest.digest()) hex.append(String.format("%02x", b));
-    return hex.toString();
+    byte[] hash = digest.digest();
+    char[] hex = new char[hash.length * 2];
+    for (int i = 0; i < hash.length; i++) {
+      int v = hash[i] & 0xff;
+      hex[i * 2] = HEX_DIGITS[v >>> 4];
+      hex[i * 2 + 1] = HEX_DIGITS[v & 0x0f];
+    }
+    return new String(hex);
   }
 }

@@ -28,6 +28,7 @@ import {
   remoteTransportPing,
   remoteTransportRepair,
   splitRemoteTransportPayload,
+  splitRemoteTransportSerialized,
   type RemoteTransportAdmission,
   type RemoteTransportCarrierId,
   type RemoteTransportCloseReason,
@@ -223,6 +224,8 @@ export interface RemoteTransportPeer {
    *  message was handed to a carrier and that carrier reports nothing of its app traffic still buffered (a local fact, never the far
    *  end's acknowledgement), and rejects when the session or that carrier ended first. Admission alone is not departure. */
   sendDeparting(payload: unknown): Promise<{ readonly departed: Promise<void> }>;
+  /** Same as `sendDeparting`, for an already-serialized JSON message string. */
+  sendDepartingSerialized?(serialized: string): Promise<{ readonly departed: Promise<void> }>;
   /** The page went hidden: no timer runs from here until `wake`. */
   hidden(): void;
   /** Visible again (`visibilitychange`, `pageshow`, `resume`, `online`):
@@ -1211,12 +1214,15 @@ const admit = async (
   s: PeerState,
   payload: unknown,
   sendOptions: RemoteTransportSendOptions,
-  claim?: (sequence: number) => void
+  claim?: (sequence: number) => void,
+  preSerialized = false
 ): Promise<number | null> => {
   if (s.ended) throw new Error('Relay transport session ended.');
   s.fragmentId += 1;
   // Refuses an oversize message BEFORE anything is sealed.
-  const parts = splitRemoteTransportPayload(payload, s.fragmentId);
+  const parts: unknown[] = preSerialized
+    ? splitRemoteTransportSerialized(payload as string, s.fragmentId)
+    : splitRemoteTransportPayload(payload, s.fragmentId);
   let last = 0;
   for (let index = 0; index < parts.length; index += 1) {
     const admission = (): RemoteTransportAdmission =>
@@ -1231,7 +1237,9 @@ const admit = async (
     const now = s.clock();
     let box: Uint8Array;
     try {
-      box = await s.channel.encryptBinary(parts[index]);
+      box = preSerialized
+        ? await s.channel.encryptSerializedBinary(parts[index] as string)
+        : await s.channel.encryptBinary(parts[index]);
     } catch (error) {
       // Sealing failed after its sequence was assigned: the stream is broken.
       end(s, error);
@@ -1250,11 +1258,12 @@ const enqueue = (
   s: PeerState,
   payload: unknown,
   sendOptions: RemoteTransportSendOptions,
-  claim?: (sequence: number) => void
+  claim?: (sequence: number) => void,
+  preSerialized = false
 ): Promise<number | null> => {
   s.pendingSends += 1;
   const result = s.sending
-    .then(() => admit(s, payload, sendOptions, claim))
+    .then(() => admit(s, payload, sendOptions, claim, preSerialized))
     .finally(() => {
       s.pendingSends -= 1;
     });
@@ -1262,14 +1271,24 @@ const enqueue = (
   return result;
 };
 
-const sendDeparting = async (s: PeerState, payload: unknown): Promise<{ departed: Promise<void> }> => {
+const sendDeparting = async (
+  s: PeerState,
+  payload: unknown,
+  preSerialized = false
+): Promise<{ departed: Promise<void> }> => {
   // Every fragment is claimed as it is pushed, before it can be handed: each leaves on whichever carrier took it.
   const fragments: Array<Promise<void>> = [];
-  await enqueue(s, payload, {}, (sequence) => {
-    const left = departure(s, sequence);
-    left.catch(() => {});
-    fragments.push(left);
-  });
+  await enqueue(
+    s,
+    payload,
+    {},
+    (sequence) => {
+      const left = departure(s, sequence);
+      left.catch(() => {});
+      fragments.push(left);
+    },
+    preSerialized
+  );
   const departed = Promise.all(fragments).then(() => undefined);
   departed.catch(() => {});
   return { departed };
@@ -1419,6 +1438,7 @@ export function createRemoteTransportPeer(options: RemoteTransportPeerOptions): 
     confirm: () => confirm(s),
     send: (payload, sendOptions = {}) => enqueue(s, payload, sendOptions).then((last) => last !== null),
     sendDeparting: (payload) => sendDeparting(s, payload),
+    sendDepartingSerialized: (serialized) => sendDeparting(s, serialized, true),
     sendPromptly: (payload) => sendPromptly(s, payload),
     hidden: () => hidden(s),
     wake: () => wake(s),

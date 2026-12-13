@@ -56,17 +56,42 @@ enum EasyHubOriginPolicy {
         return out
     }
 
+    private static let savedLock = NSLock()
+    private static var cachedSaved: [String]?
+    private static var cachedSavedSet: Set<String> = []
+
+    private static func loadSavedLocked() -> ([String], Set<String>) {
+        if let existing = cachedSaved {
+            return (existing, cachedSavedSet)
+        }
+        let sanitized = sanitize(UserDefaults.standard.array(forKey: savedKey) ?? [])
+        let set = Set(sanitized)
+        cachedSaved = sanitized
+        cachedSavedSet = set
+        return (sanitized, set)
+    }
+
     static var saved: [String] {
-        sanitize(UserDefaults.standard.array(forKey: savedKey) ?? [])
+        savedLock.lock()
+        defer { savedLock.unlock() }
+        return loadSavedLocked().0
     }
 
     static func save(_ list: [Any]) {
-        UserDefaults.standard.set(sanitize(list), forKey: savedKey)
+        let sanitized = sanitize(list)
+        UserDefaults.standard.set(sanitized, forKey: savedKey)
+        savedLock.lock()
+        cachedSaved = sanitized
+        cachedSavedSet = Set(sanitized)
+        savedLock.unlock()
     }
 
     static func isAllowed(_ origin: String?) -> Bool {
         guard let origin else { return false }
-        return bundled.contains(origin) || saved.contains(origin)
+        if bundled.contains(origin) { return true }
+        savedLock.lock()
+        defer { savedLock.unlock() }
+        return loadSavedLocked().1.contains(origin)
     }
 
     static func isAllowed(url: URL) -> Bool {

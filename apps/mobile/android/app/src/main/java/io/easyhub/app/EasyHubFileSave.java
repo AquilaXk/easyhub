@@ -45,7 +45,8 @@ import org.json.JSONObject;
  * uninstall; the share sheet is how the user gets them out.
  *
  * All storage work runs on one background thread (never the UI thread), so
- * writes stay ordered; every chunk is fsync'd before it is acknowledged.
+ * writes stay ordered; chunks are flushed per write and fsync'd once in
+ * finish() before publish (matching iOS EasyHubFileSave.swift).
  * Validation failures (bad offset, overflow, bad base64) leave the handle
  * open for the page to abort; storage / I/O failures delete the partial file
  * and invalidate the handle. Handles belong to the page that began them:
@@ -313,7 +314,6 @@ final class EasyHubFileSave {
     try {
       sink.out.write(bytes);
       sink.out.flush();
-      sink.out.getFD().sync(); // durable before the ack
     } catch (IOException | RuntimeException e) {
       sink.discard(resolver());
       sessions.remove(session);

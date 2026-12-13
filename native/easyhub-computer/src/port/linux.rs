@@ -13,7 +13,7 @@
 
 use super::generic::{Hold, Port, Slot};
 use super::{Boundary, Outcome, Scope};
-use crate::platform::linux::uinput::{EV_KEY, EV_SYN, SYN_REPORT, event_bytes};
+use crate::platform::linux::uinput::{EV_KEY, EV_SYN, EVENT_BYTES, SYN_REPORT, event_bytes};
 use std::fs::File;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
@@ -104,7 +104,7 @@ fn fake(kind: u8, detail: u8, x_at: i32, y_at: i32, device: u8) -> Outcome {
 /// Raw: one uinput frame (the events, then the report that closes it) in one write: the kernel takes it whole or not at all.
 fn frame(events: &[(u16, u16, i32)]) -> Outcome {
     let Some(file) = UINPUT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone() else { return Outcome::NotApplied };
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity((events.len() + 1) * EVENT_BYTES);
     for &(kind, code, value) in events.iter().chain(std::iter::once(&(EV_SYN, SYN_REPORT, 0))) {
         bytes.extend_from_slice(&event_bytes(kind, code, value));
     }

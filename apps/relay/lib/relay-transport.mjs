@@ -159,13 +159,13 @@ let ingressPeakBytes = 0;
 let ingressDeferrals = 0;
 // FIFO: the leg that has waited longest takes the next reservation, so a busy
 // box cannot starve one conversation indefinitely.
-const ingressWaiting = [];
+const ingressWaiting = new Set();
 
 export function relayIngressStats() {
   return {
     reserved: ingressReservedBytes,
     peak: ingressPeakBytes,
-    waiting: ingressWaiting.length,
+    waiting: ingressWaiting.size,
     deferrals: ingressDeferrals,
   };
 }
@@ -288,8 +288,10 @@ export function trackLegIngress(socket, rawSocket, options = {}) {
     holding: false,
     waiting: false,
     announced: false,
-    // One entry per message that completed on the wire, in delivery order.
-    announcedQueue: [],
+    // One bit per message that completed on the wire, in delivery order (256-slot circular bitset).
+    announcedBits: new Uint32Array(MAX_ANNOUNCED_QUEUE >>> 5),
+    announcedHead: 0,
+    announcedCount: 0,
     progressAt: Date.now(),
     waitingSince: 0,
     ceiling,
@@ -303,7 +305,8 @@ export function trackLegIngress(socket, rawSocket, options = {}) {
     headerNeeded: 2,
     payloadRemaining: 0,
     payloadSeen: 0,
-    mask: null,
+    maskBuf: Buffer.allocUnsafe(4),
+    masked: false,
     control: false,
     fin: false,
     messageBinary: false,
@@ -326,7 +329,9 @@ function consumeIngressBytes(socket, chunk) {
   while (offset < chunk.length) {
     if (state.payloadRemaining > 0) {
       const take = Math.min(state.payloadRemaining, chunk.length - offset);
-      captureIngressHead(state, chunk, offset, take);
+      if (!state.control && (!state.fin || state.refusalDue)) {
+        captureIngressHead(state, chunk, offset, take);
+      }
       state.payloadSeen += take;
       state.payloadRemaining -= take;
       offset += take;
@@ -355,7 +360,7 @@ function frameHeaderLength(header) {
   return 2 + extendedLengthBytes + maskBytes;
 }
 
-function decodeFrameHeader(header) {
+function decodeFrameHeader(header, maskBuf) {
   const marker = header[1] & 0x7f;
   let length = marker;
   let cursor = 2;
@@ -366,19 +371,26 @@ function decodeFrameHeader(header) {
     length = Number(header.readBigUInt64BE(2));
     cursor = 10;
   }
+  const masked = (header[1] & 0x80) === 0x80;
+  if (masked) {
+    maskBuf[0] = header[cursor];
+    maskBuf[1] = header[cursor + 1];
+    maskBuf[2] = header[cursor + 2];
+    maskBuf[3] = header[cursor + 3];
+  }
   return {
     opcode: header[0] & 0x0f,
     fin: (header[0] & 0x80) === 0x80,
     length,
-    mask: (header[1] & 0x80) === 0x80 ? Buffer.from(header.subarray(cursor, cursor + 4)) : null,
+    masked,
   };
 }
 
 /** A frame header is complete: commit what it declares. */
 function startIngressFrame(socket) {
   const state = socket.ingress;
-  const { opcode, fin, length, mask } = decodeFrameHeader(state.header);
-  state.mask = mask;
+  const { opcode, fin, length, masked } = decodeFrameHeader(state.header, state.maskBuf);
+  state.masked = masked;
   state.control = opcode >= 0x8;
   state.fin = fin;
   state.payloadRemaining = length;
@@ -416,9 +428,11 @@ function startIngressFrame(socket) {
 function captureIngressHead(state, chunk, offset, take) {
   if (state.headLength >= OVERSIZE_ID_SCAN_BYTES) return;
   const wanted = Math.min(take, OVERSIZE_ID_SCAN_BYTES - state.headLength);
+  const masked = state.masked;
+  const maskBuf = state.maskBuf;
   for (let index = 0; index < wanted; index += 1) {
     const byte = chunk[offset + index];
-    state.head[state.headLength] = state.mask ? byte ^ state.mask[(state.payloadSeen + index) % 4] : byte;
+    state.head[state.headLength] = masked ? byte ^ maskBuf[(state.payloadSeen + index) & 3] : byte;
     state.headLength += 1;
   }
 }
@@ -437,12 +451,22 @@ function flushIngressRefusal(socket, frameEnded = false) {
 
 function finishIngressFrame(socket) {
   const state = socket.ingress;
-  state.mask = null;
+  state.masked = false;
   if (state.control) return;
   flushIngressRefusal(socket, true);
   if (!state.fin) return;
-  state.announcedQueue.push(state.announced);
-  if (state.announcedQueue.length > MAX_ANNOUNCED_QUEUE) state.announcedQueue.shift();
+  let slot;
+  if (state.announcedCount === MAX_ANNOUNCED_QUEUE) {
+    slot = state.announcedHead;
+    state.announcedHead = (state.announcedHead + 1) & (MAX_ANNOUNCED_QUEUE - 1);
+  } else {
+    slot = (state.announcedHead + state.announcedCount) & (MAX_ANNOUNCED_QUEUE - 1);
+    state.announcedCount += 1;
+  }
+  const word = slot >>> 5;
+  const bit = 1 << (slot & 31);
+  if (state.announced) state.announcedBits[word] |= bit;
+  else state.announcedBits[word] &= ~bit;
   state.announced = false;
   // The bytes stop being in flight here; the reservation goes back on delivery.
   state.pending = 0;
@@ -485,7 +509,7 @@ function parkForIngress(socket) {
   state.waiting = true;
   state.waitingSince = Date.now();
   ingressDeferrals += 1;
-  ingressWaiting.push(socket);
+  ingressWaiting.add(socket);
   socket.legPausedIngress = true;
   applyLegFlow(socket);
 }
@@ -500,16 +524,15 @@ function releaseIngressReservation(socket) {
 }
 
 function pumpIngressWaiting() {
-  while (ingressWaiting.length > 0) {
-    const socket = ingressWaiting[0];
+  for (const socket of ingressWaiting) {
     const state = socket.ingress;
     if (!state?.waiting || socket.readyState !== socket.OPEN) {
-      ingressWaiting.shift();
+      ingressWaiting.delete(socket);
       if (state) state.waiting = false;
       continue;
     }
     if (ingressReservedBytes + state.reservation > state.ceiling) return;
-    ingressWaiting.shift();
+    ingressWaiting.delete(socket);
     state.waiting = false;
     takeIngressReservation(socket);
     socket.legPausedIngress = false;
@@ -523,7 +546,11 @@ export function noteIngressDelivery(socket) {
   if (!state) return false;
   state.progressAt = Date.now();
   releaseIngressReservation(socket);
-  return state.announcedQueue.length > 0 ? state.announcedQueue.shift() : false;
+  if (state.announcedCount === 0) return false;
+  const slot = state.announcedHead;
+  state.announcedHead = (state.announcedHead + 1) & (MAX_ANNOUNCED_QUEUE - 1);
+  state.announcedCount -= 1;
+  return (state.announcedBits[slot >>> 5] & (1 << (slot & 31))) !== 0;
 }
 
 /** A leg that goes away (or is cut) hands its slice of the pool back, and the
@@ -533,8 +560,7 @@ export function releaseIngressLeg(socket) {
   if (!state) return;
   if (state.waiting) {
     state.waiting = false;
-    const index = ingressWaiting.indexOf(socket);
-    if (index >= 0) ingressWaiting.splice(index, 1);
+    ingressWaiting.delete(socket);
   }
   state.pending = 0;
   socket.legPausedIngress = false;

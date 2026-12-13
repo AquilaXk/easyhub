@@ -19,8 +19,11 @@ import {
 // The first eight bytes of every legacy Office (OLE compound) file.
 const OLE_COMPOUND_MAGIC = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
 
+const TEMPLATE_TOKEN_REGEX = new RegExp(TEMPLATE_TOKEN_SOURCE, 'gu');
+
 function templateTokenMatches(text) {
-  return [...String(text || '').matchAll(new RegExp(TEMPLATE_TOKEN_SOURCE, 'gu'))].map((match) => ({
+  TEMPLATE_TOKEN_REGEX.lastIndex = 0;
+  return [...String(text || '').matchAll(TEMPLATE_TOKEN_REGEX)].map((match) => ({
     raw: match[0],
     key: match[1],
   }));

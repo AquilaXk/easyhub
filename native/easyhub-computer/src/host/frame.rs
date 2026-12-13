@@ -60,22 +60,36 @@ impl Pixels {
         if (width, height) == (self.width, self.height) {
             return self.clone();
         }
+        if width == 0 || height == 0 || self.width == 0 || self.height == 0 {
+            return Pixels { width, height, data: Vec::new() };
+        }
+        let x_spans: Vec<(usize, usize)> = (0..width).map(|tx| span(tx, width, self.width)).collect();
+        let row_stride = self.width * 4;
         let mut data = Vec::with_capacity(width * height * 4);
         for ty in 0..height {
             let (y0, y1) = span(ty, height, self.height);
-            for tx in 0..width {
-                let (x0, x1) = span(tx, width, self.width);
+            let y_count = y1 - y0;
+            for &(x0, x1) in &x_spans {
                 let mut sum = [0u32; 4];
+                let byte_x0 = x0 * 4;
+                let byte_x1 = x1 * 4;
                 for y in y0..y1 {
-                    for x in x0..x1 {
-                        let at = (y * self.width + x) * 4;
-                        for (channel, total) in sum.iter_mut().enumerate() {
-                            *total += u32::from(self.data[at + channel]);
-                        }
+                    let row_start = y * row_stride;
+                    for px in self.data[row_start + byte_x0..row_start + byte_x1].chunks_exact(4) {
+                        sum[0] += u32::from(px[0]);
+                        sum[1] += u32::from(px[1]);
+                        sum[2] += u32::from(px[2]);
+                        sum[3] += u32::from(px[3]);
                     }
                 }
-                let count = ((y1 - y0) * (x1 - x0)) as u32;
-                data.extend(sum.iter().map(|total| ((total + count / 2) / count) as u8));
+                let count = (y_count * (x1 - x0)) as u32;
+                let half = count / 2;
+                data.extend_from_slice(&[
+                    ((sum[0] + half) / count) as u8,
+                    ((sum[1] + half) / count) as u8,
+                    ((sum[2] + half) / count) as u8,
+                    ((sum[3] + half) / count) as u8,
+                ]);
             }
         }
         Pixels { width, height, data }

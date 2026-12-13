@@ -95,11 +95,19 @@ final class EasyHubImagePaste {
     return any;
   }
 
+  // WHY: Matches desktop/composer 12 MiB image attachment cap; rejects oversized clipboard images fail-closed before buffering/base64-encoding.
+  private static final int MAX_IMAGE_BYTES = 12 * 1024 * 1024;
+
   private void send(InputStream stream, String type) {
     try (InputStream in = stream) {
       ByteArrayOutputStream bytes = new ByteArrayOutputStream();
       byte[] block = new byte[64 * 1024];
-      for (int read = in.read(block); read != -1; read = in.read(block)) bytes.write(block, 0, read);
+      int total = 0;
+      for (int read = in.read(block); read != -1; read = in.read(block)) {
+        if (total + read > MAX_IMAGE_BYTES) return;
+        bytes.write(block, 0, read);
+        total += read;
+      }
       String extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(type);
       JSONObject detail =
           new JSONObject()

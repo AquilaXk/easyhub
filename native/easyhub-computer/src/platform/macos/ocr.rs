@@ -2,7 +2,7 @@
 //! with a bottom-left origin and are converted to pixels of the sent image.
 
 use super::ffi::CGRect;
-use objc2::encode::{Encode, Encoding};
+use objc2::encode::{Encode, Encoding, RefEncode};
 use objc2::rc::autoreleasepool;
 use objc2::runtime::{AnyClass, AnyObject, Sel};
 use objc2::{class, msg_send, sel};
@@ -23,6 +23,16 @@ struct Range {
 // SAFETY: matches NSRange's layout and Objective-C encoding.
 unsafe impl Encode for Range {
     const ENCODING: Encoding = Encoding::Struct("_NSRange", &[usize::ENCODING, usize::ENCODING]);
+}
+
+#[repr(C)]
+struct CGImage {
+    _private: [u8; 0],
+}
+
+// SAFETY: opaque CoreGraphics CGImageRef pointer encoding (`^{CGImage=}`).
+unsafe impl RefEncode for CGImage {
+    const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("CGImage", &[]));
 }
 
 fn nsstring(object: *mut AnyObject) -> String {
@@ -111,20 +121,33 @@ pub fn status(language: &str) -> Value {
 }
 
 pub fn recognize(image: &[u8], language: &str, max_words: usize) -> Result<Value, String> {
+    if image.is_empty() {
+        return Err("ocr_image: the image could not be decoded".to_string());
+    }
     let Some(request_class) = AnyClass::get(c"VNRecognizeTextRequest") else {
         return Err("ocr_unavailable: Vision text recognition needs macOS 10.15 or later".into());
     };
     autoreleasepool(|_| {
-        // SAFETY: Vision and AppKit calls on objects created here; the +1
-        // request and handler are released before returning.
+        // SAFETY: `image` outlives the autoreleasepool, so `dataWithBytesNoCopy:freeWhenDone:false`
+        // is valid while `NSBitmapImageRep` decodes it synchronously; `[rep CGImage]` is owned by
+        // `rep` for the pool lifetime, and the +1 `request` and `handler` are released before returning.
         unsafe {
-            let data: *mut AnyObject = msg_send![class!(NSData), dataWithBytes: image.as_ptr() as *const c_void, length: image.len()];
+            let data: *mut AnyObject = msg_send![
+                class!(NSData),
+                dataWithBytesNoCopy: image.as_ptr() as *mut c_void,
+                length: image.len(),
+                freeWhenDone: false
+            ];
             let rep: *mut AnyObject = msg_send![class!(NSBitmapImageRep), imageRepWithData: data];
             if rep.is_null() {
                 return Err("ocr_image: the image could not be decoded".to_string());
             }
             let width: isize = msg_send![rep, pixelsWide];
             let height: isize = msg_send![rep, pixelsHigh];
+            let cg_image: *const CGImage = msg_send![rep, CGImage];
+            if cg_image.is_null() {
+                return Err("ocr_image: the image could not be decoded".to_string());
+            }
             let (width, height) = (width.max(1) as f64, height.max(1) as f64);
             let request: *mut AnyObject = msg_send![request_class, alloc];
             let request: *mut AnyObject = msg_send![request, init];
@@ -141,7 +164,7 @@ pub fn recognize(image: &[u8], language: &str, max_words: usize) -> Result<Value
             }
             let options: *mut AnyObject = msg_send![class!(NSDictionary), dictionary];
             let handler: *mut AnyObject = msg_send![class!(VNImageRequestHandler), alloc];
-            let handler: *mut AnyObject = msg_send![handler, initWithData: data, options: options];
+            let handler: *mut AnyObject = msg_send![handler, initWithCGImage: cg_image, options: options];
             let requests: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: request];
             let mut error: *mut AnyObject = std::ptr::null_mut();
             let performed: bool = msg_send![handler, performRequests: requests, error: &mut error];
@@ -213,4 +236,24 @@ unsafe fn collect(request: *mut AnyObject, width: f64, height: f64, language: &s
         "words": words,
         "total_words": total_words,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognize_rejects_empty_and_invalid_bytes_and_handles_valid_png() {
+        assert!(recognize(&[], "", 100).unwrap_err().starts_with("ocr_image:"));
+        assert!(recognize(b"not an image", "", 100).unwrap_err().starts_with("ocr_image:"));
+        // Valid 8x8 white PNG (Vision requires both dimensions > 2px).
+        const PNG_8X8: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x08,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x4b, 0x6d, 0x29, 0xdc, 0x00, 0x00, 0x00, 0x0f, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0x8f, 0x03, 0x30,
+            0x0c, 0x2d, 0x09, 0x00, 0xba, 0x1e, 0xbf, 0x41, 0x30, 0x93, 0x0a, 0xfc, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        let result = recognize(PNG_8X8, "", 100).expect("valid 8x8 PNG should decode and run Vision OCR");
+        assert_eq!(result["image_width"], 8);
+        assert_eq!(result["image_height"], 8);
+    }
 }

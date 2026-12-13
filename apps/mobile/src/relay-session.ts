@@ -98,6 +98,27 @@ const WAKE_PROBE_MS = 2_500;
 export const WAKE_TRAFFIC_PROOF_MS = 1_000;
 const PING = '{"ping":1}';
 const textEncoder = new TextEncoder();
+const RPC_REQUEST_HEAD = /^\{"id":(-?\d+|"(?:[^"\\]|\\.)*"),"method":"(?:[^"\\]|\\.)*"(?:,|\})/u;
+const RPC_RESPONSE_HEAD = /^\{"id":(-?\d+|"(?:[^"\\]|\\.)*"),"(?:result|error)":/u;
+
+function parseJsonIdToken(token: string): string | number {
+  return token.charCodeAt(0) === 34 ? (JSON.parse(token) as string) : Number(token);
+}
+
+/** Extracts JSON-RPC request identity without parsing multi-megabyte payloads on the hot path. */
+function requestMetaOf(text: string): { isRequest: boolean; id: unknown } {
+  const fast = RPC_REQUEST_HEAD.exec(text);
+  if (fast) return { isRequest: true, id: parseJsonIdToken(fast[1]) };
+  if (text.length > 4096 && text.startsWith('{"method":"') && !text.slice(-128).includes('"id"')) {
+    return { isRequest: false, id: undefined };
+  }
+  const request = JSON.parse(text) as { id?: unknown; method?: unknown } | null;
+  const isRequest =
+    request !== null &&
+    (typeof request.id === 'number' || typeof request.id === 'string') &&
+    typeof request.method === 'string';
+  return { isRequest, id: isRequest ? request.id : undefined };
+}
 const monotonicNow = (): number => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 
 const timers = {
@@ -497,7 +518,11 @@ export class RelaySession {
     }
     if (!this.channel) throw new Error('relay data before the encryption handshake');
     if (this.peer) throw new Error('relay sent a plain frame on a transport session');
-    this.deliver(await this.channel.decryptJson(sealed));
+    if (!this.ready) {
+      this.deliver(await this.channel.decryptJson(sealed));
+    } else {
+      this.deliverText(await this.channel.decryptText(sealed));
+    }
   }
 
   private async answerChallenge(challenge: RelayE2EEChallenge): Promise<void> {
@@ -572,6 +597,27 @@ export class RelaySession {
     this.sink.frame(JSON.stringify(message));
   }
 
+  /** Fast path for legacy frames already in JSON text form: skips JSON.parse + JSON.stringify round-trip. */
+  private deliverText(text: string): void {
+    if (this.finished) return;
+    if (this.inflight.size > 0) {
+      const responseMatch = RPC_RESPONSE_HEAD.exec(text);
+      if (responseMatch) {
+        this.inflight.delete(parseJsonIdToken(responseMatch[1]));
+      } else if (!text.startsWith('{"method":') && !text.startsWith('{"feed":')) {
+        try {
+          const answered = JSON.parse(text) as { id?: unknown; method?: unknown } | null;
+          if (answered && answered.id !== undefined && answered.method === undefined) {
+            this.inflight.delete(answered.id);
+          }
+        } catch {
+          // Invalid JSON is forwarded to ProtocolClient, which closes with 1007.
+        }
+      }
+    }
+    this.sink.frame(text);
+  }
+
   private confirmReady(message: unknown): void {
     const hello = message as { type?: unknown; version?: unknown; transcript?: unknown } | null;
     if (hello?.type !== 'e2ee-ready' || hello.version !== 1) throw new Error('relay data before encryption was ready');
@@ -613,11 +659,7 @@ export class RelaySession {
     // The call that wrote this request frame handed its own claim down with it; that call alone learns when the frame left.
     // "Left" is local departure: the frame handed to the carrier and the carrier's own buffer empty again (the socket's
     // `bufferedAmount`, or the peer's carrier), never the admission of the frame to a queue and never the core's answer.
-    const request = JSON.parse(text) as { id?: unknown; method?: unknown } | null;
-    const isRequest =
-      request !== null &&
-      (typeof request.id === 'number' || typeof request.id === 'string') &&
-      typeof request.method === 'string';
+    const { isRequest, id: requestId } = requestMetaOf(text);
     let left: (() => void) | undefined;
     let notLeft: ((error: Error) => void) | undefined;
     if (isRequest && claim) {
@@ -633,21 +675,23 @@ export class RelaySession {
       .then(async () => {
         const channel = this.channel;
         if (this.finished || !channel) return notLeft?.(new Error(FRAME_NOT_SENT_MESSAGE));
-        if (isRequest) this.inflight.add(request?.id);
+        if (isRequest) this.inflight.add(requestId);
         if (this.peer) {
           // Admission resolves here, so later frames keep their order; the departure follows on its own.
-          const { departed } = await this.peer.sendDeparting(request);
+          const { departed } = this.peer.sendDepartingSerialized
+            ? await this.peer.sendDepartingSerialized(text)
+            : await this.peer.sendDeparting(JSON.parse(text));
           if (left) void departed.then(left, (error: unknown) => notLeft?.(error as Error));
         } else {
           const limit = this.binaryFrames ? this.legacyCeilings.binary : this.legacyCeilings.text;
           let sealed: string | Uint8Array<ArrayBuffer>;
           try {
             sealed = this.binaryFrames
-              ? await channel.encryptBinary(request, limit)
-              : await channel.encryptJson(request, limit);
+              ? await channel.encryptSerializedBinary(text, limit)
+              : await channel.encryptSerializedJson(text, limit);
           } catch (error) {
             if (error instanceof RelayE2EEFrameTooLargeError) {
-              if (isRequest) this.inflight.delete(request?.id);
+              if (isRequest) this.inflight.delete(requestId);
               if (this.finished) return notLeft?.(new Error(FRAME_NOT_SENT_MESSAGE));
               const message = relayPayloadTooLargeMessage({
                 bytes: error.wireBytes,
@@ -659,7 +703,7 @@ export class RelaySession {
               if (isRequest) {
                 this.sink.frame(
                   JSON.stringify({
-                    id: request.id,
+                    id: requestId,
                     error: {
                       code: -32000,
                       message,

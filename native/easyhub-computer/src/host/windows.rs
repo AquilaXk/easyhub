@@ -1,7 +1,7 @@
 //! Window reads and window-level operations.
 
 use super::frame::{Pixels, capture_size, local_region, map_ocr};
-use super::frame_quality::{Issue, Region, decode_png, png_quality_issue};
+use super::frame_quality::{Issue, Region, decode_png, frame_quality_issue, png_quality_issue};
 use super::{Host, Res, sleep_ms};
 use crate::obj;
 use crate::platform::{CaptureFailure, Cleanup, Surface, UNKNOWN_CAPTURE_BACKEND, Wid, WinState, WindowInfo, window_id};
@@ -129,6 +129,17 @@ impl Host {
             served = owner;
             delivery = owner_delivery;
         }
+        if delivery.is_none() {
+            if let Ok(surface) = capture.surface.as_mut() {
+                if surface.png.is_empty() {
+                    if let Some(rgba) = &surface.rgba {
+                        if let Some((_, bytes)) = self.desktop.encode_image(rgba, surface.width as u32, surface.height as u32, None) {
+                            surface.png = bytes;
+                        }
+                    }
+                }
+            }
+        }
         let mut reply = capture_reply(&served, capture);
         if let (Ok(result), Some(delivery)) = (reply.result.as_mut(), delivery) {
             delivery.apply(result);
@@ -192,7 +203,11 @@ impl Host {
                 }
                 let (x, y, width, height) = info.client;
                 let content = (width > 0 && height > 0).then_some(Region { x: x - surface.x, y: y - surface.y, width, height });
-                png_quality_issue(&surface.png, (surface.width, surface.height), content)
+                if let Some(rgba) = &surface.rgba {
+                    frame_quality_issue(rgba, (surface.width.max(0) as usize, surface.height.max(0) as usize), (surface.width, surface.height), content)
+                } else {
+                    png_quality_issue(&surface.png, (surface.width, surface.height), content)
+                }
             },
         );
         if judged {
@@ -712,7 +727,15 @@ impl Host {
     /// The surface fitted, encoded and read as `output` asks. None where the
     /// frame cannot be decoded or encoded here: the PNG stays as captured.
     fn deliver(&self, output: &Output, surface: &Surface) -> Res<Option<Delivery>> {
-        let Some((data, (width, height))) = decode_png(&surface.png) else {
+        let Some((data, (width, height))) = surface
+            .rgba
+            .as_ref()
+            .and_then(|rgba| {
+                let (w, h) = (usize::try_from(surface.width).ok()?, usize::try_from(surface.height).ok()?);
+                (w > 0 && h > 0 && rgba.len() == w.checked_mul(h)?.checked_mul(4)?).then(|| (rgba.clone(), (w, h)))
+            })
+            .or_else(|| decode_png(&surface.png))
+        else {
             return Ok(None);
         };
         let frame = fit(Pixels { width, height, data }, (surface.x, surface.y), output)?;
@@ -722,8 +745,8 @@ impl Host {
         };
         let ocr = output.ocr.as_ref().map(|(language, words)| {
             let png = match output.region {
-                None => Some(surface.png.clone()),
-                Some(_) => self.desktop.encode_image(&unfitted.data, unfitted.width as u32, unfitted.height as u32, None).map(|(_, bytes)| bytes),
+                None if !surface.png.is_empty() => Some(surface.png.clone()),
+                _ => self.desktop.encode_image(&unfitted.data, unfitted.width as u32, unfitted.height as u32, None).map(|(_, bytes)| bytes),
             };
             let read = png.ok_or_else(|| "ocr_failed: the frame could not be encoded".to_string()).and_then(|png| self.desktop.ocr(&png, language, *words));
             match read {
@@ -839,7 +862,7 @@ mod tests {
     }
 
     fn surface(flags: Option<&'static str>) -> Surface {
-        Surface { png: vec![1, 2, 3], x: 10, y: 20, width: 300, height: 200, print_window_flags: flags }
+        Surface { png: vec![1, 2, 3], rgba: None, x: 10, y: 20, width: 300, height: 200, print_window_flags: flags }
     }
 
     fn refusal(text: &str) -> CaptureFailure {

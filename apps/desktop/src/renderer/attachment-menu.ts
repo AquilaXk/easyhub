@@ -1,6 +1,7 @@
 // Right-click menu model shared by the sent-message chips and the composer's
 // pending chips. Item selection is pure (`attachmentMenuItems`): an item is
 // present only when the chip's data and the matching action both exist.
+import { bytesToBase64 } from '../shared/base64';
 import { editorFileOpener } from '../shared/file-preview';
 import type { ScmContextMenuItem } from './ScmContextMenu';
 import type { ComposerAttachment } from './composer-support';
@@ -60,13 +61,10 @@ export function composerAttachmentSource(attachment: ComposerAttachment): Attach
   return { kind, name, dataUrl: `data:${mimeType};base64,${data}` };
 }
 
+const utf8Encoder = new TextEncoder();
+
 function textDataUrl(text: string, mimeType = 'text/plain'): string {
-  const bytes = new TextEncoder().encode(text);
-  let binary = '';
-  for (let index = 0; index < bytes.length; index += 0x8000) {
-    binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
-  }
-  return `data:${mimeType};charset=utf-8;base64,${btoa(binary)}`;
+  return `data:${mimeType};charset=utf-8;base64,${bytesToBase64(utf8Encoder.encode(text))}`;
 }
 
 export function attachmentMenuItems(

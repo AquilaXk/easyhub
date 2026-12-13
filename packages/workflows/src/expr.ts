@@ -63,8 +63,6 @@ interface Token {
   readonly value: string;
 }
 
-const TWO_CHAR_OPS = new Set(['||', '&&', '==', '!=', '<=', '>=']);
-const ONE_CHAR_OPS = new Set(['!', '<', '>', '+', '-', '*', '/', '%']);
 const BUILTIN_FUNCTIONS = new Set([
   'len',
   'lower',
@@ -77,18 +75,15 @@ const BUILTIN_FUNCTIONS = new Set([
   'max',
 ]);
 
-function isIdentStart(ch: string): boolean {
-  const c = ch.charCodeAt(0);
+function isIdentStartCode(c: number): boolean {
   return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
 }
 
-function isIdentPart(ch: string): boolean {
-  const c = ch.charCodeAt(0);
-  return isIdentStart(ch) || (c >= 48 && c <= 57);
+function isIdentPartCode(c: number): boolean {
+  return isIdentStartCode(c) || (c >= 48 && c <= 57);
 }
 
-function isDigit(ch: string): boolean {
-  const c = ch.charCodeAt(0);
+function isDigitCode(c: number): boolean {
   return c >= 48 && c <= 57;
 }
 
@@ -109,120 +104,177 @@ export function tokenizeExpr(source: string): readonly Token[] {
     }
   };
 
+  const len = source.length;
   let i = 0;
-  while (i < source.length) {
-    const ch = source[i];
-    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+  while (i < len) {
+    const code = source.charCodeAt(i);
+    // Whitespace: ' ', '\t', '\r', '\n'
+    if (code === 32 || code === 9 || code === 13 || code === 10) {
       i += 1;
       continue;
     }
 
-    if (ch === '(') {
-      pushToken('lparen', ch);
-      i += 1;
-      continue;
-    }
-    if (ch === ')') {
-      pushToken('rparen', ch);
-      i += 1;
-      continue;
-    }
-    if (ch === '[') {
-      pushToken('lbracket', ch);
-      i += 1;
-      continue;
-    }
-    if (ch === ']') {
-      pushToken('rbracket', ch);
-      i += 1;
-      continue;
-    }
-    if (ch === '.') {
-      pushToken('dot', ch);
-      i += 1;
-      continue;
-    }
-    if (ch === ',') {
-      pushToken('comma', ch);
-      i += 1;
-      continue;
-    }
-
-    if (i + 1 < source.length) {
-      const two = source.slice(i, i + 2);
-      if (TWO_CHAR_OPS.has(two)) {
-        pushToken('op', two);
-        i += 2;
+    switch (code) {
+      case 40: // (
+        pushToken('lparen', '(');
+        i += 1;
         continue;
-      }
-    }
-
-    if (ONE_CHAR_OPS.has(ch)) {
-      pushToken('op', ch);
-      i += 1;
-      continue;
-    }
-
-    if (ch === '"' || ch === "'") {
-      const quote = ch;
-      i += 1;
-      let out = '';
-      let closed = false;
-      while (i < source.length) {
-        const cur = source[i];
-        if (cur === '\\') {
-          i += 1;
-          if (i >= source.length) {
-            throw new WorkflowError('EXPR_ERROR', 'Unterminated escape sequence in string literal');
-          }
-          const esc = source[i];
-          if (esc === 'n') out += '\n';
-          else if (esc === 'r') out += '\r';
-          else if (esc === 't') out += '\t';
-          else if (esc === '\\') out += '\\';
-          else if (esc === '"') out += '"';
-          else if (esc === "'") out += "'";
-          else {
-            throw new WorkflowError('EXPR_ERROR', `Unsupported escape sequence \\${esc} in expression`);
-          }
-          i += 1;
+      case 41: // )
+        pushToken('rparen', ')');
+        i += 1;
+        continue;
+      case 91: // [
+        pushToken('lbracket', '[');
+        i += 1;
+        continue;
+      case 93: // ]
+        pushToken('rbracket', ']');
+        i += 1;
+        continue;
+      case 46: // .
+        pushToken('dot', '.');
+        i += 1;
+        continue;
+      case 44: // ,
+        pushToken('comma', ',');
+        i += 1;
+        continue;
+      case 124: // | -> ||
+        if (i + 1 < len && source.charCodeAt(i + 1) === 124) {
+          pushToken('op', '||');
+          i += 2;
           continue;
         }
-        if (cur === quote) {
-          i += 1;
-          closed = true;
-          break;
+        break;
+      case 38: // & -> &&
+        if (i + 1 < len && source.charCodeAt(i + 1) === 38) {
+          pushToken('op', '&&');
+          i += 2;
+          continue;
         }
-        out += cur;
+        break;
+      case 61: // = -> ==
+        if (i + 1 < len && source.charCodeAt(i + 1) === 61) {
+          pushToken('op', '==');
+          i += 2;
+          continue;
+        }
+        break;
+      case 33: // ! -> != or !
+        if (i + 1 < len && source.charCodeAt(i + 1) === 61) {
+          pushToken('op', '!=');
+          i += 2;
+        } else {
+          pushToken('op', '!');
+          i += 1;
+        }
+        continue;
+      case 60: // < -> <= or <
+        if (i + 1 < len && source.charCodeAt(i + 1) === 61) {
+          pushToken('op', '<=');
+          i += 2;
+        } else {
+          pushToken('op', '<');
+          i += 1;
+        }
+        continue;
+      case 62: // > -> >= or >
+        if (i + 1 < len && source.charCodeAt(i + 1) === 61) {
+          pushToken('op', '>=');
+          i += 2;
+        } else {
+          pushToken('op', '>');
+          i += 1;
+        }
+        continue;
+      case 43: // +
+        pushToken('op', '+');
         i += 1;
+        continue;
+      case 45: // -
+        pushToken('op', '-');
+        i += 1;
+        continue;
+      case 42: // *
+        pushToken('op', '*');
+        i += 1;
+        continue;
+      case 47: // /
+        pushToken('op', '/');
+        i += 1;
+        continue;
+      case 37: // %
+        pushToken('op', '%');
+        i += 1;
+        continue;
+      case 34: // "
+      case 39: { // '
+        const quote = code;
+        i += 1;
+        let out = '';
+        let segStart = i;
+        let closed = false;
+        while (i < len) {
+          const cur = source.charCodeAt(i);
+          if (cur === 92) {
+            if (i > segStart) out += source.slice(segStart, i);
+            i += 1;
+            if (i >= len) {
+              throw new WorkflowError('EXPR_ERROR', 'Unterminated escape sequence in string literal');
+            }
+            const escCode = source.charCodeAt(i);
+            if (escCode === 110) out += '\n';
+            else if (escCode === 114) out += '\r';
+            else if (escCode === 116) out += '\t';
+            else if (escCode === 92) out += '\\';
+            else if (escCode === 34) out += '"';
+            else if (escCode === 39) out += "'";
+            else {
+              throw new WorkflowError('EXPR_ERROR', `Unsupported escape sequence \\${source[i]} in expression`);
+            }
+            i += 1;
+            segStart = i;
+            continue;
+          }
+          if (cur === quote) {
+            if (i > segStart) out += source.slice(segStart, i);
+            i += 1;
+            closed = true;
+            break;
+          }
+          i += 1;
+        }
+        if (!closed) {
+          throw new WorkflowError('EXPR_ERROR', 'Unterminated string literal in expression');
+        }
+        pushToken('string', out);
+        continue;
       }
-      if (!closed) {
-        throw new WorkflowError('EXPR_ERROR', 'Unterminated string literal in expression');
-      }
-      pushToken('string', out);
-      continue;
+      default:
+        break;
     }
 
-    if (isDigit(ch)) {
+    if (isDigitCode(code)) {
       const start = i;
-      while (i < source.length && isDigit(source[i])) i += 1;
-      if (i < source.length && source[i] === '.' && i + 1 < source.length && isDigit(source[i + 1])) {
+      i += 1;
+      while (i < len && isDigitCode(source.charCodeAt(i))) i += 1;
+      if (i < len && source.charCodeAt(i) === 46 && i + 1 < len && isDigitCode(source.charCodeAt(i + 1))) {
         i += 1;
-        while (i < source.length && isDigit(source[i])) i += 1;
+        while (i < len && isDigitCode(source.charCodeAt(i))) i += 1;
       }
       pushToken('number', source.slice(start, i));
       continue;
     }
 
-    if (isIdentStart(ch)) {
+    if (isIdentStartCode(code)) {
       const start = i;
       i += 1;
-      while (i < source.length && isIdentPart(source[i])) i += 1;
+      while (i < len && isIdentPartCode(source.charCodeAt(i))) i += 1;
       pushToken('ident', source.slice(start, i));
       continue;
     }
 
-    throw new WorkflowError('EXPR_ERROR', `Unexpected character "${ch}" at offset ${i}`);
+    throw new WorkflowError('EXPR_ERROR', `Unexpected character "${source[i]}" at offset ${i}`);
   }
 
   tokens.push({ kind: 'eof', value: '' });

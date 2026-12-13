@@ -202,3 +202,22 @@ test('an https origin is trusted with npm\'s cafile, directly and through the pr
     /redirects to http: 127\.0\.0\.1:1, which is not https/
   );
 });
+
+test('a proxy sending oversized CONNECT response headers is rejected fail-closed', async (t) => {
+  const floodProxy = net.createServer((client) => {
+    client.once('data', () => {
+      client.write(`HTTP/1.1 200 OK\r\nX-Pad: ${'a'.repeat(70 * 1024)}\r\n\r\n`);
+    });
+  });
+  const proxyPort = await listen(t, floodProxy);
+  const file = join(scratch(t), 'oversize');
+  await assert.rejects(
+    download({
+      url: 'http://127.0.0.1:9/asset',
+      file,
+      length: BODY.length,
+      env: { HTTP_PROXY: `http://127.0.0.1:${proxyPort}` },
+    }),
+    /sent CONNECT headers exceeding/
+  );
+});

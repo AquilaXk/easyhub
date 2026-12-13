@@ -97,6 +97,15 @@ final class NativePushCrypto {
     return out.toString();
   }
 
+  private static final byte[] DECODE_LUT = new byte[128];
+
+  static {
+    Arrays.fill(DECODE_LUT, (byte) -1);
+    for (int i = 0; i < ALPHABET.length(); i++) {
+      DECODE_LUT[ALPHABET.charAt(i)] = (byte) i;
+    }
+  }
+
   static byte[] base64UrlDecode(String text) {
     int length = text.length();
     byte[] out = new byte[length * 3 / 4];
@@ -104,7 +113,8 @@ final class NativePushCrypto {
     int buffer = 0;
     int bits = 0;
     for (int i = 0; i < length; i++) {
-      int value = ALPHABET.indexOf(text.charAt(i));
+      char ch = text.charAt(i);
+      int value = ch < 128 ? DECODE_LUT[ch] : -1;
       if (value < 0) throw new IllegalArgumentException("bad base64url");
       buffer = buffer << 6 | value;
       bits += 6;

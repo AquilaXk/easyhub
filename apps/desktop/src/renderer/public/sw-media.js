@@ -33,6 +33,9 @@ const easyhubMediaLane = (() => {
     /^(?:text\/html|application\/xhtml|image\/svg|text\/xml|application\/xml|text\/javascript|application\/javascript|application\/ecmascript)/;
   const ELEMENT_DESTINATIONS = new Set(['', 'image', 'video', 'audio']);
   const encoder = new TextEncoder();
+  // Lazy singleton: sw-test-harness.mjs sandboxes omit TextDecoder when decryptMeta is not called.
+  let decoder = null;
+  const utf8Decoder = () => (decoder ??= new TextDecoder());
   const keys = new Map();
   const waiters = new Map();
   // sid -> the page's MessagePort into that session's transport.
@@ -148,7 +151,7 @@ const easyhubMediaLane = (() => {
   }
 
   async function decryptMeta(key, asset, expectedStart, body) {
-    const meta = JSON.parse(new TextDecoder().decode(await openFrame(key, body, metaAad(asset, expectedStart))));
+    const meta = JSON.parse(utf8Decoder().decode(await openFrame(key, body, metaAad(asset, expectedStart))));
     if (
       !Number.isSafeInteger(meta.size) ||
       !Number.isSafeInteger(meta.start) ||

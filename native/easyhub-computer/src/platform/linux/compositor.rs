@@ -24,12 +24,33 @@ fn json_command(program: &str, args: &[&str]) -> Option<Value> {
 const GNOME_PATH: &str = "/io/easyhub/Windows";
 const GNOME_INTERFACE: &str = "io.easyhub.Windows";
 
+static GNOME_SESSION_BUS: std::sync::Mutex<Option<zbus::blocking::Connection>> = std::sync::Mutex::new(None);
+
+fn gnome_session_bus() -> Result<zbus::blocking::Connection, String> {
+    let mut guard = GNOME_SESSION_BUS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(bus) = guard.as_ref() {
+        return Ok(bus.clone());
+    }
+    let bus = zbus::blocking::Connection::session().map_err(|error| error.to_string())?;
+    *guard = Some(bus.clone());
+    Ok(bus)
+}
+
 fn gnome_call<B>(method: &str, body: &B) -> Result<zbus::Message, String>
 where
     B: serde::Serialize + zbus::zvariant::DynamicType,
 {
-    let bus = zbus::blocking::Connection::session().map_err(|error| error.to_string())?;
-    bus.call_method(Some("org.gnome.Shell"), GNOME_PATH, Some(GNOME_INTERFACE), method, body).map_err(|error| error.to_string())
+    let bus = gnome_session_bus()?;
+    match bus.call_method(Some("org.gnome.Shell"), GNOME_PATH, Some(GNOME_INTERFACE), method, body) {
+        Ok(reply) => Ok(reply),
+        Err(error) => {
+            if !matches!(error, zbus::Error::MethodError(..)) {
+                let mut guard = GNOME_SESSION_BUS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                *guard = None;
+            }
+            Err(error.to_string())
+        }
+    }
 }
 
 fn gnome_json(method: &str, body: &(impl serde::Serialize + zbus::zvariant::DynamicType)) -> Option<Value> {

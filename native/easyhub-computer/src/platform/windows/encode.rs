@@ -45,20 +45,40 @@ pub fn png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
 
 /// Packed 24-bit BGR rows of RGBA pixels (alpha dropped).
 fn bgr(rgba: &[u8]) -> Vec<u8> {
-    rgba.chunks_exact(4).flat_map(|px| [px[2], px[1], px[0]]).collect()
+    let mut out = Vec::with_capacity((rgba.len() / 4) * 3);
+    for px in rgba.chunks_exact(4) {
+        out.extend_from_slice(&[px[2], px[1], px[0]]);
+    }
+    out
 }
 
 fn wic(error: windows::core::Error) -> String {
     format!("wic: {}", error.message())
 }
 
+std::thread_local! {
+    static WIC_FACTORY: std::cell::RefCell<Option<IWICImagingFactory>> = const { std::cell::RefCell::new(None) };
+}
+
+fn wic_factory() -> Result<IWICImagingFactory, String> {
+    WIC_FACTORY.with(|cell| {
+        if let Some(factory) = cell.borrow().as_ref() {
+            return Ok(factory.clone());
+        }
+        // SAFETY: Caller initializes COM on this thread before invoking WIC encoding.
+        let factory: IWICImagingFactory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).map_err(wic)? };
+        *cell.borrow_mut() = Some(factory.clone());
+        Ok(factory)
+    })
+}
+
 fn jpeg(rgba: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>, String> {
     if width == 0 || height == 0 || rgba.len() != width as usize * height as usize * 4 {
         return Err("wic: frame size does not match its pixels".into());
     }
+    let factory = wic_factory()?;
     // SAFETY: Caller initializes COM on this thread; `rgba` has been bounds-checked to `width * height * 4` bytes and all WIC/IStream COM interfaces are managed by RAII wrappers.
     unsafe {
-        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).map_err(wic)?;
         let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true).map_err(wic)?;
         let encoder = factory.CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null::<GUID>()).map_err(wic)?;
         encoder.Initialize(&stream, WICBitmapEncoderNoCache).map_err(wic)?;

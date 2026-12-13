@@ -1,4 +1,5 @@
 // SVG is never accepted: its markup could carry script.
+import { bytesToBase64 } from '../shared/base64';
 import {
   AGENT_AVATAR_IMAGE_MAX_BYTES,
   AGENT_AVATAR_IMAGE_MAX_SIDE,
@@ -54,12 +55,6 @@ async function rasterizeAgentAvatar(file: File): Promise<string> {
   }
 }
 
-function base64(bytes: Uint8Array): string {
-  let text = '';
-  for (let at = 0; at < bytes.length; at += 0x8000) text += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
-  return btoa(text);
-}
-
 /** A picked file as one state's upload (see the header). */
 export async function prepareAgentAvatarImage(file: File): Promise<AvatarStateUpload> {
   const bytes = new Uint8Array(await file.arrayBuffer());
@@ -75,5 +70,5 @@ export async function prepareAgentAvatarImage(file: File): Promise<AvatarStateUp
   } catch {
     throw new WordedError(t('Could not read the image.'));
   }
-  return { data: `data:image/${info.format};base64,${base64(bytes)}`, poster };
+  return { data: `data:image/${info.format};base64,${bytesToBase64(bytes)}`, poster };
 }

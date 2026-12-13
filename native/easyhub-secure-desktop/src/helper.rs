@@ -206,18 +206,27 @@ impl DesktopWatch {
     }
 
     fn announce(&self, server: &mut ServerPipe) {
-        send_control(server, &Message::DesktopChanged { desktop: self.name.clone(), session: session_id(), locked: self.locked });
+        server.queue(protocol::encode_control(&Message::DesktopChanged { desktop: self.name.clone(), session: session_id(), locked: self.locked }));
     }
 
     /// Follows the input desktop across UAC / lock transitions, releasing held input before
     /// re-attaching. While it cannot be attached, capture and injection stop and attaching is
     /// retried once per [`REATTACH_INTERVAL`].
-    fn follow_input(&mut self, injector: &mut inject::Injector, control: &mut Control, server: &mut ServerPipe, now: Instant) {
+    fn follow_input(
+        &mut self,
+        injector: &mut inject::Injector,
+        capturer: &mut capture::ScreenCapturer,
+        control: &mut Control,
+        server: &mut ServerPipe,
+        now: Instant,
+    ) {
         let input_name = desktop::input_desktop_name();
         let current = control.desktop_available && input_name.as_deref() == Some(self.name.as_str());
         if current || now < self.next_reattach {
             return;
         }
+        // Cached GDI handles belong to the previously attached desktop; drop them before re-attaching.
+        capturer.invalidate();
         injector.release_all();
         let _ = injector.take_desktop_lost();
         match desktop::attach_to_input_desktop() {
@@ -238,7 +247,7 @@ impl DesktopWatch {
             Err(error) => {
                 if control.desktop_available {
                     control.desktop_available = false;
-                    send_control(server, &Message::error("desktop_unavailable", error.to_string()));
+                    server.queue(protocol::encode_control(&Message::error("desktop_unavailable", error.to_string())));
                 }
                 if self.reattach_failures == 0 {
                     log::event("helper", &format!("input desktop unavailable: {error}; retrying"));
@@ -259,8 +268,8 @@ impl DesktopWatch {
     }
 }
 
-fn send_capture(server: &mut ServerPipe, seq: &mut u64, desktop_name: &str) {
-    match capture::capture_virtual_screen() {
+fn send_capture(server: &mut ServerPipe, capturer: &mut capture::ScreenCapturer, seq: &mut u64, desktop_name: &str) {
+    match capturer.capture() {
         Ok(frame) => {
             *seq += 1;
             let header = FrameHeader {
@@ -275,9 +284,9 @@ fn send_capture(server: &mut ServerPipe, seq: &mut u64, desktop_name: &str) {
                 desktop: desktop_name.to_string(),
                 dirty: Vec::new(),
             };
-            let _ = protocol::write_all(server, &protocol::encode_video(&header, &frame.pixels));
+            server.queue(protocol::encode_video(&header, frame.pixels));
         }
-        Err(error) => send_control(server, &Message::error("capture_failed", format!("{error} on {desktop_name}"))),
+        Err(error) => server.queue(protocol::encode_control(&Message::error("capture_failed", format!("{error} on {desktop_name}")))),
     }
 }
 
@@ -300,12 +309,13 @@ fn serve_client(server: &mut ServerPipe, state: &InstallState, shutdown: &Helper
         Ok(watch) => watch,
         Err(error) => {
             log::event("helper", &format!("desktop attach failed: {error}"));
-            send_control(server, &Message::error("desktop_attach_failed", error.to_string()));
+            server.queue(protocol::encode_control(&Message::error("desktop_attach_failed", error.to_string())));
             linger(server, shutdown);
             return;
         }
     };
 
+    let mut capturer = capture::ScreenCapturer::new();
     let mut acc = protocol::FrameAccumulator::new();
     let mut buffer = vec![0u8; READ_CHUNK];
     let mut handshake = Handshake::new();
@@ -395,7 +405,7 @@ fn serve_client(server: &mut ServerPipe, state: &InstallState, shutdown: &Helper
             tick(&mut injector, control, Instant::now(), &mut replies);
         }
         for reply in replies.drain(..) {
-            send_control(server, &reply);
+            server.queue(protocol::encode_control(&reply));
         }
 
         // Move queued output along. Never blocks; a client that stopped reading
@@ -424,14 +434,14 @@ fn serve_client(server: &mut ServerPipe, state: &InstallState, shutdown: &Helper
 
         if let Some(control) = control.as_mut() {
             let now = Instant::now();
-            watch.follow_input(&mut injector, control, server, now);
+            watch.follow_input(&mut injector, &mut capturer, control, server, now);
             if shutdown.session_state_changed() {
                 watch.refresh_lock(server);
             }
 
             // A slow reader gets fewer frames instead of a growing backlog.
             if control.active && control.desktop_available && server.is_idle() && Instant::now() >= next_capture {
-                send_capture(server, &mut seq, &watch.name);
+                send_capture(server, &mut capturer, &mut seq, &watch.name);
                 next_capture = Instant::now() + CAPTURE_INTERVAL;
             }
         }

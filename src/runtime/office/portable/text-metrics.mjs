@@ -56,10 +56,15 @@ const SUFFIX_WEIGHT = Object.freeze({
   black: 900,
 });
 
+const RESOLVED_FONT_CACHE = new Map();
+// WHY: Documents reference a bounded set of font family names; capping at 256 prevents unbounded growth across sessions.
+const MAX_RESOLVED_FONT_CACHE = 256;
+
 function resolveFont(fontName) {
-  let family = String(fontName || 'Calibri')
-    .replace(/"/g, '')
-    .trim();
+  const key = String(fontName || 'Calibri');
+  const cached = RESOLVED_FONT_CACHE.get(key);
+  if (cached) return cached;
+  let family = key.replace(/"/g, '').trim();
   family = FONT_ALIASES[family] || family;
   let weight = 0;
   const suffix = WEIGHT_SUFFIX.exec(family);
@@ -67,12 +72,18 @@ function resolveFont(fontName) {
     weight = SUFFIX_WEIGHT[suffix[1].toLowerCase()] || 0;
     family = family.replace(WEIGHT_SUFFIX, '');
   }
-  return { family: installedEquivalent(family.toLowerCase()) || family, weight };
+  const resolved = { family: installedEquivalent(family.toLowerCase()) || family, weight };
+  if (RESOLVED_FONT_CACHE.size >= MAX_RESOLVED_FONT_CACHE) RESOLVED_FONT_CACHE.clear();
+  RESOLVED_FONT_CACHE.set(key, resolved);
+  return resolved;
 }
 
-function fontSpec({ fontName = 'Calibri', fontSize = 18, bold = false, italic = false } = {}) {
+function fontSpec(
+  { fontName = 'Calibri', fontSize = 18, bold = false, italic = false } = {},
+  resolved = resolveFont(fontName)
+) {
   const size = Math.max(1, Number(fontSize) || 18);
-  const { family, weight } = resolveFont(fontName);
+  const { family, weight } = resolved;
   let weightSpec = '';
   if (bold) weightSpec = '700 ';
   else if (weight) weightSpec = `${weight} `;
@@ -173,10 +184,10 @@ function scriptRuns(text) {
   return runs;
 }
 
-function rawWidth(text, font) {
+function rawWidth(text, font, resolved = resolveFont(font.fontName)) {
   const ctx = context();
-  ctx.font = fontSpec(font);
-  const calibration = WIDTH_CALIBRATION[String(resolveFont(font.fontName).family).toLowerCase()];
+  ctx.font = fontSpec(font, resolved);
+  const calibration = WIDTH_CALIBRATION[String(resolved.family).toLowerCase()];
   if (!calibration) return ctx.measureText(text).width;
   return scriptRuns(text).reduce(
     (width, run) => width + ctx.measureText(run.text).width * (run.cjk ? calibration.cjk : calibration.latin),
@@ -187,11 +198,13 @@ function rawWidth(text, font) {
 export function measureTextWidth(text, font = {}) {
   const value = String(text ?? '');
   if (!value) return 0;
-  const { family } = resolveFont(font.fontName);
-  if (!CJK.test(value) || CJK_FAMILY.test(family)) return rawWidth(value, font);
+  const resolved = resolveFont(font.fontName);
+  if (!CJK.test(value) || CJK_FAMILY.test(resolved.family)) return rawWidth(value, font, resolved);
   // Mixed script in a Latin face: CJK runs go to the fallback family, the rest stays in the face.
+  const cjkFont = { ...font, fontName: cjkFallbackFamily() };
+  const cjkResolved = resolveFont(cjkFont.fontName);
   return scriptRuns(value).reduce(
-    (width, run) => width + rawWidth(run.text, run.cjk ? { ...font, fontName: cjkFallbackFamily() } : font),
+    (width, run) => width + (run.cjk ? rawWidth(run.text, cjkFont, cjkResolved) : rawWidth(run.text, font, resolved)),
     0
   );
 }
@@ -237,13 +250,18 @@ function kinsoku(parts) {
 // with no break opportunity has to give up characters or the line never ends.
 function headThatFits(text, limit, font) {
   const characters = [...text];
-  let head = characters[0] ?? '';
-  for (let count = 2; count <= characters.length; count += 1) {
-    const candidate = characters.slice(0, count).join('');
-    if (measureTextWidth(candidate, font) > limit) break;
-    head = candidate;
+  if (characters.length <= 1) return characters[0] ?? '';
+  let low = 1;
+  let high = characters.length;
+  while (low < high) {
+    const mid = (low + high + 1) >>> 1;
+    if (measureTextWidth(characters.slice(0, mid).join(''), font) <= limit) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
   }
-  return head;
+  return characters.slice(0, low).join('');
 }
 
 export function wrapParagraph(text, width, font = {}) {

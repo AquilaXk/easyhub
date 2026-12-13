@@ -712,6 +712,24 @@ export function splitRemoteTransportPayload(payload: unknown, id: number): unkno
   return fragments;
 }
 
+/** Pre-serialized variant of `splitRemoteTransportPayload`: avoids redundant
+ *  `JSON.stringify` when the caller already serialized the application message. */
+export function splitRemoteTransportSerialized(serialized: string, id: number): string[] {
+  const bytes = utf8.encode(serialized);
+  if (bytes.byteLength <= REMOTE_TRANSPORT_MAX_RECORD_PLAINTEXT_BYTES) return [serialized];
+  if (bytes.byteLength > REMOTE_TRANSPORT_MAX_APPLICATION_MESSAGE_BYTES) fail('message size');
+  positiveInteger(id, 'fragment id');
+  const count = Math.ceil(bytes.byteLength / REMOTE_TRANSPORT_FRAGMENT_BYTES);
+  const fragments: string[] = [];
+  for (let index = 0; index < count; index += 1) {
+    const part = bytes.subarray(index * REMOTE_TRANSPORT_FRAGMENT_BYTES, (index + 1) * REMOTE_TRANSPORT_FRAGMENT_BYTES);
+    fragments.push(
+      JSON.stringify({ type: REMOTE_TRANSPORT_FRAGMENT_TYPE, id, index, count, data: base64UrlEncode(part) })
+    );
+  }
+  return fragments;
+}
+
 /** Process-wide accounting of large-message assembly in SERIALIZED bytes
  *  (REMOTE_TRANSPORT_ASSEMBLY_POOL_BYTES). It bounds the fragments held, as
  *  the relay's queues bound frames today; it is not a bound on the parsed
