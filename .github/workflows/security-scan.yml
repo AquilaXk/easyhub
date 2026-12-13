@@ -1,16 +1,19 @@
 name: Security Scan
 
 # Trivy (vulnerabilities, secrets, misconfiguration) and Semgrep (static analysis) on every push to
-# main and on pull requests. Settings live in trivy.yaml, .trivyignore and .semgrepignore.
-# dependency-audit.yml keeps the npm audit and cargo audit gates; Trivy is a second net over the
-# lockfiles. SARIF goes to GitHub code scanning (skipped for fork pull requests, which get a
-# read-only token).
+# main, on pull requests, and on a weekly schedule. Settings live in trivy.yaml, .trivyignore and
+# .semgrepignore. dependency-audit.yml keeps the npm audit and cargo audit gates; Trivy is a second
+# net over the lockfiles. SARIF goes to GitHub code scanning (skipped for fork pull requests, which
+# get a read-only token).
 
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    # Weekly sweep for newly published advisories and Semgrep rules.
+    - cron: "17 4 * * 1"
   workflow_dispatch:
 
 permissions:

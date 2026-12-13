@@ -46,9 +46,9 @@ export type QuestionDecision = {
   editedArgs?: Record<string, string>;
 };
 
-function assertNever(value: never): never {
+const assertNever: (value: never) => never = (value) => {
   throw new Error(`Unexpected variant: ${String(value)}`);
-}
+};
 
 function FormFieldControl({
   field,
@@ -680,7 +680,7 @@ export function QuestionCard({
       break;
     }
     default:
-      primary = assertNever(mode);
+      assertNever(mode);
   }
   const primaryLabel = {
     skip: t('Skip'),

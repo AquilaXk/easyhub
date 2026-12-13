@@ -173,6 +173,7 @@ def setup():
 
 
 def issue():
+    # nosemgrep: python.cryptography.security.insufficient-rsa-key-size.insufficient-rsa-key-size Apple Distribution certificate CSRs require 2048-bit RSA
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     csr = (
         x509.CertificateSigningRequestBuilder()

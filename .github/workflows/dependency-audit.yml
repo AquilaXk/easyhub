@@ -49,6 +49,9 @@ on:
       - "**/Cargo.toml"
       - native/core/vendor/audit-bases.lock
       - .github/workflows/dependency-audit.yml
+  schedule:
+    # Weekly sweep for newly published npm and RustSec advisories.
+    - cron: "47 4 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -56,7 +59,7 @@ permissions:
 
 concurrency:
   group: dependency-audit-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   audit:

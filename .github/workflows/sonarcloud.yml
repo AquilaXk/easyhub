@@ -37,8 +37,22 @@ jobs:
           persist-credentials: false
           submodules: false
 
+      - name: Read package version
+        id: version
+        if: ${{ env.HAS_SONAR == 'true' }}
+        run: |
+          version="$(jq -er .version package.json)"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      # Pass package.json version so SonarCloud's previous_version New Code Period advances on
+      # releases instead of staying pinned to the initial scan. sonar.qualitygate.wait=true stays
+      # off until TODO.md's new_coverage=0.0% Quality Gate condition is resolved (either by
+      # uploading coverage reports or adjusting the Quality Gate in SonarCloud); the SonarCloud
+      # Code Analysis check run still reports the Quality Gate verdict on every commit.
       - name: SonarCloud scan
         if: ${{ env.HAS_SONAR == 'true' }}
         uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        with:
+          args: -Dsonar.projectVersion=${{ steps.version.outputs.version }}
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}

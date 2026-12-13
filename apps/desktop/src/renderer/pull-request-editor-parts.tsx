@@ -20,7 +20,7 @@ import {
 import { emptyStateHost } from './empty-state-host';
 
 /** The pull request's detail, its per-file diffs and the checked-out branch,
- *  reloaded when eload is called or an action run through un succeeds. */
+ *  reloaded when `reload` is called or an action run through `run` succeeds. */
 export function usePullRequestDetail(projectPath: string, number: number, active: boolean) {
   const api = window.easyhubDesktop;
   const [detail, setDetail] = useState<DesktopPullRequestDetail | null>(null);
