@@ -161,7 +161,7 @@ fn strip_cache_control(
     }
     match value {
         Value::Object(map) => {
-            if let Some(cc) = map.remove("cache_control") {
+            if let Some(cc) = map.shift_remove("cache_control") {
                 if points.len() >= MAX_CACHE_POINTS {
                     return Err(CalltraceError::CachePointLimitExceeded { max: MAX_CACHE_POINTS });
                 }
@@ -286,7 +286,7 @@ impl DeltaCalltrace {
         };
 
         let mut cache_points = Vec::new();
-        let mut messages = match obj.remove("messages") {
+        let mut messages = match obj.shift_remove("messages") {
             Some(Value::Array(list)) => {
                 if list.len() > MAX_CALLTRACE_MESSAGES {
                     return Err(CalltraceError::TooManyMessages { count: list.len(), max: MAX_CALLTRACE_MESSAGES });
@@ -383,8 +383,16 @@ impl DeltaCalltrace {
     }
 }
 
+/// One reconstructed call produced by [`replay_calltrace_messages`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayedCall {
+    pub frame_hash: String,
+    pub messages: Vec<Value>,
+    pub cache_points: Vec<Value>,
+}
+
 /// Reconstructs normalized message arrays from recorded delta JSONL lines (for replay/diagnostics).
-pub fn replay_calltrace_messages(jsonl: &str) -> Result<Vec<(String, Vec<Value>, Vec<Value>)>, CalltraceError> {
+pub fn replay_calltrace_messages(jsonl: &str) -> Result<Vec<ReplayedCall>, CalltraceError> {
     let mut prev: Vec<Value> = Vec::new();
     let mut calls = Vec::new();
     for line in jsonl.lines().filter(|l| !l.trim().is_empty()) {
@@ -402,7 +410,7 @@ pub fn replay_calltrace_messages(jsonl: &str) -> Result<Vec<(String, Vec<Value>,
         let mut rebuilt = prev[..keep].to_vec();
         rebuilt.extend(add.iter().cloned());
         prev = rebuilt.clone();
-        calls.push((frame_hash, rebuilt, cache_points));
+        calls.push(ReplayedCall { frame_hash, messages: rebuilt, cache_points });
     }
     Ok(calls)
 }
@@ -470,9 +478,9 @@ mod tests {
         let raw = std::fs::read_to_string(recorder.path()).unwrap();
         let replayed = replay_calltrace_messages(&raw).unwrap();
         assert_eq!(replayed.len(), 2);
-        assert_eq!(replayed[0].1.len(), 1);
-        assert_eq!(replayed[1].1.len(), 3);
-        assert_eq!(replayed[1].1[0], replayed[0].1[0]);
+        assert_eq!(replayed[0].messages.len(), 1);
+        assert_eq!(replayed[1].messages.len(), 3);
+        assert_eq!(replayed[1].messages[0], replayed[0].messages[0]);
     }
 
     #[test]

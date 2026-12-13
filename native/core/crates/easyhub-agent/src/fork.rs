@@ -296,11 +296,11 @@ fn format_abandoned_message(msg: &AgentMessage) -> Option<String> {
         Content::Text(text) => text.trim().to_owned(),
         Content::Parts(parts) => parts
             .iter()
-            .filter_map(|p| match p {
-                ContentPart::Text(t, _) => Some(t.as_str()),
-                ContentPart::Image(_) => Some("[image]"),
-                ContentPart::File { filename, .. } => Some(filename.as_deref().unwrap_or("[file]")),
-                ContentPart::Document { title, .. } => Some(title.as_deref().unwrap_or("[document]")),
+            .map(|p| match p {
+                ContentPart::Text(t, _) => t.as_str(),
+                ContentPart::Image(_) => "[image]",
+                ContentPart::File { filename, .. } => filename.as_deref().unwrap_or("[file]"),
+                ContentPart::Document { title, .. } => title.as_deref().unwrap_or("[document]"),
             })
             .collect::<Vec<_>>()
             .join("\n")

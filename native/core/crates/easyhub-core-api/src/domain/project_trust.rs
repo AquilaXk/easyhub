@@ -216,7 +216,7 @@ impl ProjectTrustStore {
 
     /// Returns all normalized project keys whose decision is [`ProjectTrustDecision::Always`].
     pub fn trusted_keys(&self) -> HashSet<String> {
-        self.decisions.iter().filter_map(|(k, v)| (*v == ProjectTrustDecision::Always).then(|| k.clone())).collect()
+        self.decisions.iter().filter(|(_, v)| **v == ProjectTrustDecision::Always).map(|(k, _)| k.clone()).collect()
     }
 }
 
