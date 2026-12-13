@@ -33,6 +33,7 @@ pub mod media;
 pub mod ownership;
 pub mod prepared_request;
 pub mod process;
+pub mod project_trust;
 pub mod provider;
 pub mod repo;
 pub mod retry;

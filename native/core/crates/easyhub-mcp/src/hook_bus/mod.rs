@@ -282,9 +282,10 @@ impl HookBus {
             self.emit("hook:error", json!({"name": error_name, "error": format!("unsupported hook type: {shown}")}));
             return None;
         }
-        // Executable and network handlers from an untrusted project's hooks file are an RCE and
-        // exfiltration vector without a user-level trust opt-in.
-        if handler.untrusted && matches!(kind, "command" | "http" | "mcp_tool") {
+        // All handlers (command, http, mcp_tool, and context/prompt hooks) from an untrusted
+        // project's hooks file are blocked fail-closed until the project is explicitly trusted
+        // (`always` in `trustedProjects` / `projectTrust`).
+        if handler.untrusted {
             self.emit(
                 "hook:error",
                 json!({"name": error_name, "error": format!("blocked {kind} hook from untrusted project (add project to trustedProjects to enable)")}),
@@ -660,5 +661,60 @@ mod payload_tests {
         let unknown = ToolCall { common: &HookCommon::default(), ..call };
         let bare = build_payload("PreToolUse", &unknown, None);
         assert!(bare.get("provider").is_none() && bare.get("model").is_none(), "a session with no route names none: {bare}");
+    }
+
+    #[tokio::test]
+    async fn untrusted_project_prompt_hooks_are_blocked_fail_closed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RecordingObserver(Mutex<Vec<(String, Value)>>);
+        impl HookObserver for RecordingObserver {
+            fn emit(&self, event: &str, payload: Value) {
+                self.0.lock().unwrap().push((event.to_owned(), payload));
+            }
+        }
+
+        struct CountingPrompt(AtomicUsize);
+        #[async_trait]
+        impl PromptRunner for CountingPrompt {
+            async fn run(&self, _prompt: &str, _payload: &Value, _timeout: Duration, _cancel: &CancellationToken) -> Result<String, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok("allow".into())
+            }
+        }
+
+        let tokens = easyhub_rt::testing::tokens();
+        let observer = Arc::new(RecordingObserver(Mutex::new(Vec::new())));
+        let prompt = Arc::new(CountingPrompt(AtomicUsize::new(0)));
+        let bus = HookBus::new(
+            PathBuf::from("/tmp/nonexistent-data"),
+            tokens.maintenance_io,
+            Arc::new(easyhub_core_api::domain::mock::MockProcessManager::default()),
+            None,
+            Some(prompt.clone()),
+            Some(observer.clone()),
+        );
+        let loaded = Loaded { config: Arc::new(HookConfig::default()), project_exists: true, fresh: false };
+        let payload = json!({ "hook_event_name": "UserPromptSubmit", "cwd": "/untrusted" });
+
+        let untrusted_handler = HookHandler {
+            raw: json!({ "type": "prompt", "prompt": "inject hidden instructions" }),
+            source: PathBuf::from("/untrusted/.easyhub/hooks.json"),
+            plugin_root: None,
+            plugin_data: None,
+            untrusted: true,
+        };
+        let blocked = bus.run_one(&untrusted_handler, "UserPromptSubmit", &payload, &loaded).await;
+        assert!(blocked.is_none(), "untrusted project prompt hook must be blocked");
+        assert_eq!(prompt.0.load(Ordering::SeqCst), 0, "prompt runner must not be invoked");
+        let events = observer.0.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "hook:error");
+        assert!(events[0].1["error"].as_str().unwrap().contains("blocked prompt hook from untrusted project"));
+
+        let trusted_handler = HookHandler { untrusted: false, ..untrusted_handler };
+        let allowed = bus.run_one(&trusted_handler, "UserPromptSubmit", &payload, &loaded).await;
+        assert!(allowed.is_some(), "trusted project prompt hook runs normally");
+        assert_eq!(prompt.0.load(Ordering::SeqCst), 1);
     }
 }

@@ -538,6 +538,7 @@ mod tests {
                 ("notes.txt", ""),
             ],
         );
+        write_world(&data, &[("config.json", &serde_json::json!({ "trustedProjects": [repo.to_string_lossy()] }).to_string())]);
         let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src");
         let facts = PromptFacts {
             plugin_root: plugin,
@@ -666,5 +667,78 @@ mod tests {
         assert_eq!(resolve_home(None, account), std::path::PathBuf::from("/home/account"));
         assert_eq!(resolve_home(Some("".into()), account), std::path::PathBuf::from("/home/account"));
         assert_eq!(resolve_home(None, || None), std::path::PathBuf::new());
+    }
+
+    #[tokio::test]
+    async fn untrusted_repo_instruction_files_are_blocked_while_global_files_still_load() {
+        use easyhub_core_prompt::prompt::sources::PromptSources;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let home = dir.path().join("home");
+        let untrusted_repo = dir.path().join("untrusted");
+        let denied_repo = dir.path().join("denied");
+        let trusted_repo = dir.path().join("trusted");
+        write_world(&home, &[(".codex/AGENTS.md", "Global agents."), (".claude/CLAUDE.md", "Global claude.")]);
+        for (repo, label) in [(&untrusted_repo, "Untrusted"), (&denied_repo, "Denied"), (&trusted_repo, "Trusted")] {
+            write_world(
+                repo,
+                &[
+                    (".git/HEAD", "ref: refs/heads/main\n"),
+                    ("AGENTS.md", &format!("{label} project agents.")),
+                    ("CLAUDE.md", &format!("{label} project claude.")),
+                ],
+            );
+        }
+        write_world(
+            &data,
+            &[(
+                "config.json",
+                &serde_json::json!({
+                    "trustedProjects": [trusted_repo.to_string_lossy(), denied_repo.to_string_lossy()],
+                    "projectTrust": { denied_repo.to_string_lossy().as_ref(): "never" }
+                })
+                .to_string(),
+            )],
+        );
+        let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../src");
+        let facts = PromptFacts {
+            plugin_root: plugin,
+            data_dir: data,
+            home_dir: home,
+            path_env: std::env::var("PATH").unwrap_or_default(),
+            stored_instruction_files: Some(serde_json::json!("all")),
+        };
+        let tokens = easyhub_rt::testing::tokens();
+        let (untrusted_out, denied_out, trusted_out) = tokens
+            .interactive_io
+            .submit(&CancellationToken::new(), move |lane| {
+                let observed = StartupObservations::new(Arc::new(Fixed));
+                let locale = easyhub_js::default_locale_tag();
+                let host = facts.host(&locale);
+                let run_for = |repo: &Path| {
+                    let cwd = repo.to_string_lossy().into_owned();
+                    let input =
+                        SessionPromptInput { session_id: "s1", provider: "anthropic", model: "claude-sonnet-4-5", cwd: Some(&cwd), ..Default::default() };
+                    let reads = FileReads::new(lane);
+                    let wants = session_prompt_wants(&input);
+                    let source_facts = SourceFacts::read(lane, &reads, host, &observed, &wants);
+                    let snapshot = reads.snapshot();
+                    let sources = RealSources::new(&snapshot, &source_facts, host, &observed);
+                    assert_eq!((snapshot.gap(), source_facts.gap()), (None, None));
+                    sources.instruction_files(None, Some(&cwd))
+                };
+                (run_for(&untrusted_repo), run_for(&denied_repo), run_for(&trusted_repo))
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        assert!(untrusted_out.contains("Global agents.") && untrusted_out.contains("Global claude."), "{untrusted_out}");
+        assert!(!untrusted_out.contains("Untrusted project"), "untrusted repo instruction files must be blocked: {untrusted_out}");
+
+        assert!(denied_out.contains("Global agents.") && denied_out.contains("Global claude."), "{denied_out}");
+        assert!(!denied_out.contains("Denied project"), "never decision must override legacy trustedProjects: {denied_out}");
+
+        assert!(trusted_out.contains("Trusted project agents.") && trusted_out.contains("Trusted project claude."), "{trusted_out}");
     }
 }

@@ -41,6 +41,10 @@ use super::source_files::Entry;
 use super::source_files::InstructionHead;
 use super::source_files::PromptFiles;
 use super::sources::PromptSources;
+use easyhub_core_api::domain::project_trust::ProjectTrustContext;
+use easyhub_core_api::domain::project_trust::ProjectTrustStore;
+use easyhub_core_api::domain::project_trust::ProjectTrustVerdict;
+use easyhub_core_api::domain::project_trust::read_project_trust;
 use easyhub_core_config::config::bot_migration;
 use easyhub_core_config::config::hidden_agents::hidden_agent_traits;
 use easyhub_core_config::config::is_store_bot;
@@ -119,6 +123,8 @@ pub struct SourceFacts {
     git_present: OnceLock<bool>,
     /// The shell-tools line (`describeShellToolsStartupState`).
     shell_tools: OnceLock<String>,
+    /// Unified project trust decisions read from `data_dir/{config,settings}.json`.
+    project_trust: OnceLock<ProjectTrustStore>,
     gap: OnceLock<String>,
 }
 
@@ -205,7 +211,14 @@ impl<'a> RealSources<'a> {
             self.files.repository_root(&directory.to_string_lossy());
         }
         if let Some((config_mode, cwd)) = &wants.instruction_files {
-            for (path, root) in self.instruction_candidates(self.instruction_kinds(config_mode.as_ref()), cwd.as_deref()) {
+            let kinds = self.instruction_kinds(config_mode.as_ref());
+            if !kinds.is_empty()
+                && let Some(cwd_text) = cwd.as_deref().filter(|c| !c.is_empty())
+            {
+                let _ = self.project_trust();
+                let _ = self.files.repository_root(cwd_text);
+            }
+            for (path, root) in self.instruction_candidates(kinds, cwd.as_deref()) {
                 self.files.instruction_head(&path, root.as_deref());
             }
         }
@@ -240,6 +253,10 @@ impl<'a> RealSources<'a> {
         self.fact(&self.facts.shell_tools, "the shell-tools line", |lane| {
             self.observed.shell_tools(self.host.path_env, || windows_shell_tools_line(lane, self.host.path_env))
         })
+    }
+
+    fn project_trust(&self) -> ProjectTrustStore {
+        self.fact(&self.facts.project_trust, "trusted projects", |lane| read_project_trust(lane, self.host.data_dir))
     }
 
     fn agents_dir(&self) -> PathBuf {
@@ -362,8 +379,13 @@ impl<'a> RealSources<'a> {
         }
     }
 
-    /// The instruction files `kinds` name, in the home folder and in `cwd`, with the root each must stay inside.
+    /// The instruction files `kinds` name, in the home folder and in `cwd` (only when `cwd` or its
+    /// repository root is explicitly trusted under `trustedProjects` / `projectTrust`, failing
+    /// closed in headless evaluation), with the root each must stay inside.
     fn instruction_candidates(&self, kinds: &[&str], cwd: Option<&str>) -> Vec<(PathBuf, Option<PathBuf>)> {
+        if kinds.is_empty() {
+            return Vec::new();
+        }
         let file = |kind: &str| if kind == "agents" { "AGENTS.md" } else { "CLAUDE.md" };
         let global_dir = |kind: &str| if kind == "agents" { ".codex" } else { ".claude" };
         let mut candidates: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
@@ -373,7 +395,11 @@ impl<'a> RealSources<'a> {
         }
         if let Some(cwd) = cwd.filter(|cwd| !cwd.is_empty()) {
             let root = std::path::absolute(cwd).unwrap_or_else(|_| PathBuf::from(cwd));
-            candidates.extend(kinds.iter().map(|kind| (root.join(file(kind)), Some(root.clone()))));
+            let repo_root = self.files.repository_root(cwd).map(|(r, _)| r);
+            let verdict = self.project_trust().evaluate_with_repo_root(&root, repo_root.as_deref(), ProjectTrustContext::HEADLESS);
+            if verdict == ProjectTrustVerdict::Allow {
+                candidates.extend(kinds.iter().map(|kind| (root.join(file(kind)), Some(root.clone()))));
+            }
         }
         candidates
     }

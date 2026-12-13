@@ -2,9 +2,10 @@
 //! event groups, and which groups fire for an event. Running handlers belongs to the tool and
 //! session pipelines; this module only answers "what is configured".
 //!
-//! Project hook files run executable handlers only for projects the user trusts; for any other
-//! project the files still load (context and prompt hooks work) and every handler is marked
-//! untrusted.
+//! Project hook files run handlers (executable, HTTP, MCP, and context/prompt hooks) only for
+//! projects the user explicitly trusts (`always` in `trustedProjects` / `projectTrust`); for any
+//! other project (`ask` in headless mode or `never`), every project handler is marked untrusted
+//! and blocked fail-closed.
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
@@ -12,6 +13,12 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub use easyhub_core_api::domain::project_trust::ProjectTrustContext;
+pub use easyhub_core_api::domain::project_trust::ProjectTrustDecision;
+pub use easyhub_core_api::domain::project_trust::ProjectTrustStore;
+pub use easyhub_core_api::domain::project_trust::ProjectTrustSurface;
+pub use easyhub_core_api::domain::project_trust::ProjectTrustVerdict;
+pub use easyhub_core_api::domain::project_trust::read_project_trust;
 use easyhub_js::JsRegex;
 use easyhub_js::js_trim;
 use easyhub_rt::InLane;
@@ -148,10 +155,12 @@ fn entry(path: PathBuf, source_type: SourceType) -> HookConfigEntry {
     HookConfigEntry { path, source_type, untrusted: false, plugin_root: None, plugin_data: None }
 }
 
-/// Comparison key for a path: Windows paths are case-insensitive.
+/// Comparison key for a path: normalized absolute path without trailing separator; Windows paths are case-insensitive.
 fn path_key(path: &Path) -> String {
-    let text = path.to_string_lossy().into_owned();
-    if cfg!(windows) { text.to_lowercase() } else { text }
+    easyhub_core_api::domain::project_trust::normalize_project_key(path).unwrap_or_else(|| {
+        let text = path.to_string_lossy().into_owned();
+        if cfg!(windows) { text.to_lowercase() } else { text }
+    })
 }
 
 fn clean_hook_id(value: &str) -> String {
@@ -169,26 +178,11 @@ fn clean_hook_id(value: &str) -> String {
     out.trim_matches('-').to_owned()
 }
 
-/// Projects the user approved to run executable handlers from their own `.easyhub/hooks.json`:
-/// `trustedProjects` (or `hooks.trustedProjects`) in `config.json` / `settings.json`. A
-/// malformed file contributes nothing: the project stays untrusted.
+/// Projects the user approved (`always`) to run handlers from their own `.easyhub/hooks.json`:
+/// `trustedProjects` / `projectTrust` (or `hooks.*`) in `config.json` / `settings.json`. A
+/// malformed or oversized file contributes nothing: the project stays untrusted.
 pub fn read_trusted_projects(lane: &InLane<MaintenanceIo>, data_dir: &Path) -> HashSet<String> {
-    let mut out = HashSet::new();
-    for name in ["config.json", "settings.json"] {
-        let Ok(text) = easyhub_fsio::read_to_string(lane, data_dir.join(name)) else { continue };
-        let Ok(parsed) = serde_json::from_str::<Value>(&text) else { continue };
-        let list = parsed.get("trustedProjects").filter(|v| !v.is_null()).or_else(|| parsed.pointer("/hooks/trustedProjects"));
-        for item in list.and_then(Value::as_array).into_iter().flatten() {
-            let raw = js_trim(item.as_str().unwrap_or_default());
-            if raw.is_empty() {
-                continue;
-            }
-            if let Ok(absolute) = std::path::absolute(raw) {
-                out.insert(path_key(&absolute));
-            }
-        }
-    }
-    out
+    read_project_trust(lane, data_dir).trusted_keys()
 }
 
 /// The hooks files a plugin root is loaded from (`hook-bus/config.mjs`), relative to the root; the
