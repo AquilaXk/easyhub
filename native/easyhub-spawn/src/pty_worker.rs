@@ -68,6 +68,9 @@ const FRAME_PROBE: u8 = 0x07;
 
 // WHY: caps simultaneous unauthenticated/probing client threads on one worker listener.
 const MAX_CONCURRENT_IPC_HANDLERS: usize = 8;
+// WHY: periodic Unix socket inode health check interval to self-heal if /tmp cleaners unlink the socket.
+#[cfg(unix)]
+const SOCKET_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 const FRAME_WELCOME: u8 = 0x81;
 const FRAME_OUTPUT: u8 = 0x82;
@@ -181,20 +184,11 @@ fn now_ms() -> u64 {
 }
 
 fn generate_auth_token() -> io::Result<String> {
+    use rand::TryRngCore;
     let mut raw = [0u8; 32];
-    #[cfg(unix)]
-    {
-        let mut urandom = fs::File::open("/dev/urandom")?;
-        urandom.read_exact(&mut raw)?;
-    }
-    #[cfg(not(unix))]
-    {
-        use std::hash::BuildHasher;
-        for chunk in raw.chunks_exact_mut(8) {
-            let val = std::collections::hash_map::RandomState::new().hash_one((std::process::id(), now_ms()));
-            chunk.copy_from_slice(&val.to_le_bytes());
-        }
-    }
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut raw)
+        .map_err(|err| io::Error::other(format!("failed to generate terminal worker auth token: {err}")))?;
     let mut hex = String::with_capacity(AUTH_TOKEN_HEX_LEN);
     for b in raw {
         use std::fmt::Write as _;
@@ -214,14 +208,115 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn ensure_owner_dir(dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+#[cfg(unix)]
+fn current_euid() -> libc::uid_t {
+    // SAFETY: `geteuid` has no preconditions and always succeeds.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(unix)]
+fn verify_owner_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    let my_uid = current_euid();
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "terminal worker directory must not be a symlink"));
+    }
+    if !meta.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "terminal worker path is not a directory"));
+    }
+    if meta.uid() != my_uid {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "terminal worker directory is not owned by current user"));
+    }
+    if meta.mode() & 0o077 != 0 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        let rechecked = fs::symlink_metadata(dir)?;
+        if rechecked.file_type().is_symlink() || !rechecked.is_dir() || rechecked.uid() != my_uid || (rechecked.mode() & 0o077) != 0 {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "terminal worker directory permissions could not be restricted to 0700"));
+        }
     }
     Ok(())
+}
+
+fn ensure_owner_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        match fs::symlink_metadata(dir) {
+            Ok(_) => verify_owner_dir(dir),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(dir)?;
+                verify_owner_dir(dir)
+            }
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)?;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn verify_peer_uid(stream: &std::os::unix::net::UnixStream) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    let fd = stream.as_raw_fd();
+    let my_uid = current_euid();
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    let peer_uid = {
+        let mut euid: libc::uid_t = 0;
+        let mut egid: libc::gid_t = 0;
+        // SAFETY: `fd` is a live UnixStream descriptor and `euid`/`egid` are valid writable stack pointers.
+        let rc = unsafe { libc::getpeereid(fd, &mut euid, &mut egid) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        euid
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let peer_uid = {
+        let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: `fd` is a live UnixStream descriptor and `cred`/`len` match `SO_PEERCRED` expectations.
+        let rc = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut cred).cast::<libc::c_void>(), &raw mut len) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (len as usize) < std::mem::size_of::<libc::ucred>() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "short SO_PEERCRED response"));
+        }
+        cred.uid
+    };
+    if peer_uid != my_uid {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "terminal worker peer uid mismatch"));
+    }
+    Ok(())
+}
+
+/// Atomically publishes a Unix domain listener socket at `sock_path` with `0600` permissions
+/// (bind temp `.bind` -> chmod `0600` -> rename) and returns its `(dev, ino)` for health checks.
+#[cfg(unix)]
+fn bind_socket_atomic(sock_path: &Path) -> io::Result<(std::os::unix::net::UnixListener, (u64, u64))> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    let bind_path = sock_path.with_extension("bind");
+    let _ = fs::remove_file(&bind_path);
+    let listener = std::os::unix::net::UnixListener::bind(&bind_path)?;
+    if let Err(err) = fs::set_permissions(&bind_path, fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(&bind_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&bind_path, sock_path) {
+        let _ = fs::remove_file(&bind_path);
+        return Err(err);
+    }
+    listener.set_nonblocking(true)?;
+    let meta = fs::symlink_metadata(sock_path)?;
+    Ok((listener, (meta.dev(), meta.ino())))
 }
 
 fn validate_auth_token(token: &str) -> io::Result<()> {
@@ -882,6 +977,7 @@ fn run_terminal_worker(spec_path: &Path) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid worker spec bounds"));
     }
     if let Some(spec_dir) = spec_path.parent() {
+        ensure_owner_dir(spec_dir)?;
         if Path::new(&spec.meta_path) != meta_path_for(spec_dir, &spec.tab_id) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "worker spec meta_path escapes worker dir"));
         }
@@ -914,14 +1010,10 @@ fn run_terminal_worker(spec_path: &Path) -> io::Result<()> {
     let child_pid = root.pid();
 
     #[cfg(unix)]
-    let (listener, bound_endpoint) = {
+    let (mut listener, bound_endpoint, mut socket_dev_ino) = {
         let sock_path = PathBuf::from(&spec.endpoint);
-        let _ = fs::remove_file(&sock_path);
-        let listener = std::os::unix::net::UnixListener::bind(&sock_path)?;
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
-        listener.set_nonblocking(true)?;
-        (listener, spec.endpoint.clone())
+        let (listener, dev_ino) = bind_socket_atomic(&sock_path)?;
+        (listener, spec.endpoint.clone(), dev_ino)
     };
     #[cfg(not(unix))]
     let (listener, bound_endpoint) = {
@@ -1027,9 +1119,27 @@ fn run_terminal_worker(spec_path: &Path) -> io::Result<()> {
     // Accept loop for daemon connections (reattaches across easyhubd restarts/upgrades).
     let active_handlers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let expected_token: Arc<str> = Arc::from(spec.auth_token.as_str());
+    #[cfg(unix)]
+    let mut last_socket_check = Instant::now();
     loop {
         if lock_shared(&shared).stopping {
             break;
+        }
+        #[cfg(unix)]
+        if last_socket_check.elapsed() >= SOCKET_HEALTH_CHECK_INTERVAL {
+            use std::os::unix::fs::MetadataExt;
+            last_socket_check = Instant::now();
+            let sock_path = Path::new(&bound_endpoint);
+            let intact = fs::symlink_metadata(sock_path).is_ok_and(|meta| (meta.dev(), meta.ino()) == socket_dev_ino);
+            if !intact {
+                if let Some(parent) = sock_path.parent() {
+                    let _ = ensure_owner_dir(parent);
+                }
+                if let Ok((rebound, dev_ino)) = bind_socket_atomic(sock_path) {
+                    listener = rebound;
+                    socket_dev_ino = dev_ino;
+                }
+            }
         }
         match listener.accept() {
             Ok((stream, _)) => {
@@ -1083,6 +1193,11 @@ fn handle_worker_client(
     writer: &Arc<Mutex<Box<dyn Write + Send>>>,
     containment: &Arc<Containment>,
 ) {
+    #[cfg(unix)]
+    if verify_peer_uid(&stream).is_err() {
+        shutdown_ipc(&stream);
+        return;
+    }
     let _ = stream.set_read_timeout(Some(WORKER_CONNECT_TIMEOUT));
     let _ = stream.set_write_timeout(Some(WORKER_CONNECT_TIMEOUT));
     let Ok((first_kind, token_bytes)) = read_frame(&mut stream) else {
@@ -1287,6 +1402,67 @@ mod unit_tests {
         assert!(load_meta(&dir, tab_id).is_err());
         let cfg = DetachedWorkerConfig { dir: dir.clone(), program: PathBuf::from("/bin/sh"), args: Vec::new() };
         assert!(list_live_workers(&cfg).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generate_auth_token_returns_distinct_valid_hex_tokens() {
+        let a = generate_auth_token().unwrap();
+        let b = generate_auth_token().unwrap();
+        validate_auth_token(&a).unwrap();
+        validate_auth_token(&b).unwrap();
+        assert_ne!(a, b);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_owner_dir_rejects_symlinks_and_restricts_mode_to_0700() {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("eh-pw-dir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let target = base.join("real");
+        fs::create_dir_all(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_owner_dir(&target).unwrap();
+        let mode = fs::symlink_metadata(&target).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+
+        let link = base.join("symlink-dir");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = ensure_owner_dir(&link).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bind_socket_atomic_publishes_0600_socket_and_peer_uid_matches_self() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = std::env::temp_dir().join(format!("eh-pw-sock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        ensure_owner_dir(&dir).unwrap();
+        let sock_path = socket_path_for(&dir, "term_atomic_test");
+
+        let (listener, dev_ino) = bind_socket_atomic(&sock_path).unwrap();
+        let meta = fs::symlink_metadata(&sock_path).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        assert_eq!((meta.dev(), meta.ino()), dev_ino);
+        assert!(!sock_path.with_extension("bind").exists());
+
+        let client = std::os::unix::net::UnixStream::connect(&sock_path).unwrap();
+        listener.set_nonblocking(false).unwrap();
+        let (server_stream, _) = listener.accept().unwrap();
+        verify_peer_uid(&server_stream).unwrap();
+        drop(client);
+        drop(server_stream);
+        drop(listener);
 
         let _ = fs::remove_dir_all(&dir);
     }

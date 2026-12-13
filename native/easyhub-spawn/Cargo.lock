@@ -685,6 +685,7 @@ dependencies = [
  "easyhub-protocol",
  "easyhub-rt",
  "libc",
+ "rand 0.9.5",
  "serde",
  "serde_json",
  "tokio",

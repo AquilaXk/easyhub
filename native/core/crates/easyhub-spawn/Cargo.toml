@@ -41,6 +41,7 @@ core = [
     "dep:easyhub-js",
     "dep:easyhub-protocol",
     "dep:easyhub-rt",
+    "dep:rand",
     "dep:tokio",
     "dep:tokio-util",
     "serde_json/preserve_order",
@@ -76,6 +77,7 @@ easyhub-core-api = { path = "../easyhub-core-api", optional = true }
 easyhub-js = { path = "../easyhub-js", optional = true }
 easyhub-protocol = { path = "../easyhub-protocol", optional = true }
 easyhub-rt = { path = "../easyhub-rt", optional = true }
+rand = { version = "0.9", optional = true }
 tokio = { version = "1", features = ["sync"], optional = true }
 tokio-util = { version = "0.7", optional = true }
 
