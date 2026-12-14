@@ -8,15 +8,14 @@ mod input;
 mod io_threads;
 mod launch;
 mod proc;
+mod table;
 #[cfg(test)]
 mod tests;
+mod types;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::MutexGuard;
 use std::sync::OnceLock;
-use std::sync::Weak;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -29,7 +28,6 @@ use easyhub_core_api::domain::common::EventSource;
 use easyhub_core_api::domain::process::KillReason;
 use easyhub_core_api::domain::process::ProcessError;
 use easyhub_core_api::domain::process::ProcessEvent;
-use easyhub_core_api::domain::process::ProcessExit;
 use easyhub_core_api::domain::process::ProcessInfo;
 use easyhub_core_api::domain::process::ProcessManager;
 use easyhub_core_api::domain::process::ProcessOwner;
@@ -41,7 +39,6 @@ use easyhub_protocol::ProcessHandle;
 use easyhub_rt::LaneToken;
 use easyhub_rt::SpawnIo;
 use tokio::sync::Notify;
-use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use self::input::InputQueue;
@@ -53,326 +50,27 @@ use self::launch::LaunchTarget;
 use self::launch::io_error;
 use self::launch::kill_proc_on_cancel;
 use self::launch::launch_process;
-use self::proc::Deadlines;
 pub use self::proc::HungUp;
 pub(crate) use self::proc::Proc;
+use self::table::Admission;
+use self::table::Inner;
+use self::table::OwnedProc;
+use self::table::Slot;
+use self::table::Table;
+pub use self::types::DetachedWorkerMode;
+pub use self::types::ExitHook;
+#[cfg(feature = "core-test")]
+pub use self::types::ExitWait;
+pub use self::types::NODE_PTY_EOF;
+pub use self::types::NODE_PTY_FLUSH;
+pub use self::types::NodePtyExit;
+pub use self::types::OutputFilter;
+pub use self::types::ProcessConfig;
+pub use self::types::SpawnOptions;
 use crate::contain::Containment;
 use crate::contain::ShutdownOutcome;
 use crate::feed::Feed;
 use crate::pty::Pty;
-
-/// `limits.maxProcesses`, the replay ring and the other bounds of one manager.
-#[derive(Clone, Debug)]
-pub struct ProcessConfig {
-    /// Live processes the manager admits (`0` = uncapped; concurrency is bounded by shell admission).
-    pub max_processes: u32,
-    /// Replay ring of a process feed, and the most a subscriber may trail its reader.
-    pub ring_bytes: usize,
-    /// Exited processes kept for replay and `list`.
-    pub retained_exits: usize,
-    /// Input accepted but not yet written to a process.
-    pub input_queue_bytes: usize,
-    /// The shell a `CommandSpec::Shell` without a shell name runs under.
-    pub default_shell: String,
-    /// How long the exit waits for the output pipes after the root has ended. A descendant that
-    /// inherited a pipe can hold it open long after the root is gone; once this has passed the
-    /// exit is published with the output that arrived, and later output is dropped. Time a reader
-    /// waits for the subscriber that holds it (its output is that subscriber's) is not counted.
-    pub output_drain: Duration,
-}
-
-impl Default for ProcessConfig {
-    fn default() -> Self {
-        Self {
-            max_processes: 0,
-            ring_bytes: 4 * 1024 * 1024,
-            retained_exits: 256,
-            input_queue_bytes: 1024 * 1024,
-            output_drain: Duration::from_millis(2_000),
-            default_shell: if cfg!(windows) { "powershell.exe".to_owned() } else { "/bin/sh".to_owned() },
-        }
-    }
-}
-
-/// Rewrites a PTY's output on its reader thread before it reaches the feed (the terminal tab
-/// layer strips shell-integration markers and decodes text here).
-pub trait OutputFilter: Send {
-    fn filter(&mut self, bytes: &[u8]) -> Vec<u8>;
-    /// Output still held back when the stream ends.
-    fn finish(&mut self) -> Vec<u8>;
-    /// The chunk the last `filter` or `finish` returned is entering the feed (its flow gate let it in): called under the feed's lock,
-    /// never for a chunk the feed drops. True when something now waits for the pump to take exactly this chunk (a terminal tab's
-    /// activity change): the feed keeps the chunk an event of its own (see [`crate::feed::Feed::admit`]).
-    fn admitted(&mut self) -> bool {
-        false
-    }
-}
-
-/// Runs on the process's waiter thread once the root has ended and its output pipes are finished
-/// or [`ProcessConfig::output_drain`] has passed (a [`NodePtyExit`] process: when node-pty raised its exit), before the exit event is
-/// published. The bytes it returns are the feed's last output (the terminal
-/// tab's "[process exited …]" line).
-pub type ExitHook = Box<dyn FnOnce(&ProcessExit) -> Vec<u8> + Send>;
-
-/// How a PTY process connects to an external detached terminal worker (`crate::pty_worker`).
-#[derive(Clone, Debug)]
-pub enum DetachedWorkerMode {
-    /// Reattach to an existing live worker for this handle, or spawn a new detached worker.
-    Ensure(crate::pty_worker::DetachedWorkerConfig),
-    /// Reattach only to an already-running detached worker (fails if not running).
-    AttachOnly(crate::pty_worker::DetachedWorkerConfig),
-    /// Reattach only to an already-running detached worker, resuming output from absolute byte offset `from_offset`.
-    AttachFrom { config: crate::pty_worker::DetachedWorkerConfig, from_offset: u64 },
-}
-
-/// What a spawn needs beyond the domain request.
-#[derive(Default)]
-pub struct SpawnOptions {
-    /// Replaces [`ProcessConfig::ring_bytes`] for this process.
-    pub ring_bytes: Option<usize>,
-    /// The output stays in the ring after the process has ended and its readers have left: a terminal tab's, which a client
-    /// attaching later replays. Any other process's output is its reader's once the reader took it to the exit.
-    pub replays_after_exit: bool,
-    pub filter: Option<Box<dyn OutputFilter>>,
-    pub on_exit: Option<ExitHook>,
-    /// A terminal tab's exit, raised when node-pty raised it (see [`NodePtyExit`]) instead of after [`ProcessConfig::output_drain`].
-    /// Only a Windows pseudo-console process uses it.
-    pub node_pty_exit: Option<NodePtyExit>,
-    /// When set on a PTY spawn, routes the PTY through an external detached worker that survives daemon shutdown/upgrade.
-    pub detached_worker: Option<DetachedWorkerMode>,
-    /// The process is the framed scripted shell (`crate::scripted::in_place_of`): its output reaches the feed one whole scripted frame per output (`frame_loop`).
-    #[cfg(feature = "scripted-shell")]
-    pub scripted_frames: bool,
-}
-
-/// When node-pty (the copy Node's desktop loaded) raised a Windows terminal's `exit`, which Node's terminal manager answered with the
-/// held text, `activity.exit()` and the exit line (terminal-manager.ts:378-384). node-pty raises `exit` only when its output socket
-/// closes (windowsTerminal.js `_socket.on('close')`), and that socket closes:
-/// - [`NODE_PTY_FLUSH`] after the shell's own end, the wait starting again with each chunk that arrives after the end
-///   (windowsPtyAgent.js `_$onProcessExit`, `_flushDataAndCleanUp`, `FLUSH_DATA_INTERVAL`), with no upper bound; the pseudo console
-///   stays open meanwhile (node-pty closes it only in `kill`, conpty.cc `PtyKill`), so a process the shell left behind can still write;
-/// - [`NODE_PTY_EOF`] after the console's output ends, which on a kill (`ClosePseudoConsole`) comes once its last client has gone: the
-///   output's end reaches node-pty through its conout worker's pipe, which libuv shuts down after its 50 ms end-of-file wait
-///   (`eof_timeout`, src/win/pipe.c);
-/// - after a kill, [`NODE_PTY_FLUSH`] after the kill at most (windowsConoutConnection.js `dispose`, `_drainDataAndClose`).
-///
-/// Node's measured times: 1001-1008 ms after the shell's end with output 0, 999
-/// and 1000 ms before it; 999.7-1001 ms after the last output that came after the end; 48.9-50.6 ms after a killed shell's end. The
-/// wait runs on `runtime`'s clock (a test's paused clock moves only when the test advances it).
-pub struct NodePtyExit {
-    pub runtime: tokio::runtime::Handle,
-}
-
-/// node-pty's `FLUSH_DATA_INTERVAL` (windowsPtyAgent.js, windowsConoutConnection.js).
-pub const NODE_PTY_FLUSH: Duration = Duration::from_millis(1000);
-/// libuv's `eof_timeout` on a Windows pipe (src/win/pipe.c), between the console's output end and node-pty's socket end.
-pub const NODE_PTY_EOF: Duration = Duration::from_millis(50);
-
-/// What a [`NodePtyExit`] wait has seen. Tests only.
-#[cfg(feature = "core-test")]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ExitWait {
-    /// The wait has begun (the root has ended).
-    pub waiting: bool,
-    /// Output bytes in the feed when the quiet wait last started again.
-    pub quiet_from: u64,
-    /// The output has ended.
-    pub output_ended: bool,
-}
-
-enum Slot {
-    Reserved,
-    Live(Arc<Proc>),
-}
-
-struct OwnedProc {
-    // Only the current committed generation may be reached by public handle.
-    handle: Option<ProcessHandle>,
-    proc: Weak<Proc>,
-    containment: Arc<Containment>,
-    done: watch::Receiver<Option<bool>>,
-}
-
-#[derive(Default)]
-struct Table {
-    slots: HashMap<ProcessHandle, Slot>,
-    stopping: bool,
-    pending: usize,
-    // Once a root ran without closed containment, it may have left an
-    // unseen descendant. Keep that uncertainty without retaining idle roots.
-    incomplete_coverage: bool,
-    // Ownership outlives replay, including when the handle is reused.
-    owned: Vec<OwnedProc>,
-}
-
-struct Inner {
-    config: ProcessConfig,
-    spawn_io: SpawnIo,
-    table: Mutex<Table>,
-    admissions_settled: Notify,
-    automatic_stop: Arc<Mutex<bool>>,
-    shutdown: tokio::sync::Mutex<()>,
-    live: AtomicU32,
-    exit_counter: AtomicU64,
-    deadlines: OnceLock<Arc<Deadlines>>,
-    #[cfg(test)]
-    force_surviving_descendant: std::sync::atomic::AtomicBool,
-}
-
-impl Inner {
-    fn table(&self) -> MutexGuard<'_, Table> {
-        self.table.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn lookup(&self, handle: &ProcessHandle) -> Result<Arc<Proc>, ProcessError> {
-        match self.table().slots.get(handle) {
-            Some(Slot::Live(proc)) => Ok(Arc::clone(proc)),
-            _ => Err(ProcessError::UnknownHandle),
-        }
-    }
-
-    fn survivor_containment(&self, handle: &ProcessHandle) -> Option<(Arc<Containment>, bool)> {
-        let table = self.table();
-        match table.slots.get(handle) {
-            Some(Slot::Live(proc)) => {
-                let proc = Arc::clone(proc);
-                drop(table);
-                Some((Arc::clone(&proc.containment), proc.root_ended()))
-            }
-            Some(Slot::Reserved) => None,
-            None => table.owned.iter().find(|owned| owned.handle.as_ref() == Some(handle)).map(|owned| (Arc::clone(&owned.containment), true)),
-        }
-    }
-
-    /// Reserves the handle and one of the live-process slots.
-    fn admit(self: &Arc<Self>, handle: &ProcessHandle) -> Result<Admission, ProcessError> {
-        let mut table = self.table();
-        if table.stopping {
-            return Err(ProcessError::Revoked);
-        }
-        match table.slots.get(handle) {
-            Some(Slot::Reserved) => return Err(ProcessError::HandleInUse),
-            Some(Slot::Live(proc)) if proc.exit.get().is_none() => {
-                return Err(ProcessError::HandleInUse);
-            }
-            _ => {}
-        }
-        let limit = self.config.max_processes;
-        if limit > 0 {
-            self.live.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < limit).then_some(n + 1)).map_err(|_| ProcessError::LimitReached { limit })?;
-        } else {
-            self.live.fetch_add(1, Ordering::AcqRel);
-        }
-        self.prune_exited(&mut table.slots);
-        table.owned.retain(|owned| *owned.done.borrow() != Some(true) || !owned.containment.shutdown_idle());
-        for owned in &mut table.owned {
-            if owned.handle.as_ref() == Some(handle) {
-                owned.handle = None;
-                // End the previous Windows job on handle reuse while keeping the handle to confirm its exit.
-                #[cfg(windows)]
-                owned.containment.kill();
-            }
-        }
-        table.slots.insert(handle.clone(), Slot::Reserved);
-        table.pending += 1;
-        Ok(Admission { inner: Arc::clone(self), handle: handle.clone(), committed: false })
-    }
-
-    fn containment_idle(&self, proc: &Proc) -> bool {
-        let idle = proc.containment.shutdown_idle();
-        #[cfg(test)]
-        let idle = idle && !self.force_surviving_descendant.load(Ordering::Acquire);
-        idle
-    }
-
-    fn finished(&self, proc: &Arc<Proc>, reaped: bool) {
-        let idle = reaped && self.containment_idle(proc);
-        let mut table = self.table();
-        proc.done.send_replace(Some(reaped));
-        if idle {
-            table.owned.retain(|owned| !Arc::ptr_eq(&owned.containment, &proc.containment));
-        }
-        self.prune_exited(&mut table.slots);
-    }
-
-    /// Bounds full replay records without making containment depend on process
-    /// listings (which may see zombies or fail to identify live group members).
-    fn prune_exited(&self, table: &mut HashMap<ProcessHandle, Slot>) {
-        let mut exited: Vec<(u64, ProcessHandle)> = table
-            .iter()
-            .filter_map(|(handle, slot)| match slot {
-                Slot::Live(proc) if proc.exit.get().is_some() => Some((proc.exit_order.load(Ordering::Acquire), handle.clone())),
-                _ => None,
-            })
-            .collect();
-        if exited.len() <= self.config.retained_exits {
-            return;
-        }
-        exited.sort();
-        let extra = exited.len() - self.config.retained_exits;
-        for (_, handle) in exited.into_iter().take(extra) {
-            table.remove(&handle);
-        }
-    }
-
-    fn deadlines(&self) -> &Arc<Deadlines> {
-        self.deadlines.get_or_init(Deadlines::start)
-    }
-}
-
-impl Drop for Inner {
-    fn drop(&mut self) {
-        let table = self.table.get_mut().unwrap_or_else(|e| e.into_inner());
-        if !table.stopping {
-            for slot in table.slots.values() {
-                if let Slot::Live(proc) = slot {
-                    let _ = proc.kill(KillReason::OwnerClosed);
-                }
-            }
-        }
-        if let Some(deadlines) = self.deadlines.get() {
-            deadlines.close();
-        }
-    }
-}
-
-/// A reserved handle and live-process slot, released unless the spawn commits.
-struct Admission {
-    inner: Arc<Inner>,
-    handle: ProcessHandle,
-    committed: bool,
-}
-
-impl Admission {
-    fn commit(&mut self, proc: &Arc<Proc>) {
-        self.committed = true;
-        let mut table = self.inner.table();
-        if let Some(owned) = table.owned.iter_mut().find(|owned| Arc::ptr_eq(&owned.containment, &proc.containment)) {
-            owned.handle = Some(self.handle.clone());
-        }
-        table.slots.insert(self.handle.clone(), Slot::Live(Arc::clone(proc)));
-        // A short-lived child can finish before its admission commits.
-        if proc.exit.get().is_some() {
-            self.inner.prune_exited(&mut table.slots);
-        }
-    }
-}
-
-impl Drop for Admission {
-    fn drop(&mut self) {
-        let mut table = self.inner.table();
-        if !self.committed {
-            if matches!(table.slots.get(&self.handle), Some(Slot::Reserved)) {
-                table.slots.remove(&self.handle);
-            }
-            self.inner.live.fetch_sub(1, Ordering::AcqRel);
-        }
-        table.pending -= 1;
-        if table.stopping && table.pending == 0 {
-            self.inner.admissions_settled.notify_waiters();
-        }
-    }
-}
 
 #[derive(Clone)]
 pub struct LocalProcessManager {

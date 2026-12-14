@@ -9,6 +9,7 @@ use easyhub_core_api::domain::process::ExitStatus;
 #[cfg(unix)]
 use super::fs_security::bind_socket_atomic;
 use super::fs_security::ct_eq;
+#[cfg(unix)]
 use super::fs_security::ensure_owner_dir;
 use super::fs_security::generate_auth_token;
 use super::fs_security::load_meta;

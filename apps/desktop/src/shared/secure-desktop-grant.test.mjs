@@ -13,7 +13,7 @@ const NONCE = Buffer.alloc(16, 0x11).toString('base64');
 const CHALLENGE = Buffer.alloc(16, 0x22).toString('base64');
 
 /** The vector the helper's Rust tests verify with CNG
- *  (security.rs `a_web_crypto_signature_verifies_and_any_change_breaks_it`). */
+ *  (security/tests.rs `a_web_crypto_signature_verifies_and_any_change_breaks_it`). */
 const VECTOR_KEY = 'BFMTubOayMgiaqjwgklABnQmjjrTxu5TQuOHmPTppFG2vj9uZCLNO6WJHxAGNFdDcGBkouDzC89begQZP4IG1sM';
 const VECTOR_SIGNATURE = '1QIXNgBaL93HIMfss7f+5S+r+FwIgDMRcK/OpkjEVCeWqvbJVAjbOp9ZiN9u/2psrToskvBclx+f9t+xbGwwlg==';
 
@@ -57,7 +57,7 @@ test('a generated key signs grants the enrolled public key verifies; the private
 // Source-text on purpose: the helper's constants are Rust source; no runnable surface in node.
 test("the helper's grant cadence and lifetime are the relay's liveness probe and silent-leg bound", () => {
   const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
-  const security = read('../../../../native/easyhub-secure-desktop/src/security.rs');
+  const security = read('../../../../native/easyhub-secure-desktop/src/security/grants.rs');
   const relay = read('../../../relay/lib/relay-legs.mjs');
   const secs = (name) =>
     Number(new RegExp(`const ${name}: Duration = Duration::from_secs\\((\\d+)\\);`, 'u').exec(security)?.[1]);
