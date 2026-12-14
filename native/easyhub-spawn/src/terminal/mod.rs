@@ -18,12 +18,14 @@ mod integration;
 mod markers;
 mod profiles;
 mod replay;
+mod spawn;
 mod tab;
+mod teardown;
+mod types;
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Condvar;
 use std::sync::Mutex;
@@ -31,22 +33,27 @@ use std::sync::MutexGuard;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+#[cfg(test)]
 use easyhub_core_api::domain::common::AbsPath;
+#[cfg(all(test, feature = "core-test"))]
 use easyhub_core_api::domain::process::CommandSpec;
+#[cfg(all(test, feature = "core-test"))]
 use easyhub_core_api::domain::process::EnvSpec;
 use easyhub_core_api::domain::process::ExitStatus;
-use easyhub_core_api::domain::process::KillReason;
+#[cfg(all(test, feature = "core-test"))]
 use easyhub_core_api::domain::process::OutputMode;
 use easyhub_core_api::domain::process::OutputStream;
 use easyhub_core_api::domain::process::ProcessError;
+#[cfg(all(test, feature = "core-test"))]
 use easyhub_core_api::domain::process::ProcessEvent;
 use easyhub_core_api::domain::process::ProcessExit;
 use easyhub_core_api::domain::process::ProcessManager;
+#[cfg(all(test, feature = "core-test"))]
 use easyhub_core_api::domain::process::ProcessOwner;
 use easyhub_core_api::domain::process::PtySize;
+#[cfg(all(test, feature = "core-test"))]
 use easyhub_core_api::domain::process::SpawnRequest;
 use easyhub_protocol::ProcessHandle;
-use easyhub_protocol::TerminalTabId;
 use tokio::sync::OnceCell;
 use tokio::sync::watch;
 
@@ -79,12 +86,46 @@ pub use replay::Replay;
 pub use replay::ReplayBuffer;
 pub use replay::cursor_epoch;
 pub use tab::PumpPoint;
+pub use types::Attached;
+pub use types::CHILD_ENV_SCRUB;
+pub use types::EnsureRequest;
+#[cfg(feature = "core-test")]
+pub use types::GateWaitingHook;
+#[cfg(feature = "lease-clock")]
+pub use types::LeaseClockSetting;
+pub use types::OnDisposeHook;
+pub use types::OnSpawnHook;
+pub use types::Published;
+pub use types::PumpTell;
+pub use types::SessionTab;
+pub use types::SizeOwner;
+pub use types::SizeOwnerChange;
+pub use types::SpawnedTerminal;
+pub use types::TabEntry;
+pub use types::TerminalConfig;
+pub use types::TerminalError;
+pub use types::TerminalEvents;
+pub use types::TerminalId;
+pub use types::is_path_under_root;
 
+#[cfg(all(test, feature = "core-test"))]
+use self::spawn::Claim;
+use self::types::DEFAULT_COLS;
+use self::types::DEFAULT_ROWS;
+use self::types::HANG_UP_GRACE;
+use self::types::SESSION_TERMINAL_PREFIX;
+use self::types::clamp_size;
+use self::types::default_profile;
+use self::types::normalize_root;
+use self::types::requestable_id;
+#[cfg(test)]
+use self::types::resolve_cwd;
+use self::types::run_name;
+use self::types::shell_label;
+use self::types::start_dir;
 use crate::feed::Feed;
-use crate::manager::DetachedWorkerMode;
-use crate::manager::ExitHook;
 use crate::manager::LocalProcessManager;
-use crate::manager::NodePtyExit;
+#[cfg(all(test, feature = "core-test"))]
 use crate::manager::SpawnOptions;
 pub use crate::pty_worker::DetachedWorkerConfig;
 pub use crate::pty_worker::DetachedWorkerInfo;
@@ -95,338 +136,10 @@ use claims::ManualLeaseClock;
 use tab::RelayOrder;
 use tab::{Tab, TabFilter, TabState};
 
-/// Variables of the daemon's own identity that a user-facing child must not inherit (the
-/// environment scrub of `env-scrub.mjs`).
-pub const CHILD_ENV_SCRUB: &[&str] = &[
-    "EASYHUB_ROOT",
-    "NODE_ENV",
-    "EASYHUB_DAEMON_HOST",
-    "EASYHUB_WORKER_MODE",
-    "EASYHUB_DAEMON_SPAWNED_FOR",
-    "EASYHUB_SUPERVISOR_PID",
-    "EASYHUB_SERVER_PID",
-    "ELECTRON_RUN_AS_NODE",
-];
-
-/// Who owns a PTY's size right now.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct SizeOwner {
-    pub cols: u16,
-    pub rows: u16,
-    pub owner: String,
-}
-
-/// Ownership of a PTY's size changed. `owner` is empty and the size zero when nobody owns it.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct SizeOwnerChange {
-    pub id: String,
-    pub cols: u16,
-    pub rows: u16,
-    pub owner: String,
-}
-
-/// Where tab changes go (sections `terminalActivity` and the size-owner notification). Called
-/// under the tab's lock, so changes arrive in order: an implementation only enqueues.
-pub trait TerminalEvents: Send + Sync {
-    /// `None` = unknown (no integration, or the shell exited).
-    fn activity(&self, id: &str, state: Option<ActivityState>);
-    fn size_owner(&self, change: &SizeOwnerChange);
-    /// The tab's size claims were dropped by its disposal. Node announces no owner change for that (`forgetSizeClaims`), so this
-    /// is no `size_owner` event: it only lets a consumer that holds the owners forget them, in the order of the other changes.
-    fn size_claims_forgotten(&self, id: &str);
-    /// Resolves once every change enqueued before it has reached the clients; `None` when the changes go out as they are enqueued.
-    fn published(&self) -> Option<Published> {
-        None
-    }
-}
-
-/// Resolves once the changes enqueued before it have reached the clients (see [`TerminalEvents::published`]).
-pub type Published = tokio::sync::oneshot::Receiver<()>;
-
-/// How the relay feed's pump tells a tab where it is; what it returns is a publication the pump waits for before it goes on.
-pub type PumpTell = Arc<dyn Fn(PumpPoint) -> Option<Published> + Send + Sync>;
-
-pub type OnSpawnHook = Arc<dyn Fn(SpawnedTerminal<'_>) + Send + Sync>;
-pub type OnDisposeHook = Arc<dyn Fn(&str, &TerminalId) + Send + Sync>;
-#[cfg(feature = "core-test")]
-pub type GateWaitingHook = Arc<dyn Fn(&str) + Send + Sync>;
-
-pub struct TerminalConfig {
-    /// EasyHub's own directory for shell startup files; without it only file-less integrations
-    /// (PowerShell, cmd) apply.
-    pub shell_integration_dir: Option<PathBuf>,
-    /// Environment variables a tab's shell must not inherit.
-    pub env_remove: Vec<String>,
-    pub replay_limit: usize,
-    /// Wall clock in milliseconds; read once per spawn, for the cursor epoch.
-    pub now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
-    pub events: Arc<dyn TerminalEvents>,
-    /// Told of each terminal a spawn made, once and before its tab is listed (see [`SpawnedTerminal`]).
-    pub on_spawn: Option<OnSpawnHook>,
-    /// Told of each terminal a disposal ended (by whoever disposed it), once its tab is out of the list and its process is ended.
-    pub on_dispose: Option<OnDisposeHook>,
-    /// Optional detached worker backend: when set, interactive PTYs run inside session/job-isolated
-    /// worker subprocesses that survive daemon exit/upgrade and can be reattached.
-    pub detached_worker: Option<DetachedWorkerConfig>,
-    /// Tests only: tabs run over pipes, not a PTY (which adds sequences of its own), so the bytes a scripted child writes are
-    /// exactly the bytes the replay window holds. See `crate::scripted`.
-    #[cfg(feature = "core-test")]
-    pub piped: bool,
-    /// Tests only: told the id whose claim gate a caller found taken, just before it waits for it. A test holds an
-    /// announcement under the gate and waits for this signal, so "the call waits for the gate" is an event, not a quiet period.
-    #[cfg(feature = "core-test")]
-    pub gate_waiting: Option<GateWaitingHook>,
-    /// The manual lease clock (see [`LeaseClockSetting`]); [`TerminalConfig::new`] takes it from the environment.
-    #[cfg(feature = "lease-clock")]
-    pub lease_clock: Option<LeaseClockSetting>,
-}
-
-/// Where the manual lease clock publishes its port and the run's secret a client must send first. A core started for a replay gets it
-/// from `EASYHUB_TERMINAL_LEASE_CLOCK` (the directory) and `EASYHUB_TERMINAL_LEASE_CLOCK_SECRET`; a test passes its own, so tests in one
-/// process do not share it.
-#[cfg(feature = "lease-clock")]
-#[derive(Clone, Debug)]
-pub struct LeaseClockSetting {
-    pub dir: PathBuf,
-    /// Without a secret no client moves the clock.
-    pub secret: Option<String>,
-}
-
-#[cfg(feature = "lease-clock")]
-impl LeaseClockSetting {
-    pub fn from_env() -> Option<Self> {
-        let dir = std::env::var_os("EASYHUB_TERMINAL_LEASE_CLOCK")?;
-        let secret = std::env::var(clock_control::SECRET_VAR).ok().filter(|s| !s.is_empty());
-        Some(Self { dir: PathBuf::from(dir), secret })
-    }
-}
-
-impl TerminalConfig {
-    pub fn new(events: Arc<dyn TerminalEvents>) -> Self {
-        Self {
-            shell_integration_dir: None,
-            env_remove: CHILD_ENV_SCRUB.iter().map(|v| (*v).to_owned()).collect(),
-            replay_limit: REPLAY_BUFFER_LIMIT,
-            now_ms: Arc::new(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)),
-            events,
-            on_spawn: None,
-            on_dispose: None,
-            detached_worker: None,
-            #[cfg(feature = "core-test")]
-            piped: false,
-            #[cfg(feature = "core-test")]
-            gate_waiting: None,
-            #[cfg(feature = "lease-clock")]
-            lease_clock: LeaseClockSetting::from_env(),
-        }
-    }
-
-    fn pty_size(&self, cols: u16, rows: u16) -> Option<PtySize> {
-        #[cfg(feature = "core-test")]
-        if self.piped {
-            return None;
-        }
-        Some(PtySize { cols, rows })
-    }
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub enum TerminalError {
-    /// The manager was disposed.
-    Disposed,
-    /// The working directory is not an absolute path.
-    InvalidCwd,
-    Process(ProcessError),
-}
-
-/// `terminal/ensure` arguments beyond the tab id.
-#[derive(Clone, Default, Debug)]
-pub struct EnsureRequest {
-    pub cwd: Option<String>,
-    /// The resolved profile (see [`TerminalTabs::resolve_profile`]); `None` = the platform default.
-    pub profile: Option<SpawnProfile>,
-    pub cols: Option<u32>,
-    pub rows: Option<u32>,
-}
-
-/// Which terminal a tab id names: the run of the tab layer it came from (another core, a restarted one included, has another `core`)
-/// and its place among that run's spawns (a respawn and a new tab after a dispose are later ones). Incarnations are an order within one
-/// run only; two runs' terminals have none.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct TerminalId {
-    pub core: Arc<str>,
-    pub incarnation: u64,
-}
-
-/// A terminal a spawn made ([`TerminalConfig::on_spawn`]): the spawns of one tab id are made one after another, each told before its tab
-/// is listed, so what is told of an id is in the order of its terminals.
-pub struct SpawnedTerminal<'a> {
-    pub id: &'a str,
-    pub terminal: TerminalId,
-    /// The terminal's own process output, which no later process of the tab id writes into.
-    pub(crate) output: Arc<crate::feed::Feed>,
-    /// Starts ordering the tab's activity changes after its output on the relay feed and returns where that feed's pump tells it how
-    /// far it is (see `RelayOrder`); for the pump that starts, once. A tab gone by then has nothing to order.
-    pub order: Box<dyn FnOnce() -> Option<PumpTell> + Send>,
-}
-
-/// What a view gets on opening or reattaching to a tab.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Attached {
-    pub id: String,
-    pub replay: String,
-    /// The lone low surrogate Node's replay starts with when its window cut a non-BMP character, which `replay` cannot hold: it
-    /// precedes `replay` ([`ReplayBuffer::read_window`]).
-    pub replay_lead: Option<u16>,
-    /// Input-mode restore preamble synthesized when the replay buffer has wrapped and earlier mode sequences were trimmed.
-    pub input_mode_preamble: Option<String>,
-    pub terminal: TerminalId,
-    /// The size a connected view owns, which the opening view must follow.
-    pub size_owner: Option<SizeOwner>,
-}
-
-/// One tab of a session's terminal, as the agent `terminal` tool sees it.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct SessionTab {
-    pub tab: u32,
-    pub id: String,
-    pub shell: String,
-    pub running: bool,
-    pub cwd: Option<String>,
-}
-
-/// One open tab as the `terminalTabs` section lists it.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct TabEntry {
-    pub id: String,
-    pub shell: String,
-    pub running: bool,
-    pub cwd: Option<String>,
-    pub terminal: TerminalId,
-    pub size_owner: Option<SizeOwner>,
-}
-
-const SESSION_TERMINAL_PREFIX: &str = "session-terminal:";
-/// How long a disposed tab's shell has to end after its terminal closed before its tree is ended: node-pty's own bound on the same step
-/// (`windowsPtyAgent.js` `_getConsoleProcessList`, lines 213-217 of @homebridge/node-pty-prebuilt-multiarch 0.13: the console's process
-/// list is awaited 5000 ms, then the shell's pid is killed).
-const HANG_UP_GRACE: std::time::Duration = std::time::Duration::from_millis(5000);
-const DEFAULT_COLS: u32 = 80;
-const DEFAULT_ROWS: u32 = 24;
-
-fn valid_id_chars(text: &str, max: usize) -> bool {
-    (1..=max).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-
-/// `term_[A-Za-z0-9_-]{1,120}` or `session-terminal:<id>[:<n>]`.
-fn requestable_id(id: &str) -> bool {
-    if let Some(rest) = id.strip_prefix("term_") {
-        return valid_id_chars(rest, 120);
-    }
-    let Some(rest) = id.strip_prefix(SESSION_TERMINAL_PREFIX) else {
-        return false;
-    };
-    match rest.split_once(':') {
-        None => valid_id_chars(rest, 120),
-        Some((session, tab)) => {
-            valid_id_chars(session, 120) && (1..=3).contains(&tab.len()) && tab.bytes().all(|b| b.is_ascii_digit()) && !tab.starts_with('0')
-        }
-    }
-}
-
-/// Shell label for a spawn path: `C:\...\pwsh.exe` -> `pwsh`.
-fn shell_label(shell: &str) -> String {
-    let file = shell.rsplit(['\\', '/']).next().unwrap_or(shell);
-    let stem = if file.len() > 4 && file[file.len() - 4..].eq_ignore_ascii_case(".exe") { &file[..file.len() - 4] } else { file };
-    if stem.is_empty() { shell.to_owned() } else { stem.to_owned() }
-}
-
-/// Slash-normalized, trailing-slash-free path; case-folded on Windows and macOS.
-fn normalize_root(value: &str) -> String {
-    let path = value.replace('\\', "/");
-    let path = path.trim_end_matches('/');
-    if cfg!(any(windows, target_os = "macos")) { path.to_lowercase() } else { path.to_owned() }
-}
-
-/// `path` is `root` or lies inside it (the rule `dispose_under` uses).
-pub fn is_path_under_root(root: &str, path: &str) -> bool {
-    let base = normalize_root(root);
-    let target = if path.is_empty() { String::new() } else { normalize_root(path) };
-    !base.is_empty() && !target.is_empty() && (target == base || target.starts_with(&format!("{base}/")))
-}
-
-/// A relative `cwd` is taken against the core's working directory, as node-pty's spawn took it against Node's.
-fn resolve_cwd(cwd: &str) -> Result<PathBuf, TerminalError> {
-    let cwd = PathBuf::from(cwd);
-    if cwd.is_absolute() {
-        return Ok(cwd);
-    }
-    Ok(std::env::current_dir().map_err(|_| TerminalError::InvalidCwd)?.join(cwd))
-}
-
-fn default_profile() -> SpawnProfile {
-    SpawnProfile {
-        path: if cfg!(windows) {
-            "powershell.exe".to_owned()
-        } else {
-            std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "bash".to_owned())
-        },
-        ..SpawnProfile::default()
-    }
-}
-
-fn start_dir(request: &EnsureRequest) -> Result<PathBuf, TerminalError> {
-    match request.cwd.as_deref().filter(|c| !c.is_empty()) {
-        Some(cwd) => resolve_cwd(cwd),
-        None => ["USERPROFILE", "HOME"]
-            .iter()
-            .find_map(|name| std::env::var_os(name).filter(|v| !v.is_empty()))
-            .map(PathBuf::from)
-            .or_else(|| std::env::current_dir().ok())
-            .ok_or(TerminalError::InvalidCwd),
-    }
-}
-
-fn clamp_size(value: u32, default: u32, max: u32) -> u16 {
-    (if value == 0 { default } else { value }).clamp(2, max) as u16
-}
-
 enum Slot {
     /// A spawn for this id is under way; waiters are woken when the sender is dropped.
     Spawning(watch::Receiver<()>),
     Live(Arc<Tab>),
-}
-
-/// Holds the id's spawn slot; whatever the outcome, dropping it wakes the waiters.
-struct SpawnGuard {
-    tabs: Arc<Mutex<HashMap<String, Slot>>>,
-    id: String,
-    _done: watch::Sender<()>,
-}
-
-impl SpawnGuard {
-    fn finish(self, tab: Option<Arc<Tab>>) {
-        let mut tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
-        match tab {
-            Some(tab) => {
-                tabs.insert(self.id.clone(), Slot::Live(tab));
-            }
-            None => {
-                if matches!(tabs.get(&self.id), Some(Slot::Spawning(_))) {
-                    tabs.remove(&self.id);
-                }
-            }
-        }
-    }
-}
-
-impl Drop for SpawnGuard {
-    fn drop(&mut self) {
-        let mut tabs = self.tabs.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(tabs.get(&self.id), Some(Slot::Spawning(_))) {
-            tabs.remove(&self.id);
-        }
-    }
 }
 
 /// Input a tab's queue was full for (see [`TerminalTabs::write`]). One per connection at most: the notification that made it pauses its
@@ -466,20 +179,6 @@ pub struct TerminalTabs {
     spawned: AtomicU64,
     disposed: std::sync::atomic::AtomicBool,
     profiles: OnceCell<Vec<ShellProfile>>,
-}
-
-/// A name no other run of the tab layer has: 128 bits from the hasher keys std draws from the OS's random source once per process (each
-/// `RandomState` after the first takes the next key).
-fn run_name() -> Arc<str> {
-    use std::hash::BuildHasher;
-    let part = || std::collections::hash_map::RandomState::new().hash_one(std::process::id());
-    format!("{:016x}{:016x}", part(), part()).into()
-}
-
-enum Claim {
-    Reattach(Arc<Tab>),
-    Wait(watch::Receiver<()>),
-    Spawn { guard: SpawnGuard, prior: Option<Arc<Tab>> },
 }
 
 impl TerminalTabs {
@@ -544,6 +243,18 @@ impl TerminalTabs {
         self.disposed.load(Ordering::Acquire)
     }
 
+    fn terminal_of(&self, tab: &Tab) -> TerminalId {
+        TerminalId { core: Arc::clone(&self.core), incarnation: tab.incarnation }
+    }
+
+    fn attached(&self, tab: &Tab) -> Attached {
+        let state = tab.lock();
+        let (replay_lead, replay) = state.buffer.read_window();
+        let input_mode_preamble = state.trimmed_input_mode_preamble();
+        drop(state);
+        Attached { id: tab.id.clone(), replay, replay_lead, input_mode_preamble, terminal: self.terminal_of(tab), size_owner: self.claims.owner_of(&tab.id) }
+    }
+
     // ----- profiles -------------------------------------------------------------------------
 
     async fn detected(&self) -> &Vec<ShellProfile> {
@@ -558,250 +269,6 @@ impl TerminalTabs {
     /// Resolves a client-chosen profile id (see [`profiles::resolve`]).
     pub async fn resolve_profile(&self, id: &str) -> Option<SpawnProfile> {
         profiles::resolve(self.detected().await, id)
-    }
-
-    // ----- ensure / attach ------------------------------------------------------------------
-
-    fn terminal_of(&self, tab: &Tab) -> TerminalId {
-        TerminalId { core: Arc::clone(&self.core), incarnation: tab.incarnation }
-    }
-
-    fn attached(&self, tab: &Tab) -> Attached {
-        let state = tab.lock();
-        let (replay_lead, replay) = state.buffer.read_window();
-        let input_mode_preamble = state.trimmed_input_mode_preamble();
-        drop(state);
-        Attached { id: tab.id.clone(), replay, replay_lead, input_mode_preamble, terminal: self.terminal_of(tab), size_owner: self.claims.owner_of(&tab.id) }
-    }
-
-    fn claim(&self, id: &str) -> Claim {
-        let mut table = self.table();
-        let prior = match table.get(id) {
-            Some(Slot::Live(tab)) if tab.running() => return Claim::Reattach(Arc::clone(tab)),
-            Some(Slot::Spawning(rx)) => return Claim::Wait(rx.clone()),
-            Some(Slot::Live(tab)) => Some(Arc::clone(tab)),
-            None => None,
-        };
-        let (tx, rx) = watch::channel(());
-        table.insert(id.to_owned(), Slot::Spawning(rx));
-        Claim::Spawn { guard: SpawnGuard { tabs: Arc::clone(&self.tabs), id: id.to_owned(), _done: tx }, prior }
-    }
-
-    /// Attaches to a PTY that is already running, never starting one: its id and replay, or
-    /// `None` when it is not running (never started, exited, disposed). A spawn already under
-    /// way for the id is waited for. Warm-ups use this; only a real open ensures.
-    pub async fn attach(&self, id: &str) -> Option<Attached> {
-        let tab = self.settled_running(id).await?;
-        Some(self.attached(&tab))
-    }
-
-    /// [`Self::attach`] with the replay read under the lock that appends the tab's output, together with that output's offset at that
-    /// moment. `feed` is asked first, holding no lock, for the feed of the terminal attached; `None` when that terminal is no longer the
-    /// id's (a later one was spawned meanwhile), which is then attached instead. `hold` runs under that lock with the feed and the offset
-    /// (a hold on the feed's pump takes effect before any later output is admitted). What the replay holds is then exactly the output up
-    /// to the offset, which a subscription made once the pump has published up to it neither repeats nor misses.
-    pub async fn attach_cut<F, H>(
-        &self,
-        id: &str,
-        mut feed: impl FnMut(&TerminalId) -> Option<F>,
-        hold: impl FnOnce(&F, u64) -> H,
-    ) -> Option<(Attached, u64, F, H)> {
-        let (tab, terminal, feed) = loop {
-            let tab = self.settled_running(id).await?;
-            let terminal = self.terminal_of(&tab);
-            if let Some(feed) = feed(&terminal) {
-                break (tab, terminal, feed);
-            }
-        };
-        // Cut under the lock of the terminal's own output (lock order: that output's state, then `Tab::state`): no output is admitted
-        // between the replay read and the hold, and the cut seals the output's last event, so output admitted later is never merged into
-        // an event the pump has not taken yet (such an event would end past the hold and keep the pump short of the offset). The output's
-        // offset is the pump's.
-        let output = tab.output.get().expect("a listed tab's spawn set its output");
-        let (replay_lead, replay, input_mode_preamble, emitted, held) = output.mark_then(|offset| {
-            let state = tab.lock();
-            let (lead, replay) = state.buffer.read_window();
-            let preamble = state.trimmed_input_mode_preamble();
-            drop(state);
-            (lead, replay, preamble, offset, hold(&feed, offset))
-        });
-        let attached = Attached { id: tab.id.clone(), replay, replay_lead, input_mode_preamble, terminal, size_owner: self.claims.owner_of(&tab.id) };
-        Some((attached, emitted, feed, held))
-    }
-
-    async fn settled_running(&self, id: &str) -> Option<Arc<Tab>> {
-        if self.is_disposed() || id.is_empty() {
-            return None;
-        }
-        loop {
-            let waiting = match self.table().get(id) {
-                Some(Slot::Spawning(rx)) => Some(rx.clone()),
-                _ => None,
-            };
-            match waiting {
-                Some(mut rx) => {
-                    let _ = rx.changed().await;
-                }
-                None => break,
-            }
-        }
-        self.running(id)
-    }
-
-    /// Creates (or reuses) a PTY; the result carries the id and replay for reattach. Concurrent
-    /// ensures for one id share a single spawn.
-    pub async fn ensure(&self, id: Option<&str>, request: EnsureRequest) -> Result<Attached, TerminalError> {
-        if self.is_disposed() {
-            return Err(TerminalError::Disposed);
-        }
-        let requested = id.filter(|id| requestable_id(id));
-        let tab_id = match requested {
-            Some(id) => id.to_owned(),
-            None => format!("term_{}_{}", std::process::id(), self.sequence.fetch_add(1, Ordering::AcqRel) + 1),
-        };
-        loop {
-            match self.claim(&tab_id) {
-                Claim::Reattach(tab) => return Ok(self.attached(&tab)),
-                Claim::Wait(mut rx) => {
-                    let _ = rx.changed().await;
-                }
-                Claim::Spawn { guard, prior } => {
-                    let spawned = self.spawn_tab(&tab_id, prior, &request).await;
-                    return match spawned {
-                        Ok(tab) => {
-                            let attached = self.attached(&tab);
-                            guard.finish(Some(tab));
-                            Ok(attached)
-                        }
-                        Err(error) => {
-                            guard.finish(None);
-                            Err(error)
-                        }
-                    };
-                }
-            }
-        }
-    }
-
-    /// Waits until the previous process of `handle` is gone (a disposed tab's kill is issued
-    /// inline but its exit arrives as an event), so the id can be reused at once.
-    async fn wait_gone(&self, handle: &ProcessHandle) {
-        if self.manager.info(handle).is_err() {
-            return;
-        }
-        let Ok(mut events) = self.manager.subscribe(handle, None) else {
-            return;
-        };
-        // Checked after subscribing: the exit is recorded before its event is published, so no
-        // exit can fall between the check and the subscription.
-        if self.manager.info(handle).is_ok_and(|info| info.exit.is_some()) {
-            return;
-        }
-        while let Some(event) = events.next().await {
-            if matches!(event, ProcessEvent::Exited { .. }) {
-                break;
-            }
-        }
-    }
-
-    /// Where a respawned tab's cursors start. Cursors start at a creation-time epoch, so a cursor
-    /// issued before a restart (whose floors are gone) still falls below the oldest retained
-    /// position. The prior tab's lock and `cursor_floors` are taken one after the other, never
-    /// nested.
-    fn start_cursor(&self, tab_id: &str, prior: Option<&Tab>) -> u64 {
-        let from_prior = prior.map(|tab| tab.lock().buffer.cursor());
-        let from_floors = self.cursor_floors.lock().unwrap_or_else(|e| e.into_inner()).get(tab_id).copied();
-        let floor = from_floors.into_iter().chain(from_prior).max();
-        floor.map_or(0, |floor| floor + 1).max(cursor_epoch((self.config.now_ms)()))
-    }
-
-    async fn spawn_tab(&self, tab_id: &str, prior: Option<Arc<Tab>>, request: &EnsureRequest) -> Result<Arc<Tab>, TerminalError> {
-        let handle = ProcessHandle::from(tab_id);
-        self.wait_gone(&handle).await;
-        if self.is_disposed() {
-            return Err(TerminalError::Disposed);
-        }
-        let shell = request.profile.clone().unwrap_or_else(default_profile);
-        let plan = plan_shell_integration(&shell, self.config.shell_integration_dir.as_deref(), &|name| std::env::var(name).ok(), cfg!(windows));
-        let cwd = AbsPath::new(start_dir(request)?).ok_or(TerminalError::InvalidCwd)?;
-        let cols = clamp_size(request.cols.unwrap_or(0), DEFAULT_COLS, 500);
-        let rows = clamp_size(request.rows.unwrap_or(0), DEFAULT_ROWS, 200);
-
-        let start = self.start_cursor(tab_id, prior.as_deref());
-        let seq = prior.as_ref().map_or_else(|| self.created.fetch_add(1, Ordering::AcqRel) + 1, |prior| prior.seq);
-        let tab = Arc::new(Tab {
-            id: tab_id.to_owned(),
-            seq,
-            incarnation: self.spawned.fetch_add(1, Ordering::AcqRel) + 1,
-            handle: handle.clone(),
-            output: std::sync::OnceLock::new(),
-            shell: shell_label(&shell.path),
-            cwd: request.cwd.clone().filter(|c| !c.is_empty()),
-            state: Mutex::new(TabState {
-                buffer: ReplayBuffer::new(self.config.replay_limit, start),
-                input_mode: TerminalInputModeTracker::new(),
-                attention: AttentionScanner::default(),
-                scanner: plan.integration.map(|_| MarkerScanner::default()),
-                decoder: Utf8Decoder::default(),
-                activity: ActivityTracker::new(plan.integration == Some(Integration::Cmd)),
-                exited: false,
-                paused_by: BTreeSet::new(),
-                size: (cols, rows),
-                emitted: 0,
-                order: None,
-                held_gen: 0,
-                held_timer: None,
-                flushing: false,
-            }),
-            pty_gate: Mutex::new(()),
-            flushed: Condvar::new(),
-            output_tx: watch::channel((start, false)).0,
-            events: Arc::clone(&self.config.events),
-            manager: self.manager.clone(),
-        });
-
-        let mut set = plan.env.clone();
-        set.retain(|(k, _)| k != "TERM");
-        set.push(("TERM".to_owned(), "xterm-256color".to_owned()));
-        let spawn = SpawnRequest {
-            handle: handle.clone(),
-            command: CommandSpec::Argv { program: plan.path.clone(), args: plan.args.clone() },
-            cwd,
-            env: EnvSpec { inherit: true, set, remove: self.config.env_remove.clone() },
-            pty: self.config.pty_size(cols, rows),
-            stdin_piped: true,
-            output: OutputMode::Merged,
-            owner: ProcessOwner::TerminalTab { tab_id: TerminalTabId::from(tab_id) },
-            time_limit: None,
-            no_child_processes: false,
-            sandbox: None,
-        };
-        let on_exit: ExitHook = {
-            let tab = Arc::clone(&tab);
-            Box::new(move |exit| tab.exited(exit))
-        };
-        #[allow(unused_mut)]
-        let mut spawn = spawn;
-        let options = SpawnOptions {
-            ring_bytes: Some(self.config.replay_limit),
-            replays_after_exit: true,
-            filter: Some(Box::new(TabFilter::new(Arc::clone(&tab)))),
-            on_exit: Some(on_exit),
-            // The tab's exit comes when Node's node-pty raised it, on this runtime's clock.
-            node_pty_exit: Some(NodePtyExit { runtime: tokio::runtime::Handle::current() }),
-            detached_worker: if spawn.sandbox.is_none() { self.config.detached_worker.clone().map(DetachedWorkerMode::Ensure) } else { None },
-            #[cfg(feature = "scripted-shell")]
-            scripted_frames: crate::scripted::in_place_of(&mut spawn),
-        };
-        let (_, output) = self.manager.spawn_with_output(spawn, options).await.map_err(TerminalError::Process)?;
-        if tab.output.set(Arc::clone(&output)).is_err() {
-            unreachable!("a new tab's output is set by its own spawn only");
-        }
-        if let Some(spawned) = &self.config.on_spawn {
-            let weak = Arc::downgrade(&tab);
-            spawned(SpawnedTerminal { id: tab_id, terminal: self.terminal_of(&tab), output, order: Box::new(move || Tab::relay_order(&weak)) });
-        }
-        Ok(tab)
     }
 
     // ----- reading --------------------------------------------------------------------------
@@ -1045,285 +512,6 @@ impl TerminalTabs {
         }
         drop(state);
         tab.sync_pause();
-    }
-
-    // ----- teardown -------------------------------------------------------------------------
-
-    fn dispose_tab(&self, tab: &Tab) {
-        let (was_paused, cursor) = {
-            let mut state = tab.lock();
-            let was_paused = !std::mem::take(&mut state.paused_by).is_empty();
-            state.exited = true;
-            if let Some(timer) = state.held_timer.take() {
-                timer.cancel();
-            }
-            let change = state.activity.exit();
-            tab.publish(&mut state, change);
-            tab.notify_output(&state);
-            (was_paused, state.buffer.cursor())
-        };
-        self.claims.forget_held(&tab.id);
-        if was_paused {
-            // A paused reader must be released before the kill, or the exit cannot arrive.
-            tab.sync_pause();
-        }
-        self.cursor_floors.lock().unwrap_or_else(|e| e.into_inner()).entry(tab.id.clone()).and_modify(|floor| *floor = (*floor).max(cursor)).or_insert(cursor);
-        self.end_process(&tab.handle);
-    }
-
-    /// Ends a disposed tab's process as node-pty's `kill` did on Windows: its terminal is closed, so the shell ends with its own answer to
-    /// that (`STATUS_CONTROL_C_EXIT`: the exit line Node's phone saw, golden.json, every `[process exited with code -1073741510]`); the
-    /// tree is ended once the shell has exited (what it started may outlive the console), or after [`HANG_UP_GRACE`] if it has not.
-    /// The tree ended is the disposed process's own, captured here: never a process created under the same id since.
-    /// Elsewhere, and for a tab whose terminal cannot be closed, the tree is ended at once.
-    fn end_process(&self, handle: &ProcessHandle) {
-        // A write waiting for room in the tab's input ends now (Node's dispose leaves no write behind); already closed or gone is fine.
-        self.manager.refuse_input(handle);
-        // Already gone is fine.
-        let events = if cfg!(windows) { self.manager.subscribe(handle, None).ok() } else { None };
-        let hung = events.as_ref().and_then(|_| self.manager.hang_up(handle).ok());
-        let (Some(mut events), Some(hung)) = (events, hung) else {
-            let _ = self.manager.kill_with(handle, KillReason::Requested);
-            return;
-        };
-        easyhub_rt::spawn("terminal-hang-up", easyhub_rt::TaskClass::Work, async move {
-            let _ = tokio::time::timeout(HANG_UP_GRACE, async {
-                while let Some(event) = events.next().await {
-                    if matches!(event, ProcessEvent::Exited { .. }) {
-                        return;
-                    }
-                }
-            })
-            .await;
-            let _ = hung.kill();
-        });
-    }
-
-    /// The whole disposal (the tab's removal, its activity end, the forgetting of its claims and the kill) holds the id's claim
-    /// gate, so a claim of the same id runs wholly before it (its owner announced, then the end) or wholly after it (the claim
-    /// stands on an id with no tab): Node's two serialisations (terminal-manager.ts:455, :536), nothing in between.
-    pub fn dispose(&self, id: &str) {
-        self.dispose_with(id, |_| {});
-    }
-
-    /// [`Self::dispose`], with `ending` run on the disposed terminal once its tab is out of the list and before its process is ended (a
-    /// hold on its feed taken there keeps back the killed shell's last output).
-    pub(crate) fn dispose_with(&self, id: &str, ending: impl FnOnce(&TerminalId)) {
-        let _gate = self.claims.gate(id);
-        let removed = {
-            let mut table = self.table();
-            match table.get(id) {
-                Some(Slot::Live(_)) => table.remove(id),
-                _ => None,
-            }
-        };
-        let Some(Slot::Live(tab)) = removed else { return };
-        let terminal = self.terminal_of(&tab);
-        ending(&terminal);
-        self.dispose_tab(&tab);
-        if let Some(disposed) = &self.config.on_dispose {
-            disposed(id, &terminal);
-        }
-    }
-
-    /// Disposes every tab whose cwd is `root` or inside it (a removed managed worktree), so no
-    /// PTY keeps the directory locked. Returns the ids.
-    pub fn dispose_under(&self, root: &str) -> Vec<String> {
-        if normalize_root(root).is_empty() {
-            return Vec::new();
-        }
-        let ids: Vec<String> =
-            self.all_tabs().into_iter().filter(|tab| tab.cwd.as_deref().is_some_and(|cwd| is_path_under_root(root, cwd))).map(|tab| tab.id.clone()).collect();
-        for id in &ids {
-            self.dispose(id);
-        }
-        ids
-    }
-
-    pub fn dispose_all(&self) {
-        self.disposed.store(true, Ordering::Release);
-        // Each tab goes as a single dispose does, its removal under its gate, so no claim or owner read sees it half gone.
-        for tab in self.all_tabs() {
-            self.dispose(&tab.id);
-        }
-        self.table().clear();
-    }
-
-    /// Detaches from every live tab without killing detached terminal workers (used on daemon shutdown/upgrade).
-    /// Non-detached (direct) PTYs still end via `KillReason::OwnerClosed`.
-    pub fn detach_all(&self) {
-        self.disposed.store(true, Ordering::Release);
-        for tab in self.all_tabs() {
-            let _gate = self.claims.gate(&tab.id);
-            let removed = {
-                let mut table = self.table();
-                match table.get(&tab.id) {
-                    Some(Slot::Live(_)) => table.remove(&tab.id),
-                    _ => None,
-                }
-            };
-            let Some(Slot::Live(tab)) = removed else { continue };
-            let terminal = self.terminal_of(&tab);
-            let was_paused = {
-                let mut state = tab.lock();
-                let was_paused = !std::mem::take(&mut state.paused_by).is_empty();
-                state.exited = true;
-                if let Some(timer) = state.held_timer.take() {
-                    timer.cancel();
-                }
-                let change = state.activity.exit();
-                tab.publish(&mut state, change);
-                tab.notify_output(&state);
-                was_paused
-            };
-            self.claims.forget_held(&tab.id);
-            if was_paused {
-                tab.sync_pause();
-            }
-            self.manager.refuse_input(&tab.handle);
-            let _ = self.manager.kill_with(&tab.handle, KillReason::OwnerClosed);
-            if let Some(disposed) = &self.config.on_dispose {
-                disposed(&tab.id, &terminal);
-            }
-        }
-        self.table().clear();
-    }
-
-    /// Whether detached terminal workers are configured for interactive non-sandboxed tabs.
-    pub fn has_detached_worker(&self) -> bool {
-        self.config.detached_worker.is_some()
-    }
-
-    /// Queries the foreground process group ID for a live terminal tab (`tcgetpgrp` on Unix; `None` on Windows).
-    pub fn foreground_pgid(&self, id: &str) -> Option<u32> {
-        let tab = self.live(id)?;
-        self.manager.pty_foreground_pgid(&tab.handle).ok().flatten()
-    }
-
-    /// Returns the attach replay cursor and monotonic received byte offset for a detached terminal tab.
-    pub fn detached_replay_cursor(&self, id: &str) -> Option<(crate::pty_worker::ReplayCursor, u64)> {
-        let tab = self.live(id)?;
-        self.manager.detached_replay_cursor(&tab.handle)
-    }
-
-    /// Discovers surviving detached terminal workers in `config.detached_worker` and reattaches them as live tabs.
-    /// Tabs already tracked in this `TerminalTabs` instance are left untouched.
-    pub async fn recover_detached(&self) -> Vec<TabEntry> {
-        let Some(worker_cfg) = self.config.detached_worker.clone() else {
-            return Vec::new();
-        };
-        if self.is_disposed() {
-            return Vec::new();
-        }
-        let workers = crate::pty_worker::list_live_workers(&worker_cfg);
-        let mut recovered = Vec::new();
-        for info in workers {
-            if !requestable_id(&info.tab_id) {
-                continue;
-            }
-            let guard = match self.claim(&info.tab_id) {
-                Claim::Reattach(_) | Claim::Wait(_) => continue,
-                Claim::Spawn { guard, .. } => guard,
-            };
-            let attached = self.reattach_detached_worker(&info, &worker_cfg).await;
-            match attached {
-                Ok(tab) => {
-                    let entry = TabEntry {
-                        id: tab.id.clone(),
-                        shell: tab.shell.clone(),
-                        running: !tab.lock().exited,
-                        cwd: tab.cwd.clone(),
-                        terminal: self.terminal_of(&tab),
-                        size_owner: self.claims.owner_of(&tab.id),
-                    };
-                    guard.finish(Some(tab));
-                    recovered.push(entry);
-                }
-                Err(_) => {
-                    guard.finish(None);
-                }
-            }
-        }
-        recovered
-    }
-
-    async fn reattach_detached_worker(&self, info: &DetachedWorkerInfo, worker_cfg: &DetachedWorkerConfig) -> Result<Arc<Tab>, TerminalError> {
-        let handle = ProcessHandle::from(info.tab_id.as_str());
-        self.wait_gone(&handle).await;
-        if self.is_disposed() {
-            return Err(TerminalError::Disposed);
-        }
-        let cwd = AbsPath::new(PathBuf::from(&info.cwd)).ok_or(TerminalError::InvalidCwd)?;
-        let cols = clamp_size(u32::from(info.cols), DEFAULT_COLS, 500);
-        let rows = clamp_size(u32::from(info.rows), DEFAULT_ROWS, 200);
-        let start = self.start_cursor(&info.tab_id, None);
-        let seq = self.created.fetch_add(1, Ordering::AcqRel) + 1;
-        let tab = Arc::new(Tab {
-            id: info.tab_id.clone(),
-            seq,
-            incarnation: self.spawned.fetch_add(1, Ordering::AcqRel) + 1,
-            handle: handle.clone(),
-            output: std::sync::OnceLock::new(),
-            shell: info.shell.clone(),
-            cwd: (!info.cwd.is_empty()).then(|| info.cwd.clone()),
-            state: Mutex::new(TabState {
-                buffer: ReplayBuffer::new(self.config.replay_limit, start),
-                input_mode: TerminalInputModeTracker::new(),
-                attention: AttentionScanner::default(),
-                scanner: Some(MarkerScanner::default()),
-                decoder: Utf8Decoder::default(),
-                activity: ActivityTracker::new(false),
-                exited: false,
-                paused_by: BTreeSet::new(),
-                size: (cols, rows),
-                emitted: 0,
-                order: None,
-                held_gen: 0,
-                held_timer: None,
-                flushing: false,
-            }),
-            pty_gate: Mutex::new(()),
-            flushed: Condvar::new(),
-            output_tx: watch::channel((start, false)).0,
-            events: Arc::clone(&self.config.events),
-            manager: self.manager.clone(),
-        });
-        let spawn = SpawnRequest {
-            handle: handle.clone(),
-            command: CommandSpec::Argv { program: info.shell.clone(), args: Vec::new() },
-            cwd,
-            env: EnvSpec { inherit: false, set: Vec::new(), remove: Vec::new() },
-            pty: Some(PtySize { cols, rows }),
-            stdin_piped: true,
-            output: OutputMode::Merged,
-            owner: ProcessOwner::TerminalTab { tab_id: TerminalTabId::from(info.tab_id.as_str()) },
-            time_limit: None,
-            no_child_processes: false,
-            sandbox: None,
-        };
-        let on_exit: ExitHook = {
-            let tab = Arc::clone(&tab);
-            Box::new(move |exit| tab.exited(exit))
-        };
-        let options = SpawnOptions {
-            ring_bytes: Some(self.config.replay_limit),
-            replays_after_exit: true,
-            filter: Some(Box::new(TabFilter::new(Arc::clone(&tab)))),
-            on_exit: Some(on_exit),
-            node_pty_exit: Some(NodePtyExit { runtime: tokio::runtime::Handle::current() }),
-            detached_worker: Some(DetachedWorkerMode::AttachOnly(worker_cfg.clone())),
-            #[cfg(feature = "scripted-shell")]
-            scripted_frames: false,
-        };
-        let (_, output) = self.manager.spawn_with_output(spawn, options).await.map_err(TerminalError::Process)?;
-        if tab.output.set(Arc::clone(&output)).is_err() {
-            unreachable!("a recovered tab's output is set by its own attach only");
-        }
-        if let Some(spawned) = &self.config.on_spawn {
-            let weak = Arc::downgrade(&tab);
-            spawned(SpawnedTerminal { id: &info.tab_id, terminal: self.terminal_of(&tab), output, order: Box::new(move || Tab::relay_order(&weak)) });
-        }
-        Ok(tab)
     }
 }
 
