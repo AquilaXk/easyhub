@@ -5,6 +5,7 @@ export const DEFAULT_MAX_PENDING_BYTES: number;
 export const DEFAULT_MAX_TRANSIENT_RETRIES: number;
 export const DEFAULT_RETRY_BASE_DELAY_MS: number;
 export const DEFAULT_RETRY_MAX_DELAY_MS: number;
+export const DEFAULT_DRAIN_TIMEOUT_MS: number;
 
 export class StdioOutputQueueOverflowError extends Error {
   code: 'ERR_STDIO_QUEUE_OVERFLOW';
@@ -19,6 +20,7 @@ export interface StdioOutputGuardOptions {
   maxTransientRetries?: number;
   retryBaseDelayMs?: number;
   retryMaxDelayMs?: number;
+  drainTimeoutMs?: number | null;
   sleep?: (ms: number) => Promise<void>;
 }
 

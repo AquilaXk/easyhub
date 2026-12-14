@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough, Writable } from 'node:stream';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -93,7 +94,7 @@ describe('stdio-output-guard', () => {
     const p2 = guard.writeFrame('frame-2\n');
     const p3 = guard.writeFrame('frame-3\n');
 
-    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 20));
     assert.deepEqual(order, ['write:frame-1']);
     assert.ok(releaseFirstDrain, 'first frame should wait on drain');
     releaseFirstDrain();
@@ -186,7 +187,9 @@ describe('stdio-output-guard', () => {
       (error) => error instanceof StdioOutputQueueOverflowError && error.code === 'ERR_STDIO_QUEUE_OVERFLOW'
     );
     blockedStdout.emit('drain');
-    await Promise.all([first, second]);
+    await first;
+    blockedStdout.emit('drain');
+    await second;
     boundedGuard.restore();
 
     // Queue byte limit overflow.
@@ -233,5 +236,76 @@ describe('stdio-output-guard', () => {
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }
+  });
+
+  it('handles real Node Writable callback errors and ended streams without unhandled error crashes', async () => {
+    const failing = new Writable({
+      autoDestroy: false,
+      write(_chunk, _enc, cb) {
+        const err = new Error('transient');
+        err.code = 'ENOBUFS';
+        cb(err);
+      },
+    });
+    const stderr = new PassThrough();
+    const guard = installStdioOutputGuard({
+      stdout: failing,
+      stderr,
+      consoleTarget: null,
+      maxTransientRetries: 1,
+      sleep: async () => {},
+    });
+    await assert.rejects(() => guard.writeFrame('hello\n'), { code: 'ENOBUFS' });
+    guard.restore();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const ended = new PassThrough();
+    ended.end();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const endedGuard = installStdioOutputGuard({ stdout: ended, stderr, consoleTarget: null });
+    await assert.rejects(() => endedGuard.writeFrame('after-end\n'), { code: 'ERR_STREAM_WRITE_AFTER_END' });
+    endedGuard.restore();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+
+  it('fails closed on drain timeout and defensively copies queued caller buffers', async () => {
+    const wedged = new FakeWritable({
+      onWrite(_buf, cb) {
+        if (typeof cb === 'function') cb();
+        return false; // Never emits drain.
+      },
+    });
+    const stderr = new FakeWritable();
+    const timeoutGuard = installStdioOutputGuard({
+      stdout: wedged,
+      stderr,
+      consoleTarget: null,
+      drainTimeoutMs: 25,
+    });
+    await assert.rejects(() => timeoutGuard.writeFrame('stuck\n'), { code: 'ETIMEDOUT' });
+    await timeoutGuard.flush();
+    timeoutGuard.restore();
+
+    let releaseDrain = null;
+    const stdout = new FakeWritable({
+      onWrite(buf, cb, stream) {
+        stream.chunks.push(buf);
+        if (typeof cb === 'function') cb();
+        if (stream.chunks.length === 1) {
+          releaseDrain = () => stream.emit('drain');
+          return false;
+        }
+        return true;
+      },
+    });
+    const copyGuard = installStdioOutputGuard({ stdout, stderr, consoleTarget: null });
+    const first = copyGuard.writeFrame('first\n');
+    const mutable = Buffer.from('original\n');
+    const second = copyGuard.writeFrame(mutable);
+    mutable.fill('X');
+    releaseDrain();
+    await Promise.all([first, second]);
+    assert.equal(stdout.text(), 'first\noriginal\n');
+    copyGuard.restore();
   });
 });

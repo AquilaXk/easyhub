@@ -20,8 +20,25 @@ export const DEFAULT_RETRY_BASE_DELAY_MS = 5;
 // WHY: caps per-retry backoff while draining transient kernel buffer pressure.
 export const DEFAULT_RETRY_MAX_DELAY_MS = 100;
 
+// WHY: bounds how long a single protocol frame waits for a stalled consumer to emit `drain`.
+export const DEFAULT_DRAIN_TIMEOUT_MS = 30_000;
+
 const TRANSIENT_ERROR_CODES = new Set(['ENOBUFS', 'EAGAIN', 'EWOULDBLOCK']);
-const STDOUT_CONSOLE_METHODS = ['log', 'info', 'debug', 'dir', 'table'];
+const STDOUT_CONSOLE_METHODS = [
+  'log',
+  'info',
+  'debug',
+  'dir',
+  'dirxml',
+  'table',
+  'count',
+  'countReset',
+  'timeLog',
+  'timeEnd',
+  'group',
+  'groupCollapsed',
+  'groupEnd',
+];
 
 export class StdioOutputQueueOverflowError extends Error {
   constructor(message) {
@@ -40,34 +57,63 @@ function isTransientWriteError(error) {
 }
 
 function toBuffer(data) {
-  if (Buffer.isBuffer(data)) return data;
+  // Defensive copy so mutating a caller-owned Buffer/Uint8Array while queued cannot corrupt frames.
+  if (Buffer.isBuffer(data)) return Buffer.from(data);
   if (typeof data === 'string') return Buffer.from(data, 'utf8');
-  if (data instanceof Uint8Array) return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  if (data instanceof Uint8Array) return Buffer.from(data);
   throw new TypeError('writeFrame expects a string, Buffer, or Uint8Array');
 }
 
-function attemptRawWrite(stdout, rawStdoutWrite, buffer) {
+function createClosedStreamError(stdout) {
+  if (stdout.destroyed) {
+    const err = new Error('protocol stdout stream was destroyed');
+    err.code = 'ERR_STREAM_DESTROYED';
+    return err;
+  }
+  const err = new Error('protocol stdout stream already ended');
+  err.code = 'ERR_STREAM_WRITE_AFTER_END';
+  return err;
+}
+
+function detachListener(emitter, event, listener) {
+  if (typeof emitter.off === 'function') {
+    emitter.off(event, listener);
+  } else if (typeof emitter.removeListener === 'function') {
+    emitter.removeListener(event, listener);
+  }
+}
+
+function attemptRawWrite(stdout, rawStdoutWrite, buffer, drainTimeoutMs, errorBridge) {
+  if (stdout.errored) {
+    return Promise.reject(stdout.errored);
+  }
+  if (stdout.destroyed || stdout.writableEnded) {
+    return Promise.reject(createClosedStreamError(stdout));
+  }
+
   return new Promise((resolve, reject) => {
     let settled = false;
+    let writeReturned = false;
     let callbackDone = false;
     let needsDrain = false;
     let drained = false;
+    let drainTimer = null;
 
     const cleanup = () => {
-      if (typeof stdout.off === 'function') {
-        stdout.off('drain', onDrain);
-        stdout.off('error', onError);
-        stdout.off('close', onClose);
-      } else if (typeof stdout.removeListener === 'function') {
-        stdout.removeListener('drain', onDrain);
-        stdout.removeListener('error', onError);
-        stdout.removeListener('close', onClose);
+      if (drainTimer !== null) {
+        clearTimeout(drainTimer);
+        drainTimer = null;
       }
+      if (errorBridge.active === onError) {
+        errorBridge.active = null;
+      }
+      detachListener(stdout, 'drain', onDrain);
+      detachListener(stdout, 'close', onClose);
     };
 
     const finishOk = () => {
       if (settled) return;
-      if (!callbackDone || (needsDrain && !drained)) return;
+      if (!writeReturned || !callbackDone || (needsDrain && !drained)) return;
       settled = true;
       cleanup();
       resolve();
@@ -99,6 +145,9 @@ function attemptRawWrite(stdout, rawStdoutWrite, buffer) {
 
     const onCallback = (error) => {
       if (error) {
+        // Node Writable emits the same error asynchronously via `emitErrorNT` after invoking
+        // the write callback; record it so the guard-level error listener absorbs that echo.
+        errorBridge.absorbedCallbackError = error;
         finishErr(error);
         return;
       }
@@ -106,16 +155,24 @@ function attemptRawWrite(stdout, rawStdoutWrite, buffer) {
       finishOk();
     };
 
+    errorBridge.active = onError;
     if (typeof stdout.on === 'function') {
       stdout.on('drain', onDrain);
-      stdout.on('error', onError);
       stdout.on('close', onClose);
     }
 
     try {
       const ok = rawStdoutWrite(buffer, onCallback);
+      writeReturned = true;
       if (ok === false) {
         needsDrain = true;
+        if (drainTimeoutMs !== null && !settled && !drained) {
+          drainTimer = setTimeout(() => {
+            const err = new Error(`protocol stdout drain timed out after ${drainTimeoutMs}ms`);
+            err.code = 'ETIMEDOUT';
+            finishErr(err);
+          }, drainTimeoutMs);
+        }
       } else {
         drained = true;
       }
@@ -143,6 +200,7 @@ export function installStdioOutputGuard({
   maxTransientRetries = DEFAULT_MAX_TRANSIENT_RETRIES,
   retryBaseDelayMs = DEFAULT_RETRY_BASE_DELAY_MS,
   retryMaxDelayMs = DEFAULT_RETRY_MAX_DELAY_MS,
+  drainTimeoutMs = DEFAULT_DRAIN_TIMEOUT_MS,
   sleep = defaultSleep,
 } = {}) {
   if (!stdout || typeof stdout.write !== 'function') {
@@ -159,6 +217,9 @@ export function installStdioOutputGuard({
   }
   if (!Number.isInteger(maxTransientRetries) || maxTransientRetries < 0) {
     throw new RangeError('maxTransientRetries must be a non-negative integer');
+  }
+  if (drainTimeoutMs !== null && (!Number.isInteger(drainTimeoutMs) || drainTimeoutMs < 1)) {
+    throw new RangeError('drainTimeoutMs must be a positive integer or null');
   }
 
   const rawStdoutWrite = stdout.write.bind(stdout);
@@ -201,6 +262,23 @@ export function installStdioOutputGuard({
     }
   };
 
+  const errorBridge = { active: null, absorbedCallbackError: null };
+  const onStreamError = (error) => {
+    if (errorBridge.active) {
+      errorBridge.active(error);
+      return;
+    }
+    if (errorBridge.absorbedCallbackError === error) {
+      errorBridge.absorbedCallbackError = null;
+      return;
+    }
+    // Absorb guard-owned stdout stream errors only while active; callers observe failures on writeFrame().
+  };
+  const hasStreamErrorListener = typeof stdout.on === 'function';
+  if (hasStreamErrorListener) {
+    stdout.on('error', onStreamError);
+  }
+
   const queue = [];
   let pendingBytes = 0;
   let pumping = false;
@@ -218,7 +296,7 @@ export function installStdioOutputGuard({
   async function writeWithRetry(buffer) {
     for (let attempt = 0; ; attempt += 1) {
       try {
-        await attemptRawWrite(stdout, rawStdoutWrite, buffer);
+        await attemptRawWrite(stdout, rawStdoutWrite, buffer, drainTimeoutMs, errorBridge);
         return;
       } catch (error) {
         if (!isTransientWriteError(error) || attempt >= maxTransientRetries) {
@@ -295,6 +373,16 @@ export function installStdioOutputGuard({
   function restore() {
     if (restored) return;
     restored = true;
+    if (hasStreamErrorListener) {
+      if (errorBridge.absorbedCallbackError !== null) {
+        process.nextTick(() => {
+          errorBridge.absorbedCallbackError = null;
+          detachListener(stdout, 'error', onStreamError);
+        });
+      } else {
+        detachListener(stdout, 'error', onStreamError);
+      }
+    }
     if (hasOwnStdoutWrite) {
       stdout.write = originalStdoutWrite;
     } else {
