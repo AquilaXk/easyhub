@@ -530,6 +530,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   const suggestion = useNextMessageSuggestion({
     sessionId: draftMode || agentMode ? undefined : sessionId,
     turnBusy,
+    typing: draft !== '' && btw.card === null,
     idle:
       draft === '' &&
       attachments.length === 0 &&
