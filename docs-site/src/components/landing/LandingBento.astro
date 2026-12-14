@@ -1,0 +1,124 @@
+---
+import { Image } from 'astro:assets';
+import desktopScreenshot from '../../assets/desktop.png';
+import { automationCommands, GLYPHS } from './landing-data';
+
+interface Props {
+	baseUrl: string;
+}
+
+const { baseUrl } = Astro.props;
+---
+
+<section class="lp-bento">
+	<h2 class="lp-bento-title">One workspace, the whole loop.</h2>
+	<div class="lp-grid">
+		<article class="lp-cell lp-cell-providers">
+			<h3>
+				<svg class="lp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+					<path d={GLYPHS.plug} />
+				</svg>
+				Mix models by role
+			</h3>
+			<p>
+				Bring the Claude, ChatGPT, Grok, or Muse Code subscription you already have, paste API keys, or run local models on your own GPU. Assign stronger models to planning and cheaper ones to search, edit, and review — with automatic fallbacks when usage limits hit.
+			</p>
+		</article>
+
+		<article class="lp-cell">
+			<h3>
+				<svg class="lp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+					<path d={GLYPHS.bolt} />
+				</svg>
+				Auto reasoning effort
+			</h3>
+			<p>
+				Each message and tool step gets the effort it needs, judged in ~0.1 s by a 150 MB model running locally on your CPU. On by default.
+				<a class="lp-cell-link" href={`${baseUrl}guides/auto-reasoning-effort/`}>Read more →</a>
+			</p>
+		</article>
+
+		<article class="lp-cell">
+			<h3>
+				<svg class="lp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+					<path d={GLYPHS.group} />
+				</svg>
+				Solo to Swarm
+			</h3>
+			<p>
+				Start in Solo for quick fixes or scale up to parallel workers and reviewers on large changes. Switch workflow or mode mid-conversation without losing context.
+			</p>
+		</article>
+
+		<article class="lp-cell lp-cell-picker">
+			<h3>
+				<svg class="lp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+					<path d={GLYPHS.layout} />
+				</svg>
+				Full desktop workspace
+			</h3>
+			<p>
+				Editor, integrated terminals, Git and GitHub workflows, structural code graph, file recovery, and dynamic language servers that start only when needed.
+			</p>
+			<Image
+				src={desktopScreenshot}
+				alt="EasyHub workflow sidebar and agent roster inside the desktop workspace"
+				loading="lazy"
+			/>
+		</article>
+
+		<article class="lp-cell">
+			<h3>
+				<svg class="lp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+					<path d={GLYPHS.bot} />
+				</svg>
+				Bots &amp; rooms
+			</h3>
+			<p>
+				Define your own bots with dedicated models, tools, and permissions, plus group rooms where they collaborate — and a representative bot above the composer.
+			</p>
+		</article>
+
+		<article class="lp-cell lp-cell-wide">
+			<h3>
+				<svg class="lp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+					<path d={GLYPHS.signal} />
+				</svg>
+				Works on its own — continue from your phone
+			</h3>
+			<p>
+				Goals, schedules, and webhooks keep work moving while you step away. Connect from mobile over an end-to-end encrypted WebRTC link, inspect live views, or work over SSH servers with zero pre-installation.
+				<a class="lp-cell-link" href={`${baseUrl}remote/remote-transport/`}>Direct transport →</a>
+			</p>
+		</article>
+
+		<article class="lp-cell">
+			<h3>
+				<svg class="lp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+					<path d={GLYPHS.monitor} />
+				</svg>
+				Beyond code
+			</h3>
+			<p>
+				Browser and desktop Computer Use with standing safety guards, Office and PDF document tools, web fetch, and image or video generation.
+				<a class="lp-cell-link" href={`${baseUrl}computer-use/computer-use-reliability/`}>Safety guards →</a>
+			</p>
+		</article>
+
+		<article class="lp-cell lp-cell-terminal">
+			<h3>
+				<svg class="lp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+					<path d={GLYPHS.code} />
+				</svg>
+				Inspectable context &amp; headless automation
+			</h3>
+			<p>
+				Run <code>/context</code> in the desktop app to inspect provider-measured tokens and compaction reserves, or invoke <code>easyhubd exec</code> from scripts and CI for clean, single-model runs.
+			</p>
+			<div class="lp-terminal">
+				<div class="lp-terminal-bar"><span>zsh</span></div>
+				<pre>{automationCommands.map((step) => (<code><span class="lp-prompt">$ </span>{step.command}<span class="lp-note">  # {step.comment}</span>{'\n'}</code>))}</pre>
+			</div>
+		</article>
+	</div>
+</section>

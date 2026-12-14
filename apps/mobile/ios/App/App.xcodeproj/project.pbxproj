@@ -18,6 +18,9 @@
 		7A1D0C01E2B34F56A0000021 /* EasyHubNativeBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A1D0C01E2B34F56A0000001 /* EasyHubNativeBridge.swift */; };
 		7A1D0C01E2B34F56A0000022 /* EasyHubViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A1D0C01E2B34F56A0000002 /* EasyHubViewController.swift */; };
 		7A1D0C01E2B34F56A0000051 /* EasyHubFileSave.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A1D0C01E2B34F56A0000050 /* EasyHubFileSave.swift */; };
+		7A1D0C01E2B34F56A0000053 /* EasyHubOriginPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A1D0C01E2B34F56A0000052 /* EasyHubOriginPolicy.swift */; };
+		7A1D0C01E2B34F56A0000055 /* EasyHubDownloadHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A1D0C01E2B34F56A0000054 /* EasyHubDownloadHandler.swift */; };
+		7A1D0C01E2B34F56A0000057 /* EasyHubPendingActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A1D0C01E2B34F56A0000056 /* EasyHubPendingActions.swift */; };
 		7A1D0C01E2B34F56A0000023 /* NativePushCrypto.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A1D0C01E2B34F56A0000004 /* NativePushCrypto.swift */; };
 		7A1D0C01E2B34F56A0000024 /* EasyHubKeychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A1D0C01E2B34F56A0000005 /* EasyHubKeychain.swift */; };
 		7A1D0C01E2B34F56A0000025 /* NotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A1D0C01E2B34F56A0000006 /* NotificationService.swift */; };
@@ -66,6 +69,9 @@
 		7A1D0C01E2B34F56A0000001 /* EasyHubNativeBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EasyHubNativeBridge.swift; sourceTree = "<group>"; };
 		7A1D0C01E2B34F56A0000002 /* EasyHubViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EasyHubViewController.swift; sourceTree = "<group>"; };
 		7A1D0C01E2B34F56A0000050 /* EasyHubFileSave.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EasyHubFileSave.swift; sourceTree = "<group>"; };
+		7A1D0C01E2B34F56A0000052 /* EasyHubOriginPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EasyHubOriginPolicy.swift; sourceTree = "<group>"; };
+		7A1D0C01E2B34F56A0000054 /* EasyHubDownloadHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EasyHubDownloadHandler.swift; sourceTree = "<group>"; };
+		7A1D0C01E2B34F56A0000056 /* EasyHubPendingActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EasyHubPendingActions.swift; sourceTree = "<group>"; };
 		7A1D0C01E2B34F56A0000003 /* App.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = App.entitlements; sourceTree = "<group>"; };
 		7A1D0C01E2B34F56A0000004 /* NativePushCrypto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativePushCrypto.swift; sourceTree = "<group>"; };
 		7A1D0C01E2B34F56A0000005 /* EasyHubKeychain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EasyHubKeychain.swift; sourceTree = "<group>"; };
@@ -150,6 +156,9 @@
 				7A1D0C01E2B34F56A0000001 /* EasyHubNativeBridge.swift */,
 				7A1D0C01E2B34F56A0000002 /* EasyHubViewController.swift */,
 				7A1D0C01E2B34F56A0000050 /* EasyHubFileSave.swift */,
+				7A1D0C01E2B34F56A0000052 /* EasyHubOriginPolicy.swift */,
+				7A1D0C01E2B34F56A0000054 /* EasyHubDownloadHandler.swift */,
+				7A1D0C01E2B34F56A0000056 /* EasyHubPendingActions.swift */,
 				7A1D0C01E2B34F56A0000003 /* App.entitlements */,
 				504EC30B1FED79650016851F /* Main.storyboard */,
 				504EC30E1FED79650016851F /* Assets.xcassets */,
@@ -322,6 +331,9 @@
 				7A1D0C01E2B34F56A0000021 /* EasyHubNativeBridge.swift in Sources */,
 				7A1D0C01E2B34F56A0000022 /* EasyHubViewController.swift in Sources */,
 				7A1D0C01E2B34F56A0000051 /* EasyHubFileSave.swift in Sources */,
+				7A1D0C01E2B34F56A0000053 /* EasyHubOriginPolicy.swift in Sources */,
+				7A1D0C01E2B34F56A0000055 /* EasyHubDownloadHandler.swift in Sources */,
+				7A1D0C01E2B34F56A0000057 /* EasyHubPendingActions.swift in Sources */,
 				7A1D0C01E2B34F56A0000023 /* NativePushCrypto.swift in Sources */,
 				7A1D0C01E2B34F56A0000024 /* EasyHubKeychain.swift in Sources */,
 			);

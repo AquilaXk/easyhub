@@ -2,158 +2,63 @@
 // the keepalive and wake probes, and the ways the socket ends (closed, recycled, parked for the desktop's return).
 import type { SentClaim, TransportSink, TransportWriter } from '../../../packages/protocol-client/src/index.ts';
 import {
-  RelayE2EEFrameTooLargeError,
+  CarrierDeparture,
+  createRemoteTransportPeer,
+  type RemoteTransportPeer,
+  remoteTransportOptIn,
+} from '../../desktop/src/renderer/remote-transport-peer.ts';
+import {
   createRelayE2EEClientHandshake,
   isRelayE2EEChallenge,
-  type RelayE2EEChannel,
   type RelayE2EEChallenge,
+  type RelayE2EEChannel,
   type RelayE2EEPairingMaterial,
 } from '../../desktop/src/shared/remote-e2ee.ts';
 import {
-  createRemoteTransportPeer,
-  remoteTransportOptIn,
-  CarrierDeparture,
-  type RemoteTransportPeer,
-} from '../../desktop/src/renderer/remote-transport-peer.ts';
-import {
   RELAY_DEFAULT_MAX_FRAME_BYTES,
-  RELAY_FRAME_TOO_LARGE,
-  RELAY_PAYLOAD_TOO_LARGE_CODE,
   readRelayUplinkCeilings,
-  relayPayloadTooLargeMessage,
 } from '../../desktop/src/shared/remote-payload-limit.ts';
 import { FRAME_NOT_SENT_MESSAGE } from '../../desktop/src/shared/remote-transport.ts';
 import type { RelayConnectorDeps, RelaySocket } from './relay-connector.ts';
+import { createSentReceipt, sealAndSendLegacyFrame } from './relay-session/outbound.ts';
+import {
+  CLOSE_DESKTOP_LEG_GONE,
+  CLOSE_HANDSHAKE_TIMEOUT,
+  CLOSE_NORMAL,
+  CLOSE_PHONE_ENDED,
+  CLOSE_PROTOCOL_ERROR,
+  type ConnectorState,
+  closeCategory,
+  closeParked,
+  extractResponseId,
+  HANDSHAKE_DEADLINE_MS,
+  KEEPALIVE_TICK_MS,
+  MAX_HANDSHAKE_RESTARTS,
+  monotonicNow,
+  OPEN_DEADLINE_MS,
+  PING,
+  PONG_DEADLINE_MS,
+  type ParkedSocket,
+  type RelaySessionInit,
+  requestMetaOf,
+  SILENCE_BEFORE_PING_MS,
+  timers,
+  WAKE_PROBE_MS,
+  WAKE_TRAFFIC_PROOF_MS,
+} from './relay-session/protocol.ts';
 
-/** A socket whose desktop leg went away while the relay kept it: the relay re-challenges it when the desktop returns, so the
- *  next open takes it over instead of dialing again. Frames that arrive meanwhile (the new challenge) wait in `inbox`. */
-export interface ParkedSocket {
-  readonly ws: RelaySocket;
-  readonly inbox: unknown[];
-  /** True when the relay parked this socket on `desktop-gone` (PC offline); false when parked on a replacement challenge. */
-  readonly offline?: boolean;
-}
-
-/** What the connector's sessions share: the transport peer and session that own the socket now, and the parked socket, if any. */
-export interface ConnectorState {
-  active: RemoteTransportPeer | null;
-  current: RelaySession | null;
-  parked: ParkedSocket | null;
-}
-
-/** Challenges a joining socket may answer again after its first one: each is one desktop leg replaced mid-handshake. */
-const MAX_HANDSHAKE_RESTARTS = 2;
-/** Socket opening and waiting for the E2EE handshake must finish within these; an offline-parked socket waits on the relay's hold. */
-const OPEN_DEADLINE_MS = 12_000;
-const HANDSHAKE_DEADLINE_MS = 10_000;
-const CLOSE_PROTOCOL_ERROR = 1002;
-const CLOSE_HANDSHAKE_TIMEOUT = 4408;
-export const CLOSE_NORMAL = 1000;
-/** The logical end of a session whose desktop leg went away while the relay kept the socket. */
-const CLOSE_DESKTOP_LEG_GONE = 1012;
-/** This page ended a socket for a reason of its own (keepalive, wake probe, failed view sync, a broken frame); the reason says which. */
-export const CLOSE_PHONE_ENDED = 4000;
-/** What a close frame may say. The frame is cleartext to the relay, and a caller's reason can carry feed ids or exception text
- *  (`feed gap on <feed>`, `reducer failed on <feed>: <error>`, `transport failed: <error>`): only its category leaves this page. */
-const CLOSE_CATEGORIES: readonly string[] = [
-  'background',
-  'aborted',
-  'frame failed',
-  'transport failed',
-  'keepalive timed out',
-  'wake probe unanswered',
-  'wake dial restarted',
-  'wake recycle',
-  'network changed',
-  'view sync failed',
-  'relay connection timed out',
-  'relay handshake timed out',
-  'feed gap',
-  'reducer failed',
-  'invalid json',
-  'frame is not an object',
-  'bad notification',
-  'response to unknown request',
-  'bad error body',
-  'core silent',
-  'feed restore failed',
-  'feed restore refused',
-  'handshake failed',
-  'encryption downgrade',
-  'version refused',
-  'attempt failed',
-  'connect timed out',
-  'abandoned',
-  'client closed',
-];
-export const closeCategory = (reason: string): string =>
-  CLOSE_CATEGORIES.find((c) => reason === c || reason.startsWith(`${c} `) || reason.startsWith(`${c}:`)) ?? 'other';
-/** Keepalive: the relay answers a cleartext `{"ping":1}` with `{"pong":1}`; a socket silent this long is probed, and one
- *  whose probe stays unanswered is recycled. */
-const KEEPALIVE_TICK_MS = 5_000;
-const SILENCE_BEFORE_PING_MS = 25_000;
-const PONG_DEADLINE_MS = 10_000;
-/** A foreground wake probes at once; frames still arriving this long after the probe prove a live leg, earlier ones may be a frozen page's backlog. */
-const WAKE_PROBE_MS = 2_500;
-export const WAKE_TRAFFIC_PROOF_MS = 1_000;
-const PING = '{"ping":1}';
-const textEncoder = new TextEncoder();
-const RPC_REQUEST_HEAD = /^\{"id":(0|-?[1-9]\d*|"(?:[^"\\]|\\.)*"),"method":"(?:[^"\\]|\\.)*"(?:,|\})/u;
-const RPC_REQUEST_HEAD_ALT = /^\{"method":"(?:[^"\\]|\\.)*","id":(0|-?[1-9]\d*|"(?:[^"\\]|\\.)*")(?:,|\})/u;
-const RPC_RESPONSE_HEAD = /^\{"id":(0|-?[1-9]\d*|"(?:[^"\\]|\\.)*"),"(?:result|error)":/u;
-
-function parseJsonIdToken(token: string): string | number {
-  return token.charCodeAt(0) === 34 ? (JSON.parse(token) as string) : Number(token);
-}
-
-/** Extracts JSON-RPC request identity without parsing multi-megabyte payloads on the hot path. */
-function requestMetaOf(text: string): { isRequest: boolean; id: unknown } {
-  const fast = RPC_REQUEST_HEAD.exec(text);
-  if (fast) return { isRequest: true, id: parseJsonIdToken(fast[1]) };
-  const alt = RPC_REQUEST_HEAD_ALT.exec(text);
-  if (alt) return { isRequest: true, id: parseJsonIdToken(alt[1]) };
-  if (text.startsWith('{"method":"') && !text.includes('"id"') && !text.includes('\\u')) {
-    return { isRequest: false, id: undefined };
-  }
-  const request = JSON.parse(text) as { id?: unknown; method?: unknown } | null;
-  const isRequest =
-    request !== null &&
-    (typeof request.id === 'number' || typeof request.id === 'string') &&
-    typeof request.method === 'string';
-  return { isRequest, id: isRequest ? request.id : undefined };
-}
-const monotonicNow = (): number => (typeof performance !== 'undefined' ? performance.now() : Date.now());
-
-const timers = {
-  setTimeout: (callback: () => void, ms: number): unknown => setTimeout(callback, ms),
-  clearTimeout: (handle: unknown): void => clearTimeout(handle as ReturnType<typeof setTimeout>),
+export {
+  CLOSE_NORMAL,
+  CLOSE_PHONE_ENDED,
+  type ConnectorState,
+  closeCategory,
+  closeParked,
+  type ParkedSocket,
+  type RelaySessionInit,
+  WAKE_TRAFFIC_PROOF_MS,
 };
 
-/** Closes the parked socket (if any) and forgets it; a code and reason are sent only when given. */
-export function closeParked(state: ConnectorState, code?: number, reason?: string): void {
-  const parked = state.parked;
-  if (!parked) return;
-  state.parked = null;
-  try {
-    if (code === undefined) parked.ws.close();
-    else parked.ws.close(code, reason);
-  } catch {
-    // already gone
-  }
-}
-
-export interface RelaySessionInit {
-  readonly state: ConnectorState;
-  readonly deps: RelayConnectorDeps;
-  readonly ws: RelaySocket;
-  readonly pairing: RelayE2EEPairingMaterial;
-  /** The parked socket this session takes over; its queued frames are replayed first. */
-  readonly reuse: ParkedSocket | null;
-  readonly sink: TransportSink;
-  /** Settle the open: the writer once the desktop's `e2ee-ready` is authenticated, an error if the socket ends first. */
-  readonly resolve: (writer: TransportWriter) => void;
-  readonly reject: (error: Error) => void;
-}
+const textEncoder = new TextEncoder();
 
 export class RelaySession {
   private readonly state: ConnectorState;
@@ -604,19 +509,8 @@ export class RelaySession {
   private deliverText(text: string): void {
     if (this.finished) return;
     if (this.inflight.size > 0) {
-      const responseMatch = RPC_RESPONSE_HEAD.exec(text);
-      if (responseMatch) {
-        this.inflight.delete(parseJsonIdToken(responseMatch[1]));
-      } else if (!text.startsWith('{"method":') && (text.includes('"id"') || text.includes('\\u'))) {
-        try {
-          const answered = JSON.parse(text) as { id?: unknown; method?: unknown } | null;
-          if (answered && answered.id !== undefined && answered.method === undefined) {
-            this.inflight.delete(answered.id);
-          }
-        } catch {
-          // Invalid JSON is forwarded to ProtocolClient, which closes with 1007.
-        }
-      }
+      const response = extractResponseId(text);
+      if (response.found) this.inflight.delete(response.id);
     }
     this.sink.frame(text);
   }
@@ -663,86 +557,39 @@ export class RelaySession {
     // "Left" is local departure: the frame handed to the carrier and the carrier's own buffer empty again (the socket's
     // `bufferedAmount`, or the peer's carrier), never the admission of the frame to a queue and never the core's answer.
     const { isRequest, id: requestId } = requestMetaOf(text);
-    let left: (() => void) | undefined;
-    let notLeft: ((error: Error) => void) | undefined;
-    if (isRequest && claim) {
-      const receipt = new Promise<void>((resolve, reject) => {
-        left = resolve;
-        notLeft = reject;
-      });
-      receipt.catch(() => {});
-      claim(receipt);
-    }
+    const receipt = createSentReceipt(isRequest, claim);
     // Sealing is asynchronous: chaining keeps wire order equal to send order.
     this.outbound = this.outbound
       .then(async () => {
         const channel = this.channel;
-        if (this.finished || !channel) return notLeft?.(new Error(FRAME_NOT_SENT_MESSAGE));
+        if (this.finished || !channel) return receipt.notLeft?.(new Error(FRAME_NOT_SENT_MESSAGE));
         if (isRequest) this.inflight.add(requestId);
         if (this.peer) {
           // Admission resolves here, so later frames keep their order; the departure follows on its own.
           const { departed } = this.peer.sendDepartingSerialized
             ? await this.peer.sendDepartingSerialized(text)
             : await this.peer.sendDeparting(JSON.parse(text));
-          if (left) void departed.then(left, (error: unknown) => notLeft?.(error as Error));
-        } else {
-          const limit = this.binaryFrames ? this.legacyCeilings.binary : this.legacyCeilings.text;
-          let sealed: string | Uint8Array<ArrayBuffer>;
-          try {
-            sealed = this.binaryFrames
-              ? await channel.encryptSerializedBinary(text, limit)
-              : await channel.encryptSerializedJson(text, limit);
-          } catch (error) {
-            if (error instanceof RelayE2EEFrameTooLargeError) {
-              if (isRequest) this.inflight.delete(requestId);
-              if (this.finished) return notLeft?.(new Error(FRAME_NOT_SENT_MESSAGE));
-              const message = relayPayloadTooLargeMessage({
-                bytes: error.wireBytes,
-                limit: error.limit,
-                callId: null,
-                scope: 'unknown',
-              });
-              notLeft?.(new Error(message));
-              if (isRequest) {
-                this.sink.frame(
-                  JSON.stringify({
-                    id: requestId,
-                    error: {
-                      code: -32000,
-                      message,
-                      data: {
-                        reason: 'domainError',
-                        domain: 'relay',
-                        code: RELAY_PAYLOAD_TOO_LARGE_CODE,
-                        message,
-                        detail: { bytes: error.wireBytes, limit: error.limit },
-                      },
-                    },
-                  })
-                );
-              }
-              if (!this.finished) {
-                this.deps.resyncHint?.({
-                  resync: 1,
-                  error: RELAY_FRAME_TOO_LARGE,
-                  bytes: error.wireBytes,
-                  limit: error.limit,
-                });
-              }
-              return;
-            }
-            throw error;
-          }
-          // The leg may have ended while the frame was sealing: it never reaches the relay, and its call is not told it left.
-          if (this.finished) return notLeft?.(new Error(FRAME_NOT_SENT_MESSAGE));
-          this.sendPlain(sealed);
-          if (left) {
-            void this.wsDeparture.since(this.wsDeparture.position()).then(left, (error: unknown) => notLeft?.(error as Error));
-          }
+          if (receipt.left) void departed.then(receipt.left, (error: unknown) => receipt.notLeft?.(error as Error));
+          return;
         }
+        await sealAndSendLegacyFrame({
+          channel,
+          binaryFrames: this.binaryFrames,
+          ceilings: this.legacyCeilings,
+          text,
+          isRequest,
+          requestId,
+          inflight: this.inflight,
+          sink: this.sink,
+          deps: this.deps,
+          wsDeparture: this.wsDeparture,
+          isFinished: () => this.finished,
+          sendPlain: (data) => this.sendPlain(data),
+          receipt,
+        });
       })
       .catch((error: unknown) => {
-        notLeft?.(error instanceof Error ? error : new Error(String(error)));
+        receipt.notLeft?.(error instanceof Error ? error : new Error(String(error)));
         this.fail(CLOSE_PROTOCOL_ERROR, 'frame failed');
       });
   }

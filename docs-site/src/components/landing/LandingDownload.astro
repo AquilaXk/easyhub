@@ -1,0 +1,87 @@
+---
+import { siApple, siLinux } from 'simple-icons';
+import { GLYPHS } from './landing-data';
+
+interface Props {
+	baseUrl: string;
+	releasesPageUrl: string;
+}
+
+const { baseUrl, releasesPageUrl } = Astro.props;
+---
+
+<section class="lp-download" id="download">
+	<h2 class="lp-download-title">Download EasyHub</h2>
+	<p class="lp-download-sub">Full desktop workspace for Windows, macOS, and Linux. Install, sign in, and start coding with zero config files.</p>
+	<p class="lp-download-version">
+		<span data-lp-version-wrap hidden>Latest release <span data-lp-version></span></span>
+	</p>
+	<div class="lp-dl-grid">
+		<article class="lp-dl-card" data-platform="macos">
+			<svg class="lp-dl-mark" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+				<path d={siApple.path} />
+			</svg>
+			<h3>macOS</h3>
+			<p class="lp-dl-meta">Apple Silicon (M1 and later) · .dmg</p>
+			<div class="lp-dl-actions">
+				<a class="lp-dl-btn" data-lp-asset="macArm64" href={releasesPageUrl}>
+					<svg class="lp-dl-btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+						<path d={GLYPHS.download} />
+					</svg>
+					Download<span class="lp-dl-btn-fmt">arm64 .dmg</span>
+				</a>
+				<a class="lp-dl-alt" data-lp-asset="macX64" href={releasesPageUrl}>Intel Mac (.dmg)</a>
+			</div>
+			<p class="lp-dl-reco">Recommended for your system</p>
+		</article>
+
+		<article class="lp-dl-card" data-platform="windows">
+			<svg class="lp-dl-mark" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+				<path d={GLYPHS.windows} />
+			</svg>
+			<h3>Windows</h3>
+			<p class="lp-dl-meta">x64 · .exe · Local GPU provider supported</p>
+			<p class="lp-dl-note">If SmartScreen appears, choose More info → Run anyway.</p>
+			<div class="lp-dl-actions">
+				<a class="lp-dl-btn" data-lp-asset="winX64" href={releasesPageUrl}>
+					<svg class="lp-dl-btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+						<path d={GLYPHS.download} />
+					</svg>
+					Download<span class="lp-dl-btn-fmt">.exe</span>
+				</a>
+			</div>
+			<p class="lp-dl-reco">Recommended for your system</p>
+		</article>
+
+		<article class="lp-dl-card" data-platform="linux">
+			<svg class="lp-dl-mark" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+				<path d={siLinux.path} />
+			</svg>
+			<h3>Linux</h3>
+			<p class="lp-dl-meta" data-lp-linux-meta>x86_64 · .AppImage</p>
+			<div class="lp-dl-actions">
+				<a class="lp-dl-btn" data-lp-asset="linuxAppImage" href={releasesPageUrl}>
+					<svg class="lp-dl-btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+						<path d={GLYPHS.download} />
+					</svg>
+					Download<span class="lp-dl-btn-fmt" data-lp-linux-fmt>.AppImage</span>
+				</a>
+				<a class="lp-dl-alt" data-lp-asset="linuxDeb" href={releasesPageUrl}>.deb package (x64)</a>
+			</div>
+			<p class="lp-dl-reco">Recommended for your system</p>
+		</article>
+	</div>
+
+	<details class="lp-dl-more" hidden>
+		<summary>Other platforms</summary>
+		<div class="lp-dl-more-grid"></div>
+	</details>
+
+	<p class="lp-dl-foot">
+		Need headless automation?
+		<code>easyhubd exec --provider openai-oauth --model gpt-5.6-sol "fix tests"</code>
+		<a href={`${baseUrl}getting-started/`}>Getting started</a>
+		<a href={releasesPageUrl}>All releases &amp; ARM64 builds</a>
+		<a href={`${baseUrl}reference/development/`}>Development guide</a>
+	</p>
+</section>

@@ -3,7 +3,7 @@
 - Publish the `effort-judge-v7` model release assets (`model.onnx`, `tokenizer.json`, `calibration.json` referenced by `src/runtime/effort-judge/model-manifest.json`) and set repository variable `CHECK_EFFORT_JUDGE=true` when shipping the effort-judge model.
 - Keep the push Release Gate on `main` green so a Deploy reuses its verdict (the gate proof) and runs only the release jobs instead of the whole 2-3 hour gate.
 - Run a Deploy rehearsal (`rehearsal=true`) before each release that changes the release workflows or native assets; it publishes nothing.
-- Compile-verify `EasyHubDownloadHandler` in `apps/mobile/ios/App/App/EasyHubNativeBridge.swift` in Xcode once Apple signing is set up.
+- Compile-verify `EasyHubDownloadHandler` in `apps/mobile/ios/App/App/EasyHubDownloadHandler.swift` in Xcode once Apple signing is set up.
 - Give the darwin-x64 lanes a new runner before GitHub retires `macos-15-intel` (`release.yml:781,796`, `build-runtime.yml:109`, and `smoke-runtime.yml:51`).
 - Add the Apple (`MAC_CERTIFICATE_*`, `APPLE_API_*`, `IOS_DIST_*`) and Firebase secrets, then ship the mobile apps with Deploy `mobile=auto`; the first release skips mobile and packages macOS unsigned.
 - Add `NPM_TOKEN` to publish the npm package.
@@ -19,7 +19,6 @@
 ## Code readability & maintainability
 
 - Break up `packages/protocol-client/src/client.ts` (2,524 lines) by responsibility once `remote-protocol-chat-{live,refusals}.core` fixtures can be re-recorded on Windows (its exact SHA-256 is pinned in both fixture manifests alongside `service-route.ts`).
-- Split oversized Node runtime, workflow, relay, mobile, and docs-site modules by responsibility: `src/lib/keychain-cjs.cjs` (1,497 lines — separate macOS/Windows/Linux backends and cache), `src/runtime/shared/config.mjs` (1,149 lines), `src/runtime/office/portable/text-metrics.mjs` (812 lines), `packages/workflows/src/{engine.ts (902), expr.ts (860)}`, `apps/relay/{server.mjs (886), lib/relay-transport.mjs (733), lib/relay-legs.mjs (677)}`, `apps/mobile/src/{phone-boot.ts (762), relay-session.ts (702)}`, `apps/mobile/android/app/src/main/java/io/easyhub/app/{EasyHubAppUpdater.java (891), EasyHubFileSave.java (542)}`, `apps/mobile/ios/App/App/EasyHubNativeBridge.swift` (566 lines), and `docs-site/src/{components/Header.astro (1,488), components/Landing.astro (946), styles/site-theme.css (1,651)}` (extracting navigation data, client scripts, and scoped CSS).
 
 ## Developer experience (DX)
 

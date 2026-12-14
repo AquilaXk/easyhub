@@ -1,0 +1,300 @@
+---
+import HeaderThemeToggle from './HeaderThemeToggle.astro';
+import type { NavSection } from './nav-data';
+
+interface Props {
+	quickStartLink: { label: string; href: string };
+	navSections: NavSection[];
+}
+
+const { quickStartLink, navSections } = Astro.props;
+---
+
+<div class="lp-menu print:hidden">
+	<button
+		type="button"
+		class="lp-menu-btn"
+		aria-haspopup="true"
+		aria-expanded="false"
+		aria-controls="lp-menu-panel"
+		aria-label="Menu"
+	>
+		<span class="burger" aria-hidden="true"><span></span><span></span></span>
+	</button>
+	<div class="lp-menu-panel" id="lp-menu-panel">
+		<a class="lp-menu-contrib" href={quickStartLink.href} style="--i:0">
+			{quickStartLink.label}
+			<span aria-hidden="true">→</span>
+		</a>
+		{navSections.map((section, idx) => (
+			<details class="lp-menu-group" style={`--i:${idx + 1}`}>
+				<summary>
+					<span>{section.label}</span>
+					<svg viewBox="0 0 16 16" width="18" height="18" fill="none" aria-hidden="true">
+						<path d="M3.5 6l4.5 4.5L12.5 6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+					</svg>
+				</summary>
+				<div class="lp-menu-region">
+					<ul>
+						{section.entries.map((entry) => (
+							<li>
+								<a href={entry.href}>
+									<span class="nav-tile" aria-hidden="true">
+										<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+											<path d={entry.glyph} />
+										</svg>
+									</span>
+									{entry.label}
+								</a>
+							</li>
+						))}
+					</ul>
+					{section.footerLink && (
+						<a class="lp-menu-more" href={section.footerLink.href}>
+							{section.footerLink.label} <span aria-hidden="true">→</span>
+						</a>
+					)}
+				</div>
+			</details>
+		))}
+		<div class="lp-menu-theme" style={`--i:${navSections.length + 1}`}>
+			<HeaderThemeToggle />
+		</div>
+	</div>
+</div>
+
+<style>
+	/* ---- mobile splash drawer ---- */
+	.lp-menu {
+		display: none;
+		flex-shrink: 0;
+	}
+
+	@media (max-width: 71.99rem) {
+		.lp-menu {
+			display: block;
+		}
+	}
+
+	.lp-menu-btn {
+		position: relative;
+		z-index: 2;
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 2.25rem;
+		height: 2.25rem;
+		min-width: 44px;
+		min-height: 44px;
+		border: 0;
+		border-radius: 0.75rem;
+		background: transparent;
+		color: var(--sl-color-white);
+		cursor: pointer;
+		transition: background-color 0.15s;
+	}
+
+	.lp-menu-btn:hover {
+		background-color: color-mix(in srgb, var(--sl-color-white) 8%, transparent);
+	}
+
+	.lp-menu-btn:focus-visible {
+		outline: 2px solid var(--sl-color-accent);
+		outline-offset: 2px;
+	}
+
+	@media (max-width: 49.99rem) {
+		.lp-menu-btn {
+			width: 44px;
+			height: 44px;
+		}
+	}
+
+	.burger {
+		position: relative;
+		display: block;
+		width: 1rem;
+		height: 10px;
+	}
+
+	.burger > span {
+		position: absolute;
+		left: 0;
+		width: 100%;
+		height: 2px;
+		border-radius: 999px;
+		background: currentColor;
+		transition:
+			top 0.3s cubic-bezier(0.22, 1, 0.36, 1),
+			transform 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+	}
+
+	.burger > span:first-child {
+		top: 0;
+	}
+
+	.burger > span:last-child {
+		top: calc(100% - 2px);
+	}
+
+	.lp-menu-btn[aria-expanded='true'] .burger > span:first-child {
+		top: 4px;
+		transform: rotate(45deg);
+	}
+
+	.lp-menu-btn[aria-expanded='true'] .burger > span:last-child {
+		top: 4px;
+		transform: rotate(-45deg);
+	}
+
+	.lp-menu-panel {
+		position: fixed;
+		inset: 0;
+		z-index: -1;
+		overflow-y: auto;
+		padding: calc(var(--sl-nav-height) + 1rem) 1.25rem 2rem;
+		background-color: var(--sl-color-black);
+		opacity: 0;
+		visibility: hidden;
+		translate: 0 -12px;
+		transition:
+			opacity 0.25s cubic-bezier(0.55, 0, 1, 0.45),
+			translate 0.25s cubic-bezier(0.55, 0, 1, 0.45),
+			visibility 0s linear 0.25s;
+	}
+
+	.lp-menu:has(> .lp-menu-btn[aria-expanded='true']) .lp-menu-panel {
+		opacity: 1;
+		visibility: visible;
+		translate: 0 0;
+		transition:
+			opacity 0.4s cubic-bezier(0.22, 1, 0.36, 1),
+			translate 0.4s cubic-bezier(0.22, 1, 0.36, 1),
+			visibility 0s;
+	}
+
+	.lp-menu-group,
+	.lp-menu-contrib,
+	.lp-menu-theme {
+		border-bottom: 1px solid var(--sl-color-gray-5);
+		opacity: 0;
+		translate: 0 14px;
+		transition: opacity 0.15s, translate 0s 0.15s;
+	}
+
+	.lp-menu-theme {
+		padding-block: 0.75rem;
+		border-bottom: 0;
+	}
+
+	@media (min-width: 50rem) {
+		.lp-menu-theme {
+			display: none;
+		}
+	}
+
+	.lp-menu:has(> .lp-menu-btn[aria-expanded='true']) :is(.lp-menu-group, .lp-menu-contrib, .lp-menu-theme) {
+		opacity: 1;
+		translate: 0 0;
+		transition:
+			opacity 0.4s cubic-bezier(0.22, 1, 0.36, 1) calc(0.08s + var(--i) * 0.05s),
+			translate 0.4s cubic-bezier(0.22, 1, 0.36, 1) calc(0.08s + var(--i) * 0.05s);
+	}
+
+	.lp-menu-group > summary,
+	.lp-menu-contrib {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		min-height: 44px;
+		padding: 1rem 0;
+		color: var(--sl-color-white);
+		font-size: 1.5rem;
+		font-weight: 500;
+		letter-spacing: -0.02em;
+		text-decoration: none;
+		list-style: none;
+		cursor: pointer;
+	}
+
+	.lp-menu-group > summary::-webkit-details-marker {
+		display: none;
+	}
+
+	.lp-menu-group > summary svg {
+		color: var(--sl-color-gray-3);
+		transition: transform 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+	}
+
+	.lp-menu-group[open] > summary svg {
+		transform: rotate(180deg);
+	}
+
+	.lp-menu-contrib > span {
+		color: var(--sl-color-gray-3);
+		font-size: 1rem;
+	}
+
+	.lp-menu-region {
+		display: grid;
+		grid-template-rows: 0fr;
+		transition: grid-template-rows 0.4s cubic-bezier(0.22, 1, 0.36, 1);
+	}
+
+	.lp-menu-group[open] .lp-menu-region {
+		grid-template-rows: 1fr;
+	}
+
+	.lp-menu-region > ul {
+		min-height: 0;
+		overflow: hidden;
+		list-style: none;
+		margin: 0;
+		padding: 0 0 0.75rem;
+	}
+
+	.lp-menu-region a {
+		display: flex;
+		align-items: center;
+		gap: 0.75rem;
+		min-height: 44px;
+		padding: 0.5rem;
+		margin-inline: -0.5rem;
+		border-radius: 0.5rem;
+		color: var(--sl-color-white);
+		font-size: var(--sl-text-sm);
+		font-weight: 500;
+		text-decoration: none;
+		transition: background-color 0.15s;
+	}
+
+	.lp-menu-region .lp-menu-more {
+		display: flex;
+		align-items: center;
+		gap: 0.375rem;
+		min-height: 44px;
+		margin-bottom: 0.75rem;
+		color: var(--sl-color-gray-3);
+		font-size: var(--sl-text-sm);
+		font-weight: 500;
+		text-decoration: none;
+	}
+
+	.lp-menu-region a:hover,
+	.lp-menu-region a:focus-visible {
+		background-color: color-mix(in srgb, var(--sl-color-white) 5%, transparent);
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.lp-menu-panel,
+		.lp-menu-group,
+		.lp-menu-group > summary svg,
+		.lp-menu-contrib,
+		.lp-menu-theme,
+		.lp-menu-region,
+		.burger > span {
+			transition: none !important;
+			translate: none !important;
+		}
+	}
+</style>

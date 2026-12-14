@@ -1,0 +1,315 @@
+---
+import type { NavSection } from './nav-data';
+
+interface Props {
+	quickStartLink: { label: string; href: string };
+	navSections: NavSection[];
+}
+
+const { quickStartLink, navSections } = Astro.props;
+---
+
+<nav class="glass-nav print:hidden" aria-label="Main navigation">
+	<span class="nav-top-hl" aria-hidden="true"></span>
+	<ul>
+		<li class="nav-item">
+			<a class="nav-link" href={quickStartLink.href}>{quickStartLink.label}</a>
+		</li>
+		{
+			navSections.map((section, idx) => (
+				<li class="nav-item">
+					<button
+						type="button"
+						class="nav-link"
+						aria-haspopup="true"
+						aria-expanded="false"
+						aria-controls={`nav-drop-${idx}`}
+					>
+						{section.label}
+						<svg viewBox="0 0 16 16" width="10" height="10" fill="none" aria-hidden="true">
+							<path d="M3.5 6l4.5 4.5L12.5 6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+						</svg>
+					</button>
+					<div class="nav-drop" id={`nav-drop-${idx}`}>
+						<div class="nav-panel">
+							<span class="nav-hl" aria-hidden="true"></span>
+							<p class="nav-drop-head" aria-hidden="true">{section.label}</p>
+							<ul>
+								{section.entries.map((entry) => (
+									<li>
+										<a href={entry.href}>
+											<span class="nav-tile" aria-hidden="true">
+												<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+													<path d={entry.glyph} />
+												</svg>
+											</span>
+											<span class="nav-row-label">{entry.label}</span>
+											<svg class="nav-arrow" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+												<path d="M3 8h10M9 4l4 4-4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+											</svg>
+										</a>
+									</li>
+								))}
+							</ul>
+							{section.footerLink && (
+								<a class="nav-more" href={section.footerLink.href}>
+									<span>{section.footerLink.label}</span>
+									<svg class="nav-arrow" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+										<path d="M3 8h10M9 4l4 4-4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+									</svg>
+								</a>
+							)}
+						</div>
+					</div>
+				</li>
+			))
+		}
+	</ul>
+</nav>
+
+<style>
+	/* ---- desktop dropdown navigation ---- */
+	.glass-nav {
+		display: none;
+	}
+
+	@media (min-width: 72rem) {
+		.glass-nav {
+			display: block;
+			position: relative;
+		}
+		.glass-nav > ul {
+			display: flex;
+			align-items: center;
+			gap: 0.125rem;
+			list-style: none;
+			margin: 0;
+			padding: 0;
+			position: relative;
+			z-index: 1;
+		}
+		.nav-item {
+			position: relative;
+		}
+		.nav-link {
+			display: inline-flex;
+			align-items: center;
+			gap: 0.25rem;
+			height: 2.25rem;
+			padding: 0 0.55rem;
+			border: 0;
+			border-radius: 0.75rem;
+			background: transparent;
+			color: color-mix(in srgb, var(--sl-color-white) 80%, transparent);
+			font: inherit;
+			font-size: clamp(0.78rem, 0.85vw, 0.84rem);
+			font-weight: 500;
+			line-height: 1;
+			text-decoration: none;
+			white-space: nowrap;
+			cursor: pointer;
+			transition: color 0.2s;
+		}
+		.nav-link svg {
+			width: 14px;
+			height: 14px;
+			opacity: 0.5;
+			transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+		}
+		.nav-item:hover .nav-link,
+		.nav-item:focus-within .nav-link {
+			color: var(--sl-color-white);
+		}
+		.nav-item:hover:not([data-nav-dismissed]) .nav-link svg,
+		.nav-item:focus-within:not([data-nav-dismissed]) .nav-link svg,
+		.nav-link[aria-expanded='true'] svg {
+			transform: rotate(180deg);
+		}
+
+		.nav-drop {
+			position: absolute;
+			top: 100%;
+			left: 0;
+			padding-top: 0.5rem;
+			opacity: 0;
+			visibility: hidden;
+			translate: 0 -4px;
+			z-index: var(--sl-z-index-navbar);
+			transition:
+				opacity 0.15s cubic-bezier(0.55, 0, 1, 0.45) 0.12s,
+				translate 0.15s cubic-bezier(0.55, 0, 1, 0.45) 0.12s,
+				visibility 0s linear 0.27s;
+		}
+		.nav-item:hover:not([data-nav-dismissed]) .nav-drop,
+		.nav-item:focus-within:not([data-nav-dismissed]) .nav-drop,
+		.nav-item:has(> .nav-link[aria-expanded='true']) .nav-drop {
+			opacity: 1;
+			visibility: visible;
+			translate: 0 0;
+			transition:
+				opacity 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+				translate 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+				visibility 0s;
+		}
+
+		.nav-panel {
+			position: relative;
+			width: 19rem;
+			max-height: max(0px, calc(100dvh - var(--sl-nav-height) - 1.5rem));
+			overflow-y: auto;
+			overscroll-behavior: contain;
+			padding: 0.5rem;
+			border: 1px solid color-mix(in srgb, var(--sl-color-white) 9%, transparent);
+			border-radius: 1rem;
+			background-color: var(--eh-glass-panel, canvas);
+			backdrop-filter: blur(24px) saturate(1.4);
+			-webkit-backdrop-filter: blur(24px) saturate(1.4);
+			box-shadow:
+				0 1px 0 0 color-mix(in srgb, var(--sl-color-white) 6%, transparent) inset,
+				0 24px 48px -20px rgba(16, 42, 67, 0.35);
+		}
+		.nav-drop-head {
+			margin: 0;
+			padding: 0.5rem 0.625rem 0.625rem;
+			color: var(--sl-color-gray-3);
+			font-size: 0.6875rem;
+			font-weight: 600;
+			letter-spacing: 0.08em;
+			text-transform: uppercase;
+		}
+		.nav-panel ul {
+			display: grid;
+			gap: 0.125rem;
+			list-style: none;
+			margin: 0;
+			padding: 0;
+		}
+		.nav-panel a {
+			display: flex;
+			align-items: center;
+			gap: 0.75rem;
+			padding: 0.4375rem 0.625rem 0.4375rem 0.4375rem;
+			border-radius: 0.75rem;
+			color: var(--sl-color-white);
+			font-size: var(--sl-text-sm);
+			font-weight: 500;
+			line-height: 1.25rem;
+			text-decoration: none;
+			transition: background-color 0.2s;
+		}
+		.nav-panel ul,
+		.nav-panel .nav-drop-head,
+		.nav-more {
+			position: relative;
+			z-index: 1;
+		}
+		.nav-panel a:focus-visible {
+			outline: 2px solid var(--eh-ring, #3b82f6);
+			outline-offset: -2px;
+		}
+
+		.nav-hl,
+		.nav-top-hl {
+			position: absolute;
+			top: 0;
+			left: 0;
+			width: var(--hl-w, 0);
+			height: var(--hl-h, 0);
+			border-radius: 0.75rem;
+			pointer-events: none;
+			opacity: 0;
+			transform: translate(var(--hl-x, 0), var(--hl-y, 0));
+		}
+		.nav-hl {
+			z-index: 0;
+			background: linear-gradient(
+				180deg,
+				color-mix(in srgb, var(--sl-color-white) 9%, transparent),
+				color-mix(in srgb, var(--sl-color-white) 4%, transparent)
+			);
+			box-shadow:
+				inset 0 0 0 1px color-mix(in srgb, var(--sl-color-white) 9%, transparent),
+				inset 0 1px 0 color-mix(in srgb, var(--sl-color-white) 10%, transparent);
+			transition:
+				transform 0.38s cubic-bezier(0.22, 1, 0.36, 1),
+				width 0.38s cubic-bezier(0.22, 1, 0.36, 1),
+				height 0.38s cubic-bezier(0.22, 1, 0.36, 1),
+				opacity 0.2s ease;
+		}
+		.nav-top-hl {
+			background: color-mix(in srgb, var(--sl-color-white) 7%, transparent);
+			transition:
+				transform 0.35s cubic-bezier(0.22, 1, 0.36, 1),
+				width 0.35s cubic-bezier(0.22, 1, 0.36, 1),
+				opacity 0.2s ease;
+		}
+		.nav-hl[data-snap],
+		.nav-top-hl[data-snap] {
+			transition: opacity 0.2s ease;
+		}
+		.nav-hl[data-on],
+		.nav-top-hl[data-on] {
+			opacity: 1;
+		}
+
+		.nav-more {
+			display: flex;
+			align-items: center;
+			justify-content: space-between;
+			margin: 0.375rem 0 0;
+			padding: 0.625rem 0.625rem 0.5rem;
+			border-top: 1px solid color-mix(in srgb, var(--sl-color-white) 8%, transparent);
+			border-radius: 0 0 0.75rem 0.75rem;
+			color: var(--sl-color-gray-3);
+			font-size: 0.8125rem;
+			font-weight: 500;
+			text-decoration: none;
+			transition: color 0.2s;
+		}
+		.nav-more:hover,
+		.nav-more:focus-visible {
+			color: var(--sl-color-white);
+		}
+		.nav-more .nav-arrow {
+			opacity: 1;
+			translate: 0 0;
+		}
+		.nav-more:hover .nav-arrow {
+			translate: 3px 0;
+		}
+
+		.nav-row-label {
+			flex: 1;
+			min-width: 0;
+			overflow: hidden;
+			text-overflow: ellipsis;
+			white-space: nowrap;
+		}
+		.nav-arrow {
+			flex: none;
+			width: 0.875rem;
+			height: 0.875rem;
+			color: var(--sl-color-gray-3);
+			opacity: 0;
+			translate: -4px 0;
+			transition:
+				opacity 0.25s cubic-bezier(0.22, 1, 0.36, 1),
+				translate 0.25s cubic-bezier(0.22, 1, 0.36, 1);
+		}
+		.nav-panel a:hover .nav-arrow,
+		.nav-panel a:focus-visible .nav-arrow {
+			opacity: 1;
+			translate: 0 0;
+		}
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.nav-link svg,
+		.nav-drop,
+		.nav-hl,
+		.nav-top-hl,
+		.nav-arrow {
+			transition: none !important;
+		}
+	}
+</style>

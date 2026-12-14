@@ -5,10 +5,7 @@ import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
-import android.content.pm.Signature;
-import android.content.pm.SigningInfo;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
@@ -16,38 +13,24 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 import androidx.core.content.FileProvider;
-import androidx.core.content.pm.PackageInfoCompat;
-import java.io.ByteArrayOutputStream;
+import io.easyhub.app.AppUpdateReleaseLookup.Release;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.IOException;
-import java.io.InputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.util.Arrays;
-import java.util.HashSet;
-import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
  * Android self-update behind the native bridge: the APK is a GitHub Release
- * asset on `mobile-v*` tags. This class looks the release up (same selection as
- * the old JS check), downloads it with the system DownloadManager into the
- * app-specific `updates/` folder, verifies it (size, SHA-256 when GitHub
- * published one, package name, higher versionCode, same signing certificates)
- * and hands it to the system package installer. The download URL only ever
- * comes from the release lookup here, never from the web page. State is
- * persisted, so a download survives process death; every change calls
+ * asset on `mobile-v*` tags. Release lookup and version selection live in
+ * {@link AppUpdateReleaseLookup}; APK verification and cleanup live in
+ * {@link AppUpdateVerifier}. This class owns the persisted state machine,
+ * DownloadManager lifecycle, and package-installer handoff. Every change calls
  * `onChange` (the web app listens for `easyhubnativeupdate`).
  *
  * Statuses: idle, checking, up-to-date, available, downloading, ready,
@@ -62,22 +45,9 @@ final class EasyHubAppUpdater {
   private static final String PREF_DISMISSED = "dismissed_version";
   private static final String PREF_AUTO = "auto_download";
   private static final String PREF_AUTO_BLOCKED = "auto_blocked_version";
-
-  private static final String RELEASES_API = "https://api.github.com/repos/AquilaXk/easyhub/releases?per_page=20";
-  private static final String DOWNLOAD_PREFIX = "https://github.com/AquilaXk/easyhub/releases/download/";
-  private static final String TAG_PREFIX = "mobile-v";
-  private static final String UPDATES_DIR = "updates";
-  // A relay the build names (the relay_origin string resource, empty by default:
-  // EasyHub has no default relay) tells the newest published version; GitHub's
-  // 60/h anonymous limit is only touched when that is newer than the installed
-  // app, or as a once-an-hour fallback if the relay is down or none is named.
-  private static final String RELAY_LATEST_PATH = "/app/latest.json";
   private static final String PREF_GITHUB_CHECK = "github_check";
-  private static final long CHECK_INTERVAL_MS = 10L * 60 * 1000;
-  private static final long GITHUB_FALLBACK_MS = 60L * 60 * 1000;
   // Progress reaches the web app at most ~4 times a second.
   private static final long POLL_MS = 250;
-  private static final int MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
   // One release lookup per process, whichever updater instance (activity
   // recreation) asked; its result goes to the newest instance.
@@ -91,34 +61,6 @@ final class EasyHubAppUpdater {
             thread.setDaemon(true);
             return thread;
           });
-
-  /** A published APK: what the release lookup found. */
-  static final class Release {
-    final String version;
-    final String url;
-    final long size; // 0 = not published
-    final String digest; // lowercase sha256 hex, "" = not published
-
-    Release(String version, String url, long size, String digest) {
-      this.version = version;
-      this.url = url;
-      this.size = size;
-      this.digest = digest;
-    }
-
-    JSONObject toJson() throws JSONException {
-      return new JSONObject().put("version", version).put("url", url).put("size", size).put("digest", digest);
-    }
-
-    static Release fromJson(String json) {
-      try {
-        JSONObject o = new JSONObject(json);
-        return new Release(o.getString("version"), o.getString("url"), o.optLong("size", 0), o.optString("digest", ""));
-      } catch (JSONException e) {
-        return null;
-      }
-    }
-  }
 
   private final MainActivity activity;
   private final Context context;
@@ -152,14 +94,16 @@ final class EasyHubAppUpdater {
     this.installed = installedVersionName();
     SharedPreferences prefs = prefs();
     available = Release.fromJson(prefs.getString(PREF_AVAILABLE, ""));
-    if (available != null && compareVersions(available.version, installed) <= 0) {
+    if (available != null && AppUpdateReleaseLookup.compareVersions(available.version, installed) <= 0) {
       available = null;
       prefs.edit().remove(PREF_AVAILABLE).apply();
     }
     target = Release.fromJson(prefs.getString(PREF_TARGET, ""));
     downloadId = prefs.getLong(PREF_DOWNLOAD_ID, -1);
     // The update was installed (or a newer build sideloaded): nothing to resume.
-    if (target != null && (downloadId < 0 || compareVersions(target.version, installed) <= 0)) dropDownload();
+    if (target != null && (downloadId < 0 || AppUpdateReleaseLookup.compareVersions(target.version, installed) <= 0)) {
+      dropDownload();
+    }
     if (target != null) {
       auto = prefs.getBoolean(PREF_AUTO, false);
       status = "downloading";
@@ -177,7 +121,7 @@ final class EasyHubAppUpdater {
    *  `start()` in between is never wiped. */
   private synchronized void startupCleanup() {
     if (closed) return;
-    cleanup(target == null ? null : target.version);
+    AppUpdateVerifier.cleanup(context, target == null ? null : target.version);
     schedulePoll();
   }
 
@@ -200,7 +144,7 @@ final class EasyHubAppUpdater {
             || "checking".equals(status);
     long now = System.currentTimeMillis();
     long last = prefs().getLong(PREF_LAST_CHECK, 0);
-    if (idle && (check || now < last || now - last >= CHECK_INTERVAL_MS)) beginLookup(check);
+    if (idle && (check || now < last || now - last >= AppUpdateReleaseLookup.CHECK_INTERVAL_MS)) beginLookup(check);
     return state();
   }
 
@@ -212,7 +156,7 @@ final class EasyHubAppUpdater {
 
   /** Enqueue the download of `available` (the verified path is the same for a tap and for an automatic start). */
   private void startDownload(boolean automatic) throws JSONException {
-    File dir = updatesDir();
+    File dir = AppUpdateVerifier.updatesDir(context);
     if (dir == null) {
       fail("storage");
       return;
@@ -224,7 +168,8 @@ final class EasyHubAppUpdater {
               .setTitle("EasyHub " + available.version)
               .setMimeType(FileSaveSessions.APK_MIME)
               .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE)
-              .setDestinationInExternalFilesDir(context, null, UPDATES_DIR + "/" + fileName(available.version));
+              .setDestinationInExternalFilesDir(
+                  context, null, AppUpdateVerifier.UPDATES_DIR + "/" + AppUpdateVerifier.fileName(available.version));
       downloadId = downloads().enqueue(request);
     } catch (RuntimeException e) {
       fail("storage");
@@ -319,12 +264,6 @@ final class EasyHubAppUpdater {
     }
   }
 
-  /** Delay until the next foreground check: the time left of the interval, a full interval when that makes no sense (clock moved). */
-  static long nextCheckDelay(long lastCheck, long now) {
-    long due = lastCheck + CHECK_INTERVAL_MS - now;
-    return due > 0 && due < CHECK_INTERVAL_MS ? due : CHECK_INTERVAL_MS;
-  }
-
   /** Foreground timer (main thread): the throttled `get(false)` check, then again when it is due. */
   private synchronized void tick() {
     if (closed || !foreground) return;
@@ -333,7 +272,8 @@ final class EasyHubAppUpdater {
     } catch (JSONException e) {
       // state() only fails on a JSON key problem; nothing to report.
     }
-    handler.postDelayed(tickTask, nextCheckDelay(prefs().getLong(PREF_LAST_CHECK, 0), System.currentTimeMillis()));
+    handler.postDelayed(
+        tickTask, AppUpdateReleaseLookup.nextCheckDelay(prefs().getLong(PREF_LAST_CHECK, 0), System.currentTimeMillis()));
   }
 
   /** The activity left the foreground: stop the timer. */
@@ -487,195 +427,23 @@ final class EasyHubAppUpdater {
   private Release lookup() throws Exception {
     String relayVersion = null; // null = relay unavailable
     try {
-      relayVersion = relayLatestVersion();
+      relayVersion = AppUpdateReleaseLookup.fetchRelayLatestVersion(context.getString(R.string.relay_origin), installed);
     } catch (Exception e) {
       // Unreachable, 404 (old relay or no release known), any non-200 or a bad body.
     }
-    switch (planLookup(relayVersion, installed, System.currentTimeMillis(), prefs().getLong(PREF_GITHUB_CHECK, 0))) {
-      case PLAN_GITHUB:
-        return githubLookup();
-      case PLAN_UP_TO_DATE:
+    switch (AppUpdateReleaseLookup.planLookup(
+        relayVersion, installed, System.currentTimeMillis(), prefs().getLong(PREF_GITHUB_CHECK, 0))) {
+      case AppUpdateReleaseLookup.PLAN_GITHUB:
+        prefs().edit().putLong(PREF_GITHUB_CHECK, System.currentTimeMillis()).commit();
+        return AppUpdateReleaseLookup.fetchGithubRelease(installed);
+      case AppUpdateReleaseLookup.PLAN_UP_TO_DATE:
         return null;
       default:
         throw new IOException("relay unavailable, GitHub fallback not due");
     }
   }
 
-  private static final int PLAN_UP_TO_DATE = 0;
-  private static final int PLAN_GITHUB = 1;
-  private static final int PLAN_SKIP = 2;
-
-  /**
-   * What a lookup does. relayVersion is the version from a valid 200 relay
-   * answer, or null when the relay is unavailable (unreachable, 404, any other
-   * non-200, malformed body).
-   *  - valid answer, not newer than installed -> PLAN_UP_TO_DATE (no GitHub call)
-   *  - valid answer, newer                    -> PLAN_GITHUB
-   *  - unavailable, last GitHub call >= 1 h ago (or clock went back) -> PLAN_GITHUB
-   *  - unavailable, last GitHub call < 1 h ago -> PLAN_SKIP (counts as a failed check)
-   */
-  static int planLookup(String relayVersion, String installedVersion, long now, long lastGithubCheck) {
-    if (relayVersion != null) {
-      return compareVersions(relayVersion, installedVersion) > 0 ? PLAN_GITHUB : PLAN_UP_TO_DATE;
-    }
-    boolean recent = now >= lastGithubCheck && now - lastGithubCheck < GITHUB_FALLBACK_MS;
-    return recent ? PLAN_SKIP : PLAN_GITHUB;
-  }
-
-  /** The version from a valid 200 relay answer; throws on anything else (404 included) so the caller treats the relay as unavailable. */
-  private String relayLatestVersion() throws Exception {
-    String latestUrl = relayLatestUrl(context.getString(R.string.relay_origin));
-    if (latestUrl.isEmpty()) throw new IOException("no relay configured");
-    HttpURLConnection connection = (HttpURLConnection) new URL(latestUrl).openConnection();
-    try {
-      connection.setInstanceFollowRedirects(false);
-      connection.setConnectTimeout(10_000);
-      connection.setReadTimeout(15_000);
-      connection.setRequestProperty("Accept", "application/json");
-      connection.setRequestProperty("User-Agent", "EasyHubApp/" + installed);
-      int code = connection.getResponseCode();
-      if (code != 200) throw new IOException("HTTP " + code);
-      String version = parseRelayLatest(readBody(connection));
-      if (version == null) throw new IOException("bad relay answer");
-      return version;
-    } finally {
-      connection.disconnect();
-    }
-  }
-
-  /** The relay's `app/latest.json` URL for a configured origin; empty when none is configured or it is not https. */
-  static String relayLatestUrl(String origin) {
-    String trimmed = origin == null ? "" : origin.trim();
-    while (trimmed.endsWith("/")) trimmed = trimmed.substring(0, trimmed.length() - 1);
-    return trimmed.startsWith("https://") && trimmed.length() > "https://".length() ? trimmed + RELAY_LATEST_PATH : "";
-  }
-
-  /** The version of a well-formed relay answer (version matches the strict APK url), else null. */
-  static String parseRelayLatest(String json) {
-    try {
-      JSONObject o = new JSONObject(json);
-      String version = o.optString("version", "");
-      String url = o.optString("url", "");
-      if (!version.matches("\\d+\\.\\d+\\.\\d+")) return null;
-      if (!url.matches(
-          Pattern.quote(DOWNLOAD_PREFIX + TAG_PREFIX + version + "/") + "[A-Za-z0-9_.-]+\\.apk")) {
-        return null;
-      }
-      return version;
-    } catch (JSONException e) {
-      return null;
-    }
-  }
-
-  private Release githubLookup() throws Exception {
-    prefs().edit().putLong(PREF_GITHUB_CHECK, System.currentTimeMillis()).commit();
-    HttpURLConnection connection = (HttpURLConnection) new URL(RELEASES_API).openConnection();
-    try {
-      connection.setConnectTimeout(10_000);
-      connection.setReadTimeout(15_000);
-      connection.setRequestProperty("Accept", "application/vnd.github+json");
-      connection.setRequestProperty("User-Agent", "EasyHubApp/" + installed);
-      if (connection.getResponseCode() != 200) throw new IOException("HTTP " + connection.getResponseCode());
-      return pick(new JSONArray(readBody(connection)), installed);
-    } finally {
-      connection.disconnect();
-    }
-  }
-
-  private static String readBody(HttpURLConnection connection) throws IOException {
-    try (InputStream in = connection.getInputStream()) {
-      ByteArrayOutputStream body = new ByteArrayOutputStream();
-      byte[] buffer = new byte[16 * 1024];
-      int n;
-      while ((n = in.read(buffer)) > 0) {
-        body.write(buffer, 0, n);
-        if (body.size() > MAX_RESPONSE_BYTES) throw new IOException("response too large");
-      }
-      return new String(body.toByteArray(), StandardCharsets.UTF_8);
-    }
-  }
-
-  /** Matches `\\d+(\\.\\d+)*` linearly with a length bound to avoid recursive regex backtracking. */
-  static boolean isDottedVersion(String version) {
-    if (version == null || version.isEmpty() || version.length() > 64) return false;
-    boolean sawDigit = false;
-    for (int i = 0; i < version.length(); i++) {
-      char c = version.charAt(i);
-      if (c >= '0' && c <= '9') {
-        sawDigit = true;
-      } else if (c == '.' && sawDigit) {
-        sawDigit = false;
-      } else {
-        return false;
-      }
-    }
-    return sawDigit;
-  }
-
-  /** The newest published `mobile-v*` release with a GitHub-hosted APK that is newer than the installed version. */
-  static Release pick(JSONArray releases, String installedVersion) {
-    Release best = null;
-    for (int i = 0; i < releases.length(); i++) {
-      JSONObject release = releases.optJSONObject(i);
-      if (release == null || release.optBoolean("draft", false) || release.optBoolean("prerelease", false)) continue;
-      String tag = release.optString("tag_name", "");
-      if (!tag.startsWith(TAG_PREFIX)) continue;
-      String version = tag.substring(TAG_PREFIX.length());
-      if (!isDottedVersion(version)) continue;
-      JSONObject apk = null;
-      JSONArray assets = release.optJSONArray("assets");
-      for (int j = 0; assets != null && j < assets.length() && apk == null; j++) {
-        JSONObject asset = assets.optJSONObject(j);
-        if (asset != null
-            && asset.optString("name", "").endsWith(".apk")
-            && asset.optString("browser_download_url", "").startsWith(DOWNLOAD_PREFIX)) {
-          apk = asset;
-        }
-      }
-      if (apk == null) continue;
-      if (compareVersions(version, installedVersion) <= 0) continue;
-      if (best != null && compareVersions(version, best.version) <= 0) continue;
-      String digest = apk.optString("digest", "");
-      best =
-          new Release(
-              version,
-              apk.optString("browser_download_url"),
-              Math.max(0, apk.optLong("size", 0)),
-              digest.matches("(?i)sha256:[0-9a-f]{64}") ? digest.substring(7).toLowerCase() : "");
-    }
-    return best;
-  }
-
-  /** Numeric dotted compare; a non-numeric or missing part counts as 0. */
-  static int compareVersions(String left, String right) {
-    String[] a = left.split("\\.");
-    String[] b = right.split("\\.");
-    for (int i = 0; i < Math.max(a.length, b.length); i++) {
-      long x = i < a.length ? leadingNumber(a[i]) : 0;
-      long y = i < b.length ? leadingNumber(b[i]) : 0;
-      if (x != y) return x < y ? -1 : 1;
-    }
-    return 0;
-  }
-
-  private static long leadingNumber(String part) {
-    int end = 0;
-    while (end < part.length() && end < 18 && part.charAt(end) >= '0' && part.charAt(end) <= '9') end++;
-    return end == 0 ? 0 : Long.parseLong(part.substring(0, end));
-  }
-
-  // ---- download ----
-
-  private static String fileName(String version) {
-    return "easyhub-" + version + ".apk";
-  }
-
-  private File updatesDir() {
-    File base = context.getExternalFilesDir(null);
-    if (base == null) return null;
-    File dir = new File(base, UPDATES_DIR);
-    return dir.isDirectory() || dir.mkdirs() ? dir : null;
-  }
+  // ---- download + install ----
 
   /** Forget the download (and its file); lookup results stay. */
   private void dropDownload() {
@@ -693,19 +461,7 @@ final class EasyHubAppUpdater {
     received = 0;
     total = 0;
     prefs().edit().remove(PREF_TARGET).remove(PREF_DOWNLOAD_ID).remove(PREF_AUTO).apply();
-    cleanup(null);
-  }
-
-  /** Delete every APK in `updates/` except the one for `keepVersion`. */
-  private void cleanup(String keepVersion) {
-    File dir = updatesDir();
-    File[] files = dir == null ? null : dir.listFiles();
-    if (files == null) return;
-    for (File file : files) {
-      if ((keepVersion == null || !file.getName().equals(fileName(keepVersion))) && !file.delete()) {
-        file.deleteOnExit();
-      }
-    }
+    AppUpdateVerifier.cleanup(context, null);
   }
 
   /** Start polling the current download; any earlier poll becomes stale. */
@@ -778,14 +534,18 @@ final class EasyHubAppUpdater {
       if (closed || generation != pollGeneration) return;
       release = target;
     }
-    boolean ok = release != null && verify(release, new File(updatesDir(), fileName(release.version)));
+    File dir = AppUpdateVerifier.updatesDir(context);
+    boolean ok =
+        release != null
+            && dir != null
+            && AppUpdateVerifier.verify(context, release, new File(dir, AppUpdateVerifier.fileName(release.version)));
     synchronized (this) {
       if (closed || generation != pollGeneration || !"downloading".equals(status)) return;
       if (ok) {
         status = "ready";
         error = null;
       } else {
-        if (auto) blockAuto(release.version);
+        if (auto && release != null) blockAuto(release.version);
         dropDownload();
         status = "failed";
         error = "verify";
@@ -794,14 +554,12 @@ final class EasyHubAppUpdater {
     }
   }
 
-  // ---- verify + install ----
-
   private void installNow(Release release) {
-    File dir = updatesDir();
-    File file = release == null || dir == null ? null : new File(dir, fileName(release.version));
+    File dir = AppUpdateVerifier.updatesDir(context);
+    File file = release == null || dir == null ? null : new File(dir, AppUpdateVerifier.fileName(release.version));
     // Checked again right before install: the file sits in storage other apps
     // may write to on older releases.
-    boolean ok = file != null && verify(release, file);
+    boolean ok = file != null && AppUpdateVerifier.verify(context, release, file);
     synchronized (this) {
       if (closed || !"installing".equals(status)) return;
       if (!ok) {
@@ -841,58 +599,32 @@ final class EasyHubAppUpdater {
         });
   }
 
-  @SuppressWarnings("deprecation")
-  private boolean verify(Release release, File file) {
-    try {
-      if (!file.isFile()) return false;
-      if (release.size > 0 && file.length() != release.size) return false;
-      if (!release.digest.isEmpty() && !release.digest.equals(sha256(file))) return false;
-      PackageManager packages = context.getPackageManager();
-      int flags =
-          Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
-              ? PackageManager.GET_SIGNING_CERTIFICATES
-              : PackageManager.GET_SIGNATURES;
-      PackageInfo archive = packages.getPackageArchiveInfo(file.getAbsolutePath(), flags);
-      if (archive == null || !context.getPackageName().equals(archive.packageName)) return false;
-      PackageInfo current = packages.getPackageInfo(context.getPackageName(), flags);
-      if (PackageInfoCompat.getLongVersionCode(archive) <= PackageInfoCompat.getLongVersionCode(current)) {
-        return false;
-      }
-      Set<Signature> signers = signers(archive);
-      return !signers.isEmpty() && signers.equals(signers(current));
-    } catch (Exception e) {
-      return false;
-    }
+  // Package-private forwarding helpers for tests referencing EasyHubAppUpdater directly.
+  static long nextCheckDelay(long lastCheck, long now) {
+    return AppUpdateReleaseLookup.nextCheckDelay(lastCheck, now);
   }
 
-  @SuppressWarnings("deprecation")
-  private static Set<Signature> signers(PackageInfo info) {
-    Signature[] list = null;
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-      SigningInfo signing = info.signingInfo;
-      if (signing != null) list = signing.getApkContentsSigners();
-    } else {
-      list = info.signatures;
-    }
-    return list == null ? new HashSet<>() : new HashSet<>(Arrays.asList(list));
+  static int planLookup(String relayVersion, String installedVersion, long now, long lastGithubCheck) {
+    return AppUpdateReleaseLookup.planLookup(relayVersion, installedVersion, now, lastGithubCheck);
   }
 
-  private static final char[] HEX_DIGITS = "0123456789abcdef".toCharArray();
+  static String relayLatestUrl(String origin) {
+    return AppUpdateReleaseLookup.relayLatestUrl(origin);
+  }
 
-  private static String sha256(File file) throws Exception {
-    MessageDigest digest = MessageDigest.getInstance("SHA-256");
-    try (InputStream in = new FileInputStream(file)) {
-      byte[] buffer = new byte[64 * 1024];
-      int n;
-      while ((n = in.read(buffer)) > 0) digest.update(buffer, 0, n);
-    }
-    byte[] hash = digest.digest();
-    char[] hex = new char[hash.length * 2];
-    for (int i = 0; i < hash.length; i++) {
-      int v = hash[i] & 0xff;
-      hex[i * 2] = HEX_DIGITS[v >>> 4];
-      hex[i * 2 + 1] = HEX_DIGITS[v & 0x0f];
-    }
-    return new String(hex);
+  static String parseRelayLatest(String json) {
+    return AppUpdateReleaseLookup.parseRelayLatest(json);
+  }
+
+  static boolean isDottedVersion(String version) {
+    return AppUpdateReleaseLookup.isDottedVersion(version);
+  }
+
+  static Release pick(JSONArray releases, String installedVersion) {
+    return AppUpdateReleaseLookup.pick(releases, installedVersion);
+  }
+
+  static int compareVersions(String left, String right) {
+    return AppUpdateReleaseLookup.compareVersions(left, right);
   }
 }

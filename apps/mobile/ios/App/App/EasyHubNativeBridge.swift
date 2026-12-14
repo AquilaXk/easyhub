@@ -3,102 +3,6 @@ import UIKit
 import UserNotifications
 import WebKit
 
-/// Which origins may load in the WebView and talk to the native bridge: the
-/// bundled pairing screen and the relay origins of paired hosts. Same rules as
-/// apps/mobile/src/origins.ts and android OriginPolicy.java, pinned by
-/// test-vectors/origin-policy.json.
-enum EasyHubOriginPolicy {
-    static let bundled: Set<String> = ["https://localhost", "capacitor://localhost"]
-    private static let savedKey = "easyhub.allowed.origins"
-    private static let loopback: Set<String> = ["localhost", "127.0.0.1", "[::1]"]
-    private static let maxOrigins = 32
-
-    /// scheme://host[:port], lower-case, default port dropped; nil for anything else.
-    static func origin(scheme rawScheme: String, host rawHost: String, port: Int?) -> String? {
-        let scheme = rawScheme.lowercased()
-        var host = rawHost.lowercased()
-        if host.contains(":") && !host.hasPrefix("[") { host = "[\(host)]" }
-        guard !host.isEmpty else { return nil }
-        if scheme == "capacitor" { return host == "localhost" && port == nil ? "capacitor://localhost" : nil }
-        guard scheme == "https" || scheme == "http" else { return nil }
-        var suffix = ""
-        if let port, port > 0, port != (scheme == "https" ? 443 : 80) { suffix = ":\(port)" }
-        return "\(scheme)://\(host)\(suffix)"
-    }
-
-    static func origin(of url: URL) -> String? {
-        guard url.user == nil, url.password == nil, let scheme = url.scheme, let host = url.host else { return nil }
-        return origin(scheme: scheme, host: host, port: url.port)
-    }
-
-    static func origin(of securityOrigin: WKSecurityOrigin) -> String? {
-        origin(scheme: securityOrigin.protocol, host: securityOrigin.host,
-               port: securityOrigin.port == 0 ? nil : securityOrigin.port)
-    }
-
-    /// https, or http on a loopback host.
-    static func isRemote(_ origin: String) -> Bool {
-        guard let url = URL(string: origin), let host = url.host else { return false }
-        if url.scheme == "https" { return true }
-        let shown = host.contains(":") ? "[\(host)]" : host
-        return url.scheme == "http" && loopback.contains(shown.lowercased())
-    }
-
-    static func sanitize(_ list: [Any]) -> [String] {
-        var out: [String] = []
-        for item in list {
-            guard let text = item as? String, let url = URL(string: text.trimmingCharacters(in: .whitespaces)),
-                  let origin = origin(of: url), isRemote(origin), !bundled.contains(origin), !out.contains(origin)
-            else { continue }
-            out.append(origin)
-            if out.count >= maxOrigins { break }
-        }
-        return out
-    }
-
-    private static let savedLock = NSLock()
-    private static var cachedSaved: [String]?
-    private static var cachedSavedSet: Set<String> = []
-
-    private static func loadSavedLocked() -> ([String], Set<String>) {
-        if let existing = cachedSaved {
-            return (existing, cachedSavedSet)
-        }
-        let sanitized = sanitize(UserDefaults.standard.array(forKey: savedKey) ?? [])
-        let set = Set(sanitized)
-        cachedSaved = sanitized
-        cachedSavedSet = set
-        return (sanitized, set)
-    }
-
-    static var saved: [String] {
-        savedLock.lock()
-        defer { savedLock.unlock() }
-        return loadSavedLocked().0
-    }
-
-    static func save(_ list: [Any]) {
-        let sanitized = sanitize(list)
-        savedLock.lock()
-        defer { savedLock.unlock() }
-        UserDefaults.standard.set(sanitized, forKey: savedKey)
-        cachedSaved = sanitized
-        cachedSavedSet = Set(sanitized)
-    }
-
-    static func isAllowed(_ origin: String?) -> Bool {
-        guard let origin else { return false }
-        if bundled.contains(origin) { return true }
-        savedLock.lock()
-        defer { savedLock.unlock() }
-        return loadSavedLocked().1.contains(origin)
-    }
-
-    static func isAllowed(url: URL) -> Bool {
-        isAllowed(origin(of: url))
-    }
-}
-
 /// Top-level navigation is limited to the bundled pairing screen and the saved
 /// relay origins; any other http(s) link opens in Safari. Everything else is
 /// forwarded to Capacitor's own navigation delegate.
@@ -193,73 +97,12 @@ final class EasyHubNavigationDelegate: NSObject, WKNavigationDelegate {
     }
 }
 
-/// Saves a WebKit download to a private temp folder and presents the share
-/// sheet (which offers "Save to Files"). The page's own blob downloads go
-/// through the `fileSave*` bridge instead; this catches what skips it.
-/// UNBUILT / UNVERIFIED: written on a PC that cannot build the iOS app.
-@available(iOS 14.5, *)
-final class EasyHubDownloadHandler: NSObject, WKDownloadDelegate {
-    static let shared = EasyHubDownloadHandler()
-    private var files: [ObjectIdentifier: URL] = [:]
-
-    func attach(_ download: WKDownload) {
-        download.delegate = self
-    }
-
-    func download(
-        _ download: WKDownload,
-        decideDestinationUsing response: URLResponse,
-        suggestedFilename: String,
-        completionHandler: @escaping (URL?) -> Void
-    ) {
-        let folder = FileManager.default.temporaryDirectory
-            .appendingPathComponent("easyhub-download-\(UUID().uuidString)", isDirectory: true)
-        do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        } catch {
-            completionHandler(nil)
-            return
-        }
-        let file = folder.appendingPathComponent(EasyHubFileSave.sanitize(suggestedFilename))
-        files[ObjectIdentifier(download)] = file
-        completionHandler(file)
-    }
-
-    func downloadDidFinish(_ download: WKDownload) {
-        guard let file = files.removeValue(forKey: ObjectIdentifier(download)) else { return }
-        DispatchQueue.main.async { Self.present(file) }
-    }
-
-    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
-        guard let file = files.removeValue(forKey: ObjectIdentifier(download)) else { return }
-        try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
-    }
-
-    private static func present(_ file: URL) {
-        let folder = file.deletingLastPathComponent()
-        guard let controller = EasyHubNativeBridge.shared.viewController else {
-            try? FileManager.default.removeItem(at: folder)
-            return
-        }
-        let sheet = UIActivityViewController(activityItems: [file], applicationActivities: nil)
-        sheet.completionWithItemsHandler = { _, _, _, _ in try? FileManager.default.removeItem(at: folder) }
-        if let popover = sheet.popoverPresentationController {
-            popover.sourceView = controller.view
-            popover.sourceRect = CGRect(x: controller.view.bounds.midX, y: controller.view.bounds.midY, width: 0, height: 0)
-            popover.permittedArrowDirections = []
-        }
-        var top: UIViewController = controller
-        while let next = top.presentedViewController { top = next }
-        top.present(sheet, animated: true)
-    }
-}
-
 /// `window.easyhubNative` for the bundled pairing screen and paired relay
 /// origins only (shared/native-app.ts): a WKUserScript defines the object where
 /// the page origin is allowed, and the reply-capable message handler re-checks
 /// the calling frame (main frame, allowed origin) on every call. This also
-/// owns the notification-center delegate: taps and Allow / Deny are parked and
-/// the web app is told with the `easyhubnativepush` window event.
+/// owns the notification-center delegate: taps and Allow / Deny are parked via
+/// `EasyHubPendingActions` and the web app is told with `easyhubnativepush`.
 final class EasyHubNativeBridge: NSObject, WKScriptMessageHandlerWithReply, UNUserNotificationCenterDelegate {
     static let shared = EasyHubNativeBridge()
     static let handlerName = "easyhubNative"
@@ -269,7 +112,6 @@ final class EasyHubNativeBridge: NSObject, WKScriptMessageHandlerWithReply, UNUs
     static let approvalDenyCategory = "EASYHUB_APPROVAL_DENY"
     private static let labelsKey = "easyhub.notification.labels"
     private static let tokenKey = "easyhub.apns.token"
-    private static let pendingKey = "easyhub.pending.actions"
 
     weak var viewController: CAPBridgeViewController?
 
@@ -443,10 +285,10 @@ final class EasyHubNativeBridge: NSObject, WKScriptMessageHandlerWithReply, UNUs
             replyHandler(setNotificationLabels(body?["args"] as? [String: Any]), nil)
         case "peekPendingActions":
             let args = body?["args"] as? [String: Any]
-            replyHandler(peekPendingActions(hostId: args?["hostId"] as? String ?? ""), nil)
+            replyHandler(EasyHubPendingActions.peek(hostId: args?["hostId"] as? String ?? ""), nil)
         case "ackPendingAction":
             let args = body?["args"] as? [String: Any]
-            ackPendingAction(id: args?["id"] as? String ?? "")
+            EasyHubPendingActions.ack(id: args?["id"] as? String ?? "")
             replyHandler(true, nil)
         case "openHostPicker":
             openHostPicker()
@@ -519,45 +361,6 @@ final class EasyHubNativeBridge: NSObject, WKScriptMessageHandlerWithReply, UNUs
         }
     }
 
-    // MARK: - Parked notification actions
-
-    private static let pendingTTL: TimeInterval = 6 * 60 * 60
-
-    /// Parked actions that have not expired; entries from older builds get an id and a timestamp.
-    private func loadQueue() -> [[String: String]] {
-        let now = Date().timeIntervalSince1970
-        let stored = (UserDefaults.standard.array(forKey: Self.pendingKey) as? [[String: String]]) ?? []
-        return stored.map { item -> [String: String] in
-            var entry = item
-            if entry["id"] == nil { entry["id"] = UUID().uuidString }
-            if entry["createdAt"] == nil { entry["createdAt"] = String(now) }
-            return entry
-        }.filter { now - (Double($0["createdAt"] ?? "") ?? 0) <= Self.pendingTTL }
-    }
-
-    private func park(id: String, action: String, sessionId: String, approvalId: String?, hostId: String?) {
-        var queue = loadQueue()
-        // A re-delivered response parks once.
-        guard !queue.contains(where: { $0["id"] == id }) else { return }
-        var entry = ["id": id, "action": action, "sessionId": sessionId,
-                     "createdAt": String(Date().timeIntervalSince1970)]
-        if let approvalId, !approvalId.isEmpty { entry["approvalId"] = approvalId }
-        if let hostId, !hostId.isEmpty { entry["hostId"] = hostId }
-        queue.append(entry)
-        UserDefaults.standard.set(Array(queue.suffix(8)), forKey: Self.pendingKey)
-    }
-
-    /// Actions the page connected to `hostId` may act on (its own and unbound ones); nothing is removed.
-    private func peekPendingActions(hostId: String) -> [[String: String]] {
-        let queue = loadQueue()
-        UserDefaults.standard.set(queue, forKey: Self.pendingKey)
-        return queue.filter { ($0["hostId"] ?? "").isEmpty || $0["hostId"] == hostId }
-    }
-
-    private func ackPendingAction(id: String) {
-        UserDefaults.standard.set(loadQueue().filter { $0["id"] != id }, forKey: Self.pendingKey)
-    }
-
     // MARK: - UNUserNotificationCenterDelegate
 
     func userNotificationCenter(
@@ -581,9 +384,13 @@ final class EasyHubNativeBridge: NSObject, WKScriptMessageHandlerWithReply, UNUs
             case "deny": action = "deny"
             default: action = "open"
             }
-            park(id: response.notification.request.identifier + ":" + response.actionIdentifier,
-                 action: action, sessionId: sessionId,
-                 approvalId: info["mxApprovalId"] as? String, hostId: info["mxHostId"] as? String)
+            EasyHubPendingActions.park(
+                id: response.notification.request.identifier + ":" + response.actionIdentifier,
+                action: action,
+                sessionId: sessionId,
+                approvalId: info["mxApprovalId"] as? String,
+                hostId: info["mxHostId"] as? String
+            )
             notifyWeb()
         }
         completionHandler()

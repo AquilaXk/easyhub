@@ -1,237 +1,43 @@
 // The relay web app's connection to the PC, on `phone-client`. Credentials and registration run before the dial, the
 // protocol client carries everything after it, and the connection indicator (`data-easyhub-remote-connection` / `-phase`, read by the
 // banner and the gates) is driven from the client's status.
-import { ladderDelay, type ProtocolClient, type SessionFold } from '../../../packages/protocol-client/src/index.ts';
+import type { ProtocolClient, SessionFold } from '../../../packages/protocol-client/src/index.ts';
 import { earlyUiT } from '../../desktop/src/renderer/early-ui-i18n.ts';
 import {
-  REMOTE_CONNECTION_READY_EVENT,
-  REMOTE_WAKE_EVENT,
-  beginRemoteConnectionTimeline,
   markRemoteDesktopOffline,
+  REMOTE_CONNECTION_READY_EVENT,
   remoteConnectionInterruptedError,
   reportRemoteConnectionIssue,
   setRemoteConnectionPhase,
   setRemoteConnectionState,
   setRemoteRedialAt,
 } from '../../desktop/src/renderer/remote-connection-state.ts';
-import { connectionTimeline, type ConnectionTimeline } from '../../desktop/src/renderer/remote-connection-timeline.ts';
-import { setRemoteHostName, setRemoteHostOpenAccess } from '../../desktop/src/renderer/remote-host-access-state.ts';
-import { publishMediaKey, revokeMediaKey } from '../../desktop/src/renderer/remote-media-lane.ts';
-import {
-  currentDeviceId,
-  isPcTransportPinned,
-  pinPcTransport,
-  savePcName,
-} from '../../desktop/src/renderer/remote-saved-pcs.ts';
-import type { SendLink } from '../../desktop/src/renderer/remote-shim-call-watch.ts';
-import {
-  NATIVE_BACKGROUND_EVENT,
-  NATIVE_FOREGROUND_EVENT,
-  NATIVE_NETWORK_CHANGE_EVENT,
-  nativeAppInfo,
-} from '../../desktop/src/shared/native-app.ts';
-import { readRelayPayloadRejection } from '../../desktop/src/shared/remote-payload-limit.ts';
+import { type ConnectionTimeline, connectionTimeline } from '../../desktop/src/renderer/remote-connection-timeline.ts';
+import { revokeMediaKey } from '../../desktop/src/renderer/remote-media-lane.ts';
+import { isPcTransportPinned, pinPcTransport } from '../../desktop/src/renderer/remote-saved-pcs.ts';
 import {
   REMOTE_SECURE_CHANNEL_READY_EVENT,
   type RemoteShimContext,
 } from '../../desktop/src/renderer/remote-shim-state.ts';
-import { connectPhone, type PhoneClient } from './phone-client.ts';
+import { readRelayPayloadRejection } from '../../desktop/src/shared/remote-payload-limit.ts';
+import {
+  applyReadyHello,
+  BACKGROUND_GRACE_MS,
+  closeLabel,
+  createForegroundGate,
+  createWakeVerifier,
+  type PhoneBoot,
+  type PhoneEnv,
+  registerClient,
+} from './phone-boot/helpers.ts';
+import { createPageLifecycle } from './phone-boot/lifecycle.ts';
 import { peerFlagsOf } from './phone-capabilities.ts';
+import { connectPhone, type PhoneClient } from './phone-client.ts';
 import { createLaneFeeds, type LaneFeeds } from './phone-lanes.ts';
-import { terminalOfClose, type PhoneConnection, type VersionRefusal } from './phone-status.ts';
+import { type PhoneConnection, terminalOfClose } from './phone-status.ts';
 import { createViewManager, type ViewManager } from './phone-view.ts';
-import type { CloseInfo, RelaySocket } from './relay-connector.ts';
-import { WAKE_TRAFFIC_PROOF_MS, closeCategory } from './relay-session.ts';
 
-/** A plain browser tab keeps its socket across a quick tab switch; installed apps and native background events suspend at
- *  once, or, while a send is pending, when that send ends: within this bound either way. */
-export const BACKGROUND_GRACE_MS = 30_000;
-
-function isInstalledAppSurface(): boolean {
-  if (nativeAppInfo()) return true;
-  if (typeof window !== 'undefined' && window.matchMedia?.('(display-mode: standalone)').matches === true) return true;
-  return typeof navigator !== 'undefined' && (navigator as Navigator & { standalone?: boolean }).standalone === true;
-}
-
-export interface PhoneEnv {
-  readonly version: string;
-  readonly build?: string;
-  createSocket(url: string): RelaySocket;
-  /** Installed app with a credential: only then is a hidden page released from the relay (a plain tab keeps its socket). */
-  suspendApplies(): boolean;
-  /** The sessions whose visualize panel the page shows. */
-  visualizePanels(): readonly string[];
-  readonly webrtc?: Parameters<typeof connectPhone>[0]['webrtc'];
-  readonly random?: () => number;
-  readonly now?: () => number;
-  /** Times the connection's waits; the page's own recorder (a phone's, else none) when absent. */
-  readonly timeline?: ConnectionTimeline;
-  /** Recover from a core initialize refusal without touching the saved pairing. */
-  updateRequired(reason: VersionRefusal): void;
-}
-
-export interface PhoneBoot {
-  /** Dials (once): credentials, registration, the client. Resolves when the client is up and its view is being attached. */
-  start(): Promise<PhoneClient>;
-  client(): ProtocolClient<SessionFold> | undefined;
-  /** Called with the client that is up and with every client that replaces it (a re-pairing dials a new one); returns the unsubscribe. */
-  onClient(listener: (client: ProtocolClient<SessionFold>) => void): () => void;
-  onPairingReset(listener: () => void): () => void;
-  resetPairing(): void;
-  /** Resolves when the connection that is up has attached the app feed and the open threads. */
-  synced(): Promise<void>;
-  /** Resolves when the connection that is up has attached the app feed (the conversation list needs no more). */
-  appSynced(): Promise<void>;
-  setVisibleSessions(threadIds: readonly string[]): Promise<boolean>;
-  /** The page or the shown threads changed. */
-  refreshScreen(): void;
-  useLanes(lanes: Iterable<string>): void;
-  declareLane(lane: string, feedIds: readonly string[]): void;
-  readonly link: PhoneClient['link'] | undefined;
-  /** The wake probe: what an overdue or silent call asks of the connection. */
-  wakeProbe(): void;
-  /** Nothing has arrived since `since` and no probe is out. */
-  silentSince(since: number): boolean;
-  /** What a send made now waits for its answer over: the page in front (visible, not frozen, not suspended) and this pairing's
-   *  link ready. A pairing change, the end of this pairing's client, or a refusal of this app's version ends it. */
-  sendLink(): SendLink;
-}
-
-const REGISTRATION_REFUSED = new Set([401, 403, 409]);
-
-interface ForegroundGate {
-  hidden(): boolean;
-  release(): void;
-  pause(ms: number): Promise<void>;
-  untilForeground(assertCurrent: () => void): Promise<void>;
-}
-
-/** Coordinates waits before the first socket: every wait releases on foreground wake or pairing reset, and never finishes while hidden or suspended. */
-function createForegroundGate(isSuspended: () => boolean): ForegroundGate {
-  const holders = new Set<() => void>();
-  const hidden = (): boolean => document.visibilityState === 'hidden';
-  return {
-    hidden,
-    release: () => {
-      const all = [...holders];
-      holders.clear();
-      for (const release of all) release();
-    },
-    pause: (ms: number) =>
-      new Promise((done) => {
-        const finish = (): void => {
-          clearTimeout(timer);
-          holders.delete(finish);
-          done();
-        };
-        const timer = setTimeout(() => {
-          if (!hidden() && !isSuspended()) finish();
-        }, ms);
-        holders.add(finish);
-      }),
-    untilForeground: async (assertCurrent: () => void) => {
-      // Rule B: no socket opens while the page is hidden or suspended.
-      while (isSuspended() || hidden()) {
-        await new Promise<void>((release) => holders.add(release));
-        assertCurrent();
-      }
-    },
-  };
-}
-
-async function registerClient(
-  ctx: RemoteShimContext,
-  gate: ForegroundGate,
-  random: () => number,
-  assertCurrent: () => void
-): Promise<void> {
-  for (let attempt = 0; ; attempt++) {
-    assertCurrent();
-    try {
-      await ctx.ensureClientRegistration();
-      return;
-    } catch (error) {
-      assertCurrent();
-      const status = (error as { status?: number } | null)?.status;
-      reportRemoteConnectionIssue('registration-failed', error, status);
-      // This credential was revoked or its slot is gone: only a new approval fixes it. Anything else retries.
-      if (status !== undefined && REGISTRATION_REFUSED.has(status)) {
-        ctx.resetApprovalAndAsk(earlyUiT('Your PC disconnected this device.'));
-        throw error;
-      }
-      const delay = ladderDelay(attempt, random());
-      setRemoteRedialAt(Date.now() + delay);
-      await gate.pause(delay);
-      setRemoteRedialAt(null);
-      assertCurrent();
-      await gate.untilForeground(assertCurrent);
-    }
-  }
-}
-
-function applyReadyHello(
-  ctx: RemoteShimContext,
-  hello: Readonly<Record<string, unknown>>,
-  media?: { sid: string; key: CryptoKey }
-): void {
-  if (media) {
-    ctx.mediaSid = media.sid;
-    publishMediaKey(media.sid, media.key, { base: ctx.serverBase || location.origin, token: ctx.currentToken });
-  }
-  ctx.limits.learnRoutingCaps(hello);
-  setRemoteHostOpenAccess(hello.remoteOpenAccess === 1);
-  if (typeof hello.hostName === 'string') {
-    setRemoteHostName(hello.hostName);
-    savePcName(currentDeviceId(), hello.hostName);
-  }
-}
-
-/** A socket end as the connection timeline names it: the category of a reason this page gave, else the code (a reason can
- *  carry feed ids or error text). */
-function closeLabel(code: number, reason: string, info: CloseInfo): string {
-  const category = info.remote ? 'other' : closeCategory(reason);
-  return category === 'other' ? `close ${code}` : category;
-}
-
-/** Deduplicates wake-triggered feed verification checks and triggers leg recovery when the core cannot confirm feeds.
- *  `checking`: a check is under way (one asked for meanwhile follows it). */
-function createWakeVerifier(
-  getView: () => ViewManager | undefined,
-  getLanes: () => LaneFeeds | undefined,
-  onRecover: () => void,
-  onConfirmed: () => void
-): { wakeView(hint?: boolean): void; checking(): boolean } {
-  let wakeCheck: Promise<void> | undefined;
-  let hintedDuringCheck = false;
-  const wakeView = (hint = false): void => {
-    const waking = getView();
-    if (!waking) return;
-    if (wakeCheck) {
-      hintedDuringCheck ||= hint;
-      return;
-    }
-    let recovering = false;
-    const recover = (): void => {
-      if (getView() !== waking) return;
-      recovering = true;
-      onRecover();
-    };
-    wakeCheck = waking
-      .wake(getLanes()?.expected(), () => {
-        if (getView() === waking) onConfirmed();
-      })
-      .then((confirmed) => {
-        if (!confirmed) recover();
-      }, recover)
-      .finally(() => {
-        wakeCheck = undefined;
-        const again = hintedDuringCheck;
-        hintedDuringCheck = false;
-        if (again && !recovering) wakeView();
-      });
-  };
-  return { wakeView, checking: () => wakeCheck !== undefined };
-}
+export { BACKGROUND_GRACE_MS, type PhoneBoot, type PhoneEnv };
 
 export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
   const random = env.random ?? Math.random;
@@ -270,43 +76,27 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
   const sendLinkChanged = (): void => {
     for (const listener of [...sendLinkListeners]) listener();
   };
-  let graceTimer: ReturnType<typeof setTimeout> | undefined;
-  let suspendWhenIdle = false;
-  const pendingSends = new Set<AbortSignal>();
-  const clearBackgroundWait = (): void => {
-    clearTimeout(graceTimer);
-    graceTimer = undefined;
-    suspendWhenIdle = false;
-  };
+
+  let gapGeneration: number | undefined;
+  // A relay pong permits the check; only the core's answer can establish that the feeds need no recovery.
+  const { wakeView, checking: feedCheckUnderWay } = createWakeVerifier(
+    () => view,
+    () => lanes,
+    () => {
+      gapGeneration = pairingGeneration;
+      // A missed feed is not repaired by reattaching only the app and thread feeds. Replace the leg so every wanted feed
+      // is reattached once, with its own cursor, and no late attach can replace the recovered subscription.
+      phone?.link.retire();
+    },
+    () => note((t) => t.synced())
+  );
+
   const clearMedia = (): void => {
     if (ctx.mediaSid) revokeMediaKey(ctx.mediaSid);
     ctx.mediaSid = null;
   };
-  const resetPairing = (): void => {
-    pairingGeneration++;
-    clearBackgroundWait();
-    pendingSends.clear();
-    note((t) => t.end('pairing reset'));
-    clearMedia();
-    dial?.abort();
-    dialLink = undefined;
-    gate.release();
-    starting = undefined;
-    view?.stop();
-    view = undefined;
-    lanes?.stop();
-    lanes = undefined;
-    const retired = phone;
-    phone = undefined;
-    for (const listener of pairingResetListeners) listener();
-    sendLinkChanged();
-    void retired?.client.close();
-  };
-  let background = false;
-  // A page that was away, or whose connection ended, resyncs on its next wake, and only once the relay
-  // has answered that wake's probe (a leg that does not answer is replaced by a connection that syncs on its own).
-  let resyncOnWake = false;
-  let resyncAfterProbe = false;
+
+  let lifecycle!: ReturnType<typeof createPageLifecycle>;
 
   const onConnection = (next: PhoneConnection): void => {
     switch (next.state) {
@@ -320,9 +110,7 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
         return;
       case 'connected':
         note((t) => t.initialized());
-        // A new leg is unknown to the PC until the screen reporter tells it; each connection states its visibility once.
-        background = gate.hidden();
-        resyncOnWake = false;
+        lifecycle.onConnected();
         ctx.connectionReady = true;
         // Connection history is recorded at once, so a first connection that dies before its first sync completes still
         // makes its replacement a reconnection; the notice is told after that replacement syncs (onSynced).
@@ -359,20 +147,6 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
     }
   };
 
-  let gapGeneration: number | undefined;
-  // A relay pong permits the check; only the core's answer can establish that the feeds need no recovery.
-  const { wakeView, checking: feedCheckUnderWay } = createWakeVerifier(
-    () => view,
-    () => lanes,
-    () => {
-      gapGeneration = pairingGeneration;
-      // A missed feed is not repaired by reattaching only the app and thread feeds. Replace the leg so every wanted feed
-      // is reattached once, with its own cursor, and no late attach can replace the recovered subscription.
-      phone?.link.retire();
-    },
-    () => note((t) => t.synced())
-  );
-
   const onSynced = (): void => {
     note((t) => t.synced());
     ctx.restoredVisibleSessionIds = [];
@@ -389,10 +163,6 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
       window.dispatchEvent(new Event('easyhub:remote-reconnected'));
     }
   };
-
-  /** A socket that ends now is followed by a redial the user waits in front of. */
-  const redialInFront = (): boolean =>
-    !gate.hidden() && !frozen && !ctx.backgroundSuspended && credentialed() && !versionRefused;
 
   const run = async (): Promise<PhoneClient> => {
     const generation = pairingGeneration;
@@ -428,7 +198,7 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
         try {
           return env.createSocket(url);
         } catch (error) {
-          if (generation === pairingGeneration) note((t) => t.closed('open failed', redialInFront()));
+          if (generation === pairingGeneration) note((t) => t.closed('open failed', lifecycle.redialInFront()));
           throw error;
         }
       },
@@ -450,11 +220,12 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
       onClose: (code, reason, info) => {
         if (generation !== pairingGeneration) return;
         clearMedia();
-        resyncOnWake = true;
-        resyncAfterProbe = false;
+        lifecycle.onSocketClosed();
         ctx.limits.resetLearnedCaps();
         if (info.remote && !phone?.link.suspended) reportRemoteConnectionIssue('websocket-closed', undefined, code);
-        note((t) => t.closed(closeLabel(code, reason, info), redialInFront() && !terminalOfClose(code, reason)));
+        note((t) =>
+          t.closed(closeLabel(code, reason, info), lifecycle.redialInFront() && !terminalOfClose(code, reason))
+        );
       },
       dialing: () => {
         setRemoteRedialAt(null);
@@ -472,9 +243,9 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
       probeAnswered: () => {
         if (generation !== pairingGeneration) return;
         // A later probe (a silent or overdue call's) answered while the check runs is no end of the wait.
-        note((t) => t.probeAnswered(resyncAfterProbe || feedCheckUnderWay()));
-        if (!resyncAfterProbe) return;
-        resyncAfterProbe = false;
+        note((t) => t.probeAnswered(lifecycle.isResyncAfterProbe() || feedCheckUnderWay()));
+        if (!lifecycle.isResyncAfterProbe()) return;
+        lifecycle.clearResyncAfterProbe();
         wakeView();
       },
       desktopOffline: () => {
@@ -493,7 +264,7 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
         note((t) => t.ready());
       },
       screen: {
-        active: () => !background,
+        active: () => !lifecycle.isBackground(),
         threads: () => ctx.lastScreenSessionIds,
         browserId: () => ctx.browserId,
         visualizePanels: () => env.visualizePanels(),
@@ -525,7 +296,7 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
         console.warn('[easyhub-remote] view synchronization failed; retrying', error);
       },
       recycle: () => connected.link.retire(),
-      probe: () => probe(),
+      probe: () => lifecycle.probe(),
       silentSince: (since) => connected.link.silentSince(since),
     });
     lanes = createLaneFeeds(connected.client, {
@@ -554,175 +325,61 @@ export function bootPhone(ctx: RemoteShimContext, env: PhoneEnv): PhoneBoot {
     return starting;
   };
 
+  lifecycle = createPageLifecycle({
+    ctx,
+    env,
+    gate,
+    note,
+    getPhone: () => phone,
+    getDialLink: () => dialLink,
+    currentLink,
+    isCredentialed: credentialed,
+    isVersionRefused: () => versionRefused,
+    start,
+    sendLinkChanged,
+  });
+
+  const resetPairing = (): void => {
+    pairingGeneration++;
+    lifecycle.resetForPairing();
+    note((t) => t.end('pairing reset'));
+    clearMedia();
+    dial?.abort();
+    dialLink = undefined;
+    gate.release();
+    starting = undefined;
+    view?.stop();
+    view = undefined;
+    lanes?.stop();
+    lanes = undefined;
+    const retired = phone;
+    phone = undefined;
+    for (const listener of pairingResetListeners) listener();
+    sendLinkChanged();
+    void retired?.client.close();
+  };
+
   const readyView = async (): Promise<ViewManager> => {
     await start();
     if (!view) throw remoteConnectionInterruptedError();
     return view;
   };
 
-  let frozen = false;
-  let wasFrozen = false;
-  let wasHidden = false;
-  const suspend = (): void => {
-    clearBackgroundWait();
-    if (!env.suspendApplies() || ctx.backgroundSuspended) return;
-    setRemoteConnectionPhase('background');
-    ctx.backgroundSuspended = true;
-    resyncOnWake = true;
-    setRemoteConnectionState('connecting');
-    note((t) => t.released());
-    currentLink()?.suspend();
-    sendLinkChanged();
-  };
-  const armBackgroundGrace = (): void => {
-    if (graceTimer !== undefined) return;
-    graceTimer = setTimeout(() => {
-      graceTimer = undefined;
-      if (suspendWhenIdle || gate.hidden()) suspend();
-    }, BACKGROUND_GRACE_MS);
-  };
-  const enterBackground = (immediate: boolean): void => {
-    wasHidden = true;
-    currentLink()?.hidden();
-    resyncOnWake = true;
-    note((t) => t.away('background'));
-    if (!env.suspendApplies() || ctx.backgroundSuspended) return;
-    if (!background) {
-      background = true;
-      phone?.screen?.refresh();
-    }
-    if (immediate || isInstalledAppSurface()) {
-      if (pendingSends.size === 0) {
-        suspend();
-        return;
-      }
-      suspendWhenIdle = true;
-      armBackgroundGrace();
-      return;
-    }
-    armBackgroundGrace();
-  };
-  const suspendImmediately = (): void => enterBackground(true);
-  const beginBackgroundGrace = (): void => enterBackground(false);
-  const probe = (): void => {
-    if (versionRefused || gate.hidden() || frozen || ctx.backgroundSuspended) return;
-    phone?.link.probe();
-  };
-  const recycleForNetworkChange = (): void => {
-    if (versionRefused || gate.hidden() || frozen || ctx.backgroundSuspended) return;
-    resyncOnWake = true;
-    if (credentialed()) note((t) => t.begin('redial', 'network changed'));
-    if (!phone) {
-      dialLink?.wake({ force: true, recycle: 'network changed' });
-      gate.release();
-      void start().catch(() => undefined);
-      return;
-    }
-    phone.link.wake({ force: true, recycle: 'network changed' });
-  };
-  const wake = (event?: Event): void => {
-    if (versionRefused) return;
-    if (event?.type === 'resume') frozen = false;
-    if (event?.type !== NATIVE_FOREGROUND_EVENT && gate.hidden()) {
-      beginBackgroundGrace();
-      return;
-    }
-    // The network coming back is not a return to front: a suspension that waits for a pending send still follows it.
-    if (suspendWhenIdle && event?.type === 'online') return;
-    if (frozen) return;
-    const wasAway = background || ctx.backgroundSuspended || wasFrozen || wasHidden;
-    if (event?.type === 'focus' && !wasAway) {
-      if (!phone?.link.silentFor(WAKE_TRAFFIC_PROOF_MS)) return;
-      const probing = phone.link.probe();
-      if (!probing) resyncOnWake = true;
-      else if (resyncOnWake) {
-        resyncOnWake = false;
-        resyncAfterProbe = true;
-      }
-      return;
-    }
-    clearBackgroundWait();
-    // Recycle straight away only if the socket was actually suspended or the page was frozen; otherwise probe.
-    const recycle = wasFrozen || ctx.backgroundSuspended ? 'wake recycle' : undefined;
-    wasFrozen = false;
-    wasHidden = false;
-    if (background) {
-      background = false;
-      phone?.screen?.refresh();
-    }
-    if (ctx.backgroundSuspended) beginRemoteConnectionTimeline('wake');
-    ctx.backgroundSuspended = false;
-    sendLinkChanged();
-    const force = event?.type === 'online' || event?.type === REMOTE_WAKE_EVENT;
-    if (credentialed()) {
-      if (wasAway) note((t) => t.begin('return'));
-      else if (force && !ctx.connectionReady)
-        note((t) => t.begin('redial', event?.type === REMOTE_WAKE_EVENT ? 'manual retry' : 'online'));
-    }
-    const wakeOptions = recycle ? { force, recycle } : { force };
-    if (!phone) {
-      // Before the first connection the redial wait (up to 60 s) and a suspension are the link's: a wake releases both.
-      dialLink?.wake(wakeOptions);
-      gate.release();
-      void start().catch(() => undefined);
-      return;
-    }
-    const probing = phone.link.wake(wakeOptions);
-    if (!probing) resyncOnWake = true;
-    else if (resyncOnWake || force) {
-      resyncOnWake = false;
-      resyncAfterProbe = true;
-    }
-  };
-  document.addEventListener('freeze', () => {
-    frozen = true;
-    wasFrozen = true;
-    resyncOnWake = true;
-    note((t) => t.away('frozen'));
-    sendLinkChanged();
-  });
-  document.addEventListener('visibilitychange', wake);
-  document.addEventListener('visibilitychange', sendLinkChanged);
-  document.addEventListener('resume', wake);
-  document.addEventListener('resume', sendLinkChanged);
-  window.addEventListener('online', wake);
-  window.addEventListener('focus', wake);
-  window.addEventListener('pageshow', wake);
-  window.addEventListener('pagehide', suspendImmediately);
-  window.addEventListener(NATIVE_BACKGROUND_EVENT, suspendImmediately);
-  window.addEventListener(NATIVE_FOREGROUND_EVENT, wake);
-  window.addEventListener(NATIVE_NETWORK_CHANGE_EVENT, recycleForNetworkChange);
-  // Tapping the disconnect overlay runs the same recovery a wake does.
-  window.addEventListener(REMOTE_WAKE_EVENT, wake);
-
   return {
     start,
-    wakeProbe: () => probe(),
+    wakeProbe: () => lifecycle.probe(),
     silentSince: (since: number): boolean => phone?.link.silentSince(since) ?? false,
     sendLink: () => {
       const generation = pairingGeneration;
-      const present = (): boolean => !gate.hidden() && !frozen && !ctx.backgroundSuspended;
       return {
-        present,
-        live: () => present() && generation === pairingGeneration && phone?.client.status.state === 'ready',
-        ended: () =>
-          generation !== pairingGeneration || versionRefused || phone?.client.status.state === 'closed',
+        present: lifecycle.isPresent,
+        live: () => lifecycle.isPresent() && generation === pairingGeneration && phone?.client.status.state === 'ready',
+        ended: () => generation !== pairingGeneration || versionRefused || phone?.client.status.state === 'closed',
         onChange: (listener) => {
           sendLinkListeners.add(listener);
           return () => void sendLinkListeners.delete(listener);
         },
-        pending: (over) => {
-          if (over.aborted || generation !== pairingGeneration || pendingSends.has(over)) return;
-          pendingSends.add(over);
-          over.addEventListener(
-            'abort',
-            () => {
-              if (!pendingSends.delete(over)) return;
-              if (suspendWhenIdle && pendingSends.size === 0) suspend();
-            },
-            { once: true }
-          );
-        },
+        pending: (over) => lifecycle.trackPendingSend(over, () => generation === pairingGeneration),
       };
     },
     client: () => phone?.client,

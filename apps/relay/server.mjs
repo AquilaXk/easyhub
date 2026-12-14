@@ -17,99 +17,48 @@
 // Auth: desktops self-register on first connect (trust-on-first-use device
 // id + secret, hashes persisted under DATA_DIR); phones present the client
 // token the desktop registered. Payloads are relayed without inspection.
-import { readFileSync } from 'node:fs';
-import { createServer } from 'node:http';
-import { createServer as createTlsServer } from 'node:https';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { WebSocketServer } from 'ws';
 
-import { handleFeedbackRequest } from './lib/feedback-http.mjs';
+import { DeviceStore } from './lib/device-store.mjs';
 import { createFeedbackService } from './lib/feedback.mjs';
-import { createRendererReadiness } from './lib/renderer-readiness.mjs';
-import { createRendererCatalog } from './lib/renderer-releases.mjs';
-import { RateLimiter } from './lib/rate-limit.mjs';
-import { createNativePush } from './lib/native-push.mjs';
-import { createWebPushRegistry, createWebPushSender, loadOrCreateVapidKeys } from './lib/web-push.mjs';
-import { webPushSubscriptionsFrame } from './lib/web-push-legs.mjs';
-import { handleWebPushRequest, isWebPushRequest } from './lib/web-push-http.mjs';
-import { DeviceStore, readDeviceCredentials } from './lib/device-store.mjs';
 import { createIceService } from './lib/ice-legs.mjs';
-import { turnConfigFromEnv } from './lib/turn-credentials.mjs';
+import { createNativePush } from './lib/native-push.mjs';
+import { createPresenceLimiter, PairCodes } from './lib/pair-codes.mjs';
+import { RateLimiter } from './lib/rate-limit.mjs';
+import { MAX_HOOK_PENDING_PER_DEVICE } from './lib/relay-hook.mjs';
+import { MAX_PHONE_CONNECTIONS_PER_MINUTE, PHONE_CONNECT_RATE_WINDOW_MS } from './lib/relay-http.mjs';
+import { DESKTOP_HANDSHAKE_STALL_MS, DESKTOP_LIVENESS_PROBE_MS, OFFLINE_GRACE_MS } from './lib/relay-legs.mjs';
 import {
+  boundedCapacity,
   INGRESS_FREE_WINDOW_BYTES,
   INGRESS_RESERVATION_BYTES,
-  INGRESS_STALL_TIMEOUT_MS,
-  INGRESS_WAIT_TIMEOUT_MS,
   MAX_FRAME_BYTES,
   MAX_INFLIGHT_BYTES,
   MAX_INGRESS_BYTES,
   MAX_UPLINK_CAPACITY_BYTES,
   MAX_WS_PAYLOAD_BYTES,
-  boundedCapacity,
-  newUplinkLeg,
-  releaseIngressLeg,
 } from './lib/relay-transport.mjs';
-import {
-  MAX_PHONE_CONNECTIONS_PER_MINUTE,
-  PHONE_CONNECT_RATE_WINDOW_MS,
-  authenticateLeg,
-  browserSocketOriginAllowed,
-  clientIp,
-  desktopLegOpen,
-  phoneClientCapacityAvailable,
-  requestUrl,
-} from './lib/relay-http.mjs';
-import { MAX_HOOK_PENDING_PER_DEVICE, failHookPending, handleHookRequest, runHookLeg } from './lib/relay-hook.mjs';
-import { startSocketDiagnostics } from './lib/relay-diagnostics.mjs';
-import { failMediaPending, handleMediaRequest } from './lib/relay-media-proxy.mjs';
-import { handleClaimRequest, handleClientRegistration } from './lib/relay-pairing.mjs';
-import { sendAppPage, sendLatestRelease } from './lib/app-page.mjs';
-import { sendConnectPage } from './lib/connect-page.mjs';
-import { PairCodes, createPresenceLimiter, handlePairCodeRequest } from './lib/pair-codes.mjs';
-import { serveStatic } from './lib/relay-static-gate.mjs';
-import {
-  DESKTOP_HANDSHAKE_STALL_MS,
-  DESKTOP_LIVENESS_PROBE_MS,
-  OFFLINE_GRACE_MS,
-  runClientLeg,
-  runDesktopLeg,
-  scheduleOfflineGrace,
-} from './lib/relay-legs.mjs';
-import { DESKTOP_OFFLINE_CLOSE } from './lib/relay-close-codes.mjs';
+import { createRendererReadiness } from './lib/renderer-readiness.mjs';
+import { createRendererCatalog } from './lib/renderer-releases.mjs';
+import { createListener, guardedHttpHandler } from './lib/server/http-router.mjs';
+import { finishRelayStart, sweepLegs } from './lib/server/lifecycle.mjs';
+import { guardUpgrades, sendJson } from './lib/server/upgrades.mjs';
+import { turnConfigFromEnv } from './lib/turn-credentials.mjs';
+import { createWebPushRegistry, createWebPushSender, loadOrCreateVapidKeys } from './lib/web-push.mjs';
+import { webPushSubscriptionsFrame } from './lib/web-push-legs.mjs';
 
+export { DeviceStore, readDeviceCredentials, registrableDeviceId } from './lib/device-store.mjs';
 export { MAX_RATE_KEYS, RateLimiter } from './lib/rate-limit.mjs';
+export { decodeHookResponseBody, MAX_HOOK_RESPONSE_BODY_BYTES } from './lib/relay-hook.mjs';
 export {
-  DeviceStore,
-  readDeviceCredentials,
-  registrableDeviceId,
-} from './lib/device-store.mjs';
-export {
-  INGRESS_RESERVATION_BYTES,
-  MAX_FRAME_BYTES,
-  MAX_INFLIGHT_BYTES,
-  MAX_INGRESS_BYTES,
-  MAX_UPLINK_CAPACITY_BYTES,
-  MAX_WS_PAYLOAD_BYTES,
-  UNDECLARED_CAPACITY_BYTES,
-  admitFrame,
-  admitIngress,
-  relayInflightBytes,
-  relayIngressStats,
-  resetRelayIngressStats,
-  routedClientId,
-  sendToPhone,
-  uplinkCapacityFor,
-  uplinkCeilings,
-} from './lib/relay-transport.mjs';
-export {
+  browserSocketOriginAllowed,
   MAX_PHONE_CLIENTS_PER_DEVICE,
   MAX_PHONE_CONNECTIONS_PER_MINUTE,
-  browserSocketOriginAllowed,
   phoneClientCapacityAvailable,
 } from './lib/relay-http.mjs';
-export { MAX_HOOK_RESPONSE_BODY_BYTES, decodeHookResponseBody } from './lib/relay-hook.mjs';
 export { mediaResponseHeaders } from './lib/relay-media-proxy.mjs';
 export {
   CLAIM_TTL_MS,
@@ -118,6 +67,25 @@ export {
   MAX_PENDING_CLAIMS_PER_SOURCE,
 } from './lib/relay-pairing.mjs';
 export { PUBLIC_APP_ASSETS, parseDeviceRoute } from './lib/relay-static-gate.mjs';
+export {
+  admitFrame,
+  admitIngress,
+  INGRESS_RESERVATION_BYTES,
+  MAX_FRAME_BYTES,
+  MAX_INFLIGHT_BYTES,
+  MAX_INGRESS_BYTES,
+  MAX_UPLINK_CAPACITY_BYTES,
+  MAX_WS_PAYLOAD_BYTES,
+  relayInflightBytes,
+  relayIngressStats,
+  resetRelayIngressStats,
+  routedClientId,
+  sendToPhone,
+  UNDECLARED_CAPACITY_BYTES,
+  uplinkCapacityFor,
+  uplinkCeilings,
+} from './lib/relay-transport.mjs';
+export { sweepLegs };
 
 const HOOK_RATE_LIMIT = 120;
 const HOOK_RATE_WINDOW_MS = 60_000;
@@ -228,23 +196,6 @@ function createRelayState({
   };
 }
 
-// The upgrade listener runs outside any request scope, so a throw here is an
-// uncaught exception for the whole fleet: answer with a dead socket instead.
-function guardUpgrades(server, relay) {
-  server.on('upgrade', (request, rawSocket, head) => {
-    try {
-      handleUpgrade(relay, request, rawSocket, head);
-    } catch (error) {
-      console.error('[relay] websocket upgrade failed:', error?.message || error);
-      try {
-        rawSocket.destroy();
-      } catch {
-        /* already gone */
-      }
-    }
-  });
-}
-
 export async function startRelay({
   port = 9800,
   dataDir = './data',
@@ -338,520 +289,6 @@ export async function startRelay({
     feedback,
     port,
   });
-}
-
-function createListener(handler, tlsCert, tlsKey) {
-  return tlsCert && tlsKey
-    ? createTlsServer({ cert: readFileSync(tlsCert), key: readFileSync(tlsKey) }, handler)
-    : createServer(handler);
-}
-
-// An async handler settles outside the synchronous guard, so it gets its own
-// terminator: no unhandled rejection, and the caller still answers.
-function failRequest(request, response, label) {
-  return (error) => {
-    console.error(`[relay] ${label} failed:`, error?.message || error);
-    try {
-      if (response.headersSent) response.end();
-      else {
-        response.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' }).end('Internal error.');
-      }
-    } catch {
-      try {
-        request.destroy();
-      } catch {
-        /* already gone */
-      }
-    }
-  };
-}
-
-function routeRequest(relay, request, response) {
-  const {
-    store,
-    liveDesktops,
-    liveHooks,
-    claims,
-    pairCodes,
-    hookLimiter,
-    unauthorizedLimiter,
-    maxHookPending,
-    renderer,
-  } = relay;
-  const url = request.url || '';
-  if (url.split('?')[0] === '/readyz') {
-    if (request.method !== 'GET' && request.method !== 'HEAD') {
-      response.writeHead(405).end();
-      return;
-    }
-    const ready = relay.rendererReadiness();
-    response
-      .writeHead(ready.statusCode, {
-        'Content-Type': 'application/json',
-        'Cache-Control': 'no-store',
-      })
-      .end(request.method === 'HEAD' ? undefined : JSON.stringify(ready.body));
-    return;
-  }
-  if (url.split('?')[0] === '/feedback') {
-    handleFeedbackRequest(relay.feedback, request, response).catch(failRequest(request, response, 'feedback'));
-    return;
-  }
-  // Public webhook ingress bypasses the pairing-token gate: callers are
-  // external services (GitHub, Stripe); authentication is the per-endpoint
-  // HMAC signature verified on the agent side.
-  if (url.startsWith('/hook/')) {
-    handleHookRequest(liveHooks, hookLimiter, maxHookPending, request, response);
-    return;
-  }
-  // Pairing v2: redeem a 6-digit code, probe a host, and the public browser
-  // entry page. None of them grants access; the desktop still approves.
-  if (url.startsWith('/pair-code/')) {
-    handlePairCodeRequest(
-      { pairCodes, liveDesktops, store, presenceLimiter: relay.presenceLimiter },
-      request,
-      response
-    ).catch(failRequest(request, response, 'pair code'));
-    return;
-  }
-  if (url.split('?')[0] === '/app') {
-    sendAppPage(request, response);
-    return;
-  }
-  if (url.split('?')[0] === '/app/latest.json') {
-    sendLatestRelease(request, response);
-    return;
-  }
-  if (url.split('?')[0] === '/connect') {
-    sendConnectPage(request, response);
-    return;
-  }
-  // Relay-owned Web Push: the sender key and per-PC subscription associations.
-  if (isWebPushRequest(url)) {
-    handleWebPushRequest({ webPush: relay.webPush, store, unauthorizedLimiter }, request, response).catch(
-      failRequest(request, response, 'web push')
-    );
-    return;
-  }
-  if (url === '/client/register' || url.startsWith('/client/register?')) {
-    handleClientRegistration(store, unauthorizedLimiter, request, response, claims).catch(
-      failRequest(request, response, 'client registration')
-    );
-    return;
-  }
-  // Approval handoff: the only surface a credential-less container may use,
-  // and it grants nothing without the desktop's answer.
-  if (url === '/claim' || url.startsWith('/claim/') || url.startsWith('/claim?')) {
-    handleClaimRequest({ store, liveDesktops, claims, unauthorizedLimiter, pairCodes }, request, response).catch(
-      failRequest(request, response, 'claim request')
-    );
-    return;
-  }
-  // Media is a byte lane: it answers before the app shell so a gallery tile
-  // or a video seek never rides the phone's RPC socket.
-  if (url.startsWith('/media/')) {
-    handleMediaRequest(store, liveDesktops, unauthorizedLimiter, request, response);
-    return;
-  }
-  serveStatic(renderer, store, unauthorizedLimiter, request, response);
-}
-
-// Last line of defence for the unauthenticated HTTP surface: a throw here
-// would otherwise take the process down and let any caller crash-loop the
-// relay for the whole fleet.
-function guardedHttpHandler(relay) {
-  return (request, response) => {
-    try {
-      routeRequest(relay, request, response);
-    } catch (error) {
-      console.error('[relay] request failed:', error?.message || error);
-      try {
-        response.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' }).end('Internal error.');
-      } catch {
-        try {
-          request.destroy();
-        } catch {
-          /* already gone */
-        }
-      }
-    }
-  };
-}
-
-function sendJson(socket, payload) {
-  if (socket && socket.readyState === socket.OPEN) {
-    try {
-      socket.send(JSON.stringify(payload));
-    } catch {
-      /* peer vanished */
-    }
-  }
-}
-
-function createDesktopEntry(deviceId, socket = null) {
-  // `mediaLane` starts false on purpose: an older desktop never announces
-  // it, and the media route must degrade on the FIRST request instead of
-  // waiting out a first-frame timeout per tile.
-  // No capacity and no envelope support live here: they are properties of
-  // the CONNECTION (`socket.uplinkLeg`), so a phone always reads the state
-  // of the leg its next frame will actually be handed to.
-  return {
-    deviceId,
-    socket,
-    supersededPrevious: false,
-    clients: new Map(),
-    media: new Map(),
-    mediaLane: false,
-    offlineTimer: null,
-  };
-}
-
-function attachDesktop(relay, deviceId, socket) {
-  const { liveDesktops } = relay;
-  socket.uplinkLeg = newUplinkLeg(relay.uplinkCapacityCeiling);
-  const previous = liveDesktops.get(deviceId);
-  if (previous) {
-    if (previous.offlineTimer) clearTimeout(previous.offlineTimer);
-    previous.offlineTimer = null;
-    const superseded = Boolean(previous.socket && previous.socket.readyState === previous.socket.OPEN);
-    if (previous.socket) {
-      try {
-        previous.socket.close(4000, 'superseded');
-      } catch {
-        /* already gone */
-      }
-    }
-    failMediaPending(previous);
-    // A desktop/VPS redial is a transport event, not a browser-session
-    // event. Keep phone sockets attached and re-announce them to the new
-    // desktop leg; its E2EE challenge rekeys each existing connection.
-    previous.deviceId = deviceId;
-    previous.socket = socket;
-    previous.supersededPrevious = superseded;
-    previous.media = new Map();
-    previous.mediaLane = false;
-    return previous;
-  }
-  const entry = createDesktopEntry(deviceId, socket);
-  liveDesktops.set(deviceId, entry);
-  return entry;
-}
-
-function rejectUpgrade(rawSocket, status = 401, reason = 'Unauthorized') {
-  rawSocket.write(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\n\r\n`);
-  rawSocket.destroy();
-}
-
-function rejectLeg(rawSocket, status) {
-  rejectUpgrade(rawSocket, status, status === 429 ? 'Too Many Requests' : 'Unauthorized');
-}
-
-/** The device id a desktop or hook leg authenticated as, or null once the
- *  upgrade has been rejected. */
-function authenticatedLegDevice(relay, request, rawSocket) {
-  const { store, registerLimiter, unauthorizedLimiter } = relay;
-  const { deviceId, secret } = readDeviceCredentials(request);
-  const denied = authenticateLeg(store, registerLimiter, unauthorizedLimiter, request, deviceId, secret);
-  if (!denied) return deviceId;
-  rejectLeg(rawSocket, denied);
-  return null;
-}
-
-function upgradeDesktopLeg(relay, request, rawSocket, head) {
-  const deviceId = authenticatedLegDevice(relay, request, rawSocket);
-  if (deviceId === null) return;
-  relay.wss.handleUpgrade(request, rawSocket, head, (socket) =>
-    runDesktopLeg(
-      {
-        store: relay.store,
-        sendJson,
-        attachDesktop: (id, desktopSocket) => attachDesktop(relay, id, desktopSocket),
-        liveDesktops: relay.liveDesktops,
-        claims: relay.claims,
-        pairCodes: relay.pairCodes,
-        nativePush: relay.nativePush?.platforms.length ? relay.nativePush : null,
-        nativeBindings: relay.nativeBindings,
-        nativeLimiter: relay.nativeLimiter,
-        webPush: relay.webPush,
-        ice: relay.ice,
-        maxFrameBytes: relay.maxFrameBytes,
-        ingress: relay.legIngress,
-        handshakeStallMs: relay.handshakeStallMs,
-        livenessProbeMs: relay.livenessProbeMs,
-        offlineGraceMs: relay.offlineGraceMs,
-        rawSocket,
-      },
-      deviceId,
-      socket
-    )
-  );
-}
-
-function upgradePhoneLeg(relay, request, url, rawSocket, head) {
-  const { store, liveDesktops, phoneConnectLimiter, wss } = relay;
-  if (!browserSocketOriginAllowed(request)) {
-    rejectUpgrade(rawSocket, 403, 'Forbidden');
-    return;
-  }
-  const token = url.searchParams.get('token') || '';
-  const access = store.clientAccessForToken(token);
-  if (!access?.clientId) {
-    closeUnpairedPhone(relay, request, rawSocket, head);
-    return;
-  }
-  const deviceId = access.deviceId;
-  const entry = liveDesktops.get(deviceId);
-  // Paired phones only: a refusal here is otherwise invisible in the journal,
-  // and it is exactly what a phone stuck on its disconnect overlay looks like.
-  const refuse = (status, reason, cause) => {
-    console.log(`[relay] phone upgrade refused status=${status} cause=${cause} device=${String(deviceId).slice(0, 8)}`);
-    rejectUpgrade(rawSocket, status, reason);
-  };
-  const holdOffline = url.searchParams.get('hold') === '1';
-  // Every upgrade this relay completes is charged, the "PC offline" answer
-  // included: it costs a handshake and a socket like any other.
-  if (!phoneConnectLimiter.allow(deviceId)) {
-    refuse(429, 'Too Many Requests', 'rate-limit');
-    return;
-  }
-  if (!holdOffline && !desktopLegOpen(entry)) {
-    closeOfflinePhone(relay, deviceId, request, rawSocket, head, refuse);
-    return;
-  }
-  if (!phoneClientCapacityAvailable(entry?.clients.size || 0)) {
-    refuse(429, 'Too Many Requests', 'client-capacity');
-    return;
-  }
-  store.touchClient(deviceId, access.clientId);
-  wss.handleUpgrade(request, rawSocket, head, (socket) => {
-    let target = liveDesktops.get(deviceId);
-    if (!holdOffline && !desktopLegOpen(target)) {
-      closeAnswered(socket, DESKTOP_OFFLINE_CLOSE, 'desktop offline');
-      return;
-    }
-    if (!target) {
-      target = createDesktopEntry(deviceId);
-      liveDesktops.set(deviceId, target);
-      scheduleOfflineGrace(liveDesktops, deviceId, target, {
-        socket: null,
-        offlineGraceMs: relay.offlineGraceMs,
-      });
-    }
-    runClientLeg(target, sendJson, socket, access.clientId, {
-      deviceId,
-      liveDesktops,
-      maxFrameBytes: relay.maxFrameBytes,
-      inflightCeiling: relay.maxInflightBytes,
-      ingress: relay.legIngress,
-      rawSocket,
-    });
-  });
-}
-
-// An upgrade answered only with a close code is a socket until the peer
-// acknowledges the close; one that never does is cut after this grace instead
-// of holding its slot.
-const ANSWERED_CLOSE_GRACE_MS = 5_000;
-
-// "PC offline" answers are bounded per device like live phone legs. The slot
-// is held until the raw socket closes, which every outcome ends in: an
-// acknowledged close, a cut after the grace, or a failed upgrade.
-function closeOfflinePhone(relay, deviceId, request, rawSocket, head, refuse) {
-  const closing = relay.offlineClosing;
-  const outstanding = closing.get(deviceId) || 0;
-  if (!phoneClientCapacityAvailable(outstanding)) {
-    refuse(429, 'Too Many Requests', 'offline-capacity');
-    return;
-  }
-  console.log(`[relay] phone upgrade refused cause=desktop-offline device=${String(deviceId).slice(0, 8)}`);
-  closing.set(deviceId, outstanding + 1);
-  rawSocket.once('close', () => {
-    const left = closing.get(deviceId) - 1;
-    if (left > 0) closing.set(deviceId, left);
-    else closing.delete(deviceId);
-  });
-  relay.wss.handleUpgrade(request, rawSocket, head, (socket) =>
-    closeAnswered(socket, DESKTOP_OFFLINE_CLOSE, 'desktop offline')
-  );
-}
-
-function closeAnswered(socket, code, reason) {
-  socket.sweepTarget = 'role=closing';
-  const terminate = () => {
-    try {
-      socket.terminate();
-    } catch {
-      /* already gone */
-    }
-  };
-  socket.on('error', terminate);
-  const grace = setTimeout(terminate, ANSWERED_CLOSE_GRACE_MS);
-  grace.unref?.();
-  socket.once('close', () => clearTimeout(grace));
-  try {
-    socket.close(code, reason);
-  } catch {
-    terminate();
-  }
-}
-
-// Close code 4005 tells the phone to drop its stored pairing and show the QR scanner.
-function closeUnpairedPhone(relay, request, rawSocket, head) {
-  if (!relay.unauthorizedLimiter.allow(clientIp(request))) {
-    rejectUpgrade(rawSocket, 429, 'Too Many Requests');
-    return;
-  }
-  relay.wss.handleUpgrade(request, rawSocket, head, (socket) => closeAnswered(socket, 4005, 'pairing rescan required'));
-}
-
-// Channel-worker webhook tunnel: same trust-on-first-use device model as the
-// desktop leg (worker mints its own id/secret pair).
-function upgradeHookLeg(relay, request, rawSocket, head) {
-  const deviceId = authenticatedLegDevice(relay, request, rawSocket);
-  if (deviceId === null) return;
-  relay.wss.handleUpgrade(request, rawSocket, head, (socket) =>
-    runHookLeg(relay.liveHooks, deviceId, socket, { ingress: relay.legIngress, rawSocket })
-  );
-}
-
-function handleUpgrade(relay, request, rawSocket, head) {
-  const url = requestUrl(request);
-  if (!url) {
-    rawSocket.destroy();
-    return;
-  }
-  if (url.pathname === '/desktop') {
-    upgradeDesktopLeg(relay, request, rawSocket, head);
-    return;
-  }
-  if (url.pathname === '/ws') {
-    upgradePhoneLeg(relay, request, url, rawSocket, head);
-    return;
-  }
-  if (url.pathname === '/hookleg') {
-    upgradeHookLeg(relay, request, rawSocket, head);
-    return;
-  }
-  rawSocket.destroy();
-}
-
-const SWEEP_DRAIN_GRACE_WINDOWS = 2;
-
-export function sweepLegs(wss) {
-  for (const ws of wss.clients) {
-    const ingress = ws.ingress;
-    // A leg holding a slice of the receive budget without making progress is
-    // box memory pinned by a peer that went quiet mid-frame.
-    if (ingress?.holding && Date.now() - ingress.progressAt > INGRESS_STALL_TIMEOUT_MS) {
-      releaseIngressLeg(ws);
-      try {
-        ws.close(4008, 'slow producer');
-      } catch {
-        /* already gone */
-      }
-      continue;
-    }
-    // A leg parked for ingress admission is not being READ, so it cannot
-    // answer a ping: sweeping it would turn backpressure into a disconnect.
-    // Its wait is what is bounded instead.
-    if (ingress?.waiting) {
-      if (Date.now() - ingress.waitingSince > INGRESS_WAIT_TIMEOUT_MS) {
-        releaseIngressLeg(ws);
-        try {
-          ws.close(4009, 'relay busy');
-        } catch {
-          /* already gone */
-        }
-      }
-      continue;
-    }
-    if (ws.isAlive === false) {
-      const draining = ws.legPausedUplink || ws.legPausedIngress || (ws.bufferedAmount || 0) > 0;
-      if (draining) {
-        ws.sweepGrace = (ws.sweepGrace || 0) + 1;
-        if (ws.sweepGrace <= SWEEP_DRAIN_GRACE_WINDOWS) continue;
-      }
-      // A terminate reaches the peer as a bare 1006 that names nobody, so the
-      // sweep says here that IT was the one that cut a silent leg.
-      console.log(`[relay] sweep terminated leg ${ws.sweepTarget || 'role=unknown'}`);
-      try {
-        ws.terminate();
-      } catch {
-        /* already gone */
-      }
-      continue;
-    }
-    ws.isAlive = false;
-    ws.sweepGrace = 0;
-    try {
-      ws.ping();
-    } catch {
-      /* surfaced as close */
-    }
-  }
-}
-
-async function closeRelay({ heartbeat, socketDiagnostics, wss, server, store, liveDesktops, liveHooks, feedback }) {
-  clearInterval(heartbeat);
-  socketDiagnostics.stop();
-  // Stop timers and let any in-flight send settle before the process exits.
-  await feedback.close();
-  for (const entry of liveDesktops.values()) {
-    if (entry.offlineTimer) clearTimeout(entry.offlineTimer);
-    try {
-      entry.socket?.terminate();
-    } catch {
-      /* already gone */
-    }
-    for (const phone of entry.clients.values()) {
-      try {
-        phone.terminate();
-      } catch {
-        /* already gone */
-      }
-    }
-  }
-  liveDesktops.clear();
-  for (const entry of liveHooks.values()) {
-    failHookPending(entry);
-    try {
-      entry.socket.terminate();
-    } catch {
-      /* already gone */
-    }
-  }
-  liveHooks.clear();
-  // Flush any debounced device registration before the process goes away.
-  store.saveOrLog();
-  await new Promise((resolveClose) => wss.close(() => resolveClose()));
-  await new Promise((resolveClose) => server.close(() => resolveClose()));
-}
-
-async function finishRelayStart({ server, wss, store, liveDesktops, liveHooks, feedback, port }) {
-  try {
-    await new Promise((resolveListen, rejectListen) => {
-      server.once('error', rejectListen);
-      server.listen(port, '0.0.0.0', () => {
-        server.removeListener('error', rejectListen);
-        resolveListen();
-      });
-    });
-  } catch (error) {
-    await feedback.close();
-    throw error;
-  }
-  const heartbeat = setInterval(() => sweepLegs(wss), 10_000);
-  heartbeat.unref?.();
-  const socketDiagnostics = startSocketDiagnostics({ liveDesktops });
-  const address = server.address();
-  const boundPort = typeof address === 'object' && address ? address.port : port;
-  let closed = false;
-  const close = async () => {
-    if (closed) return;
-    closed = true;
-    await closeRelay({ heartbeat, socketDiagnostics, wss, server, store, liveDesktops, liveHooks, feedback });
-  };
-  return { port: boundPort, store, close };
 }
 
 const invokedDirectly = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1]).href;

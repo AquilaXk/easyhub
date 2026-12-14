@@ -1,0 +1,122 @@
+/* ---- Starlight splash overrides & landing rails ------------------------- */
+.main-frame:has(.lp) {
+  padding-top: 0;
+}
+
+main:has(.lp) .content-panel {
+  border: 0;
+  padding-top: 0;
+  padding-inline: 0;
+}
+
+main:has(.lp) .content-panel:first-child {
+  padding-block: 0;
+}
+
+main:has(.lp) .sl-container {
+  max-width: none;
+}
+
+.sl-markdown-content:has(> .lp) {
+  max-width: none;
+}
+
+.sl-markdown-content > .lp {
+  margin-top: 0;
+}
+
+.lp {
+  max-width: var(--eh-rail);
+  margin-inline: auto;
+  padding-inline: 0;
+  overflow-x: clip;
+}
+
+.lp section {
+  margin-top: 0 !important;
+}
+
+.lp :focus-visible {
+  outline: 2px solid var(--eh-ring);
+  outline-offset: 2px;
+}
+
+.lp-download,
+.lp-bento,
+.lp-next,
+.lp-github-row,
+.lp-disclaimer,
+.lp-scenes > .lp-scene:not(.lp-scene-hero) {
+  margin-inline: clamp(1rem, 3vw, 3rem);
+  padding-inline: clamp(1.25rem, 4vw, 2.5rem);
+  background-image:
+    linear-gradient(var(--eh-border), var(--eh-border)),
+    linear-gradient(var(--eh-border), var(--eh-border));
+  background-position: left top, right top;
+  background-size: 1px 100%, 1px 100%;
+  background-repeat: no-repeat;
+}
+
+.lp-download,
+.lp-bento,
+.lp-next {
+  border-top: 1px dashed var(--eh-border);
+}
+
+.lp .lp-download-title,
+.lp .lp-bento-title,
+.lp .lp-scrub-title,
+.lp .lp-next h2 {
+  margin: 0;
+  font-size: clamp(2rem, 4vw, 3rem);
+  font-weight: var(--eh-display-weight);
+  line-height: 1.1;
+  letter-spacing: var(--eh-display-tracking);
+  color: var(--eh-fg);
+  text-wrap: balance;
+}
+
+.lp .lp-bento-title {
+  margin-bottom: 1.5rem;
+}
+
+.lp .lp-next h2 {
+  margin-bottom: 1rem;
+}
+
+.lp-download-sub,
+.lp-scrub-caption {
+  color: var(--eh-muted-fg);
+  font-size: 1.125rem;
+  line-height: 1.75rem;
+}
+
+/* Theme-switched imagery (ocean backdrops & benchmark SVG) */
+.lp-field-dark,
+.lp-bench-dark {
+  display: none;
+}
+
+:root[data-theme='dark'] .lp-field-light,
+:root:not([data-theme='light']) .lp-field-light,
+:root[data-theme='dark'] .lp-bench-light,
+:root:not([data-theme='light']) .lp-bench-light {
+  display: none;
+}
+
+:root[data-theme='dark'] .lp-field-dark,
+:root:not([data-theme='light']) .lp-field-dark,
+:root[data-theme='dark'] .lp-bench-dark,
+:root:not([data-theme='light']) .lp-bench-dark {
+  display: block;
+}
+
+:root[data-theme='light'] .lp-field-light,
+:root[data-theme='light'] .lp-bench-light {
+  display: block;
+}
+
+:root[data-theme='light'] .lp-field-dark,
+:root[data-theme='light'] .lp-bench-dark {
+  display: none;
+}
