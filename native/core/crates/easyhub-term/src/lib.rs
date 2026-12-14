@@ -2,10 +2,12 @@
 //! extended-keys gate), then the terminal modes, console, reader, guard, cell grid, painter, selection, clipboard,
 //! paste and OS helpers that the other terminal tasks fill in.
 
+pub mod capabilities;
 pub mod clipboard;
 pub mod console;
 pub mod frame;
 pub mod guard;
+pub mod inline_image;
 pub mod input;
 pub mod modes;
 pub mod os;

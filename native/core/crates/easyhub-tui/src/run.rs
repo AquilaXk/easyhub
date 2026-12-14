@@ -328,7 +328,9 @@ impl Driver {
         let level = ColorEnvironment::from_process(stdout().is_terminal(), release).level();
         let ack_store = Arc::clone(&store);
         // The render acknowledgement: a flushed frame is the store's next publication boundary.
-        let frames = PacedFrames::new(FrameWriter::new(stdout(), level), move |_ack| {
+        let mut writer = FrameWriter::new(stdout(), level);
+        writer.set_hyperlinks(easyhub_term::capabilities::supports_osc8_hyperlinks());
+        let frames = PacedFrames::new(writer, move |_ack| {
             ack_store.tick();
         });
         let dispose = StoreDispose::new(Arc::clone(&store), runtime, tx);

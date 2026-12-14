@@ -61,6 +61,7 @@ pub struct FrameWriter<W: Write> {
     out: W,
     level: i32,
     synchronized: bool,
+    hyperlinks: bool,
     previous: Option<Grid>,
     previous_cursor: Option<CursorPos>,
     cursor_visible: Option<bool>,
@@ -71,12 +72,21 @@ impl<W: Write> FrameWriter<W> {
     /// A writer at a colour level (0 none, 1 sixteen colours, 2 256 colours, 3 truecolor). Frames are wrapped in a
     /// synchronized update.
     pub fn new(out: W, color_level: i32) -> Self {
-        Self { out, level: color_level, synchronized: true, previous: None, previous_cursor: None, cursor_visible: None, clear_next: false }
+        Self { out, level: color_level, synchronized: true, hyperlinks: true, previous: None, previous_cursor: None, cursor_visible: None, clear_next: false }
     }
 
     /// Whether frames are wrapped in a synchronized update (off for a stream that is not a terminal).
     pub fn set_synchronized(&mut self, on: bool) {
         self.synchronized = on;
+    }
+
+    /// Whether OSC 8 hyperlinks are emitted (off when the host terminal or tmux client does not forward OSC 8).
+    pub fn set_hyperlinks(&mut self, on: bool) {
+        self.hyperlinks = on;
+    }
+
+    pub fn hyperlinks(&self) -> bool {
+        self.hyperlinks
     }
 
     pub fn color_level(&self) -> i32 {
@@ -143,7 +153,7 @@ impl<W: Write> FrameWriter<W> {
             (None, false) => Base::Unknown,
         };
 
-        let mut body = Encoder::new(self.level, grid);
+        let mut body = Encoder::new(self.level, self.hyperlinks, grid);
         if clear {
             body.push(RESET);
             body.push(CLEAR_TERMINAL);
@@ -203,14 +213,15 @@ impl<W: Write> FrameWriter<W> {
 struct Encoder<'a> {
     out: String,
     level: i32,
+    hyperlinks: bool,
     grid: &'a Grid,
     style: Style,
     link: u32,
 }
 
 impl<'a> Encoder<'a> {
-    fn new(level: i32, grid: &'a Grid) -> Self {
-        Self { out: String::new(), level, grid, style: Style::default(), link: 0 }
+    fn new(level: i32, hyperlinks: bool, grid: &'a Grid) -> Self {
+        Self { out: String::new(), level, hyperlinks, grid, style: Style::default(), link: 0 }
     }
 
     fn push(&mut self, text: &str) {
@@ -241,7 +252,7 @@ impl<'a> Encoder<'a> {
         let differs = |x: usize| match base {
             Base::Unknown => true,
             Base::Blank => !cells[x].is_plain_blank(),
-            Base::Previous(prev) => prev.cell(x as u16, y).is_none_or(|old| !same_cell(old, prev, &cells[x], grid)),
+            Base::Previous(prev) => prev.cell(x as u16, y).is_none_or(|old| !same_cell(old, prev, &cells[x], grid, self.hyperlinks)),
         };
         let mut runs: Vec<(usize, usize)> = Vec::new();
         let mut x = 0;
@@ -311,6 +322,9 @@ impl<'a> Encoder<'a> {
     }
 
     fn set_link(&mut self, link: u32) {
+        if !self.hyperlinks {
+            return;
+        }
         let link = if self.grid.link_url(link).is_some() { link } else { 0 };
         if link == self.link {
             return;
@@ -391,8 +405,8 @@ impl<'a> Encoder<'a> {
 
 /// Whether a cell of the last frame shows what a cell of the new one does. Link ids are per grid (each frame interns its
 /// own table), so the urls are compared, not the ids.
-fn same_cell(old: &Cell, previous: &Grid, new: &Cell, grid: &Grid) -> bool {
-    old.symbol == new.symbol && old.width == new.width && old.style == new.style && previous.link_url(old.link) == grid.link_url(new.link)
+fn same_cell(old: &Cell, previous: &Grid, new: &Cell, grid: &Grid, hyperlinks: bool) -> bool {
+    old.symbol == new.symbol && old.width == new.width && old.style == new.style && (!hyperlinks || previous.link_url(old.link) == grid.link_url(new.link))
 }
 
 /// What a style comes to at a colour level: at level 0 chalk writes no styling at all (the selection highlight, which
@@ -498,6 +512,20 @@ mod tests {
         let mut writer = FrameWriter::new(Vec::new(), 3);
         let bytes = String::from_utf8(write(&grid, &mut writer, None)).unwrap();
         assert!(bytes.contains("\x1b]8;;https://example.com/\x1b\\ab\x1b]8;;\x1b\\c"), "{bytes:?}");
+    }
+
+    #[test]
+    fn hyperlinks_are_suppressed_when_disabled() {
+        let mut grid = Grid::new(10, 1);
+        let link = grid.intern_link("https://example.com/");
+        grid.put_glyph(1, 0, "a", 1, Style::default(), link);
+        grid.put_glyph(2, 0, "b", 1, Style::default(), link);
+        let mut writer = FrameWriter::new(Vec::new(), 3);
+        writer.set_hyperlinks(false);
+        assert!(!writer.hyperlinks());
+        let bytes = String::from_utf8(write(&grid, &mut writer, None)).unwrap();
+        assert!(!bytes.contains("\x1b]8;;"), "{bytes:?}");
+        assert!(bytes.contains("ab"), "{bytes:?}");
     }
 
     #[test]
