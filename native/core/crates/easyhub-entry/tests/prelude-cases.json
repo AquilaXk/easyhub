@@ -33,5 +33,9 @@
   { "argv": ["thread", "ls", "--json"], "skip": true },
   { "argv": ["agent", "start", "--project", "/tmp/ws"], "skip": true },
   { "argv": ["usage", "--dashboard"], "skip": true },
-  { "argv": ["--", "thread"], "skip": false }
+  { "argv": ["--", "thread"], "skip": false },
+  { "argv": ["--resume", "sess-123"], "skip": false },
+  { "argv": ["--resume"], "skip": false },
+  { "argv": ["exec", "--resume", "sess-123", "hi"], "skip": true },
+  { "argv": ["--resume", "Exec"], "skip": true }
 ]

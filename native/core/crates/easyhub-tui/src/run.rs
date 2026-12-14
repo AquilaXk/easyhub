@@ -705,6 +705,29 @@ mod tests {
             drop(dispose);
         }
     }
+
+    #[test]
+    fn osc7577_resume_command_uses_active_thread_id_and_cwd() {
+        let (store, _conn, _runtime) = open_test_store();
+        assert_eq!(store.thread_id().as_deref(), Some("lead"));
+        let cmd = osc7577_resume_command(store.thread_id().as_deref(), "/work/proj");
+        assert_eq!(cmd.argv, vec!["easyhub", "--resume", "lead"]);
+        assert_eq!(cmd.cwd.as_deref(), Some("/work/proj"));
+
+        let bare = osc7577_resume_command(None, "");
+        assert_eq!(bare.argv, vec!["easyhub"]);
+        assert_eq!(bare.cwd, None);
+    }
+}
+
+/// Builds the OSC 7577 resume command for the active TUI session.
+fn osc7577_resume_command(thread_id: Option<&str>, cwd: &str) -> easyhub_term::osc7577::ResumeCommand {
+    let mut argv = vec!["easyhub".to_owned()];
+    if let Some(id) = thread_id.filter(|id| !id.is_empty()) {
+        argv.push("--resume".to_owned());
+        argv.push(id.to_owned());
+    }
+    easyhub_term::osc7577::ResumeCommand { argv, cwd: (!cwd.is_empty()).then(|| cwd.to_owned()) }
 }
 
 /// Captures and scrubs `OSC7577_TOKEN` from the process environment at single-threaded startup before any child
@@ -832,15 +855,11 @@ fn run_session(run_env: SessionRunEnv<'_>) -> i32 {
         let _ = io.call("setEffort", &[json!(effort)]);
     }
     profile.log("store:ready", &[("ms", elapsed_ms(started))]);
+    let osc7577_tmux = easyhub_term::os::env_set(&easyhub_term::os::process_env, "TMUX");
     if let Some(token) = easyhub_term::osc7577::process_token() {
-        let mut argv = vec!["easyhub".to_owned()];
-        if let Some(thread_id) = store.state().get("threadId").and_then(Value::as_str).filter(|id| !id.is_empty()) {
-            argv.push("--resume".to_owned());
-            argv.push(thread_id.to_owned());
-        }
-        let command = easyhub_term::osc7577::ResumeCommand { argv, cwd: (!cwd.is_empty()).then(|| cwd.clone()) };
-        let tmux = easyhub_term::os::env_set(&easyhub_term::os::process_env, "TMUX");
-        if let Ok(sequence) = easyhub_term::osc7577::encode_resume_sequence(token, &command, tmux) {
+        let thread_id = store.thread_id();
+        let command = osc7577_resume_command(thread_id.as_deref(), &cwd);
+        if let Ok(sequence) = easyhub_term::osc7577::encode_resume_sequence(token, &command, osc7577_tmux) {
             let _ = restorer.write(&sequence);
         }
     }
@@ -886,5 +905,8 @@ fn run_session(run_env: SessionRunEnv<'_>) -> i32 {
     // Teardown: the reader stops, the store is released within the exit wait, then the terminal and stderr are given back.
     drop(reader);
     driver.shutdown(&rx, settings);
+    if let Some(token) = easyhub_term::osc7577::process_token() {
+        let _ = restorer.write(&easyhub_term::osc7577::encode_clear_sequence(token, osc7577_tmux));
+    }
     code
 }

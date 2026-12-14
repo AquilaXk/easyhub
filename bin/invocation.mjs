@@ -4,7 +4,7 @@
 // The launcher ships alone, so the reading is restated here; native/core/crates/easyhub-entry/tests/prelude-cases.json holds the two
 // together (a JS test and a Rust test read the same table).
 
-const VALUE_OPTIONS = ['--provider', '--model', '--effort', '--workflow'];
+const VALUE_OPTIONS = ['--provider', '--model', '--effort', '--workflow', '--resume'];
 const FLAG_OPTIONS = ['--no-worktree', '--readonly', '--help', '-h', '--plain', '--react', '--remote', '--onboarding', '--fast', '--web-search', '--memory', '--json'];
 const CONTROL_SUBCOMMANDS = ['agent', 'thread', 'usage'];
 const WORKTREE_NAME_MAX_LENGTH = 64;

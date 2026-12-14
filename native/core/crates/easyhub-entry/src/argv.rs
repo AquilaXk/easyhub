@@ -13,7 +13,7 @@ use easyhub_launch::command::quoted;
 use serde_json::Value;
 
 /// The options that take the next word as their value (`VALUE_OPTIONS`).
-const VALUE_OPTIONS: [&str; 4] = ["--provider", "--model", "--effort", "--workflow"];
+const VALUE_OPTIONS: [&str; 5] = ["--provider", "--model", "--effort", "--workflow", "--resume"];
 /// `--worktree [name]` takes an optional value; `--worktree=<name>` is the unambiguous spelling.
 const WORKTREE_OPTION: &str = "--worktree";
 const NO_WORKTREE_OPTION: &str = "--no-worktree";
@@ -22,6 +22,7 @@ const FLAG_OPTIONS: [&str; 12] =
 /// The interactive CLI's flags an exec refuses, in Node's order (`EXEC_UNSUPPORTED_FLAGS`).
 const EXEC_UNSUPPORTED_FLAGS: [&str; 5] = ["--readonly", "--remote", "--onboarding", "--memory", NO_WORKTREE_OPTION];
 const HEADLESS_WORKFLOW_ERROR: &str = "option --workflow is not supported for easyhub exec";
+const HEADLESS_RESUME_ERROR: &str = "option --resume is not supported for easyhub exec";
 
 /// What a session is created in (`worktree` of the options): a new worktree, optionally named, or the checked-out branch.
 #[allow(dead_code, reason = "the interactive runs the switch task adds read these options; until then only the tests do")]
@@ -42,6 +43,7 @@ pub struct Options {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub resume: Option<String>,
     pub fast: bool,
     pub web_search: bool,
     pub json: bool,
@@ -164,6 +166,8 @@ fn parse_tokens(argv: &[String], strict: bool) -> Result<Parsed<'_>, Refusal> {
                     if allow_headless_intent && is_exec(value) {
                         let error = if option == "--workflow" {
                             HEADLESS_WORKFLOW_ERROR.to_owned()
+                        } else if option == "--resume" {
+                            HEADLESS_RESUME_ERROR.to_owned()
                         } else {
                             format!("option {option} requires a route value before {}", quoted(value))
                         };
@@ -218,6 +222,7 @@ pub fn classify(argv: &[String]) -> Invocation {
         provider: parsed.values.get("--provider").cloned(),
         model: parsed.values.get("--model").cloned(),
         effort: parsed.values.get("--effort").cloned(),
+        resume: parsed.values.get("--resume").cloned(),
         fast: given("--fast"),
         web_search: given("--web-search"),
         json: given("--json"),
@@ -243,6 +248,9 @@ pub fn classify(argv: &[String]) -> Invocation {
         }
         if parsed.values.contains_key("--workflow") {
             return refusal(HEADLESS_WORKFLOW_ERROR, true);
+        }
+        if parsed.values.contains_key("--resume") {
+            return refusal(HEADLESS_RESUME_ERROR, true);
         }
         let unsupported = EXEC_UNSUPPORTED_FLAGS.into_iter().find(|&flag| given(flag)).or(parsed.worktree.is_some().then_some(WORKTREE_OPTION));
         if let Some(flag) = unsupported {
@@ -300,6 +308,10 @@ mod tests {
     fn an_exec_without_a_message_or_with_an_option_it_does_not_have_is_refused_before_the_host() {
         assert_eq!(error(&["exec"]), ("usage: easyhub exec [options] <message...>".to_owned(), true));
         assert_eq!(error(&["exec", "--workflow", "w", "hi"]), (HEADLESS_WORKFLOW_ERROR.to_owned(), true));
+        assert_eq!(error(&["exec", "--resume", "sess-1", "hi"]), (HEADLESS_RESUME_ERROR.to_owned(), true));
+        assert_eq!(error(&["--resume", "Exec"]), (HEADLESS_RESUME_ERROR.to_owned(), true));
+        assert_eq!(error(&["--resume"]), ("option --resume requires a non-option value".to_owned(), false));
+        assert_eq!(line(&["--resume", "sess-123"]).options.unwrap().resume.as_deref(), Some("sess-123"));
         for flag in ["--readonly", "--remote", "--onboarding", "--memory", "--no-worktree"] {
             assert_eq!(error(&["exec", flag, "hi"]), (format!("option {flag} is not supported for easyhub exec"), true));
         }

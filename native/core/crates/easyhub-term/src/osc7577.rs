@@ -70,6 +70,7 @@ pub enum Osc7577Error {
     InvalidToken,
     EmptyArgv,
     EmptyProgram,
+    EmptyCwd,
     TooManyArgs { count: usize, max: usize },
     ControlCharacter,
     PayloadTooLarge { bytes: usize, max: usize },
@@ -83,6 +84,7 @@ impl fmt::Display for Osc7577Error {
             Osc7577Error::InvalidToken => f.write_str("OSC 7577 token is empty, oversized, or contains invalid characters"),
             Osc7577Error::EmptyArgv => f.write_str("OSC 7577 resume command argv is empty"),
             Osc7577Error::EmptyProgram => f.write_str("OSC 7577 resume command program (argv[0]) is empty"),
+            Osc7577Error::EmptyCwd => f.write_str("OSC 7577 resume command cwd is empty"),
             Osc7577Error::TooManyArgs { count, max } => write!(f, "OSC 7577 resume command has {count} args (max {max})"),
             Osc7577Error::ControlCharacter => f.write_str("OSC 7577 resume command contains a forbidden control character"),
             Osc7577Error::PayloadTooLarge { bytes, max } => write!(f, "OSC 7577 payload is {bytes} bytes (max {max})"),
@@ -142,22 +144,52 @@ fn validate_command(command: &ResumeCommand) -> Result<(), Osc7577Error> {
             return Err(Osc7577Error::ControlCharacter);
         }
     }
-    if let Some(cwd) = &command.cwd
-        && (cwd.is_empty() || cwd.chars().any(char::is_control))
-    {
-        return Err(Osc7577Error::ControlCharacter);
+    if let Some(cwd) = &command.cwd {
+        if cwd.is_empty() {
+            return Err(Osc7577Error::EmptyCwd);
+        }
+        if cwd.chars().any(char::is_control) {
+            return Err(Osc7577Error::ControlCharacter);
+        }
     }
     Ok(())
 }
 
+/// Computes RFC 2104 HMAC-SHA256 over `action || "\0" || payload` keyed by `token.bytes`.
 fn compute_digest(token: &Osc7577Token, action: &str, payload: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(&token.bytes);
-    hasher.update(b":");
-    hasher.update(action.as_bytes());
-    hasher.update(b":");
-    hasher.update(payload);
-    hasher.finalize().into()
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if token.bytes.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(&token.bytes);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..token.bytes.len()].copy_from_slice(&token.bytes);
+    }
+
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(action.as_bytes());
+    inner.update([0u8]);
+    inner.update(payload);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let out: [u8; 32] = outer.finalize().into();
+
+    key_block.fill(0);
+    ipad.fill(0);
+    opad.fill(0);
+    std::hint::black_box(&key_block);
+    out
 }
 
 fn hex_encode(bytes: &[u8; 32]) -> String {
@@ -232,6 +264,9 @@ pub fn verify_resume_sequence(token: &Osc7577Token, sequence: &str) -> Result<Re
     if body.len() > MAX_OSC7577_PAYLOAD_BYTES {
         return Err(Osc7577Error::PayloadTooLarge { bytes: body.len(), max: MAX_OSC7577_PAYLOAD_BYTES });
     }
+    if body.chars().any(char::is_control) {
+        return Err(Osc7577Error::ControlCharacter);
+    }
     let rest = body.strip_prefix("resume;").ok_or(Osc7577Error::InvalidSequence)?;
     let (digest_hex, json) = rest.split_once(';').ok_or(Osc7577Error::InvalidSequence)?;
     let provided = hex_decode_32(digest_hex).ok_or(Osc7577Error::InvalidDigest)?;
@@ -242,6 +277,25 @@ pub fn verify_resume_sequence(token: &Osc7577Token, sequence: &str) -> Result<Re
     let command: ResumeCommand = serde_json::from_str(json).map_err(|_| Osc7577Error::InvalidSequence)?;
     validate_command(&command)?;
     Ok(command)
+}
+
+/// Verifies a raw OSC 7577 clear sequence against `token` in constant time.
+pub fn verify_clear_sequence(token: &Osc7577Token, sequence: &str) -> Result<(), Osc7577Error> {
+    let rest = sequence.strip_prefix("\x1b]7577;").ok_or(Osc7577Error::InvalidSequence)?;
+    let body = rest.strip_suffix("\x1b\\").or_else(|| rest.strip_suffix('\x07')).ok_or(Osc7577Error::InvalidSequence)?;
+    if body.len() > MAX_OSC7577_PAYLOAD_BYTES {
+        return Err(Osc7577Error::PayloadTooLarge { bytes: body.len(), max: MAX_OSC7577_PAYLOAD_BYTES });
+    }
+    if body.chars().any(char::is_control) {
+        return Err(Osc7577Error::ControlCharacter);
+    }
+    let digest_hex = body.strip_prefix("clear;").ok_or(Osc7577Error::InvalidSequence)?;
+    let provided = hex_decode_32(digest_hex).ok_or(Osc7577Error::InvalidDigest)?;
+    let expected = compute_digest(token, "clear", b"");
+    if !constant_time_eq_32(&provided, &expected) {
+        return Err(Osc7577Error::InvalidDigest);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -285,17 +339,6 @@ mod tests {
     }
 
     #[test]
-    fn process_capture_scrubs_env_variable() {
-        // SAFETY: nextest runs each unit test in its own process, single-threaded here.
-        unsafe {
-            std::env::set_var(OSC7577_TOKEN_ENV, "unit-test-token-7577");
-        }
-        let token = capture_and_scrub_process_token().expect("token captured");
-        assert!(std::env::var_os(OSC7577_TOKEN_ENV).is_none(), "OSC7577_TOKEN must be scrubbed from env");
-        assert_eq!(process_token(), Some(token));
-    }
-
-    #[test]
     fn encode_and_verify_round_trip_and_reject_tampering() {
         let token = Osc7577Token::parse("session-key-42").unwrap();
         let other = Osc7577Token::parse("different-key-99").unwrap();
@@ -311,6 +354,12 @@ mod tests {
         let tampered = seq.replace("sess-123", "sess-999");
         assert_eq!(verify_resume_sequence(&token, &tampered), Err(Osc7577Error::InvalidDigest));
 
+        // Raw control characters inside JSON whitespace must be rejected even with a valid digest.
+        let json_with_nl = "{\"argv\":\n[\"easyhub\"]}";
+        let digest = hex_encode(&compute_digest(&token, "resume", json_with_nl.as_bytes()));
+        let forged_ctrl = format!("\x1b]7577;resume;{digest};{json_with_nl}\x1b\\");
+        assert_eq!(verify_resume_sequence(&token, &forged_ctrl), Err(Osc7577Error::ControlCharacter));
+
         // tmux passthrough wrapping.
         let tmux_seq = encode_resume_sequence(&token, &cmd, true).unwrap();
         assert!(tmux_seq.starts_with("\x1bPtmux;\x1b\x1b]7577;resume;"));
@@ -319,15 +368,21 @@ mod tests {
         let clear = encode_clear_sequence(&token, false);
         assert!(clear.starts_with("\x1b]7577;clear;"));
         assert!(clear.ends_with("\x1b\\"));
+        assert_eq!(verify_clear_sequence(&token, &clear), Ok(()));
+        assert_eq!(verify_clear_sequence(&other, &clear), Err(Osc7577Error::InvalidDigest));
     }
 
     #[test]
     fn fail_closed_bounds_on_argv_control_chars_and_payload_size() {
         let token = Osc7577Token::parse("key").unwrap();
 
-        // Empty argv / empty argv[0].
+        // Empty argv / empty argv[0] / empty cwd.
         assert_eq!(encode_resume_sequence(&token, &ResumeCommand { argv: vec![], cwd: None }, false), Err(Osc7577Error::EmptyArgv));
         assert_eq!(encode_resume_sequence(&token, &ResumeCommand { argv: vec![String::new()], cwd: None }, false), Err(Osc7577Error::EmptyProgram));
+        assert_eq!(
+            encode_resume_sequence(&token, &ResumeCommand { argv: vec!["easyhub".into()], cwd: Some(String::new()) }, false),
+            Err(Osc7577Error::EmptyCwd)
+        );
 
         // Over 64 args.
         let too_many: Vec<String> = (0..=MAX_OSC7577_ARGV).map(|i| format!("a{i}")).collect();

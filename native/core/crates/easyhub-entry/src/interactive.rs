@@ -45,7 +45,7 @@ fn tui_options(options: &Options) -> TuiOptions {
         remote: options.remote,
         force_onboarding: options.force_onboarding,
         worktree: worktree_option(options.worktree.as_ref()),
-        resume: None,
+        resume: options.resume.clone(),
         statusline: Some(process_renderer()),
     }
 }
@@ -78,11 +78,24 @@ mod tests {
 
     #[test]
     fn the_route_flags_and_modes_reach_the_terminal_interface() {
-        let tui =
-            tui_options(&options(&["--provider", "p", "--model", "m", "--effort", "high", "--fast", "--web-search", "--readonly", "--remote", "--onboarding"]));
+        let tui = tui_options(&options(&[
+            "--provider",
+            "p",
+            "--model",
+            "m",
+            "--effort",
+            "high",
+            "--resume",
+            "sess-7",
+            "--fast",
+            "--web-search",
+            "--readonly",
+            "--remote",
+            "--onboarding",
+        ]));
         assert_eq!((tui.provider.as_deref(), tui.model.as_deref(), tui.effort.as_deref()), (Some("p"), Some("m"), Some("high")));
         assert!(tui.fast && tui.web_search && tui.remote && tui.force_onboarding);
-        assert_eq!((tui.tool_mode.as_deref(), tui.worktree, tui.cwd, tui.resume), (Some("readonly"), None, None, None));
+        assert_eq!((tui.tool_mode.as_deref(), tui.worktree, tui.cwd, tui.resume.as_deref()), (Some("readonly"), None, None, Some("sess-7")));
     }
 
     #[test]
