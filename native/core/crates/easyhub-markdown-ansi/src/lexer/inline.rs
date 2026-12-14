@@ -215,7 +215,7 @@ impl Lexer {
             // ending angle bracket cannot be escaped
             let without_bracket = prefix(trimmed_url, trimmed_url.len() - 1);
             let rtrim_slash = rtrim_char(without_bracket, '\\');
-            if (trimmed_url.len() - rtrim_slash.len()) % 2 == 0 {
+            if (trimmed_url.len() - rtrim_slash.len()).is_multiple_of(2) {
                 return None;
             }
         } else if let Some(last_paren) = find_closing_bracket(target, '(', ')') {

@@ -145,3 +145,30 @@ fn the_repl_rendering_with_colour_wraps_styled_runs_in_escapes() {
     assert!(coloured.contains('\x1b'));
     assert_eq!(strip_ansi(&coloured).trim_end(), "some bold text");
 }
+
+#[test]
+fn mermaid_fence_renders_unicode_diagram_and_falls_back_safely_on_narrow_or_unsupported() {
+    let md = "```mermaid\nflowchart TD\n  A[Alpha] --> B[Beta]\n```\n";
+    let wide = plain_rows(md, 60);
+    let wide_joined = wide.join("\n");
+    assert!(wide_joined.contains('┌') && wide_joined.contains('▼'), "expected Unicode boxes:\n{wide_joined}");
+    assert!(wide_joined.contains("Alpha") && wide_joined.contains("Beta"), "{wide_joined}");
+    for row in &wide {
+        assert!(cells(row) <= 60, "mermaid row exceeded 60 cells: {row:?}");
+    }
+
+    // Narrow viewport forces safe fallback to raw code block lines.
+    let narrow_md = "```mermaid\nflowchart TD\n  A[StartNode] --> B[EndNode]\n```\n";
+    let narrow = plain_rows(narrow_md, 14);
+    let narrow_joined = narrow.join("\n");
+    assert!(!narrow_joined.contains('┌'), "narrow viewport must fall back to raw source:\n{narrow_joined}");
+    assert!(narrow_joined.contains("flowchart TD"), "{narrow_joined}");
+    for row in &narrow {
+        assert!(cells(row) <= 14, "fallback row exceeded 14 cells: {row:?}");
+    }
+
+    // Unsupported diagram type falls back safely to raw code block.
+    let unsupported = "```mermaid\npie title Share\n  \"A\" : 60\n```\n";
+    let fallback = plain_rows(unsupported, 60).join("\n");
+    assert!(fallback.contains("pie title Share") && !fallback.contains('┌'), "{fallback}");
+}

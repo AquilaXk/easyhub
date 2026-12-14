@@ -7,6 +7,7 @@ pub mod heal;
 pub mod lexer;
 pub mod lru;
 pub mod measure;
+pub mod mermaid;
 pub mod render;
 pub mod repl_render;
 pub mod stream;

@@ -372,6 +372,11 @@ pub(super) fn render_code_block(token: &Token, width: usize, wide: bool) -> Stri
         let is_diff_lang = matches!(lang.as_str(), "diff" | "patch" | "udiff" | "git-diff" | "gitdiff");
         if is_diff_lang || (lang.is_empty() && looks_like_unified_diff(&text)) {
             collect_diff_body_lines(&text, c, content_width, wide)
+        } else if lang == "mermaid" {
+            match crate::mermaid::render_mermaid_unicode(&text, content_width, wide) {
+                Ok(lines) => lines.into_iter().map(|line| code_block.apply(&line)).collect(),
+                Err(_) => collect_flat_body_lines(&text, code_block, content_width, wide),
+            }
         } else {
             match resolve_hljs_language(&lang) {
                 Some(hljs_lang) if lang_family(&lang) != Some("md") => collect_highlighted_body_lines(&text, &hljs_lang, code_block, content_width, wide),

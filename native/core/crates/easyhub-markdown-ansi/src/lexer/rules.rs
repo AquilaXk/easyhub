@@ -290,7 +290,7 @@ pub(crate) fn item_rule(bull: &str) -> &'static Re {
     let last = chars.next_back().unwrap_or('-');
     let ordered = bull.chars().count() > 1;
     let mut rules = RULES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    *rules.entry((ordered, last)).or_insert_with(|| {
+    rules.entry((ordered, last)).or_insert_with(|| {
         let pattern = if ordered { format!(r"\d{{1,9}}\{last}") } else { format!(r"\{last}") };
         Box::leak(Box::new(Re::new(&format!("^( {{0,3}}{pattern})((?:[\t ][^\n]*)?(?:\n|$))"), "")))
     })

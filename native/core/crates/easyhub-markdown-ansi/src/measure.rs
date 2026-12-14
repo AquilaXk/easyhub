@@ -39,7 +39,7 @@ pub fn wrapped_line_rows(line: &str, width: usize) -> usize {
                 rows += 1;
             }
             rows += run_width.div_ceil(width) - 1;
-            col = if run_width % width == 0 { width } else { run_width % width };
+            col = if run_width.is_multiple_of(width) { width } else { run_width % width };
             continue;
         }
         if col + run_width > width {
