@@ -11,6 +11,7 @@ pub mod inline_image;
 pub mod input;
 pub mod modes;
 pub mod os;
+pub mod osc7577;
 pub mod paint;
 pub mod paste;
 pub mod reader;

@@ -707,8 +707,15 @@ mod tests {
     }
 }
 
+/// Captures and scrubs `OSC7577_TOKEN` from the process environment at single-threaded startup before any child
+/// process or worker thread is spawned.
+pub fn init_osc7577_token() {
+    let _ = easyhub_term::osc7577::capture_and_scrub_process_token();
+}
+
 /// Runs the terminal UI until it exits and returns the process exit code.
 pub fn run_tui(options: TuiOptions) -> ExitCode {
+    init_osc7577_token();
     let start = Instant::now();
     let profile = BootProfile::from_vars(|name| std::env::var(name).ok(), start);
     profile
@@ -825,6 +832,18 @@ fn run_session(run_env: SessionRunEnv<'_>) -> i32 {
         let _ = io.call("setEffort", &[json!(effort)]);
     }
     profile.log("store:ready", &[("ms", elapsed_ms(started))]);
+    if let Some(token) = easyhub_term::osc7577::process_token() {
+        let mut argv = vec!["easyhub".to_owned()];
+        if let Some(thread_id) = store.state().get("threadId").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+            argv.push("--resume".to_owned());
+            argv.push(thread_id.to_owned());
+        }
+        let command = easyhub_term::osc7577::ResumeCommand { argv, cwd: (!cwd.is_empty()).then(|| cwd.clone()) };
+        let tmux = easyhub_term::os::env_set(&easyhub_term::os::process_env, "TMUX");
+        if let Ok(sequence) = easyhub_term::osc7577::encode_resume_sequence(token, &command, tmux) {
+            let _ = restorer.write(&sequence);
+        }
+    }
     // The verdict is read once, here: an unreadable status counts as completed.
     let onboarding_completed = io.onboarding_completed();
 

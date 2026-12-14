@@ -8,6 +8,8 @@ mod handoff;
 mod interactive;
 
 fn main() {
+    // Capture and scrub OSC7577_TOKEN while single-threaded before handing off or spawning any child process.
+    easyhub_tui::run::init_osc7577_token();
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     // A helper's line is its own grammar's, handed on with its words as the OS gave them.
     if args.first().and_then(|word| word.to_str()).is_some_and(|word| easyhub_launch::command::HELPER_SUBCOMMANDS.contains(&word)) {
