@@ -6,6 +6,11 @@
 // standard output, after the marker below; nothing else the script or a
 // module prints can be taken for it.
 
+// Install the stdio output guard before importing runtime modules so stray logs or
+// stdout writes are routed to stderr and cannot corrupt the framed answer on stdout.
+import { installStdioOutputGuard } from '../../shared/stdio-output-guard.mjs';
+const outputGuard = installStdioOutputGuard();
+
 // Before anything can import sharp: Electron on Linux must use its wasm build.
 await import('../../shared/sharp-electron-linux.mjs');
 // Node mode belongs to this process only; whatever the script starts is a
@@ -29,4 +34,6 @@ try {
   // What runPptxAuthoringScript throws (an empty script) is the caller's to throw again.
   answer = { thrown: error?.message || String(error) };
 }
-process.stdout.write(`${PPTX_SCRIPT_ANSWER_MARKER}${JSON.stringify(answer)}\n`, () => process.exit(0));
+await outputGuard.writeFrame(`${PPTX_SCRIPT_ANSWER_MARKER}${JSON.stringify(answer)}\n`);
+await outputGuard.flush();
+process.exit(0);
