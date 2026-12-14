@@ -304,7 +304,9 @@ function ToolActivityExpansionGroup() {
 function updaterInstallLabel(state: PanelContext['updaterState']): string {
   switch (state.status) {
     case 'ready':
-      return t('Update to v{{version}}', { version: state.version });
+      return state.manualDownloadUrl
+        ? t('Download v{{version}}', { version: state.version })
+        : t('Update to v{{version}}', { version: state.version });
     case 'installing':
       return t('Installing v{{version}}…', { version: state.version });
     case 'downloading':
@@ -315,8 +317,13 @@ function updaterInstallLabel(state: PanelContext['updaterState']): string {
       return t('Up to date');
     case 'error':
       return t('Update unavailable');
-    default:
+    case 'disabled':
+    case 'idle':
       return t('Check for update');
+    default: {
+      const exhaustive: never = state;
+      return exhaustive;
+    }
   }
 }
 
@@ -338,6 +345,7 @@ function UpdatePanel({
     updaterState.status === 'installing';
   const installLabel = updaterInstallLabel(updaterState);
   const held = updaterState.status === 'ready' && updaterState.busyTasks !== undefined;
+  const manualDownload = updaterState.status === 'ready' && Boolean(updaterState.manualDownloadUrl);
   const current = String(update.currentVersion || '');
   let versionMeta: string | undefined;
   if (updaterState.status === 'checking') versionMeta = t('Checking for update…');
@@ -378,8 +386,20 @@ function UpdatePanel({
         updaterState.status === 'downloading' ||
         updaterState.status === 'installing') && (
         <ResourceRow
-          title={onHost ? t('Install update on host computer') : t('Install update')}
-          meta={updaterState.status === 'ready' && held ? updaterBusyNotice(updaterState.busyTasks ?? null) : undefined}
+          title={
+            manualDownload
+              ? t('Download update')
+              : onHost
+                ? t('Install update on host computer')
+                : t('Install update')
+          }
+          meta={
+            manualDownload
+              ? t('Unsigned macOS builds update from the releases page.')
+              : updaterState.status === 'ready' && held
+                ? updaterBusyNotice(updaterState.busyTasks ?? null)
+                : undefined
+          }
           actions={
             <ActionButton
               disabled={busy || updaterState.status !== 'ready'}

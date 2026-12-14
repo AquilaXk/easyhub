@@ -14,16 +14,20 @@ export { InlineErrors } from './ErrorNotice';
 export function DesktopUpdateDialog({
   version,
   busyTasks,
+  manualDownloadUrl,
   onCancel,
   onConfirm,
 }: {
   version: string;
   /** Set once an install was held back: running agent tasks (null = unknown). */
   busyTasks?: number | null;
+  /** Set on unsigned macOS builds that redirect to the releases page instead of updating in place. */
+  manualDownloadUrl?: string;
   onCancel(): void;
   onConfirm(confirmed: boolean): void;
 }) {
   const held = busyTasks !== undefined;
+  const manualDownload = Boolean(manualDownloadUrl);
   const surfaceRef = useRef<HTMLDivElement>(null);
   const dialogRef = useRef<HTMLElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
@@ -82,22 +86,30 @@ export function DesktopUpdateDialog({
         data-desktop-update-dialog
       >
         <header>
-          <h3 id="desktop-update-title">{t('Install EasyHub {{version}}?', { version })}</h3>
+          <h3 id="desktop-update-title">
+            {manualDownload
+              ? t('Download EasyHub {{version}}?', { version })
+              : t('Install EasyHub {{version}}?', { version })}
+          </h3>
           <button type="button" aria-label={t('Close update confirmation')} onClick={onCancel}>
             <X aria-hidden="true" size={16} />
           </button>
         </header>
         <p id="desktop-update-description">
-          {held
-            ? updaterBusyNotice(busyTasks)
-            : t('EasyHub will close while the update is installed, then reopen automatically.')}
+          {manualDownload
+            ? t(
+                'This macOS build is unsigned and cannot update in place. Open the releases page to download the new version manually.'
+              )
+            : held
+              ? updaterBusyNotice(busyTasks)
+              : t('EasyHub will close while the update is installed, then reopen automatically.')}
         </p>
         <footer>
           <button ref={cancelRef} type="button" onClick={onCancel}>
             {t('Cancel')}
           </button>
           <button type="button" className="primary" onClick={() => onConfirm(held)}>
-            {held ? t('Install anyway') : t('Install and restart')}
+            {manualDownload ? t('Open releases page') : held ? t('Install anyway') : t('Install and restart')}
           </button>
         </footer>
       </section>

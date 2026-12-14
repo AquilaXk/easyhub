@@ -26,6 +26,9 @@ export type DesktopUpdaterState =
       percent?: number;
       /** `ready` after an install was held back: agent tasks running (null = unknown). */
       busyTasks?: number | null;
+      /** Set on unsigned macOS builds where in-place Squirrel.Mac updates are unavailable;
+       *  confirming opens the verified releases page for manual download. */
+      manualDownloadUrl?: string;
     }
   | { status: 'error'; message: string };
 

@@ -5,8 +5,15 @@ type UpdaterState = DesktopUpdaterState;
 export type UpdaterReadyRecord = { version: string };
 export type AutoUpdatePreference = boolean | undefined;
 
+export type UpdaterUpdateInfo = {
+  version?: string;
+  path?: string;
+  sha512?: string;
+  files?: ReadonlyArray<{ url?: string; sha512?: string; size?: number }>;
+};
+
 type UpdaterService = {
-  checkForUpdates(): Promise<{ isUpdateAvailable?: boolean; updateInfo?: { version?: string } } | null | undefined>;
+  checkForUpdates(): Promise<{ isUpdateAvailable?: boolean; updateInfo?: UpdaterUpdateInfo } | null | undefined>;
   downloadUpdate(): Promise<unknown>;
   quitAndInstall(): void;
 };
@@ -75,7 +82,11 @@ export function startUnattendedInstall(
   };
   const unsubscribe = controller.subscribe((next) => {
     const first =
-      next.status === 'ready' && next.busyTasks === undefined && previous !== 'ready' && previous !== 'installing';
+      next.status === 'ready' &&
+      !next.manualDownloadUrl &&
+      next.busyTasks === undefined &&
+      previous !== 'ready' &&
+      previous !== 'installing';
     previous = next.status;
     if (first) attempt();
   });
@@ -112,6 +123,14 @@ export function createUpdaterController(input: {
   /** Runs when the install fails after the core was stopped and the app's own resources were disposed: neither can
    *  serve again in this process, so the app starts over (its next launch starts the core). */
   restartApp?: () => void;
+  /** Verifies update metadata (e.g., pinned macOS arm64 + sha512) before downloading or marking ready. */
+  verifyUpdateInfo?: (updateInfo: UpdaterUpdateInfo | undefined) => void | Promise<void>;
+  /** Verifies downloaded artifact checksums before persisting or exposing `ready`. */
+  verifyDownloadedFiles?: (downloaded: unknown, updateInfo: UpdaterUpdateInfo | undefined) => void | Promise<void>;
+  /** Unsigned macOS builds cannot apply in-place Squirrel.Mac updates; expose manual download guidance instead. */
+  manualDownloadOnly?: boolean;
+  manualDownloadUrlForVersion?: (version: string) => string;
+  openManualDownload?: (url: string) => void | Promise<void>;
   scheduleInstall?: (install: () => void) => void;
   log?: (message: string, data?: object) => void;
 }) {
@@ -184,9 +203,21 @@ export function createUpdaterController(input: {
           return transition({ status: 'up-to-date' });
         }
 
+        await input.verifyUpdateInfo?.(result?.updateInfo);
+
+        if (input.manualDownloadOnly) {
+          const manualDownloadUrl = input.manualDownloadUrlForVersion?.(version);
+          if (!manualDownloadUrl) {
+            throw new Error('Manual download URL is unavailable for this release.');
+          }
+          await input.persistence.clear();
+          return transition({ status: 'ready', version, manualDownloadUrl });
+        }
+
         replacing = true;
         transition({ status: 'downloading', version });
-        await input.service.downloadUpdate();
+        const downloaded = await input.service.downloadUpdate();
+        await input.verifyDownloadedFiles?.(downloaded, result?.updateInfo);
         await input.persistence.set({ version });
         return transition({ status: 'ready', version });
       })
@@ -258,6 +289,7 @@ export function createUpdaterController(input: {
    *  carries `busyTasks` for the UI to show. */
   const confirmBusy = async (version = state.status === 'ready' ? state.version : ''): Promise<boolean> => {
     if (!version) return false;
+    if (state.status === 'ready' && state.manualDownloadUrl) return false;
     const tasks = await viewTasks();
     if (tasks === undefined) return false;
     hold(version, tasks);
@@ -280,6 +312,13 @@ export function createUpdaterController(input: {
     confirmBusy,
     async install(options: { confirmed?: boolean } = {}): Promise<void> {
       if (state.status !== 'ready') throw new Error('Update is not ready to install');
+      if (state.manualDownloadUrl) {
+        if (!input.openManualDownload) {
+          throw new Error('Manual download launcher is unavailable in this build.');
+        }
+        await input.openManualDownload(state.manualDownloadUrl);
+        return;
+      }
       if (installing) throw new Error('Update install is already in progress');
       const version = state.version;
       installing = true;

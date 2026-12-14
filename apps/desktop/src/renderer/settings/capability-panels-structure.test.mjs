@@ -213,6 +213,30 @@ test('system: an authoritative up-to-date state beats a differing cached latest 
   }
 });
 
+test('system: unsigned macOS manual download state shows releases guidance and Download button', async () => {
+  const data = { update: { currentVersion: '0.1.0', latestVersion: '', autoUpdate: true } };
+  const cleanup = await render(
+    'system',
+    {
+      updaterState: {
+        status: 'ready',
+        version: '0.2.0',
+        manualDownloadUrl: 'https://github.com/AquilaXk/easyhub/releases/tag/v0.2.0',
+      },
+    },
+    data
+  );
+  try {
+    const text = document.body.textContent;
+    assert.ok(text.includes('Version 0.2.0 is available'));
+    assert.ok(text.includes('Download update'));
+    assert.ok(text.includes('Unsigned macOS builds update from the releases page.'));
+    assert.ok(text.includes('Download v0.2.0'));
+  } finally {
+    await cleanup();
+  }
+});
+
 test('output style: group is titled and each style shows its description', async () => {
   const data = {
     outputStyles: { styles: [{ id: 'simple', label: 'Simple', description: 'Concise summary' }], configured: 'simple' },

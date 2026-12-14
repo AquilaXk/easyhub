@@ -7250,5 +7250,11 @@
   "Security warnings detected": "检测到安全警告",
   "Select an option": "请选择一项",
   "This skill was blocked by static security policy.": "该技能已被静态安全策略拦截。",
-  "Turn {{number}} of {{total}}": "第 {{number}} / {{total}} 轮"
+  "Turn {{number}} of {{total}}": "第 {{number}} / {{total}} 轮",
+  "Download EasyHub {{version}}?": "下载 EasyHub {{version}}？",
+  "This macOS build is unsigned and cannot update in place. Open the releases page to download the new version manually.": "此 macOS 构建未签名，无法就地自动更新。请打开发布页面手动下载新版本。",
+  "Open releases page": "打开发布页面",
+  "Download v{{version}}": "下载 v{{version}}",
+  "Download update": "下载更新",
+  "Unsigned macOS builds update from the releases page.": "未签名的 macOS 构建需从发布页面更新。"
 }

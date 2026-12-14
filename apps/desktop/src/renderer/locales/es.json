@@ -7396,5 +7396,11 @@
   "Security warnings detected": "Advertencias de seguridad detectadas",
   "Select an option": "Selecciona una opción",
   "This skill was blocked by static security policy.": "Esta habilidad fue bloqueada por la política de seguridad estática.",
-  "Turn {{number}} of {{total}}": "Turno {{number}} de {{total}}"
+  "Turn {{number}} of {{total}}": "Turno {{number}} de {{total}}",
+  "Download EasyHub {{version}}?": "¿Descargar EasyHub {{version}}?",
+  "This macOS build is unsigned and cannot update in place. Open the releases page to download the new version manually.": "Esta compilación de macOS no está firmada y no puede actualizarse automáticamente. Abre la página de lanzamientos para descargar la nueva versión manualmente.",
+  "Open releases page": "Abrir página de lanzamientos",
+  "Download v{{version}}": "Descargar v{{version}}",
+  "Download update": "Descargar actualización",
+  "Unsigned macOS builds update from the releases page.": "Las compilaciones de macOS sin firmar se actualizan desde la página de lanzamientos."
 }

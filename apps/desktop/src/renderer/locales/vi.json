@@ -7313,5 +7313,11 @@
   "Security warnings detected": "Phát hiện cảnh báo bảo mật",
   "Select an option": "Chọn một tùy chọn",
   "This skill was blocked by static security policy.": "Kỹ năng này đã bị chặn bởi chính sách bảo mật tĩnh.",
-  "Turn {{number}} of {{total}}": "Lượt {{number}} / {{total}}"
+  "Turn {{number}} of {{total}}": "Lượt {{number}} / {{total}}",
+  "Download EasyHub {{version}}?": "Tải xuống EasyHub {{version}}?",
+  "This macOS build is unsigned and cannot update in place. Open the releases page to download the new version manually.": "Bản dựng macOS này chưa được ký và không thể tự cập nhật trực tiếp. Hãy mở trang phát hành để tải phiên bản mới thủ công.",
+  "Open releases page": "Mở trang phát hành",
+  "Download v{{version}}": "Tải v{{version}}",
+  "Download update": "Tải bản cập nhật",
+  "Unsigned macOS builds update from the releases page.": "Các bản dựng macOS chưa ký được cập nhật từ trang phát hành."
 }

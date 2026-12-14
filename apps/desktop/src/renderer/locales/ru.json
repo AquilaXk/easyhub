@@ -7472,5 +7472,11 @@
   "Security warnings detected": "Обнаружены предупреждения безопасности",
   "Select an option": "Выберите вариант",
   "This skill was blocked by static security policy.": "Этот навык заблокирован статической политикой безопасности.",
-  "Turn {{number}} of {{total}}": "Шаг {{number}} из {{total}}"
+  "Turn {{number}} of {{total}}": "Шаг {{number}} из {{total}}",
+  "Download EasyHub {{version}}?": "Скачать EasyHub {{version}}?",
+  "This macOS build is unsigned and cannot update in place. Open the releases page to download the new version manually.": "Эта сборка macOS не подписана и не может обновиться автоматически. Откройте страницу релизов, чтобы скачать новую версию вручную.",
+  "Open releases page": "Открыть страницу релизов",
+  "Download v{{version}}": "Скачать v{{version}}",
+  "Download update": "Скачать обновление",
+  "Unsigned macOS builds update from the releases page.": "Неподписанные сборки macOS обновляются со страницы релизов."
 }

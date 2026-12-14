@@ -260,6 +260,7 @@ export function AppShellOverlays({
         <DesktopUpdateDialog
           version={updaterState.version}
           busyTasks={updaterState.busyTasks}
+          manualDownloadUrl={updaterState.manualDownloadUrl}
           onCancel={closeDesktopUpdate}
           onConfirm={installDesktopUpdate}
         />

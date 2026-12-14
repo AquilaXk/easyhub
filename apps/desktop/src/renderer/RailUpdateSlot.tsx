@@ -82,6 +82,14 @@ function useDesktopRailUpdate(
       press: () => openSettings('update'),
     };
   }
+  if (state.status === 'ready' && state.manualDownloadUrl) {
+    return {
+      kind: 'available',
+      label: railLabel(app, 'available', state.version),
+      disabled: !install,
+      press: () => install?.(),
+    };
+  }
   return {
     kind: 'ready',
     label: railLabel(app, 'ready', state.version),

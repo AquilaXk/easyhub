@@ -567,3 +567,121 @@ test('packaged updater dev feeds are limited to credential-free loopback HTTP', 
   assert.equal(normalizeUpdaterDevFeed('http://127.0.0.1.example.test/feed'), null);
   assert.equal(normalizeUpdaterDevFeed('http://token@127.0.0.1:9123/feed'), null);
 });
+
+test('unsigned macOS manual download fallback skips in-place download and opens verified releases page', async () => {
+  const calls = [];
+  const opened = [];
+  let persisted = { version: '1.9.0' };
+  const controller = createUpdaterController({
+    enabled: true,
+    currentVersion: '1.0.0',
+    manualDownloadOnly: true,
+    manualDownloadUrlForVersion: (version) => `https://github.com/AquilaXk/easyhub/releases/tag/v${version}`,
+    openManualDownload: async (url) => {
+      opened.push(url);
+    },
+    verifyUpdateInfo: () => {
+      calls.push('verify-meta');
+    },
+    service: {
+      async checkForUpdates() {
+        calls.push('check');
+        return { isUpdateAvailable: true, updateInfo: { version: '2.0.0' } };
+      },
+      async downloadUpdate() {
+        calls.push('download');
+      },
+      quitAndInstall() {
+        calls.push('quitAndInstall');
+      },
+    },
+    persistence: {
+      get: () => persisted,
+      set: (value) => {
+        persisted = value;
+      },
+      clear: () => {
+        persisted = undefined;
+      },
+    },
+    stop: async () => {
+      calls.push('stop');
+    },
+    core: coreOf({
+      running: async () => 2,
+      stop: async () => {
+        calls.push('core-stop');
+      },
+    }),
+  });
+
+  const stopUnattended = startUnattendedInstall(controller);
+  try {
+    await controller.start();
+    assert.deepEqual(calls, ['check', 'verify-meta']);
+    assert.equal(persisted, undefined);
+    assert.deepEqual(controller.getState(), {
+      status: 'ready',
+      version: '2.0.0',
+      manualDownloadUrl: 'https://github.com/AquilaXk/easyhub/releases/tag/v2.0.0',
+    });
+    assert.equal(await controller.confirmBusy(), false);
+    assert.deepEqual(opened, []);
+
+    await controller.install();
+    assert.deepEqual(opened, ['https://github.com/AquilaXk/easyhub/releases/tag/v2.0.0']);
+    assert.deepEqual(calls, ['check', 'verify-meta']);
+  } finally {
+    stopUnattended();
+  }
+});
+
+test('updater fails closed when verifyUpdateInfo or verifyDownloadedFiles rejects', async () => {
+  const metaFailed = createUpdaterController({
+    enabled: true,
+    currentVersion: '1.0.0',
+    verifyUpdateInfo: () => {
+      throw new Error('No arm64 macOS update archive found in latest-mac.yml.');
+    },
+    service: {
+      checkForUpdates: async () => ({ isUpdateAvailable: true, updateInfo: { version: '2.0.0' } }),
+      downloadUpdate: async () => {
+        throw new Error('should not download');
+      },
+      quitAndInstall() {},
+    },
+    persistence: { get: () => undefined, set() {}, clear() {} },
+    stop: async () => {},
+  });
+  assert.deepEqual(await metaFailed.start(), {
+    status: 'error',
+    message: 'No arm64 macOS update archive found in latest-mac.yml.',
+  });
+
+  let saved = undefined;
+  const shaFailed = createUpdaterController({
+    enabled: true,
+    currentVersion: '1.0.0',
+    verifyDownloadedFiles: async () => {
+      throw new Error('Downloaded arm64 update archive failed sha512 verification.');
+    },
+    service: {
+      checkForUpdates: async () => ({ isUpdateAvailable: true, updateInfo: { version: '2.0.0' } }),
+      downloadUpdate: async () => ['/tmp/easyhub-desktop-mac-arm64.zip'],
+      quitAndInstall() {},
+    },
+    persistence: {
+      get: () => saved,
+      set: (value) => {
+        saved = value;
+      },
+      clear() {},
+    },
+    stop: async () => {},
+  });
+  assert.deepEqual(await shaFailed.start(), {
+    status: 'error',
+    message: 'Downloaded arm64 update archive failed sha512 verification.',
+  });
+  assert.equal(saved, undefined);
+});

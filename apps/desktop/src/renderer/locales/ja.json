@@ -7250,5 +7250,11 @@
   "Security warnings detected": "セキュリティ警告を検出",
   "Select an option": "選択してください",
   "This skill was blocked by static security policy.": "静的セキュリティポリシーによりこのスキルはブロックされました。",
-  "Turn {{number}} of {{total}}": "ターン {{number}} / {{total}}"
+  "Turn {{number}} of {{total}}": "ターン {{number}} / {{total}}",
+  "Download EasyHub {{version}}?": "EasyHub {{version}} をダウンロードしますか？",
+  "This macOS build is unsigned and cannot update in place. Open the releases page to download the new version manually.": "この macOS ビルドは未署名のため自動更新できません。リリースページを開いて新しいバージョンを手動でダウンロードしてください。",
+  "Open releases page": "リリースページを開く",
+  "Download v{{version}}": "v{{version}} をダウンロード",
+  "Download update": "アップデートをダウンロード",
+  "Unsigned macOS builds update from the releases page.": "未署名の macOS ビルドはリリースページから更新します。"
 }

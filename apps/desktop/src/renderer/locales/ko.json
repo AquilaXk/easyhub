@@ -7251,5 +7251,11 @@
   "Security warnings detected": "보안 경고 발견",
   "Select an option": "항목 선택",
   "This skill was blocked by static security policy.": "정적 보안 정책에 따라 이 스킬이 차단되었습니다.",
-  "Turn {{number}} of {{total}}": "{{total}}턴 중 {{number}}번째"
+  "Turn {{number}} of {{total}}": "{{total}}턴 중 {{number}}번째",
+  "Download EasyHub {{version}}?": "EasyHub {{version}}을(를) 다운로드할까요?",
+  "This macOS build is unsigned and cannot update in place. Open the releases page to download the new version manually.": "이 macOS 빌드는 서명되지 않아 바로 업데이트할 수 없습니다. 릴리스 페이지를 열어 새 버전을 직접 다운로드하세요.",
+  "Open releases page": "릴리스 페이지 열기",
+  "Download v{{version}}": "v{{version}} 다운로드",
+  "Download update": "업데이트 다운로드",
+  "Unsigned macOS builds update from the releases page.": "서명되지 않은 macOS 빌드는 릴리스 페이지에서 업데이트합니다."
 }

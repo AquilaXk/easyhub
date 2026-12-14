@@ -1,18 +1,26 @@
-import { app } from 'electron';
+import { app, shell } from 'electron';
 import { readFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { writeJsonAtomicAsync } from '../../../../src/runtime/shared/atomic-file.mjs';
 import type { DesktopUpdaterState } from '../shared/contract';
+import { flushEditorBackups } from './editor-backup-flush';
+import { detectMacCodeSignature } from './macos-code-signature';
 import {
   createUpdaterController,
   startUnattendedInstall,
   type AutoUpdatePreference,
   type UpdaterReadyRecord,
 } from './updater-controller';
-import { flushEditorBackups } from './editor-backup-flush';
 import { createCoreUpdateGate, ctlWaitExit } from './updater-core';
 import { normalizeUpdaterDevFeed } from './updater-feed';
+import {
+  isAllowedReleaseDownloadUrl,
+  macReleaseDownloadUrl,
+  resolveMacUpdaterArch,
+  verifyFileSha512,
+  verifyMacUpdateInfoForArch,
+} from './updater-mac';
 
 const UPDATE_CHECK_INTERVAL_MS = 10 * 60 * 1000;
 
@@ -127,6 +135,32 @@ export function startAutoUpdater(
     }
     // Nobody is sitting in Settings to press Install during an automated loop.
     const devAutoInstall = Boolean(devFeed) && process.env.EASYHUB_UPDATER_DEV_AUTO_INSTALL === '1';
+    const runningUnderARM64Translation = Boolean(
+      (app as { runningUnderARM64Translation?: boolean }).runningUnderARM64Translation
+    );
+    const macArch = resolveMacUpdaterArch({
+      platform: process.platform,
+      arch: process.arch,
+      runningUnderARM64Translation,
+    });
+    if (macArch === 'arm64' && runningUnderARM64Translation) {
+      report?.('updater pinned arm64 under Rosetta translation', { processArch: process.arch, targetArch: macArch });
+    }
+    const macSignature =
+      process.platform === 'darwin'
+        ? await detectMacCodeSignature({
+            platform: process.platform,
+            isPackaged: app.isPackaged,
+            execPath: process.execPath,
+          })
+        : 'signed';
+    const unsignedMacManualOnly = process.platform === 'darwin' && !devFeed && macSignature !== 'signed';
+    if (unsignedMacManualOnly) {
+      report?.('updater using manual download fallback for unsigned macOS build', {
+        signature: macSignature,
+        targetArch: macArch,
+      });
+    }
     controller = createUpdaterController({
       enabled: true,
       currentVersion: app.getVersion(),
@@ -134,6 +168,33 @@ export function startAutoUpdater(
       persistence: readyPersistence(join(app.getPath('userData'), 'updater-ready.json')),
       stop,
       flushEditorBackups,
+      verifyUpdateInfo: macArch
+        ? (updateInfo) => {
+            verifyMacUpdateInfoForArch(updateInfo, macArch);
+          }
+        : undefined,
+      verifyDownloadedFiles: macArch
+        ? async (downloaded, updateInfo) => {
+            const expected = verifyMacUpdateInfoForArch(updateInfo, macArch);
+            const files = Array.isArray(downloaded)
+              ? downloaded.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0)
+              : [];
+            const zipFile = files.find((filePath) => filePath.toLowerCase().endsWith('.zip'));
+            if (!zipFile) return;
+            const ok = await verifyFileSha512(zipFile, expected.sha512);
+            if (!ok) {
+              throw new Error(`Downloaded ${macArch} update archive failed sha512 verification.`);
+            }
+          }
+        : undefined,
+      manualDownloadOnly: unsignedMacManualOnly,
+      manualDownloadUrlForVersion: macReleaseDownloadUrl,
+      openManualDownload: async (url) => {
+        if (!isAllowedReleaseDownloadUrl(url)) {
+          throw new Error('Refused to open an unverified release download URL.');
+        }
+        await shell.openExternal(url);
+      },
       restartApp() {
         app.relaunch();
         app.exit(0);
