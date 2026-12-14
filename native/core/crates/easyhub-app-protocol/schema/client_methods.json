@@ -18776,6 +18776,13 @@
     "ThreadCancelSideParams": {
       "description": "Params of `thread/cancelSide`.",
       "properties": {
+        "backgroundOnly": {
+          "description": "Cancel only an in-flight background side question (never a user-initiated foreground `/btw`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "opId": {
           "type": "string"
         },

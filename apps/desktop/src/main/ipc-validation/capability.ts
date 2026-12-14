@@ -180,7 +180,7 @@ export const CAPABILITY_ARITY = {
   runDoctor: [0, 0],
   compact: [0, 0],
   askSide: [1, 2],
-  cancelSide: [0, 0],
+  cancelSide: [0, 1],
   listPresets: [0, 0],
   setModel: [1, 1],
   getWebSearchRoute: [0, 0],

@@ -124,7 +124,12 @@ const SIDE_QUESTION_CANCEL_CALL = 'invokeCapability:cancelSide';
 /** The session a /btw call belongs to, and how a queued side question that a
  *  cancel or a newer side question of that session superseded before it
  *  started is answered (it never runs). */
-export type SideQuestionCall = { sessionId: string; superseded?: () => Promise<void> };
+export type SideQuestionCall = {
+  sessionId: string;
+  background?: boolean;
+  backgroundOnly?: boolean;
+  superseded?: () => Promise<void>;
+};
 
 /** A search call's identity for newest-wins: a queued call under the same key
  *  that has not started yet is answered by `superseded` and never runs. */
@@ -141,10 +146,33 @@ const TERMINAL_METHODS = new Set([
 
 type CallLane = ReturnType<typeof createCallLane>;
 
+type WaitingSideEntry = { supersede: () => void; background: boolean };
+
 const supersedeWaiting = (waitingByKey: Map<string, Set<() => void>>, key: string): void => {
   const waiting = waitingByKey.get(key);
   waitingByKey.delete(key);
   for (const supersede of waiting || []) supersede();
+};
+
+const supersedeWaitingSide = (
+  waitingByKey: Map<string, Set<WaitingSideEntry>>,
+  key: string,
+  backgroundOnly: boolean
+): void => {
+  const waiting = waitingByKey.get(key);
+  if (!waiting) return;
+  if (!backgroundOnly) {
+    waitingByKey.delete(key);
+    for (const entry of waiting) entry.supersede();
+    return;
+  }
+  const matched: WaitingSideEntry[] = [];
+  for (const entry of waiting) {
+    if (entry.background) matched.push(entry);
+  }
+  for (const entry of matched) waiting.delete(entry);
+  if (!waiting.size && waitingByKey.get(key) === waiting) waitingByKey.delete(key);
+  for (const entry of matched) entry.supersede();
 };
 
 // Withdrawn while it waits, either for a lane slot or for the mutations
@@ -211,15 +239,54 @@ export function createRemoteCallQueue(
   const turnChanges = createCallLane(TURN_CHANGES_CONCURRENCY);
   // key -> supersede hooks of the calls under that key not yet started: a
   // session's side questions, or one search scope's queries.
-  const waitingSide = new Map<string, Set<() => void>>();
+  const waitingSide = new Map<string, Set<WaitingSideEntry>>();
   const waitingSearch = new Map<string, Set<() => void>>();
   return {
     run(method: string, task: () => Promise<void>, call?: SideQuestionCall | LatestCall): Promise<void> {
       if (TERMINAL_METHODS.has(method)) return terminal.run(method, task);
       if (call && 'sessionId' in call && call.sessionId) {
-        if (method === SIDE_QUESTION_CANCEL_CALL) supersedeWaiting(waitingSide, call.sessionId);
-        else if (SIDE_QUESTION_CALLS.has(method))
-          return runLatest(general, side, waitingSide, call.sessionId, method, task, call.superseded);
+        if (method === SIDE_QUESTION_CANCEL_CALL) {
+          supersedeWaitingSide(waitingSide, call.sessionId, call.backgroundOnly === true);
+        } else if (SIDE_QUESTION_CALLS.has(method)) {
+          const background = call.background === true;
+          supersedeWaitingSide(waitingSide, call.sessionId, background);
+          const writes = general.writesSettled();
+          return new Promise<void>((resolve, reject) => {
+            let state: 'waiting' | 'started' | 'superseded' = 'waiting';
+            const entry: WaitingSideEntry = {
+              background,
+              supersede: () => {
+                if (state !== 'waiting') return;
+                state = 'superseded';
+                Promise.resolve()
+                  .then(call.superseded)
+                  .then(() => resolve(), reject);
+              },
+            };
+            const waiting = waitingSide.get(call.sessionId) || new Set<WaitingSideEntry>();
+            waiting.add(entry);
+            waitingSide.set(call.sessionId, waiting);
+            side
+              .run(method, async () => {
+                await writes;
+                if (state !== 'waiting') return;
+                state = 'started';
+                waiting.delete(entry);
+                if (!waiting.size && waitingSide.get(call.sessionId) === waiting) waitingSide.delete(call.sessionId);
+                await task();
+              })
+              .then(
+                () => {
+                  if (state === 'started') resolve();
+                },
+                (error: unknown) => {
+                  if (state === 'superseded') return;
+                  waiting.delete(entry);
+                  reject(error);
+                }
+              );
+          });
+        }
       }
       if (call && 'latest' in call && SEARCH_READS.has(method)) {
         return runLatest(general, search, waitingSearch, call.latest, method, task, call.superseded);
@@ -439,12 +506,23 @@ export function runQueued<T>(
         reject(error);
       }
     };
-    const sideSessionId = (params[0] as { sessionId?: unknown } | null | undefined)?.sessionId;
+    const capabilityInput = params[0] as { capability?: unknown; sessionId?: unknown; args?: unknown } | null | undefined;
+    const sideSessionId = capabilityInput?.sessionId;
     const latest = searchLatestKey(method, params);
     let call: SideQuestionCall | LatestCall | undefined;
-    if (typeof sideSessionId === 'string' && sideSessionId)
-      call = { sessionId: sideSessionId, superseded: async () => reject(new Error(SIDE_QUESTION_CANCELED)) };
-    else if (latest !== undefined) call = { latest, superseded: async () => reject(new Error(SEARCH_SUPERSEDED)) };
+    if (typeof sideSessionId === 'string' && sideSessionId) {
+      const capArgs = Array.isArray(capabilityInput?.args) ? capabilityInput.args : [];
+      const background = capabilityInput?.capability === 'askSide' && capArgs[1] === true;
+      const backgroundOnly =
+        capabilityInput?.capability === 'cancelSide' &&
+        (capArgs[0] as { backgroundOnly?: unknown } | null | undefined)?.backgroundOnly === true;
+      call = {
+        sessionId: sideSessionId,
+        ...(background ? { background: true } : {}),
+        ...(backgroundOnly ? { backgroundOnly: true } : {}),
+        superseded: async () => reject(new Error(SIDE_QUESTION_CANCELED)),
+      };
+    } else if (latest !== undefined) call = { latest, superseded: async () => reject(new Error(SEARCH_SUPERSEDED)) };
     callQueueFor(connection)
       .run(remoteCallQueueKey(method, remoteCallStatName(method, params)), run, call)
       .catch(reject);

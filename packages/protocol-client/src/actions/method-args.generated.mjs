@@ -211,7 +211,7 @@ export const METHOD_ARGS = Object.freeze({
   'skills/skillsStatus': { thread: true, args: ["options"] },
   'thread/agentControl': { thread: true, args: ["args"] },
   'thread/askSide': { thread: true, args: ["question","background"] },
-  'thread/cancelSide': { thread: true, args: ["targetThreadId"] },
+  'thread/cancelSide': { thread: true, args: ["targetThreadId","backgroundOnly"] },
   'thread/clear': { thread: true, args: ["rebuildPrompt"] },
   'thread/clearSessionChangeHistory': { thread: true, args: [] },
   'thread/contextStatus': { thread: true, args: ["options"] },

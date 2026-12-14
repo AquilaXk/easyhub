@@ -1211,3 +1211,18 @@ test('a failed start of the control thread is not retried, not even for a read',
   assert.deepEqual((await lane.invoke('mcpStatus', [])).value, { ok: true });
   assert.equal(world.starts, 1);
 });
+
+test('cancelSide routes optional backgroundOnly flag onto thread/cancelSide without breaking empty-arg cancels', () => {
+  assert.deepEqual(routeCapability('cancelSide', [], 's1'), {
+    method: 'thread/cancelSide',
+    params: { threadId: 's1' },
+  });
+  assert.deepEqual(routeCapability('cancelSide', [{ backgroundOnly: true }], 's1'), {
+    method: 'thread/cancelSide',
+    params: { threadId: 's1', backgroundOnly: true },
+  });
+  assert.deepEqual(routeCapability('cancelSide', [{ backgroundOnly: false }], 's1'), {
+    method: 'thread/cancelSide',
+    params: { threadId: 's1', backgroundOnly: false },
+  });
+});

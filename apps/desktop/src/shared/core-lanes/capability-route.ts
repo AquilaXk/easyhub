@@ -124,6 +124,15 @@ export const DESKTOP_OVERRIDES: Readonly<Record<string, Override>> = {
       threadId
     ),
   }),
+  // `cancelSide(options?)`: optional `{ backgroundOnly?: boolean }` cancels only an in-flight background suggestion
+  // without aborting a user-initiated foreground `/btw` on another surface.
+  cancelSide: ([options], { threadId }) => {
+    const flag = (options as { backgroundOnly?: unknown } | null | undefined)?.backgroundOnly;
+    return {
+      method: 'thread/cancelSide',
+      params: defined({ backgroundOnly: typeof flag === 'boolean' ? flag : undefined }, threadId),
+    };
+  },
 };
 
 /** Where each desktop override's thread comes from (see `OVERRIDE_THREAD_SOURCE`): every one addresses the call's session. */
@@ -139,6 +148,7 @@ export const DESKTOP_OVERRIDE_THREAD_SOURCE: Readonly<Record<string, string>> = 
   getTurnChanges: 'session',
   setModel: 'session',
   clear: 'session',
+  cancelSide: 'session',
 };
 /** The core request for `capability(...args)` issued by the surface that paints `sessionId` (none = control session).
  *  An action with no Rust op is refused here, before anything is sent: `unknownMethod`. */

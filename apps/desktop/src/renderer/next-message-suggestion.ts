@@ -96,7 +96,7 @@ export function createSuggestionController(
   const dispatchRuntimeCancel = (sessionId: string, reason: SuggestionRuntimeCancelReason): void => {
     const run = options.cancelRuntime
       ? () => options.cancelRuntime?.(sessionId, reason)
-      : () => invoke({ capability: 'cancelSide', sessionId });
+      : () => invoke({ capability: 'cancelSide', sessionId, args: [{ backgroundOnly: true }] });
     void Promise.resolve().then(run).catch(() => undefined);
   };
 

@@ -189,6 +189,9 @@ pub struct ThreadCancelSideParams {
     pub thread_id: Option<ThreadId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_thread_id: Option<ThreadId>,
+    /// Cancel only an in-flight background side question (never a user-initiated foreground `/btw`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_only: Option<bool>,
 }
 
 impl crate::common::HasOpId for ThreadCancelSideParams {

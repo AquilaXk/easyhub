@@ -335,6 +335,11 @@ pub fn check(method: &str, given: Option<&Value>) -> Option<Result<(), ErrorData
                 return refuse("/background", "background must be a boolean.");
             }
         }
+        "cancelSide" => {
+            if params.get("backgroundOnly").is_some_and(|flag| !flag.is_boolean() && !flag.is_null()) {
+                return refuse("/backgroundOnly", "backgroundOnly must be a boolean.");
+            }
+        }
         "revertTurnChanges" | "reapplyTurnChanges" => {
             if let Err((path, expected)) = turn_changes_target(params) {
                 return refuse(path, &expected);
@@ -695,6 +700,11 @@ mod tests {
         let refused = |path: &str, expected: &str| Err(ErrorData::InvalidParams { path: path.to_owned(), expected: expected.to_owned() });
         assert_eq!(run("turn/retryFailed", &params(serde_json::json!({ "threadId": "t1" }))), refused("/turnKey", "turn key must be a string."));
         assert_eq!(run("thread/askSide", &params(serde_json::json!({}))), refused("/question", "side question must be a string."));
+        assert_eq!(run("thread/cancelSide", &params(serde_json::json!({ "backgroundOnly": true }))), Ok(()));
+        assert_eq!(
+            run("thread/cancelSide", &params(serde_json::json!({ "backgroundOnly": "yes" }))),
+            refused("/backgroundOnly", "backgroundOnly must be a boolean.")
+        );
         // Typed by another group of this folder.
         assert_eq!(run("account/checkCustomProviderKeyEnv", &params(serde_json::json!({}))), refused("/name", "environment variable name must be a string."));
         assert_eq!(

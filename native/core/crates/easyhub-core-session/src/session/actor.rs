@@ -5902,7 +5902,7 @@ impl SessionActor {
         }
         // A guess of the next message is of the conversation this turn moves on from.
         if self.side_asks.turn_starts() {
-            self.deps.side.cancel(&self.id);
+            self.deps.side.cancel_background(&self.id);
         }
         if self.admitted_pick.as_ref().is_none_or(|(id, _)| id != &work.id) {
             self.admitted_pick = Some((work.id.clone(), self.acked.header.get("pendingRoute").cloned()));

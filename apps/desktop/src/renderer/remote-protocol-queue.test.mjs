@@ -509,3 +509,45 @@ test('a project-list change is ordered with the file calls around it', async () 
   assert.deepEqual(seen, ['addProject', 'listProjects', 'renameProject', 'listProjectDir', 'removeProject']);
   queue.close();
 });
+
+test('backgroundOnly cancelSide supersedes waiting background askSide without superseding a waiting foreground /btw', async () => {
+  const connection = {};
+  const writeGate = deferred();
+  const seen = [];
+  // Hold the general lane with a write so side questions wait before starting.
+  const write = runQueued(connection, 'writeProjectFile', [], async () => {
+    await writeGate.promise;
+    seen.push('write');
+  });
+  const fg = runQueued(
+    connection,
+    'invokeCapability',
+    [{ capability: 'askSide', sessionId: 's1', args: ['user btw'] }],
+    async () => {
+      seen.push('fg');
+      return 'fg-answer';
+    }
+  );
+  const bg = runQueued(
+    connection,
+    'invokeCapability',
+    [{ capability: 'askSide', sessionId: 's1', args: ['guess next', true] }],
+    async () => {
+      seen.push('bg');
+      return 'bg-answer';
+    }
+  );
+  const cancelBg = runQueued(
+    connection,
+    'invokeCapability',
+    [{ capability: 'cancelSide', sessionId: 's1', args: [{ backgroundOnly: true }] }],
+    async () => {
+      seen.push('cancel-bg');
+    }
+  );
+  await assert.rejects(bg, /Side question canceled\./);
+  writeGate.resolve();
+  assert.equal(await fg, 'fg-answer', 'waiting foreground /btw must survive a backgroundOnly cancelSide');
+  await Promise.all([write, cancelBg]);
+  assert.deepEqual(seen, ['write', 'fg', 'cancel-bg']);
+});

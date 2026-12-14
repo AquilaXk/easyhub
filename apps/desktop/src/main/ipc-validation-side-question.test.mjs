@@ -21,7 +21,25 @@ test('/btw capabilities: askSide takes one question and whether it is a backgrou
     assert.throws(() => requiredDesktopCapabilityRequest({ capability: 'askSide', args }), TypeError);
   }
   assert.doesNotThrow(() => requiredDesktopCapabilityRequest({ capability: 'cancelSide', sessionId: 's' }));
-  assert.throws(() => requiredDesktopCapabilityRequest({ capability: 'cancelSide', args: ['x'] }), TypeError);
+  assert.deepEqual(
+    requiredDesktopCapabilityRequest({ capability: 'cancelSide', args: [{ backgroundOnly: true }], sessionId: 's' }),
+    {
+      capability: 'cancelSide',
+      args: [{ backgroundOnly: true }],
+      sessionId: 's',
+    }
+  );
+  assert.deepEqual(
+    requiredDesktopCapabilityRequest({ capability: 'cancelSide', args: [{ backgroundOnly: false }], sessionId: 's' }).args,
+    [{ backgroundOnly: false }]
+  );
+  assert.deepEqual(
+    requiredDesktopCapabilityRequest({ capability: 'cancelSide', args: [{}], sessionId: 's' }).args,
+    [{}]
+  );
+  for (const args of [['x'], [null], [{ backgroundOnly: 'yes' }], [{ extra: true }], [{ backgroundOnly: true }, 1]]) {
+    assert.throws(() => requiredDesktopCapabilityRequest({ capability: 'cancelSide', args }), TypeError);
+  }
   assert.throws(
     () => requiredDesktopCapabilityReadRequests([{ capability: 'askSide', args: ['Why?'] }]),
     /not read-only/

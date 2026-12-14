@@ -134,7 +134,12 @@ impl SessionActor {
                     Ok(params) => params,
                     Err(error) => return Err((error, tx)),
                 };
-                self.deps.side.cancel(params.target_thread_id.as_ref().unwrap_or(&self.id));
+                let target = params.target_thread_id.as_ref().unwrap_or(&self.id);
+                if params.background_only == Some(true) {
+                    self.deps.side.cancel_background(target);
+                } else {
+                    self.deps.side.cancel(target);
+                }
                 Ok(Value::Null)
             }
             "thread/compact/start" => {

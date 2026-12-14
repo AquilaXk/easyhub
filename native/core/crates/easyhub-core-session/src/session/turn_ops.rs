@@ -164,6 +164,13 @@ pub struct SideReply {
     pub tool_call: bool,
 }
 
+/// Whether a side question is a user-initiated `/btw` or a client-initiated background guess.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SideRunKind {
+    Foreground,
+    Background,
+}
+
 /// The side question in flight of a session (`beginSideQuestion`): dropping it ends the run
 /// (`run.end()`), and the token is cancelled by `cancel` or a newer `begin`.
 pub struct SideRun {
@@ -204,13 +211,24 @@ pub trait SideQuestions: Send + Sync {
     fn begin_free(&self, thread: &ThreadId) -> Option<SideRun>;
     /// `cancelSideQuestion`: whether a question was in flight.
     fn cancel(&self, thread: &ThreadId) -> bool;
+    /// Cancels only an in-flight background side question (`SideRunKind::Background`), leaving a
+    /// user-initiated foreground `/btw` untouched. Returns `true` iff a background run was cancelled.
+    fn cancel_background(&self, thread: &ThreadId) -> bool;
     /// `forgetSideQuestion(sessionId, { cancel })` for `end` ([`SideEnd`]: what of the session's cache warm ends with it).
     fn forget(&self, thread: &ThreadId, end: SideEnd);
     /// Sends the fork of the session's request (`buildForkedRequest`) with `prompt` as its last
     /// user message and `tool_stub` answering each tool call of the saved reply, on its own
     /// transport scope, one provider call, no tools executed; logs the usage as `side-question`. `idle`: no turn or
     /// compaction of the session is running, so a cold transcript may be compacted before the question is asked.
-    async fn send(&self, thread: &ThreadId, prompt: &str, tool_stub: &str, idle: bool, cancel: &CancellationToken) -> Result<SideReply, SideFailure>;
+    async fn send(
+        &self,
+        thread: &ThreadId,
+        prompt: &str,
+        tool_stub: &str,
+        idle: bool,
+        kind: SideRunKind,
+        cancel: &CancellationToken,
+    ) -> Result<SideReply, SideFailure>;
     /// Why the session takes no side question at all, in words for the user; `None` for a session that takes one.
     /// A session whose turns an external agent runs takes none: the question forks the session's own request, and
     /// the conversation such a session would fork is in the agent's session, which is not EasyHub's to copy.
@@ -407,7 +425,7 @@ pub async fn ask_side_question(side: &dyn SideQuestions, thread: &ThreadId, ques
     let text = easyhub_js::js_trim(question);
     validate_side_question(side, thread, text).await?;
     let run = side.begin(thread);
-    let reply = send_side_question(side, thread, &side_question_prompt(text), idle, run).await?;
+    let reply = send_side_question(side, thread, &side_question_prompt(text), idle, SideRunKind::Foreground, run).await?;
     if reply.tool_call {
         return Ok(SIDE_QUESTION_TOOL_ATTEMPT.to_owned());
     }
@@ -422,7 +440,7 @@ pub async fn ask_in_background(side: &dyn SideQuestions, thread: &ThreadId, prom
     let text = easyhub_js::js_trim(prompt);
     validate_side_question(side, thread, text).await?;
     let Some(run) = side.begin_free(thread) else { return Ok(String::new()) };
-    let reply = send_side_question(side, thread, text, false, run).await?;
+    let reply = send_side_question(side, thread, text, false, SideRunKind::Background, run).await?;
     Ok(if reply.tool_call { String::new() } else { easyhub_js::js_trim(&reply.content).to_owned() })
 }
 
@@ -439,8 +457,15 @@ async fn validate_side_question(side: &dyn SideQuestions, thread: &ThreadId, que
     Ok(())
 }
 
-async fn send_side_question(side: &dyn SideQuestions, thread: &ThreadId, prompt: &str, idle: bool, run: SideRun) -> Result<SideReply, CoreError> {
-    let sent = side.send(thread, prompt, SIDE_QUESTION_TOOL_STUB, idle, &run.cancel).await;
+async fn send_side_question(
+    side: &dyn SideQuestions,
+    thread: &ThreadId,
+    prompt: &str,
+    idle: bool,
+    kind: SideRunKind,
+    run: SideRun,
+) -> Result<SideReply, CoreError> {
+    let sent = side.send(thread, prompt, SIDE_QUESTION_TOOL_STUB, idle, kind, &run.cancel).await;
     // A cancel that raced the reply wins over it (`if (run.signal.aborted) throw ...`).
     if run.cancel.is_cancelled() || matches!(sent, Err(SideFailure::Aborted)) {
         return Err(failure(SIDE_QUESTION_CANCELED));

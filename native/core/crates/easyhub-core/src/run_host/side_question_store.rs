@@ -8,7 +8,7 @@ use easyhub_agent::fork::{forked_request_stubbed, send_forked};
 use easyhub_agent::response::ModelResponse;
 use easyhub_core_api::domain::provider::{ModelRequest, ProviderAdapter};
 use easyhub_core_api::ids::ThreadId;
-use easyhub_core_session::session::turn_ops::{SIDE_QUESTION_NO_REQUEST, SideEnd, SideFailure, SideQuestions, SideReply, SideRun};
+use easyhub_core_session::session::turn_ops::{SIDE_QUESTION_NO_REQUEST, SideEnd, SideFailure, SideQuestions, SideReply, SideRun, SideRunKind};
 use easyhub_rt::CancellationToken;
 
 use super::summary_routes::{ForkSender, SavedRequest};
@@ -314,8 +314,15 @@ impl Drop for ForkScope {
 }
 
 /// The one cancel source of a thread's side question in flight, with the identity that lets its
-/// own end leave a newer question's source alone.
-type Runs = Arc<Mutex<HashMap<String, (u64, CancellationToken)>>>;
+/// own end leave a newer question's source alone and the kind that lets background-only cancels
+/// leave a user's foreground `/btw` untouched.
+struct ActiveRun {
+    id: u64,
+    kind: SideRunKind,
+    cancel: CancellationToken,
+}
+
+type Runs = Arc<Mutex<HashMap<String, ActiveRun>>>;
 
 struct RunEnd {
     runs: Runs,
@@ -326,9 +333,82 @@ struct RunEnd {
 impl Drop for RunEnd {
     fn drop(&mut self) {
         let mut runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
-        if runs.get(&self.thread).is_some_and(|(id, _)| *id == self.id) {
+        if runs.get(&self.thread).is_some_and(|run| run.id == self.id) {
             runs.remove(&self.thread);
         }
+    }
+}
+
+// WHY: Background next-message suggestions stay bounded to low reasoning effort without breaking prompt caches.
+const BACKGROUND_SIDE_EFFORT: &str = "low";
+
+fn is_above_low_effort(raw: &str) -> bool {
+    let level = raw.trim();
+    !level.is_empty()
+        && !level.eq_ignore_ascii_case("none")
+        && !level.eq_ignore_ascii_case("off")
+        && !level.eq_ignore_ascii_case("minimal")
+        && !level.eq_ignore_ascii_case("low")
+}
+
+fn has_pinned_thinking_parameter(request: &ModelRequest) -> bool {
+    let Some(params) = request.options.model_parameters.as_ref() else { return false };
+    let positive_budget = params
+        .get("thinkingBudgetTokens")
+        .and_then(|value| value.as_f64().or_else(|| value.as_str().and_then(|s| s.trim().parse::<f64>().ok())))
+        .is_some_and(|n| n.is_finite() && n > 0.0);
+    let gemini_thinking = params.get("thinkingBudget").is_some_and(|v| !v.is_null())
+        || params.get("thinkingLevel").and_then(serde_json::Value::as_str).is_some_and(|s| !s.trim().is_empty());
+    positive_budget || gemini_thinking
+}
+
+fn top_level_effort_affects_cache_key(provider: &str, request: &ModelRequest, env_var: &dyn Fn(&str) -> Option<String>) -> bool {
+    if request.options.tail_gate.is_some() || has_pinned_thinking_parameter(request) {
+        return true;
+    }
+    match provider {
+        // Anthropic prompt caches key on top-level `thinking` (manual budget) and `output_config` (adaptive effort).
+        "anthropic" | "anthropic-oauth" => true,
+        // Vertex AI routes Claude models through the Anthropic Messages wire.
+        "vertex-ai" if request.model.to_ascii_lowercase().contains("claude") => true,
+        // Public OpenAI always hashes top-level `effort` into `prompt_cache_key` (`openai::cache_key::public_key`).
+        "openai" => true,
+        // Codex hashes `effort` only when thread-keying is disabled or `promptCacheScope == "shared"`.
+        "openai-oauth" => {
+            let shared_scope = request.options.prompt_cache_scope.as_deref() == Some("shared");
+            let gate = env_var("EASYHUB_OAI_CODEX_THREAD_CACHE_KEY").unwrap_or_default();
+            shared_scope || gate.eq_ignore_ascii_case("0") || gate.eq_ignore_ascii_case("false")
+        }
+        // Devin routes distinct effort levels to different backend wire UIDs.
+        "devin" => true,
+        _ => false,
+    }
+}
+
+fn clamp_background_effort(provider: &str, fork: &mut ModelRequest) {
+    clamp_background_effort_with_env(provider, fork, &|name| std::env::var(name).ok());
+}
+
+fn clamp_background_effort_with_env(provider: &str, fork: &mut ModelRequest, env_var: &dyn Fn(&str) -> Option<String>) {
+    // Mid-conversation effort projection: preserve `initial_effort`, all cached prefix updates,
+    // and top-level `options.effort`; append a `"low"` control update on the trailing prompt
+    // message (strictly after `shared_cache_prefix_count`) so the cached prefix stays identical.
+    if let Some(projection) = fork.options.effort_projection.as_mut() {
+        let prefix_len = fork.options.shared_cache_prefix_count.unwrap_or(0);
+        if let Some(prompt_index) = fork.messages.len().checked_sub(1)
+            && prompt_index >= prefix_len
+        {
+            let active_effort = projection.updates.range(..prompt_index).next_back().map_or(projection.initial_effort.as_str(), |(_, effort)| effort.as_str());
+            if is_above_low_effort(active_effort) {
+                projection.updates.insert(prompt_index, BACKGROUND_SIDE_EFFORT.to_owned());
+            }
+        }
+        return;
+    }
+
+    let should_clamp = fork.options.effort.as_deref().is_some_and(is_above_low_effort);
+    if should_clamp && !top_level_effort_affects_cache_key(provider, fork, env_var) {
+        fork.options.effort = Some(BACKGROUND_SIDE_EFFORT.to_owned());
     }
 }
 
@@ -346,7 +426,7 @@ impl SideQuestionService {
         Self { store, next, runs: Runs::default(), seq: AtomicU64::new(0) }
     }
 
-    fn runs(&self) -> std::sync::MutexGuard<'_, HashMap<String, (u64, CancellationToken)>> {
+    fn runs(&self) -> std::sync::MutexGuard<'_, HashMap<String, ActiveRun>> {
         self.runs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -364,7 +444,7 @@ impl SideQuestions for SideQuestionService {
     fn begin(&self, thread: &ThreadId) -> SideRun {
         self.cancel(thread);
         let (id, cancel) = (self.seq.fetch_add(1, Ordering::Relaxed), CancellationToken::new());
-        self.runs().insert(thread.as_str().to_owned(), (id, cancel.clone()));
+        self.runs().insert(thread.as_str().to_owned(), ActiveRun { id, kind: SideRunKind::Foreground, cancel: cancel.clone() });
         SideRun { cancel, end: Box::new(RunEnd { runs: self.runs.clone(), thread: thread.as_str().to_owned(), id }) }
     }
 
@@ -374,13 +454,25 @@ impl SideQuestions for SideQuestionService {
             return None;
         }
         let (id, cancel) = (self.seq.fetch_add(1, Ordering::Relaxed), CancellationToken::new());
-        runs.insert(thread.as_str().to_owned(), (id, cancel.clone()));
+        runs.insert(thread.as_str().to_owned(), ActiveRun { id, kind: SideRunKind::Background, cancel: cancel.clone() });
         Some(SideRun { cancel, end: Box::new(RunEnd { runs: self.runs.clone(), thread: thread.as_str().to_owned(), id }) })
     }
 
     fn cancel(&self, thread: &ThreadId) -> bool {
         let run = self.runs().remove(thread.as_str());
-        run.map(|(_, cancel)| cancel.cancel()).is_some()
+        run.map(|run| run.cancel.cancel()).is_some()
+    }
+
+    fn cancel_background(&self, thread: &ThreadId) -> bool {
+        let mut runs = self.runs();
+        let is_background = runs.get(thread.as_str()).is_some_and(|run| match run.kind {
+            SideRunKind::Background => true,
+            SideRunKind::Foreground => false,
+        });
+        if !is_background {
+            return false;
+        }
+        runs.remove(thread.as_str()).map(|run| run.cancel.cancel()).is_some()
     }
 
     fn forget(&self, thread: &ThreadId, end: SideEnd) {
@@ -390,7 +482,15 @@ impl SideQuestions for SideQuestionService {
         }
     }
 
-    async fn send(&self, thread: &ThreadId, prompt: &str, tool_stub: &str, idle: bool, cancel: &CancellationToken) -> Result<SideReply, SideFailure> {
+    async fn send(
+        &self,
+        thread: &ThreadId,
+        prompt: &str,
+        tool_stub: &str,
+        idle: bool,
+        kind: SideRunKind,
+        cancel: &CancellationToken,
+    ) -> Result<SideReply, SideFailure> {
         use easyhub_core_api::domain::cache_tail::TailRefusal;
         let (slot, mut material, mut reply) = match self.store.side_request(thread) {
             Some((slot, material, reply)) => (Some(slot), material, reply),
@@ -408,6 +508,10 @@ impl SideQuestions for SideQuestionService {
         loop {
             use easyhub_core_api::domain::cache_tail::Purpose;
             let mut fork = forked_request_stubbed(&material.request, reply.as_ref(), prompt, tool_stub);
+            match kind {
+                SideRunKind::Foreground => {}
+                SideRunKind::Background => clamp_background_effort(material.provider.id().as_str(), &mut fork),
+            }
             self.next.redact_fork(thread, &mut fork).map_err(SideFailure::Failed)?;
             // Admitted on its own route like any attempt (the gate rides the request it forks, loaded from the session's
             // header when the request was rebuilt); the side conversation never enters the session's history.
@@ -748,7 +852,7 @@ mod tests {
         assert_eq!(ask_side_question(&side, &thread(), "second", true).await.unwrap(), "two");
         let run = side.begin(&thread());
         run.cancel.cancel();
-        assert!(matches!(side.send(&thread(), "q", "stub", true, &run.cancel).await, Err(SideFailure::Aborted)));
+        assert!(matches!(side.send(&thread(), "q", "stub", true, SideRunKind::Foreground, &run.cancel).await, Err(SideFailure::Aborted)));
 
         let sent = provider.sent.lock().unwrap();
         let scopes: Vec<String> = sent.iter().map(|r| r.options.transport_scope.clone().unwrap()).collect();
@@ -827,7 +931,7 @@ mod tests {
         let side = service(&store, Arc::new(NoNext));
         let run = side.begin(&thread());
         run.cancel.cancel();
-        let sent = side.send(&thread(), "q", "stub", true, &run.cancel).await;
+        let sent = side.send(&thread(), "q", "stub", true, SideRunKind::Foreground, &run.cancel).await;
         assert!(matches!(sent, Err(SideFailure::Aborted)));
     }
     struct Tagged(&'static str);
@@ -1044,5 +1148,315 @@ mod tests {
         *next.provider.lock().unwrap() = updated;
         assert_eq!(ask_side_question(&side, &thread(), "q", true).await.unwrap(), "fresh");
         assert_eq!(next.builds.load(Ordering::SeqCst), 1, "send builds freshly from current history");
+    }
+
+    /// A recording adapter with a configurable provider id so tests exercise provider-specific
+    /// prompt-cache invariance rules through the real `SideQuestionService::send` path.
+    struct NamedRecording {
+        id: ProviderId,
+        inner: Arc<Recording>,
+    }
+
+    impl NamedRecording {
+        fn new(id: &str, script: impl IntoIterator<Item = MockAttempt>) -> Arc<Self> {
+            Arc::new(Self { id: ProviderId::from(id), inner: Recording::new(script) })
+        }
+    }
+
+    #[async_trait]
+    impl ProviderAdapter for NamedRecording {
+        fn release_send(&self, group: &str) {
+            self.inner.release_send(group);
+        }
+        fn id(&self) -> &ProviderId {
+            &self.id
+        }
+        fn codec(&self) -> &dyn WireCodec {
+            self.inner.codec()
+        }
+        fn retry_policy(&self) -> &RetryPolicy {
+            self.inner.retry_policy()
+        }
+        fn keepalive(&self) -> &KeepaliveSchedule {
+            self.inner.keepalive()
+        }
+        async fn attempt(&self, request: Arc<ModelRequest>) -> Result<Box<dyn ModelStream>, ProviderError> {
+            self.inner.attempt(request).await
+        }
+        fn release_session(&self, session_id: &str) {
+            self.inner.release_session(session_id);
+        }
+    }
+
+    #[test]
+    fn cancel_background_cancels_background_runs_and_preserves_foreground_runs() {
+        let side = service(&Arc::new(SideQuestionStore::new()), Arc::new(NoNext));
+        assert!(!side.cancel_background(&thread()));
+
+        let bg = side.begin_free(&thread()).expect("free slot");
+        assert!(side.cancel_background(&thread()));
+        assert!(bg.cancel.is_cancelled());
+        assert!(!side.cancel_background(&thread()));
+        drop(bg);
+
+        let fg = side.begin(&thread());
+        assert!(!side.cancel_background(&thread()), "background-only cancel must not abort a foreground /btw");
+        assert!(!fg.cancel.is_cancelled());
+        assert!(side.cancel(&thread()), "unfiltered cancel still aborts foreground /btw");
+        assert!(fg.cancel.is_cancelled());
+        drop(fg);
+
+        // Race: background run gets replaced by a foreground `/btw`; a late background-only cancel leaves the foreground run alive.
+        let bg2 = side.begin_free(&thread()).expect("free slot");
+        let fg2 = side.begin(&thread());
+        assert!(bg2.cancel.is_cancelled() && !fg2.cancel.is_cancelled());
+        assert!(!side.cancel_background(&thread()), "late background-only cancel must not abort the replacing foreground /btw");
+        assert!(!fg2.cancel.is_cancelled());
+        drop(bg2);
+        drop(fg2);
+    }
+
+    #[tokio::test]
+    async fn background_side_question_clamps_high_effort_to_low_without_raising_or_touching_foreground() {
+        use easyhub_core_session::session::turn_ops::ask_in_background;
+
+        // Foreground `/btw` keeps high effort intact.
+        let store = Arc::new(SideQuestionStore::new());
+        let provider = NamedRecording::new("gemini", [MockAttempt::Body(b"t:fg\ndone\n".to_vec()), MockAttempt::Body(b"t:bg\ndone\n".to_vec())]);
+        let mut req = saved_model_request();
+        req.model = "gemini-3-pro".into();
+        req.options.effort = Some("high".into());
+        store.capture(&thread(), request(1), Arc::new(Tagged("a")), SideMaterial { request: Arc::new(req), provider: provider.clone() }, false);
+        let side = service(&store, Arc::new(NoNext));
+
+        assert_eq!(ask_side_question(&side, &thread(), "why?", true).await.unwrap(), "fg");
+        assert_eq!(ask_in_background(&side, &thread(), "guess next").await.unwrap(), "bg");
+        let sent = provider.inner.sent.lock().unwrap();
+        assert_eq!(sent[0].options.effort.as_deref(), Some("high"), "foreground /btw preserves effort");
+        assert_eq!(sent[1].options.effort.as_deref(), Some("low"), "background guess clamps high -> low");
+
+        // Never invent effort from None, and never raise none/off/minimal/low; clamp medium/xhigh/max/ultra.
+        for (saved, expected) in [
+            (None, None),
+            (Some(""), Some("")),
+            (Some("none"), Some("none")),
+            (Some("off"), Some("off")),
+            (Some("minimal"), Some("minimal")),
+            (Some("low"), Some("low")),
+            (Some("medium"), Some("low")),
+            (Some("high"), Some("low")),
+            (Some("xhigh"), Some("low")),
+            (Some("max"), Some("low")),
+            (Some("ultra"), Some("low")),
+        ] {
+            let mut fork = saved_model_request();
+            fork.model = "gemini-3-pro".into();
+            fork.options.effort = saved.map(str::to_owned);
+            clamp_background_effort_with_env("gemini", &mut fork, &|_| None);
+            assert_eq!(fork.options.effort.as_deref(), expected, "saved={saved:?}");
+        }
+    }
+
+    /// Anthropic Claude 5+ with mid-conversation effort projection: background suggestion appends a
+    /// trailing `"low"` update strictly after `shared_cache_prefix_count`, leaving the encoded
+    /// top-level frame (`output_config`, `thinking`, `system`, `tools`) and the entire cached
+    /// message prefix (including its `cache_control` breakpoint) byte-identical.
+    #[tokio::test]
+    async fn anthropic_projected_background_fork_clamps_via_trailing_update_and_preserves_cache_prefix() {
+        use easyhub_ai::providers::anthropic::{AnthropicCodec, AnthropicConfig, Flavor, ModelCaps};
+        use easyhub_core_api::domain::provider::EffortProjection;
+        use easyhub_core_session::session::turn_ops::ask_in_background;
+        use serde_json::{Value, json};
+
+        let saved_req = ModelRequest {
+            model: "claude-opus-5-5".into(),
+            messages: vec![
+                Message::new(Role::System, Content::Text("You are a helper.".into())),
+                Message::new(Role::User, Content::Text("q1".into())),
+                Message::new(Role::Assistant, Content::Text("a1".into())),
+                Message::new(Role::User, Content::Text("q2".into())),
+            ],
+            tools: Vec::new(),
+            options: RequestOptions {
+                effort: Some("high".into()),
+                effort_projection: Some(EffortProjection { initial_effort: "medium".into(), updates: [(3, "high".to_owned())].into_iter().collect() }),
+                ..RequestOptions::default()
+            },
+        };
+
+        let store = Arc::new(SideQuestionStore::new());
+        let provider = NamedRecording::new("anthropic", [MockAttempt::Body(b"t:run tests\ndone\n".to_vec())]);
+        let capture = store.capture(
+            &thread(),
+            request(1),
+            Arc::new(Tagged("a")),
+            SideMaterial { request: Arc::new(saved_req.clone()), provider: provider.clone() },
+            false,
+        );
+        store.settle(&capture, Some(ModelResponse { content: "a2".into(), ..ModelResponse::default() }));
+        let side = service(&store, Arc::new(NoNext));
+
+        assert_eq!(ask_in_background(&side, &thread(), "guess next").await.unwrap(), "run tests");
+        let fork = provider.inner.sent.lock().unwrap()[0].clone();
+        assert_eq!(fork.options.effort.as_deref(), Some("high"), "top-level effort stays untouched for fallback safety");
+        let projection = fork.options.effort_projection.as_ref().expect("projection preserved");
+        assert_eq!(projection.initial_effort, "medium");
+        let prompt_index = fork.messages.len() - 1;
+        assert_eq!(projection.updates.get(&3).map(String::as_str), Some("high"));
+        assert_eq!(projection.updates.get(&prompt_index).map(String::as_str), Some("low"));
+
+        // Encode both requests with the real Anthropic codec to prove prompt-cache prefix invariance.
+        let caps = ModelCaps {
+            adaptive_thinking: true,
+            effort_levels: ["low", "medium", "high"].map(String::from).to_vec(),
+            max_output_tokens: Some(16384),
+            ..ModelCaps::default()
+        };
+        let mut config = AnthropicConfig::new(Arc::new(move |_: &str| Some(caps.clone())));
+        config.base_url = "https://api.anthropic.com".into();
+        let codec = AnthropicCodec::new(Flavor::ApiKey, config);
+
+        let sent_body: Value = serde_json::from_slice(&codec.encode(&saved_req).expect("saved encodes").body).unwrap();
+        let fork_body: Value = serde_json::from_slice(&codec.encode(&fork).expect("fork encodes").body).unwrap();
+
+        let mut sent_frame = sent_body.clone();
+        let mut fork_frame = fork_body.clone();
+        sent_frame.as_object_mut().unwrap().shift_remove("messages");
+        fork_frame.as_object_mut().unwrap().shift_remove("messages");
+        assert_eq!(sent_frame, fork_frame, "top-level output_config/thinking/system/tools must stay byte-identical");
+
+        let sent_msgs = sent_body["messages"].as_array().unwrap();
+        let fork_msgs = fork_body["messages"].as_array().unwrap();
+        assert_eq!(&fork_msgs[..sent_msgs.len()], &sent_msgs[..], "cached prefix and its cache_control marker stay byte-identical");
+        assert_eq!(
+            fork_msgs[fork_msgs.len() - 2],
+            json!({ "role": "system", "content": [], "output_config": { "effort": "low" } }),
+            "effort clamps to low right before the trailing suggestion prompt"
+        );
+
+        // When active prefix effort is already low, no redundant trailing control update is added.
+        let mut already_low = fork;
+        already_low.options.effort_projection = Some(EffortProjection { initial_effort: "low".into(), updates: Default::default() });
+        clamp_background_effort_with_env("anthropic", &mut already_low, &|_| None);
+        assert!(already_low.options.effort_projection.as_ref().unwrap().updates.is_empty());
+    }
+
+    /// Anthropic thinking models without mid-conversation projection (manual thinking budget,
+    /// adaptive Claude 4.6, Vertex AI Claude, or explicit `thinkingBudgetTokens`) must not mutate
+    /// top-level `options.effort`, keeping `cache_tail::manifest` reachable on the saved tail.
+    #[tokio::test]
+    async fn anthropic_unprojected_thinking_models_keep_effort_and_cache_tail_invariant() {
+        use easyhub_ai::cache_tail::manifest;
+        use easyhub_ai::providers::anthropic::{AnthropicCodec, AnthropicConfig, Flavor, ModelCaps};
+        use easyhub_core_session::session::turn_ops::ask_in_background;
+        use serde_json::Value;
+
+        let saved_req = ModelRequest {
+            model: "claude-sonnet-4-20250514".into(),
+            messages: vec![Message::new(Role::System, Content::Text("You are a helper.".into())), Message::new(Role::User, Content::Text("q1".into()))],
+            tools: Vec::new(),
+            options: RequestOptions { effort: Some("high".into()), ..RequestOptions::default() },
+        };
+        let store = Arc::new(SideQuestionStore::new());
+        let provider = NamedRecording::new("anthropic", [MockAttempt::Body(b"t:run tests\ndone\n".to_vec())]);
+        let capture = store.capture(
+            &thread(),
+            request(1),
+            Arc::new(Tagged("a")),
+            SideMaterial { request: Arc::new(saved_req.clone()), provider: provider.clone() },
+            false,
+        );
+        store.settle(&capture, Some(ModelResponse { content: "a1".into(), ..ModelResponse::default() }));
+        let side = service(&store, Arc::new(NoNext));
+
+        assert_eq!(ask_in_background(&side, &thread(), "guess next").await.unwrap(), "run tests");
+        let fork = provider.inner.sent.lock().unwrap()[0].clone();
+        assert_eq!(fork.options.effort.as_deref(), Some("high"), "unprojected Anthropic thinking effort must not change");
+
+        let caps = ModelCaps { manual_thinking: true, max_output_tokens: Some(32_000), ..ModelCaps::default() };
+        let codec = AnthropicCodec::new(Flavor::ApiKey, AnthropicConfig::new(Arc::new(move |_: &str| Some(caps.clone()))));
+        let sent_body: Value = serde_json::from_slice(&codec.encode(&saved_req).unwrap().body).unwrap();
+        let fork_body: Value = serde_json::from_slice(&codec.encode(&fork).unwrap().body).unwrap();
+        assert_eq!(sent_body["thinking"], fork_body["thinking"], "thinking budget_tokens must stay identical");
+
+        let sent_manifest = manifest::anthropic(&sent_body);
+        let fork_manifest = manifest::anthropic(&fork_body);
+        let tail = sent_manifest.tail_marker().expect("saved request has tail cache marker");
+        assert!(fork_manifest.reaches(tail.block, tail.digest), "fork must reach the saved request's cache tail");
+
+        // Also check Vertex AI Claude, pinned thinkingBudgetTokens, and Devin.
+        for (prov, model, params) in [
+            ("anthropic-oauth", "claude-opus-4-6", None),
+            ("vertex-ai", "claude-sonnet-4-6", None),
+            ("gemini", "gemini-2.5-pro", Some(serde_json::json!({ "thinkingBudget": 4096 }))),
+            ("custom-gateway", "my-model", Some(serde_json::json!({ "thinkingBudgetTokens": 4096 }))),
+            ("devin", "devin-thinking", None),
+        ] {
+            let mut req = saved_model_request();
+            req.model = model.into();
+            req.options.effort = Some("high".into());
+            req.options.model_parameters = params;
+            clamp_background_effort_with_env(prov, &mut req, &|_| None);
+            assert_eq!(req.options.effort.as_deref(), Some("high"), "provider={prov} model={model} must preserve effort");
+        }
+    }
+
+    /// OpenAI cache key invariance: public OpenAI (`openai`) and shared-scope / non-thread Codex
+    /// (`openai-oauth`) hash effort into `prompt_cache_key`, so top-level effort stays unchanged;
+    /// normal session-scoped Codex keys on thread id alone, so effort clamps to `"low"` with an
+    /// identical `prompt_cache_key`.
+    #[test]
+    fn openai_background_effort_clamping_preserves_prompt_cache_keys() {
+        use easyhub_ai::providers::openai::cache_key::{Prefix, codex_prompt_cache_key, public_prompt_cache_key};
+
+        fn make_prefix(effort: Option<&str>) -> Prefix<'_> {
+            Prefix { model: "gpt-5.4", instructions: "sys", tools: &[], effort, service_tier: None }
+        }
+        let empty_env = |_: &str| None;
+
+        // Public OpenAI: `public_prompt_cache_key` hashes effort -> effort stays "high", key identical.
+        let saved_public = ModelRequest {
+            model: "gpt-5.4".into(),
+            messages: vec![Message::new(Role::User, Content::Text("hi".into()))],
+            tools: Vec::new(),
+            options: RequestOptions { session_id: Some("s1".into()), effort: Some("high".into()), ..RequestOptions::default() },
+        };
+        let mut fork_public = saved_public.clone();
+        clamp_background_effort_with_env("openai", &mut fork_public, &empty_env);
+        assert_eq!(fork_public.options.effort.as_deref(), Some("high"));
+        assert_eq!(
+            public_prompt_cache_key(&saved_public.options, &empty_env, &make_prefix(saved_public.options.effort.as_deref())),
+            public_prompt_cache_key(&fork_public.options, &empty_env, &make_prefix(fork_public.options.effort.as_deref())),
+        );
+
+        // Codex session scope: `codex_prompt_cache_key` keys on session/thread id -> effort clamps to "low", key identical.
+        let mut fork_codex = saved_public.clone();
+        clamp_background_effort_with_env("openai-oauth", &mut fork_codex, &empty_env);
+        assert_eq!(fork_codex.options.effort.as_deref(), Some("low"));
+        assert_eq!(
+            codex_prompt_cache_key(&saved_public.options, &empty_env, &make_prefix(saved_public.options.effort.as_deref())),
+            codex_prompt_cache_key(&fork_codex.options, &empty_env, &make_prefix(fork_codex.options.effort.as_deref())),
+        );
+
+        // Codex shared scope: hashes effort -> effort stays "high", key identical.
+        let mut saved_shared = saved_public.clone();
+        saved_shared.options.prompt_cache_scope = Some("shared".into());
+        let mut fork_shared = saved_shared.clone();
+        clamp_background_effort_with_env("openai-oauth", &mut fork_shared, &empty_env);
+        assert_eq!(fork_shared.options.effort.as_deref(), Some("high"));
+        assert_eq!(
+            codex_prompt_cache_key(&saved_shared.options, &empty_env, &make_prefix(saved_shared.options.effort.as_deref())),
+            codex_prompt_cache_key(&fork_shared.options, &empty_env, &make_prefix(fork_shared.options.effort.as_deref())),
+        );
+
+        // Codex with thread cache key disabled via env: hashes effort -> effort stays "high", key identical.
+        let thread_off = |name: &str| (name == "EASYHUB_OAI_CODEX_THREAD_CACHE_KEY").then(|| "0".to_owned());
+        let mut fork_thread_off = saved_public.clone();
+        clamp_background_effort_with_env("openai-oauth", &mut fork_thread_off, &thread_off);
+        assert_eq!(fork_thread_off.options.effort.as_deref(), Some("high"));
+        assert_eq!(
+            codex_prompt_cache_key(&saved_public.options, &thread_off, &make_prefix(saved_public.options.effort.as_deref())),
+            codex_prompt_cache_key(&fork_thread_off.options, &thread_off, &make_prefix(fork_thread_off.options.effort.as_deref())),
+        );
     }
 }

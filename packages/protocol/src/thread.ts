@@ -753,7 +753,11 @@ export type ThreadBackgroundTerminalParams = { threadId: ThreadId, opId: OpId, t
 /**
  * Params of `thread/cancelSide`.
  */
-export type ThreadCancelSideParams = { opId: OpId, threadId?: ThreadId, targetThreadId?: ThreadId, };
+export type ThreadCancelSideParams = { opId: OpId, threadId?: ThreadId, targetThreadId?: ThreadId,
+/**
+ * Cancel only an in-flight background side question (never a user-initiated foreground `/btw`).
+ */
+backgroundOnly?: boolean, };
 
 export type ThreadClearParams = { threadId: ThreadId, opId: OpId, rebuildPrompt?: boolean, };
 

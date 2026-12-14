@@ -323,12 +323,28 @@ pub struct TestSide {
     pub request: std::sync::atomic::AtomicBool,
     pub reply: Mutex<Option<Result<super::turn_ops::SideReply, super::turn_ops::SideFailure>>>,
     pub prompts: Mutex<Vec<String>>,
+    pub kinds: Mutex<Vec<super::turn_ops::SideRunKind>>,
     pub begins: std::sync::atomic::AtomicUsize,
     /// Wakes after a begin or a send's prompt is recorded.
     pub began: tokio::sync::Notify,
     /// Every `forget(thread, end)`, in order.
     pub forgets: Mutex<Vec<(String, super::turn_ops::SideEnd)>>,
-    active: Mutex<Option<easyhub_rt::CancellationToken>>,
+    active: Arc<Mutex<Option<(u64, super::turn_ops::SideRunKind, easyhub_rt::CancellationToken)>>>,
+    seq: AtomicU64,
+}
+
+struct TestSideRunEnd {
+    active: Arc<Mutex<Option<(u64, super::turn_ops::SideRunKind, easyhub_rt::CancellationToken)>>>,
+    id: u64,
+}
+
+impl Drop for TestSideRunEnd {
+    fn drop(&mut self) {
+        let mut active = lock(&self.active);
+        if active.as_ref().is_some_and(|(id, _, _)| *id == self.id) {
+            *active = None;
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -339,21 +355,37 @@ impl super::turn_ops::SideQuestions for TestSide {
     fn begin(&self, _: &ThreadId) -> super::turn_ops::SideRun {
         self.begins.fetch_add(1, Ordering::SeqCst);
         self.began.notify_waiters();
+        let id = self.seq.fetch_add(1, Ordering::SeqCst);
         let cancel = easyhub_rt::CancellationToken::new();
-        if let Some(previous) = lock(&self.active).replace(cancel.clone()) {
+        if let Some((_, _, previous)) = lock(&self.active).replace((id, super::turn_ops::SideRunKind::Foreground, cancel.clone())) {
             previous.cancel();
         }
-        super::turn_ops::SideRun { cancel, end: Box::new(()) }
+        super::turn_ops::SideRun { cancel, end: Box::new(TestSideRunEnd { active: self.active.clone(), id }) }
     }
-    /// In flight here is a run begun and not cancelled: this store is not told of a run's own end.
-    fn begin_free(&self, thread: &ThreadId) -> Option<super::turn_ops::SideRun> {
-        if lock(&self.active).as_ref().is_some_and(|run| !run.is_cancelled()) {
+    fn begin_free(&self, _: &ThreadId) -> Option<super::turn_ops::SideRun> {
+        let mut active = lock(&self.active);
+        if active.as_ref().is_some_and(|(_, _, run)| !run.is_cancelled()) {
             return None;
         }
-        Some(self.begin(thread))
+        self.begins.fetch_add(1, Ordering::SeqCst);
+        self.began.notify_waiters();
+        let id = self.seq.fetch_add(1, Ordering::SeqCst);
+        let cancel = easyhub_rt::CancellationToken::new();
+        *active = Some((id, super::turn_ops::SideRunKind::Background, cancel.clone()));
+        Some(super::turn_ops::SideRun { cancel, end: Box::new(TestSideRunEnd { active: self.active.clone(), id }) })
     }
     fn cancel(&self, _: &ThreadId) -> bool {
-        lock(&self.active).take().map(|token| token.cancel()).is_some()
+        lock(&self.active).take().map(|(_, _, token)| token.cancel()).is_some()
+    }
+    fn cancel_background(&self, _: &ThreadId) -> bool {
+        let mut active = lock(&self.active);
+        if active.as_ref().is_some_and(|(_, kind, _)| *kind == super::turn_ops::SideRunKind::Background)
+            && let Some((_, _, token)) = active.take()
+        {
+            token.cancel();
+            return true;
+        }
+        false
     }
     fn forget(&self, thread: &ThreadId, end: super::turn_ops::SideEnd) {
         lock(&self.forgets).push((thread.as_str().to_owned(), end));
@@ -364,10 +396,12 @@ impl super::turn_ops::SideQuestions for TestSide {
         prompt: &str,
         _: &str,
         _idle: bool,
+        kind: super::turn_ops::SideRunKind,
         cancel: &easyhub_rt::CancellationToken,
     ) -> Result<super::turn_ops::SideReply, super::turn_ops::SideFailure> {
         let scripted = lock(&self.reply).take();
         lock(&self.prompts).push(prompt.to_owned());
+        lock(&self.kinds).push(kind);
         self.began.notify_waiters();
         match scripted {
             Some(reply) => reply,

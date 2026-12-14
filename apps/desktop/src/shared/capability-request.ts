@@ -64,6 +64,14 @@ export function validateTurnCapabilityArgs(capability: string, args: readonly un
     requiredString(args[0], 'side question', MAX_PROMPT_LENGTH);
     if (args[1] !== undefined && typeof args[1] !== 'boolean') throw new TypeError('background must be a boolean.');
   }
+  if (capability === 'cancelSide' && args[0] !== undefined) {
+    const options = optionalPlainRecord(args[0]);
+    if (!options) throw new TypeError('cancelSide options must be an object.');
+    requireAllowedKeys(options, new Set(['backgroundOnly']), 'cancelSide options');
+    if (options.backgroundOnly !== undefined && typeof options.backgroundOnly !== 'boolean') {
+      throw new TypeError('backgroundOnly must be a boolean.');
+    }
+  }
   if (capability === 'getTurnReviewDiff' && args[0] !== undefined) {
     const options = optionalPlainRecord(args[0]);
     if (

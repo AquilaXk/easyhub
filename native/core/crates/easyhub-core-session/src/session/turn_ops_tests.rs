@@ -592,6 +592,42 @@ async fn a_background_side_question_leaves_the_users_running_is_asked_once_and_e
     assert_eq!(guess("b-8").await.expect("answered"), json!({ "text": "next" }));
     assert!(begun(3), "asked once for the turn");
 }
+
+/// `thread/cancelSide` with `backgroundOnly: true` cancels an in-flight background suggestion
+/// without interrupting a user-initiated foreground `/btw` on the same session.
+#[tokio::test(start_paused = true)]
+async fn background_only_cancel_side_cancels_background_guesses_but_preserves_foreground_btw() {
+    let rig = Rig::new();
+    rig.side.request.store(true, std::sync::atomic::Ordering::SeqCst);
+    let directory = SessionDirectory::new(rig.deps());
+    let handle = start_thread(&directory).await;
+    let begun = |n: usize| rig.side.begins.load(std::sync::atomic::Ordering::SeqCst) == n;
+
+    // 1. Background suggestion in flight IS cancelled by `backgroundOnly: true`.
+    let mut bg = {
+        let handle = handle.clone();
+        tokio::spawn(async move { call(&handle, "thread/askSide", json!({ "question": "guess", "background": true }), "bg-1").await })
+    };
+    eventually_on_until!(&[&rig.side.began], || (begun(1) && super::testing::lock(&rig.side.prompts).len() == 1).then_some(()), &mut bg).await;
+    assert_eq!(call(&handle, "thread/cancelSide", json!({ "backgroundOnly": true }), "bg-2").await.expect("canceled"), Value::Null);
+    assert_eq!(plain_error(bg.await.expect("joined").expect_err("canceled")), "Side question canceled.");
+    assert_eq!(*super::testing::lock(&rig.side.kinds), [super::turn_ops::SideRunKind::Background]);
+
+    // 2. Foreground `/btw` in flight is NOT cancelled by `backgroundOnly: true`.
+    let mut fg = {
+        let handle = handle.clone();
+        tokio::spawn(async move { call(&handle, "thread/askSide", json!({ "question": "user btw" }), "fg-1").await })
+    };
+    eventually_on_until!(&[&rig.side.began], || (begun(2) && super::testing::lock(&rig.side.prompts).len() == 2).then_some(()), &mut fg).await;
+    assert_eq!(call(&handle, "thread/cancelSide", json!({ "backgroundOnly": true }), "fg-2").await.expect("ignored"), Value::Null);
+    tokio::task::yield_now().await;
+    assert!(!fg.is_finished(), "backgroundOnly cancel must not abort an in-flight foreground /btw");
+
+    // 3. Explicit cancel without `backgroundOnly` (or `backgroundOnly: false`) still cancels the foreground `/btw`.
+    assert_eq!(call(&handle, "thread/cancelSide", json!({ "backgroundOnly": false }), "fg-3").await.expect("canceled"), Value::Null);
+    assert_eq!(plain_error(fg.await.expect("joined").expect_err("canceled")), "Side question canceled.");
+    assert_eq!(*super::testing::lock(&rig.side.kinds), [super::turn_ops::SideRunKind::Background, super::turn_ops::SideRunKind::Foreground]);
+}
 #[tokio::test(start_paused = true)]
 async fn a_manual_compaction_follows_the_session_ops_order() {
     let rig = Rig::new();

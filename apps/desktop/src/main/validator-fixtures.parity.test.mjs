@@ -464,7 +464,7 @@ const CLIENT_REFUSALS = new Set([
   'protocol-client project/setProjectConnectorEnabled: capability setProjectConnectorEnabled received an invalid number of arguments.',
   'protocol-client skills/skillsStatus: projectPath must be a string.',
   'protocol-client thread/backgroundTerminals/release: capability releaseShellJob received an invalid number of arguments.',
-  'protocol-client thread/cancelSide: capability cancelSide received an invalid number of arguments.',
+  'protocol-client thread/cancelSide: cancelSide options must be an object.',
   'protocol-client thread/contextStatus: context inspection requires inspect: true.',
   'protocol-client thread/mergeWorkspace: mergeWorkspace requires confirmed: true.',
   'protocol-client thread/reapplyTurnChanges: file must be a string.',

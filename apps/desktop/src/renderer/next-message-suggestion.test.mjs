@@ -79,7 +79,7 @@ test('cancelForTyping aborts an in-flight guess, cancels on the runtime, and ign
   assert.equal(signal.reason, 'typing');
   assert.deepEqual(calls, [
     { capability: 'askSide', sessionId: 's1', args: [NEXT_MESSAGE_PROMPT, true] },
-    { capability: 'cancelSide', sessionId: 's1' },
+    { capability: 'cancelSide', sessionId: 's1', args: [{ backgroundOnly: true }] },
   ]);
 
   pending[0].resolve({ value: { text: 'late suggestion' } });
@@ -140,7 +140,7 @@ test('an in-flight guess times out after 15s, aborts, cancels on the runtime, an
   assert.equal(policies[0].signal.reason, 'timeout');
   assert.deepEqual(calls, [
     { capability: 'askSide', sessionId: 's-timeout', args: [NEXT_MESSAGE_PROMPT, true] },
-    { capability: 'cancelSide', sessionId: 's-timeout' },
+    { capability: 'cancelSide', sessionId: 's-timeout', args: [{ backgroundOnly: true }] },
   ]);
 
   pending[0].resolve({ value: { text: 'too late' } });
