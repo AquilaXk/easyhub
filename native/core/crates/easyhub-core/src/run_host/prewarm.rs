@@ -752,19 +752,25 @@ mod tests {
         let real_root = dir.path().join("real");
         let alias_root = dir.path().join("alias");
         let trusted_repo = real_root.join("trusted");
+        let never_sub = trusted_repo.join("never_sub");
         let evil_dir = real_root.join("evil");
         write_world(&home, &[(".codex/AGENTS.md", "Global agents.")]);
         write_world(&trusted_repo, &[(".git/HEAD", "ref: refs/heads/main\n"), ("inner/AGENTS.md", "Trusted inner agents.")]);
+        write_world(&never_sub, &[("AGENTS.md", "Never-sub injected instructions.")]);
         write_world(&evil_dir, &[("AGENTS.md", "Evil injected instructions.")]);
         easyhub_fsio::symlink_dir(&easyhub_fsio::Unlaned, &real_root, &alias_root).unwrap();
         easyhub_fsio::symlink_dir(&easyhub_fsio::Unlaned, &evil_dir, trusted_repo.join("escape_sub")).unwrap();
+        easyhub_fsio::symlink_file(&easyhub_fsio::Unlaned, never_sub.join("AGENTS.md"), trusted_repo.join("AGENTS.md")).unwrap();
 
         write_world(
             &data,
             &[(
                 "config.json",
                 &serde_json::json!({
-                    "trustedProjects": [alias_root.join("trusted").to_string_lossy()]
+                    "trustedProjects": [alias_root.join("trusted").to_string_lossy()],
+                    "projectTrust": {
+                        never_sub.to_string_lossy().as_ref(): "never"
+                    }
                 })
                 .to_string(),
             )],
@@ -778,7 +784,7 @@ mod tests {
             stored_instruction_files: Some(serde_json::json!("all")),
         };
         let tokens = easyhub_rt::testing::tokens();
-        let (escaped_out, inner_real_out, inner_alias_out) = tokens
+        let (escaped_out, inner_real_out, inner_alias_out, never_link_out) = tokens
             .interactive_io
             .submit(&CancellationToken::new(), move |lane| {
                 let observed = StartupObservations::new(Arc::new(Fixed));
@@ -796,7 +802,12 @@ mod tests {
                     assert_eq!((snapshot.gap(), source_facts.gap()), (None, None));
                     sources.instruction_files(None, Some(&cwd))
                 };
-                (run_for(&trusted_repo.join("escape_sub")), run_for(&trusted_repo.join("inner")), run_for(&alias_root.join("trusted/inner")))
+                (
+                    run_for(&trusted_repo.join("escape_sub")),
+                    run_for(&trusted_repo.join("inner")),
+                    run_for(&alias_root.join("trusted/inner")),
+                    run_for(&trusted_repo),
+                )
             })
             .unwrap()
             .await
@@ -806,5 +817,9 @@ mod tests {
         assert!(!escaped_out.contains("Evil injected instructions."), "symlink escape outside trusted repo must be blocked: {escaped_out}");
         assert!(inner_real_out.contains("Trusted inner agents."), "canonical subdir of aliased trusted repo must load: {inner_real_out}");
         assert!(inner_alias_out.contains("Trusted inner agents."), "aliased subdir of trusted repo must load: {inner_alias_out}");
+        assert!(
+            !never_link_out.contains("Never-sub injected instructions."),
+            "AGENTS.md symlinked into Never subdirectory inside trusted repo must be blocked: {never_link_out}"
+        );
     }
 }

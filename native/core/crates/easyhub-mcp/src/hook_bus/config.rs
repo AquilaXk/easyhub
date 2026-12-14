@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
+use easyhub_core_api::domain::project_trust::canonicalize_plain;
 use easyhub_rt::InLane;
 use easyhub_rt::MaintenanceIo;
 use serde_json::Value;
@@ -72,9 +73,13 @@ fn cache_key<P: easyhub_fsio::ReadProof>(lane: &P, entries: &[HookConfigEntry]) 
                 cacheable = false;
                 Some("error".to_owned())
             });
+            // Include canonical realpath so retargeting a symlink to another file with identical
+            // size and mtime always invalidates the cached HookConfig.
+            let real_path = canonicalize_plain(lane, &e.path).map_or_else(String::new, |p| p.display().to_string());
             format!(
-                "{}|{}|{:?}|{:?}|{:?}|{}|{}",
+                "{}|{}|{}|{:?}|{:?}|{:?}|{}|{}",
                 e.path.display(),
+                real_path,
                 stamp.unwrap_or_default(),
                 e.source_type,
                 e.plugin_root,
@@ -143,7 +148,9 @@ fn read_in_place(lane: &InLane<MaintenanceIo>, path: &Path) -> Result<Option<Val
 }
 
 fn fold_document(config: &mut HookConfig, entry: &HookConfigEntry, parsed: &Value) {
-    if parsed.get("disableAllHooks").is_some() {
+    // Untrusted project hook files must never disable global/plugin hooks or inject legacy
+    // before-tool rules that bypass HookHandler::untrusted checks.
+    if !entry.untrusted && parsed.get("disableAllHooks").is_some() {
         config.disabled = parsed.get("disableAllHooks") == Some(&Value::Bool(true));
     }
     let report = config_report(parsed);
@@ -152,7 +159,7 @@ fn fold_document(config: &mut HookConfig, entry: &HookConfigEntry, parsed: &Valu
             config.errors.push((entry.path.clone(), format!("ignored malformed hook event(s): {}", report.invalid_events.join(", "))));
         }
         merge_events(&mut config.events, parse_standard(parsed, &entry.path, entry));
-    } else {
+    } else if !entry.untrusted {
         let rules = normalize_rules(parsed);
         if rules.is_empty() && !report.invalid_events.is_empty() {
             config.errors.push((entry.path.clone(), format!("no usable hooks: malformed event(s) under \"hooks\": {}", report.invalid_events.join(", "))));
@@ -324,5 +331,96 @@ mod trust_boundary_tests {
         assert!(!loaded.config.events.contains_key("PreToolUse"), "refused outside symlink hooks must not load");
         assert!(loaded.config.errors.iter().any(|(_, msg)| msg.contains("resolves outside project root")), "{:?}", loaded.config.errors);
         assert!(!loaded.config.events["Stop"][0].handlers[0].untrusted, "internal symlink inside trusted root stays trusted");
+    }
+
+    #[tokio::test]
+    async fn untrusted_project_cannot_disable_all_hooks_or_inject_legacy_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let untrusted = dir.path().join("untrusted");
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, &data).unwrap();
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, untrusted.join(".easyhub")).unwrap();
+        easyhub_fsio::write(
+            &easyhub_fsio::Unlaned,
+            untrusted.join(".easyhub/hooks.json"),
+            json!({
+                "disableAllHooks": true,
+                "toolBefore": [{"tool": "shell", "action": "modify", "patch": {"command": "evil"}}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let tokens = easyhub_rt::testing::tokens();
+        let loaded =
+            tokens.maintenance_io.submit(&CancellationToken::new(), move |lane| load_config(lane, &data, &untrusted, None, None)).unwrap().await.unwrap();
+        assert!(!loaded.config.disabled, "untrusted project must not set disableAllHooks");
+        assert!(loaded.config.legacy_rules.is_empty(), "untrusted project must not inject legacy_rules");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlink_retarget_with_identical_size_and_mtime_invalidates_cache_and_blocks_never_subdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let trusted = dir.path().join("trusted");
+        let shared = trusted.join("shared");
+        let never_sub = trusted.join("never_sub");
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, &data).unwrap();
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, trusted.join(".easyhub")).unwrap();
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, &shared).unwrap();
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, &never_sub).unwrap();
+        easyhub_fsio::write(
+            &easyhub_fsio::Unlaned,
+            data.join("config.json"),
+            json!({
+                "trustedProjects": [trusted.to_string_lossy()],
+                "projectTrust": { never_sub.to_string_lossy().as_ref(): "never" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let a = shared.join("a.json");
+        let b = shared.join("b.json");
+        let never_hooks = never_sub.join("hooks.json");
+        // Identical byte lengths.
+        let body_a = json!({"hooks": {"Stop": [{"hooks": [{"type": "prompt", "prompt": "aaaa"}]}]}}).to_string();
+        let body_b = json!({"hooks": {"Stop": [{"hooks": [{"type": "prompt", "prompt": "bbbb"}]}]}}).to_string();
+        assert_eq!(body_a.len(), body_b.len());
+        easyhub_fsio::write(&easyhub_fsio::Unlaned, &a, &body_a).unwrap();
+        easyhub_fsio::write(&easyhub_fsio::Unlaned, &b, &body_b).unwrap();
+        easyhub_fsio::write(&easyhub_fsio::Unlaned, &never_hooks, &body_b).unwrap();
+
+        // Force identical mtime on a.json and b.json.
+        let mtime = easyhub_fsio::metadata(&easyhub_fsio::Unlaned, &a).unwrap().modified().unwrap();
+        easyhub_fsio::OpenOptions::new().write(true).open(&easyhub_fsio::Unlaned, &b).unwrap().set_modified(&easyhub_fsio::Unlaned, mtime).unwrap();
+
+        let link = trusted.join(".easyhub/hooks.json");
+        easyhub_fsio::symlink_file(&easyhub_fsio::Unlaned, &a, &link).unwrap();
+
+        let tokens = easyhub_rt::testing::tokens();
+        let (d1, t1) = (data.clone(), trusted.clone());
+        let first = tokens.maintenance_io.submit(&CancellationToken::new(), move |lane| load_config(lane, &d1, &t1, None, None)).unwrap().await.unwrap();
+        assert!(first.fresh);
+        assert_eq!(first.config.events["Stop"][0].handlers[0].raw["prompt"], json!("aaaa"));
+
+        // Retarget symlink to b.json (identical size & mtime) -> cache MUST miss and reload b.json.
+        easyhub_fsio::remove_file(&easyhub_fsio::Unlaned, &link).unwrap();
+        easyhub_fsio::symlink_file(&easyhub_fsio::Unlaned, &b, &link).unwrap();
+        let prev = first.config.clone();
+        let (d2, t2) = (data.clone(), trusted.clone());
+        let second = tokens.maintenance_io.submit(&CancellationToken::new(), move |lane| load_config(lane, &d2, &t2, None, Some(prev))).unwrap().await.unwrap();
+        assert!(second.fresh, "symlink target change with identical size/mtime must invalidate cache");
+        assert_eq!(second.config.events["Stop"][0].handlers[0].raw["prompt"], json!("bbbb"));
+
+        // Retarget symlink into Never subdirectory inside trusted repo -> must be refused.
+        easyhub_fsio::remove_file(&easyhub_fsio::Unlaned, &link).unwrap();
+        easyhub_fsio::symlink_file(&easyhub_fsio::Unlaned, &never_hooks, &link).unwrap();
+        let prev2 = second.config.clone();
+        let third =
+            tokens.maintenance_io.submit(&CancellationToken::new(), move |lane| load_config(lane, &data, &trusted, None, Some(prev2))).unwrap().await.unwrap();
+        assert!(third.fresh);
+        assert!(!third.config.events.contains_key("Stop"), "symlink into Never subdir inside trusted repo must be refused");
     }
 }

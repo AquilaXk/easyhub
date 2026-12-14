@@ -272,7 +272,10 @@ pub fn resolve_config_entries<P: ReadProof>(proof: &P, sources: &HookSources<'_>
     let discovered_repo = sources.repo_root.map(Path::to_path_buf).or_else(|| find_git_repo_root(proof, &project));
     let untrusted =
         sources.project_trust.evaluate_with_proof(proof, &project, discovered_repo.as_deref(), ProjectTrustContext::HEADLESS) != ProjectTrustVerdict::Allow;
-    build_config_entries(sources, untrusted, |project_dir, hook_file| project_hook_escapes_root(proof, project_dir, hook_file))
+    build_config_entries(sources, untrusted, |project_dir, hook_file| {
+        project_hook_escapes_root(proof, project_dir, hook_file)
+            || (!untrusted && canonicalize_plain(proof, hook_file).is_some_and(|real_file| sources.project_trust.has_ancestor_never_path(&real_file)))
+    })
 }
 
 /// A hooks document that has at least one well-formed event stays standard; malformed event

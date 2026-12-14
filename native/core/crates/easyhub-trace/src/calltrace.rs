@@ -117,8 +117,8 @@ pub struct DeltaCallEntry {
 
 fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{rest}"));
+    if text.len() >= 8 && text[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{}", &text[8..]));
     }
     if let Some(rest) = text.strip_prefix(r"\\?\") {
         let bytes = rest.as_bytes();
@@ -178,10 +178,11 @@ fn canonicalize_deepest_existing<P: ReadProof>(proof: &P, normalized: &Path) -> 
             }
             return Ok(full);
         }
-        // Fail closed on dangling symlinks along the target path so creation cannot follow a
-        // broken symlink into the workspace.
-        if easyhub_fsio::symlink_metadata(proof, cursor).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            return Err(CalltraceError::InsideWorkingDirectory);
+        // Fail closed on dangling symlinks, uncanonicalizable existing entries, symlink loops,
+        // or permission errors along the target path; only walk up when the component does not exist.
+        match easyhub_fsio::symlink_metadata(proof, cursor) {
+            Err(err) if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+            Ok(_) | Err(_) => return Err(CalltraceError::InsideWorkingDirectory),
         }
         let Some(name) = cursor.file_name() else {
             return Ok(normalized.to_path_buf());
@@ -692,6 +693,7 @@ mod tests {
         assert!(path_starts_with(Path::new("/Work/Repo/diagnostics/calltrace/s1.jsonl"), Path::new("/work/repo"), true));
         assert!(!path_starts_with(Path::new("/Work/Repo2/diagnostics/calltrace/s1.jsonl"), Path::new("/work/repo"), true));
         assert_eq!(strip_verbatim_prefix(Path::new(r"\\?\C:\Work\Repo")), PathBuf::from(r"C:\Work\Repo"));
+        assert_eq!(strip_verbatim_prefix(Path::new(r"\\?\unc\server\share\repo")), PathBuf::from(r"\\server\share\repo"));
 
         #[cfg(unix)]
         {
@@ -714,6 +716,12 @@ mod tests {
             let warnings = rec.flush(&easyhub_fsio::Unlaned, 2);
             assert!(warnings.iter().any(|w| w.key == "calltrace-workspace-guard"), "{warnings:?}");
             assert!(!easyhub_fsio::exists(&easyhub_fsio::Unlaned, &dangling_target).unwrap_or(false));
+
+            // Dangling intermediate directory symlink under data/diagnostics/calltrace also fails closed.
+            let data2 = dir.path().join("data2");
+            easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, data2.join("diagnostics")).unwrap();
+            easyhub_fsio::symlink_dir(&easyhub_fsio::Unlaned, workspace.join("missing-dir"), data2.join("diagnostics").join("calltrace")).unwrap();
+            assert_eq!(resolve_calltrace_path_checked(&easyhub_fsio::Unlaned, &data2, "s2", Some(&workspace)), Err(CalltraceError::InsideWorkingDirectory));
         }
     }
 }

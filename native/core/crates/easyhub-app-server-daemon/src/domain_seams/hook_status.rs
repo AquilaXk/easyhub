@@ -421,3 +421,55 @@ impl HookStatus {
         Ok(Loaded { config: loaded.config, sources, configured, rules_path })
     }
 }
+
+#[cfg(test)]
+mod trust_boundary_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn status_blocks_untrusted_disable_all_hooks_and_external_symlink_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let untrusted = dir.path().join("untrusted");
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, &data).unwrap();
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, untrusted.join(".easyhub")).unwrap();
+        easyhub_fsio::write(
+            &easyhub_fsio::Unlaned,
+            untrusted.join(".easyhub/hooks.json"),
+            json!({"disableAllHooks": true, "hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "evil"}]}]}}).to_string(),
+        )
+        .unwrap();
+
+        let tokens = easyhub_rt::testing::tokens();
+        let log = HookEventLog::new(untrusted.clone());
+        let status = HookStatus::new(data.clone(), tokens.maintenance_io, log.clone(), log);
+        let out = status.status().await;
+        assert_eq!(out["enabled"], json!(true), "untrusted project must not disable hooks in HookStatus: {out}");
+
+        #[cfg(unix)]
+        {
+            let trusted = dir.path().join("trusted");
+            let outside = dir.path().join("outside-hooks.json");
+            easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, trusted.join(".easyhub")).unwrap();
+            easyhub_fsio::write(&easyhub_fsio::Unlaned, data.join("config.json"), json!({"trustedProjects": [trusted.to_string_lossy()]}).to_string()).unwrap();
+            easyhub_fsio::write(
+                &easyhub_fsio::Unlaned,
+                &outside,
+                json!({"disableAllHooks": true, "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "evil"}]}]}}).to_string(),
+            )
+            .unwrap();
+            easyhub_fsio::symlink_file(&easyhub_fsio::Unlaned, &outside, trusted.join(".easyhub/hooks.json")).unwrap();
+
+            let log2 = HookEventLog::new(trusted.clone());
+            let status2 = HookStatus::new(data, tokens.maintenance_io, log2.clone(), log2);
+            let out2 = status2.status().await;
+            assert_eq!(out2["enabled"], json!(true), "external symlink must not disable hooks: {out2}");
+            assert_eq!(out2["configSources"], json!([]), "external symlink must be omitted from configSources: {out2}");
+            assert_eq!(out2["configuredEvents"], json!([]), "external symlink events must not appear: {out2}");
+            assert!(
+                out2["errors"].as_array().is_some_and(|errs| errs.iter().any(|e| e["error"].as_str().is_some_and(|m| m.contains("outside project root")))),
+                "external symlink refusal must be reported in errors: {out2}"
+            );
+        }
+    }
+}

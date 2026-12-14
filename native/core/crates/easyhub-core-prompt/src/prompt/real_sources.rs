@@ -403,14 +403,21 @@ impl<'a> RealSources<'a> {
             let repo_root = self.files.repository_root(cwd).map(|(r, _)| r);
             let real_cwd = self.files.canonicalize(&root);
             let real_repo_root = repo_root.as_deref().and_then(|r| self.files.canonicalize(r));
-            let verdict = self.project_trust().evaluate_resolved(
+            let trust = self.project_trust();
+            let verdict = trust.evaluate_resolved(
                 &root,
                 repo_root.as_deref(),
                 ResolvedTrustPaths { real_cwd: real_cwd.as_deref(), real_repo_root: real_repo_root.as_deref() },
                 ProjectTrustContext::HEADLESS,
             );
             if verdict == ProjectTrustVerdict::Allow {
-                candidates.extend(kinds.iter().map(|kind| (root.join(file(kind)), Some(root.clone()))));
+                for kind in kinds {
+                    let cand_path = root.join(file(kind));
+                    if self.files.canonicalize(&cand_path).as_deref().is_some_and(|real_file| trust.has_ancestor_never_path(real_file)) {
+                        continue;
+                    }
+                    candidates.push((cand_path, Some(root.clone())));
+                }
             }
         }
         candidates

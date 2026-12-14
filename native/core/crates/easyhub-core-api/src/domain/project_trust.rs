@@ -92,8 +92,8 @@ pub enum ProjectTrustVerdict {
 /// `\\server\share`) that `std::fs::canonicalize` produces on Windows; other paths stay intact.
 pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{rest}"));
+    if text.len() >= 8 && text[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{}", &text[8..]));
     }
     if let Some(rest) = text.strip_prefix(r"\\?\") {
         let bytes = rest.as_bytes();
@@ -234,21 +234,34 @@ impl ProjectTrustStore {
     fn merge_into(map: &mut HashMap<String, ProjectTrustDecision>, key: String, decision: ProjectTrustDecision) {
         if let Some(existing) = map.get_mut(&key) {
             *existing = merge_decisions(*existing, decision);
-        } else if map.len() < MAX_TRUST_ENTRIES {
+        } else if map.len() < MAX_TRUST_ENTRIES || (decision == ProjectTrustDecision::Never && map.len() < MAX_TRUST_ENTRIES * 2) {
+            // Never entries are allowed past MAX_TRUST_ENTRIES (up to a bounded extra cap) so
+            // legacy `trustedProjects` entries can never crowd out an explicit `Never` override.
             map.insert(key, decision);
         }
     }
 
     /// Resolves canonical filesystem aliases (e.g. macOS `/tmp` -> `/private/tmp`) for stored
     /// entries so symlinked configured paths match real evaluated paths under fail-closed
-    /// `Never > Ask > Always` precedence.
+    /// `Never > Ask > Always` precedence, and propagates stricter canonical decisions (including
+    /// canonical ancestor `Never`) back to the lexical entries.
     pub fn resolve_canonical_aliases<P: ReadProof>(&mut self, proof: &P) {
         let snapshot: Vec<(String, ProjectTrustDecision)> = self.decisions.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        let mut resolved_pairs: Vec<(String, PathBuf, String)> = Vec::with_capacity(snapshot.len());
         for (key, decision) in snapshot {
             if let Some(real) = canonicalize_plain(proof, Path::new(&key))
-                && let Some(canon_key) = normalize_project_key(&real)
+                && let Some(real_norm) = normalize_absolute_path(&real)
             {
-                Self::merge_into(&mut self.canonical_decisions, canon_key, decision);
+                let canon_key = key_from_normalized(&real_norm);
+                Self::merge_into(&mut self.canonical_decisions, canon_key.clone(), decision);
+                resolved_pairs.push((key, real_norm, canon_key));
+            }
+        }
+        for (key, real_norm, canon_key) in resolved_pairs {
+            if self.has_ancestor_never(&real_norm) {
+                Self::merge_into(&mut self.decisions, key, ProjectTrustDecision::Never);
+            } else if let Some(canon_decision) = self.combined_decision(&canon_key) {
+                Self::merge_into(&mut self.decisions, key, canon_decision);
             }
         }
     }
@@ -343,6 +356,12 @@ impl ProjectTrustStore {
         self.evaluate_resolved(cwd, repo_root, ResolvedTrustPaths { real_cwd: real_cwd.as_deref(), real_repo_root: real_repo_root.as_deref() }, context)
     }
 
+    /// Returns `true` if `path` or any ancestor up to the filesystem root is explicitly marked
+    /// [`ProjectTrustDecision::Never`].
+    pub fn has_ancestor_never_path(&self, path: &Path) -> bool {
+        normalize_absolute_path(path).is_some_and(|norm| self.has_ancestor_never(&norm))
+    }
+
     fn has_ancestor_never(&self, norm_dir: &Path) -> bool {
         let mut cursor = Some(norm_dir);
         for _ in 0..MAX_ANCESTOR_WALK {
@@ -426,9 +445,18 @@ impl ProjectTrustStore {
         verdict_for(decision, context)
     }
 
-    /// Returns all normalized project keys whose decision is [`ProjectTrustDecision::Always`].
+    /// Returns all normalized project keys whose effective decision is [`ProjectTrustDecision::Always`]
+    /// and that are not blocked by any canonical override or ancestor `Never`.
     pub fn trusted_keys(&self) -> HashSet<String> {
-        self.decisions.iter().filter(|(_, v)| **v == ProjectTrustDecision::Always).map(|(k, _)| k.clone()).collect()
+        self.decisions
+            .iter()
+            .filter(|(k, v)| {
+                **v == ProjectTrustDecision::Always
+                    && self.combined_decision(k) == Some(ProjectTrustDecision::Always)
+                    && !self.has_ancestor_never(Path::new(k.as_str()))
+            })
+            .map(|(k, _)| k.clone())
+            .collect()
     }
 }
 
@@ -549,9 +577,16 @@ mod tests {
         let list: Vec<String> = (0..MAX_TRUST_ENTRIES).map(|i| format!("/repo/p{i}")).collect();
         store.merge_json(&json!({
             "trustedProjects": list,
-            "projectTrust": { "/repo/p0": "never" }
+            "projectTrust": {
+                "/repo/p0": "never",
+                "/repo": "never"
+            }
         }));
         assert_eq!(store.decision_for(Path::new("/repo/p0")), ProjectTrustDecision::Never);
+        assert_eq!(store.decision_for(Path::new("/repo")), ProjectTrustDecision::Never);
+        // Ancestor `Never` added after MAX_TRUST_ENTRIES must never be dropped and must block descendants.
+        assert_eq!(store.evaluate(Path::new("/repo/p1"), ProjectTrustContext::HEADLESS), ProjectTrustVerdict::Deny);
+        assert!(store.trusted_keys().is_empty(), "ancestor Never must filter out all descendant keys");
         store.set_decision(Path::new("/repo/p1"), ProjectTrustDecision::Never);
         assert_eq!(store.decision_for(Path::new("/repo/p1")), ProjectTrustDecision::Never);
     }
@@ -595,6 +630,7 @@ mod tests {
     fn strips_windows_verbatim_prefixes() {
         assert_eq!(strip_verbatim_prefix(Path::new(r"\\?\C:\work\repo")), PathBuf::from(r"C:\work\repo"));
         assert_eq!(strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\repo")), PathBuf::from(r"\\server\share\repo"));
+        assert_eq!(strip_verbatim_prefix(Path::new(r"\\?\unc\server\share\repo")), PathBuf::from(r"\\server\share\repo"));
         assert_eq!(strip_verbatim_prefix(Path::new(r"\\?\Volume{1}\repo")), PathBuf::from(r"\\?\Volume{1}\repo"));
         assert_eq!(strip_verbatim_prefix(Path::new("/work/repo")), PathBuf::from("/work/repo"));
     }
@@ -734,5 +770,33 @@ mod tests {
             store.evaluate_with_proof(&easyhub_fsio::Unlaned, &trusted.join("escape_sub"), Some(&trusted), ProjectTrustContext::INTERACTIVE),
             ProjectTrustVerdict::Deny
         );
+
+        // Canonical Never on real path or canonical ancestor must propagate back to lexical aliases
+        // so lexical `decision_for`, `evaluate`, and `trusted_keys()` also fail closed.
+        let denied_real = real_root.join("denied_target");
+        let denied_child = denied_real.join("child");
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, &denied_child).unwrap();
+        let data2 = base.join("data2");
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, &data2).unwrap();
+        easyhub_fsio::write(
+            &easyhub_fsio::Unlaned,
+            data2.join("config.json"),
+            json!({
+                "trustedProjects": [
+                    alias_root.join("denied_target").to_string_lossy(),
+                    alias_root.join("denied_target/child").to_string_lossy()
+                ],
+                "projectTrust": {
+                    denied_real.to_string_lossy().as_ref(): "never"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let store2 = read_project_trust(&easyhub_fsio::Unlaned, &data2);
+        assert_eq!(store2.decision_for(&alias_root.join("denied_target")), ProjectTrustDecision::Never);
+        assert_eq!(store2.decision_for(&alias_root.join("denied_target/child")), ProjectTrustDecision::Never);
+        assert_eq!(store2.evaluate(&alias_root.join("denied_target"), ProjectTrustContext::HEADLESS), ProjectTrustVerdict::Deny);
+        assert!(store2.trusted_keys().is_empty(), "canonical Never must remove aliased keys from trusted_keys");
     }
 }
