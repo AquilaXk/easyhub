@@ -55,23 +55,40 @@ impl Drop for CompactionEnding {
     }
 }
 
+/// An in-flight client-initiated background side question on the session actor, holding the
+/// coalesced waiters and a cancellation token so `cancelSide({ backgroundOnly: true })` or a
+/// turn start cancels it even before the spawned task enters `SideQuestions::begin_free`.
+pub(super) struct BackgroundSideAsk {
+    waiting: Vec<(Option<OpId>, Waiter)>,
+    cancel: easyhub_rt::CancellationToken,
+}
+
 /// The side questions in flight on the session, which has one side run.
 #[derive(Default)]
 pub(super) struct SideAsks {
     /// Questions of the user's still asked.
     user: u32,
     /// The one a client asked on its own, with the requests that asked for the same meanwhile.
-    background: Option<Vec<(Option<OpId>, Waiter)>>,
+    background: Option<BackgroundSideAsk>,
     /// The answer to the last one, until the next turn starts: a surface that asks again gets it without another call.
     answered: Option<Value>,
 }
 
 impl SideAsks {
-    /// A turn starts: the answer kept is of the conversation before it. Whether the side run, if there is one, is the
-    /// client's own question, which ends with it.
+    /// A turn starts: the answer kept is of the conversation before it. Cancels any pending
+    /// background ask and returns whether the side run, if there is one, is the client's own
+    /// question, which ends with it.
     pub(super) fn turn_starts(&mut self) -> bool {
         self.answered = None;
+        self.cancel_background_ask();
         self.background.is_some() && self.user == 0
+    }
+
+    /// Cancels an active background ask token without affecting any user-initiated foreground `/btw`.
+    pub(super) fn cancel_background_ask(&self) {
+        if let Some(active) = &self.background {
+            active.cancel.cancel();
+        }
     }
 }
 
@@ -97,10 +114,10 @@ impl SessionActor {
                     Err(error) => return Err((error, tx)),
                 };
                 let background = params.background == Some(true);
-                if background {
+                let bg_cancel = if background {
                     // One runs per session, and every surface that asked meanwhile gets its answer.
-                    if let Some(waiting) = &mut self.side_asks.background {
-                        waiting.push((req.op.clone(), tx));
+                    if let Some(active) = &mut self.side_asks.background {
+                        active.waiting.push((req.op.clone(), tx));
                         return Ok(());
                     }
                     // The session's one side run is the user's question: it is not ended for a guess. A turn under way has
@@ -110,18 +127,33 @@ impl SessionActor {
                         self.effect_done(Effect::Reply { op: req.op, tx: Some(tx), value });
                         return Ok(());
                     }
-                    self.side_asks.background = Some(Vec::new());
+                    let cancel = easyhub_rt::CancellationToken::new();
+                    self.side_asks.background = Some(BackgroundSideAsk { waiting: Vec::new(), cancel: cancel.clone() });
+                    Some(cancel)
                 } else {
                     self.side_asks.user += 1;
-                }
+                    None
+                };
                 let (side, thread, jobs, op) = (self.deps.side.clone(), self.id.clone(), self.jobs_tx.clone(), req.op.clone());
                 // A cold transcript is compacted before the question only while nothing else runs on the session.
                 let idle = !self.turn_busy() && !self.compacting();
                 tokio::spawn(async move {
-                    let answer = if background {
-                        super::super::turn_ops::ask_in_background(side.as_ref(), &thread, &params.question).await
-                    } else {
-                        super::super::turn_ops::ask_side_question(side.as_ref(), &thread, &params.question, idle).await
+                    let answer = match bg_cancel {
+                        Some(cancel) => {
+                            if cancel.is_cancelled() {
+                                Err(super::super::turn_ops::failure(super::super::turn_ops::SIDE_QUESTION_CANCELED))
+                            } else {
+                                tokio::select! {
+                                    biased;
+                                    () = cancel.cancelled() => {
+                                        side.cancel_background(&thread);
+                                        Err(super::super::turn_ops::failure(super::super::turn_ops::SIDE_QUESTION_CANCELED))
+                                    }
+                                    result = super::super::turn_ops::ask_in_background(side.as_ref(), &thread, &params.question) => result,
+                                }
+                            }
+                        }
+                        None => super::super::turn_ops::ask_side_question(side.as_ref(), &thread, &params.question, idle).await,
                     };
                     let result = answer.map(|text| json!({ "text": text }));
                     let _ = jobs.send(JobDone::SideAnswered { background, op, tx, result });
@@ -135,6 +167,9 @@ impl SessionActor {
                     Err(error) => return Err((error, tx)),
                 };
                 let target = params.target_thread_id.as_ref().unwrap_or(&self.id);
+                if target == &self.id {
+                    self.side_asks.cancel_background_ask();
+                }
                 if params.background_only == Some(true) {
                     self.deps.side.cancel_background(target);
                 } else {
@@ -211,7 +246,8 @@ impl SessionActor {
         }
         self.side_asks.answered = result.as_ref().ok().cloned();
         let shared = result.as_ref().map_or_else(|_| json!({ "text": "" }), Value::clone);
-        for (op, tx) in self.side_asks.background.take().unwrap_or_default() {
+        let waiting = self.side_asks.background.take().map_or_else(Vec::new, |active| active.waiting);
+        for (op, tx) in waiting {
             self.effect_done(Effect::Reply { op, tx: Some(tx), value: shared.clone() });
         }
         self.replied(op, tx, result);

@@ -628,6 +628,64 @@ async fn background_only_cancel_side_cancels_background_guesses_but_preserves_fo
     assert_eq!(plain_error(fg.await.expect("joined").expect_err("canceled")), "Side question canceled.");
     assert_eq!(*super::testing::lock(&rig.side.kinds), [super::turn_ops::SideRunKind::Background, super::turn_ops::SideRunKind::Foreground]);
 }
+
+/// Multi-surface race: a coalesced background waiter + concurrent foreground `/btw` + late
+/// `cancelSide({ backgroundOnly: true })` cancels the background ask and drains its coalesced
+/// waiter cleanly while leaving the foreground `/btw` alive to finish with its answer.
+#[tokio::test(start_paused = true)]
+async fn background_only_cancel_side_with_coalesced_waiters_preserves_concurrent_foreground_btw() {
+    let rig = Rig::new();
+    rig.side.request.store(true, std::sync::atomic::Ordering::SeqCst);
+    let directory = SessionDirectory::new(rig.deps());
+    let handle = start_thread(&directory).await;
+    let begun = |n: usize| rig.side.begins.load(std::sync::atomic::Ordering::SeqCst) == n;
+
+    let mut bg_primary = {
+        let handle = handle.clone();
+        tokio::spawn(async move { call(&handle, "thread/askSide", json!({ "question": "guess", "background": true }), "ms-bg-1").await })
+    };
+    eventually_on_until!(&[&rig.side.began], || (begun(1) && super::testing::lock(&rig.side.prompts).len() == 1).then_some(()), &mut bg_primary).await;
+
+    // Second surface coalesces onto the in-flight background suggestion.
+    let bg_waiter = call(&handle, "thread/askSide", json!({ "question": "guess", "background": true }), "ms-bg-2");
+    tokio::pin!(bg_waiter);
+    assert!(futures::poll!(&mut bg_waiter).is_pending(), "second background ask coalesces onto the first");
+
+    // Foreground `/btw` starts on another surface (replacing the background run) while the first
+    // surface fires a late `cancelSide({ backgroundOnly: true })` on typing.
+    let mut fg = {
+        let handle = handle.clone();
+        tokio::spawn(async move { call(&handle, "thread/askSide", json!({ "question": "user btw" }), "ms-fg-1").await })
+    };
+    eventually_on_until!(&[&rig.side.began], || (begun(2) && super::testing::lock(&rig.side.prompts).len() == 2).then_some(()), &mut fg).await;
+    assert_eq!(call(&handle, "thread/cancelSide", json!({ "backgroundOnly": true }), "ms-cancel").await.expect("ignored"), Value::Null);
+
+    assert_eq!(plain_error(bg_primary.await.expect("joined").expect_err("replaced")), "Side question canceled.");
+    assert_eq!(bg_waiter.await.expect("coalesced waiter answered"), json!({ "text": "" }));
+    tokio::task::yield_now().await;
+    assert!(!fg.is_finished(), "backgroundOnly cancel must not abort the concurrent foreground /btw");
+
+    assert_eq!(call(&handle, "thread/cancelSide", json!({}), "ms-fg-cancel").await.expect("canceled"), Value::Null);
+    assert_eq!(plain_error(fg.await.expect("joined").expect_err("canceled")), "Side question canceled.");
+}
+
+/// Immediate typing cancel arriving before the spawned background task enters `begin_free` still
+/// aborts the background suggestion without ever starting a provider run.
+#[tokio::test(start_paused = true)]
+async fn background_only_cancel_side_cancels_before_begin_free_runs() {
+    let rig = Rig::new();
+    rig.side.request.store(true, std::sync::atomic::Ordering::SeqCst);
+    let directory = SessionDirectory::new(rig.deps());
+    let handle = start_thread(&directory).await;
+
+    // Enqueue both requests before polling the spawned background task.
+    let bg_fut = call(&handle, "thread/askSide", json!({ "question": "guess", "background": true }), "pre-1");
+    let cancel_fut = call(&handle, "thread/cancelSide", json!({ "backgroundOnly": true }), "pre-2");
+    let (bg_res, cancel_res) = tokio::join!(bg_fut, cancel_fut);
+    assert_eq!(cancel_res.expect("canceled"), Value::Null);
+    assert_eq!(plain_error(bg_res.expect_err("canceled before send")), "Side question canceled.");
+    assert_eq!(rig.side.begins.load(std::sync::atomic::Ordering::SeqCst), 0, "canceled before begin_free never starts a run");
+}
 #[tokio::test(start_paused = true)]
 async fn a_manual_compaction_follows_the_session_ops_order() {
     let rig = Rig::new();

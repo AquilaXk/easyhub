@@ -108,6 +108,67 @@ async fn a_turn_runs_through_the_turn_path() {
     assert_eq!((fork.model.as_str(), fork.options.session_id.as_deref()), ("m", Some(id.as_str())));
 }
 
+/// Real `assemble.rs` attaches `options.tail_gate = Some(...)` to every turn's request. End-to-end
+/// through `TurnPath`: a foreground `/btw` preserves the turn's `"high"` effort while a background
+/// `thread/askSide` clamps its fork to `"low"` even with `tail_gate` present.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_side_question_clamps_high_effort_through_real_turn_assembly() {
+    let provider = Arc::new(Scripted {
+        id: ProviderId::from("scripted"),
+        policy: RetryPolicy::codex_default(),
+        keepalive: KeepaliveSchedule::SPEC,
+        codec: MockCodec,
+        script: Mutex::new(VecDeque::from([
+            vec![StreamEvent::TextDelta("done".into()), StreamEvent::Completed { stop: Some(StopReason::EndTurn), pricing_model: None, request_ms: None }],
+            vec![StreamEvent::TextDelta("fg reply".into()), StreamEvent::Completed { stop: Some(StopReason::EndTurn), pricing_model: None, request_ms: None }],
+            vec![StreamEvent::TextDelta("run tests".into()), StreamEvent::Completed { stop: Some(StopReason::EndTurn), pricing_model: None, request_ms: None }],
+        ])),
+        requests: Mutex::new(Vec::new()),
+        fail_first: std::sync::atomic::AtomicBool::new(false),
+    });
+    let World { workspace, rig, directory, .. } = turn_world(provider.clone()).await;
+    let reply = directory
+        .request(request("thread/start", json!({ "opId": "op-start", "kind": "task", "projectPath": workspace.path() }), "op-start"))
+        .await
+        .expect("thread/start");
+    let Reply::Subscribe(subscribe) = reply else { panic!("thread/start subscribes") };
+    let id = ThreadId::from(subscribe.result["thread"]["id"].as_str().expect("thread id"));
+    let handle = directory.handle(&id).expect("loaded");
+    handle
+        .request(CoreRequest {
+            method: Method("thread/header/patch"),
+            params: json!({ "threadId": id, "set": { "provider": "scripted", "model": "m", "effort": "high" } }),
+            op: None,
+            ctx: CallContext::internal("test"),
+        })
+        .await
+        .expect("route");
+    let _ = handle.request(request("turn/start", json!({ "threadId": id, "opId": "op-1", "input": { "prompt": "go" } }), "op-1")).await.expect("turn/start");
+    eventually_on_awaiting(
+        || "main turn completed".to_owned(),
+        &[handle.stepped()],
+        || rig.feeds.frames(id.as_str()).iter().any(|(_, method, params)| method == "turn/completed" && params["turn"]["status"] == "completed").then_some(()),
+    )
+    .await;
+
+    let fg = handle.request(request("thread/askSide", json!({ "opId": "op-fg", "question": "why?" }), "op-fg")).await.expect("fg askSide");
+    let Reply::Value(fg) = fg else { panic!("fg askSide value") };
+    assert_eq!(fg["text"], "fg reply");
+
+    let bg =
+        handle.request(request("thread/askSide", json!({ "opId": "op-bg", "question": "guess next", "background": true }), "op-bg")).await.expect("bg askSide");
+    let Reply::Value(bg) = bg else { panic!("bg askSide value") };
+    assert_eq!(bg["text"], "run tests");
+
+    let requests = lock(&provider.requests).clone();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].options.tail_gate.is_some(), "real assemble.rs attaches tail_gate to every provider request");
+    assert_eq!(requests[0].options.effort.as_deref(), Some("high"), "main turn uses high effort");
+    assert_eq!(requests[1].options.effort.as_deref(), Some("high"), "foreground /btw preserves high effort");
+    assert!(requests[2].options.tail_gate.is_some(), "fork carries tail_gate");
+    assert_eq!(requests[2].options.effort.as_deref(), Some("low"), "background side fork clamps high -> low even when tail_gate is Some");
+}
+
 /// Issue #327 through the real assembly: a turn whose primary provider is not available at preflight sends its first
 /// request on the configured Codex fallback, as a mid-turn hop would leave it (the landing model and its minted wire
 /// identity, no provider state or replay of the primary), tells the switch once, books the usage on the landing model;

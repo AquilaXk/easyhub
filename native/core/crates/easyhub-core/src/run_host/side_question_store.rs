@@ -362,15 +362,39 @@ fn has_pinned_thinking_parameter(request: &ModelRequest) -> bool {
     positive_budget || gemini_thinking
 }
 
-fn top_level_effort_affects_cache_key(provider: &str, request: &ModelRequest, env_var: &dyn Fn(&str) -> Option<String>) -> bool {
-    if request.options.tail_gate.is_some() || has_pinned_thinking_parameter(request) {
+async fn uses_anthropic_messages_wire(provider: &dyn ProviderAdapter, request: &ModelRequest) -> bool {
+    if matches!(
+        provider.codec().image_branch(request),
+        easyhub_image_egress::route::WireBranch::AnthropicMessages | easyhub_image_egress::route::WireBranch::VertexClaude
+    ) {
+        return true;
+    }
+    if let Some(routing) = provider.wire_routing() {
+        let context = easyhub_core_api::domain::provider::WireRouteContext { agent: !request.tools.is_empty(), ..Default::default() };
+        if let Ok(Some(route)) = routing.resolve_wire_route(&request.model, &context).await
+            && route.wire.eq_ignore_ascii_case("messages")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_claude_model(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("claude")
+}
+
+fn top_level_effort_affects_cache_key(provider: &str, anthropic_wire: bool, request: &ModelRequest, env_var: &dyn Fn(&str) -> Option<String>) -> bool {
+    if anthropic_wire || has_pinned_thinking_parameter(request) {
         return true;
     }
     match provider {
         // Anthropic prompt caches key on top-level `thinking` (manual budget) and `output_config` (adaptive effort).
         "anthropic" | "anthropic-oauth" => true,
-        // Vertex AI routes Claude models through the Anthropic Messages wire.
-        "vertex-ai" if request.model.to_ascii_lowercase().contains("claude") => true,
+        // Vertex AI Claude and OpenRouter Claude routes forward Anthropic cache controls alongside reasoning effort.
+        "vertex-ai" | "openrouter" if is_claude_model(&request.model) => true,
+        // Custom gateways proxying Claude models over chat completions may translate effort into Anthropic thinking/output_config.
+        p if p.starts_with("custom-") && is_claude_model(&request.model) => true,
         // Public OpenAI always hashes top-level `effort` into `prompt_cache_key` (`openai::cache_key::public_key`).
         "openai" => true,
         // Codex hashes `effort` only when thread-keying is disabled or `promptCacheScope == "shared"`.
@@ -379,35 +403,47 @@ fn top_level_effort_affects_cache_key(provider: &str, request: &ModelRequest, en
             let gate = env_var("EASYHUB_OAI_CODEX_THREAD_CACHE_KEY").unwrap_or_default();
             shared_scope || gate.eq_ignore_ascii_case("0") || gate.eq_ignore_ascii_case("false")
         }
-        // Devin routes distinct effort levels to different backend wire UIDs.
-        "devin" => true,
+        // Devin maps effort tiers to distinct `wire_uid`s; Cursor maps effort tiers to distinct model variants
+        // (`legacy_slug` / parameterized selection) and refuses unsupported `"low"` effort.
+        "devin" | "cursor" => true,
         _ => false,
     }
 }
 
-fn clamp_background_effort(provider: &str, fork: &mut ModelRequest) {
-    clamp_background_effort_with_env(provider, fork, &|name| std::env::var(name).ok());
+async fn clamp_background_effort(provider: &dyn ProviderAdapter, fork: &mut ModelRequest) {
+    let anthropic_wire = if fork.options.effort_projection.is_none() && fork.options.effort.as_deref().is_some_and(is_above_low_effort) {
+        uses_anthropic_messages_wire(provider, fork).await
+    } else {
+        false
+    };
+    clamp_background_effort_with_env(provider.id().as_str(), anthropic_wire, fork, &|name| std::env::var(name).ok());
 }
 
-fn clamp_background_effort_with_env(provider: &str, fork: &mut ModelRequest, env_var: &dyn Fn(&str) -> Option<String>) {
+fn clamp_background_effort_with_env(provider: &str, anthropic_wire: bool, fork: &mut ModelRequest, env_var: &dyn Fn(&str) -> Option<String>) {
     // Mid-conversation effort projection: preserve `initial_effort`, all cached prefix updates,
-    // and top-level `options.effort`; append a `"low"` control update on the trailing prompt
-    // message (strictly after `shared_cache_prefix_count`) so the cached prefix stays identical.
+    // and top-level `options.effort`; clamp the trailing prompt message (strictly after
+    // `shared_cache_prefix_count`) so the cached prefix stays identical.
     if let Some(projection) = fork.options.effort_projection.as_mut() {
         let prefix_len = fork.options.shared_cache_prefix_count.unwrap_or(0);
         if let Some(prompt_index) = fork.messages.len().checked_sub(1)
             && prompt_index >= prefix_len
         {
-            let active_effort = projection.updates.range(..prompt_index).next_back().map_or(projection.initial_effort.as_str(), |(_, effort)| effort.as_str());
-            if is_above_low_effort(active_effort) {
-                projection.updates.insert(prompt_index, BACKGROUND_SIDE_EFFORT.to_owned());
+            projection.updates.retain(|&index, _| index <= prompt_index);
+            let before_effort = projection.updates.range(..prompt_index).next_back().map_or(projection.initial_effort.as_str(), |(_, effort)| effort.as_str());
+            let existing_at_prompt = projection.updates.get(&prompt_index).map(String::as_str);
+            if is_above_low_effort(before_effort) {
+                if existing_at_prompt.is_none_or(is_above_low_effort) {
+                    projection.updates.insert(prompt_index, BACKGROUND_SIDE_EFFORT.to_owned());
+                }
+            } else if existing_at_prompt.is_some_and(is_above_low_effort) {
+                projection.updates.remove(&prompt_index);
             }
         }
         return;
     }
 
     let should_clamp = fork.options.effort.as_deref().is_some_and(is_above_low_effort);
-    if should_clamp && !top_level_effort_affects_cache_key(provider, fork, env_var) {
+    if should_clamp && !top_level_effort_affects_cache_key(provider, anthropic_wire, fork, env_var) {
         fork.options.effort = Some(BACKGROUND_SIDE_EFFORT.to_owned());
     }
 }
@@ -510,7 +546,7 @@ impl SideQuestions for SideQuestionService {
             let mut fork = forked_request_stubbed(&material.request, reply.as_ref(), prompt, tool_stub);
             match kind {
                 SideRunKind::Foreground => {}
-                SideRunKind::Background => clamp_background_effort(material.provider.id().as_str(), &mut fork),
+                SideRunKind::Background => clamp_background_effort(material.provider.as_ref(), &mut fork).await,
             }
             self.next.redact_fork(thread, &mut fork).map_err(SideFailure::Failed)?;
             // Admitted on its own route like any attempt (the gate rides the request it forks, loaded from the session's
@@ -1252,8 +1288,169 @@ mod tests {
             let mut fork = saved_model_request();
             fork.model = "gemini-3-pro".into();
             fork.options.effort = saved.map(str::to_owned);
-            clamp_background_effort_with_env("gemini", &mut fork, &|_| None);
+            clamp_background_effort_with_env("gemini", false, &mut fork, &|_| None);
             assert_eq!(fork.options.effort.as_deref(), expected, "saved={saved:?}");
+        }
+    }
+
+    /// Production assembled requests attach `options.tail_gate = Some(...)` to every provider
+    /// (`assemble.rs`), even though only Anthropic Messages inspects it. Background clamping
+    /// must still clamp cache-key-invariant routes (`openai-oauth` session scope, `gemini`,
+    /// non-Claude `openrouter`/`custom-*`) when `tail_gate` is present.
+    #[tokio::test]
+    async fn background_clamping_still_runs_when_assembled_tail_gate_is_present() {
+        use easyhub_core_api::domain::cache_tail::{Admission, Claim, ColdRequest, Counters, Permit, Resolution, TailGate, TailGateHandle, Unreduced, Verdict};
+        use easyhub_core_session::session::turn_ops::ask_in_background;
+        use std::future::Future;
+        use std::pin::Pin;
+
+        struct PassThroughGate;
+        impl TailGate for PassThroughGate {
+            fn admit<'a>(&'a self, _admission: Admission<'a>) -> Pin<Box<dyn Future<Output = Verdict> + Send + 'a>> {
+                unreachable!("non-Anthropic routes never call tail_gate::admit")
+            }
+            fn settle(&self, _permit: &Permit, _counters: Option<Counters>) {}
+            fn claim(&self, _request: ColdRequest) -> Claim {
+                unreachable!()
+            }
+            fn resolve(&self, _ticket: u64, _resolution: Resolution) -> Option<Unreduced> {
+                None
+            }
+            fn rebuilt(&self) -> u64 {
+                0
+            }
+            fn snapshot(&self) -> Option<serde_json::Value> {
+                None
+            }
+            fn generation(&self) -> u64 {
+                0
+            }
+            fn wait_for(&self, _ticket: u64) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                Box::pin(std::future::ready(()))
+            }
+        }
+
+        for (prov, model) in [("openai-oauth", "gpt-5.4"), ("gemini", "gemini-3-pro"), ("openrouter", "openai/gpt-5"), ("custom-gateway", "gpt-5")] {
+            let store = Arc::new(SideQuestionStore::new());
+            let provider = NamedRecording::new(prov, [MockAttempt::Body(b"t:ok\ndone\n".to_vec())]);
+            let mut req = saved_model_request();
+            req.model = model.into();
+            req.options.session_id = Some("s1".into());
+            req.options.effort = Some("high".into());
+            req.options.tail_gate = Some(TailGateHandle(Arc::new(PassThroughGate)));
+            store.capture(&thread(), request(1), Arc::new(Tagged("a")), SideMaterial { request: Arc::new(req), provider: provider.clone() }, false);
+            let side = service(&store, Arc::new(NoNext));
+
+            assert_eq!(ask_in_background(&side, &thread(), "guess next").await.unwrap(), "ok");
+            let sent = provider.inner.sent.lock().unwrap();
+            assert_eq!(sent[0].options.effort.as_deref(), Some("low"), "provider={prov} model={model} must clamp even with tail_gate=Some");
+        }
+    }
+
+    /// Custom/gateway adapters routing over the Anthropic Messages wire (detected via
+    /// `WireCodec::image_branch` or `WireRouting::resolve_wire_route`), Claude models on
+    /// `openrouter`/`custom-*`, and variant-routing providers (`cursor`, `devin`) preserve
+    /// top-level `options.effort` so prompt caches and variant selections stay intact.
+    #[tokio::test]
+    async fn anthropic_wire_custom_providers_gateways_and_cursor_preserve_top_level_effort() {
+        use easyhub_core_api::domain::provider::{ErrorResponse, WireDecoder, WireRequest, WireRoute, WireRouteContext, WireRouting};
+        use easyhub_core_session::session::turn_ops::ask_in_background;
+        use easyhub_image_egress::route::WireBranch;
+
+        struct BranchCodec(WireBranch);
+        impl WireCodec for BranchCodec {
+            fn transport(&self) -> easyhub_core_api::domain::keepalive::TransportKind {
+                easyhub_core_api::domain::keepalive::TransportKind::Http1
+            }
+            fn image_branch(&self, _request: &ModelRequest) -> WireBranch {
+                self.0
+            }
+            fn encode(&self, _request: &ModelRequest) -> Result<WireRequest, ProviderError> {
+                unreachable!()
+            }
+            fn decoder(&self, _request: &ModelRequest) -> Box<dyn WireDecoder> {
+                unreachable!()
+            }
+            fn classify(&self, _response: &ErrorResponse) -> ProviderError {
+                unreachable!()
+            }
+        }
+
+        struct WiredRecording {
+            id: ProviderId,
+            inner: Arc<Recording>,
+            codec: BranchCodec,
+            routed_wire: Option<&'static str>,
+        }
+        #[async_trait]
+        impl WireRouting for WiredRecording {
+            async fn resolve_wire_route(&self, _model: &str, _context: &WireRouteContext) -> Result<Option<WireRoute>, ProviderError> {
+                Ok(self.routed_wire.map(|wire| WireRoute {
+                    wire: wire.to_owned(),
+                    source: "test".to_owned(),
+                    profile_id: format!("{}:{wire}", self.id.as_str()),
+                }))
+            }
+        }
+        #[async_trait]
+        impl ProviderAdapter for WiredRecording {
+            fn release_send(&self, group: &str) {
+                self.inner.release_send(group);
+            }
+            fn id(&self) -> &ProviderId {
+                &self.id
+            }
+            fn codec(&self) -> &dyn WireCodec {
+                &self.codec
+            }
+            fn wire_routing(&self) -> Option<&dyn WireRouting> {
+                self.routed_wire.map(|_| self as &dyn WireRouting)
+            }
+            fn retry_policy(&self) -> &RetryPolicy {
+                self.inner.retry_policy()
+            }
+            fn keepalive(&self) -> &KeepaliveSchedule {
+                self.inner.keepalive()
+            }
+            async fn attempt(&self, request: Arc<ModelRequest>) -> Result<Box<dyn ModelStream>, ProviderError> {
+                self.inner.attempt(request).await
+            }
+        }
+
+        // 1. Custom provider on Anthropic Messages wire with an opaque non-"claude" model name.
+        let custom_messages = Arc::new(WiredRecording {
+            id: ProviderId::from("custom-proxy"),
+            inner: Recording::new([MockAttempt::Body(b"t:ok\ndone\n".to_vec())]),
+            codec: BranchCodec(WireBranch::AnthropicMessages),
+            routed_wire: None,
+        });
+        // 2. Multi-wire gateway whose default codec is CompatChat but routes this model to `"messages"`.
+        let gateway_messages = Arc::new(WiredRecording {
+            id: ProviderId::from("custom-multi"),
+            inner: Recording::new([MockAttempt::Body(b"t:ok\ndone\n".to_vec())]),
+            codec: BranchCodec(WireBranch::CompatChat),
+            routed_wire: Some("messages"),
+        });
+        for provider in [custom_messages, gateway_messages] {
+            let store = Arc::new(SideQuestionStore::new());
+            let mut req = saved_model_request();
+            req.model = "my-internal-alias".into();
+            req.options.effort = Some("high".into());
+            store.capture(&thread(), request(1), Arc::new(Tagged("a")), SideMaterial { request: Arc::new(req), provider: provider.clone() }, false);
+            let side = service(&store, Arc::new(NoNext));
+            assert_eq!(ask_in_background(&side, &thread(), "guess next").await.unwrap(), "ok");
+            assert_eq!(provider.inner.sent.lock().unwrap()[0].options.effort.as_deref(), Some("high"), "Anthropic Messages wire must preserve effort");
+        }
+
+        // 3. Claude models on OpenRouter / custom gateways, plus Cursor and Devin.
+        for (prov, model) in
+            [("openrouter", "anthropic/claude-opus-4-6"), ("custom-litellm", "claude-sonnet-4-6"), ("cursor", "claude-4-sonnet"), ("devin", "devin-thinking")]
+        {
+            let mut req = saved_model_request();
+            req.model = model.into();
+            req.options.effort = Some("high".into());
+            clamp_background_effort_with_env(prov, false, &mut req, &|_| None);
+            assert_eq!(req.options.effort.as_deref(), Some("high"), "provider={prov} model={model} must preserve effort");
         }
     }
 
@@ -1335,10 +1532,24 @@ mod tests {
         );
 
         // When active prefix effort is already low, no redundant trailing control update is added.
-        let mut already_low = fork;
+        let mut already_low = fork.clone();
         already_low.options.effort_projection = Some(EffortProjection { initial_effort: "low".into(), updates: Default::default() });
-        clamp_background_effort_with_env("anthropic", &mut already_low, &|_| None);
+        clamp_background_effort_with_env("anthropic", true, &mut already_low, &|_| None);
         assert!(already_low.options.effort_projection.as_ref().unwrap().updates.is_empty());
+
+        // Existing update at `prompt_index` above low when prefix is already low is removed rather than left at `"high"`.
+        let mut stale_high = fork.clone();
+        stale_high.options.effort_projection =
+            Some(EffortProjection { initial_effort: "low".into(), updates: [(prompt_index, "high".to_owned()), (prompt_index + 2, "high".to_owned())].into() });
+        clamp_background_effort_with_env("anthropic", true, &mut stale_high, &|_| None);
+        assert!(stale_high.options.effort_projection.as_ref().unwrap().updates.is_empty());
+
+        // Existing update at `prompt_index` already at `"minimal"` is preserved and never raised to `"low"`.
+        let mut already_minimal = fork;
+        already_minimal.options.effort_projection =
+            Some(EffortProjection { initial_effort: "high".into(), updates: [(prompt_index, "minimal".to_owned())].into() });
+        clamp_background_effort_with_env("anthropic", true, &mut already_minimal, &|_| None);
+        assert_eq!(already_minimal.options.effort_projection.as_ref().unwrap().updates.get(&prompt_index).map(String::as_str), Some("minimal"));
     }
 
     /// Anthropic thinking models without mid-conversation projection (manual thinking budget,
@@ -1396,7 +1607,7 @@ mod tests {
             req.model = model.into();
             req.options.effort = Some("high".into());
             req.options.model_parameters = params;
-            clamp_background_effort_with_env(prov, &mut req, &|_| None);
+            clamp_background_effort_with_env(prov, false, &mut req, &|_| None);
             assert_eq!(req.options.effort.as_deref(), Some("high"), "provider={prov} model={model} must preserve effort");
         }
     }
@@ -1422,7 +1633,7 @@ mod tests {
             options: RequestOptions { session_id: Some("s1".into()), effort: Some("high".into()), ..RequestOptions::default() },
         };
         let mut fork_public = saved_public.clone();
-        clamp_background_effort_with_env("openai", &mut fork_public, &empty_env);
+        clamp_background_effort_with_env("openai", false, &mut fork_public, &empty_env);
         assert_eq!(fork_public.options.effort.as_deref(), Some("high"));
         assert_eq!(
             public_prompt_cache_key(&saved_public.options, &empty_env, &make_prefix(saved_public.options.effort.as_deref())),
@@ -1431,7 +1642,7 @@ mod tests {
 
         // Codex session scope: `codex_prompt_cache_key` keys on session/thread id -> effort clamps to "low", key identical.
         let mut fork_codex = saved_public.clone();
-        clamp_background_effort_with_env("openai-oauth", &mut fork_codex, &empty_env);
+        clamp_background_effort_with_env("openai-oauth", false, &mut fork_codex, &empty_env);
         assert_eq!(fork_codex.options.effort.as_deref(), Some("low"));
         assert_eq!(
             codex_prompt_cache_key(&saved_public.options, &empty_env, &make_prefix(saved_public.options.effort.as_deref())),
@@ -1442,7 +1653,7 @@ mod tests {
         let mut saved_shared = saved_public.clone();
         saved_shared.options.prompt_cache_scope = Some("shared".into());
         let mut fork_shared = saved_shared.clone();
-        clamp_background_effort_with_env("openai-oauth", &mut fork_shared, &empty_env);
+        clamp_background_effort_with_env("openai-oauth", false, &mut fork_shared, &empty_env);
         assert_eq!(fork_shared.options.effort.as_deref(), Some("high"));
         assert_eq!(
             codex_prompt_cache_key(&saved_shared.options, &empty_env, &make_prefix(saved_shared.options.effort.as_deref())),
@@ -1452,7 +1663,7 @@ mod tests {
         // Codex with thread cache key disabled via env: hashes effort -> effort stays "high", key identical.
         let thread_off = |name: &str| (name == "EASYHUB_OAI_CODEX_THREAD_CACHE_KEY").then(|| "0".to_owned());
         let mut fork_thread_off = saved_public.clone();
-        clamp_background_effort_with_env("openai-oauth", &mut fork_thread_off, &thread_off);
+        clamp_background_effort_with_env("openai-oauth", false, &mut fork_thread_off, &thread_off);
         assert_eq!(fork_thread_off.options.effort.as_deref(), Some("high"));
         assert_eq!(
             codex_prompt_cache_key(&saved_public.options, &thread_off, &make_prefix(saved_public.options.effort.as_deref())),
