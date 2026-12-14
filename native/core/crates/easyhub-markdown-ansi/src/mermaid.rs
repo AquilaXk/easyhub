@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use easyhub_termtext::display_width_with;
+use easyhub_termtext::grapheme::next_boundary;
 
 // WHY: caps raw mermaid source bytes before parsing to bound CPU and memory on untrusted text.
 pub const MAX_MERMAID_INPUT_BYTES: usize = 16 * 1024;
@@ -141,7 +142,7 @@ enum Diagram {
     Sequence { participants: Vec<SeqParticipant>, messages: Vec<SeqMessage> },
 }
 
-/// Width-aware character grid where wide glyphs occupy two cells (`Char(c)` + `Cont`).
+/// Width-aware character grid where wide glyphs occupy two cells (`Char`/`Cluster` + `Cont`).
 struct Canvas {
     width: usize,
     height: usize,
@@ -149,9 +150,10 @@ struct Canvas {
     cells: Vec<CanvasCell>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum CanvasCell {
     Char(char),
+    Cluster(String),
     Cont,
 }
 
@@ -166,12 +168,8 @@ impl Canvas {
         Ok(Self { width, height, wide, cells: vec![CanvasCell::Char(' '); width * height] })
     }
 
-    fn put_char(&mut self, x: usize, y: usize, ch: char) {
-        if x >= self.width || y >= self.height {
-            return;
-        }
-        let w = char_display_width(ch, self.wide);
-        if w == 0 {
+    fn put_cell(&mut self, x: usize, y: usize, cell: CanvasCell, w: usize) {
+        if x >= self.width || y >= self.height || w == 0 {
             return;
         }
         if w == 2 && x + 1 >= self.width {
@@ -185,7 +183,7 @@ impl Canvas {
         if x + 1 < self.width && self.cells[idx + 1] == CanvasCell::Cont {
             self.cells[idx + 1] = CanvasCell::Char(' ');
         }
-        self.cells[idx] = CanvasCell::Char(ch);
+        self.cells[idx] = cell;
         if w == 2 {
             let next = idx + 1;
             if next + 1 < (y + 1) * self.width && self.cells[next + 1] == CanvasCell::Cont {
@@ -195,26 +193,43 @@ impl Canvas {
         }
     }
 
+    fn put_char(&mut self, x: usize, y: usize, ch: char) {
+        let w = char_display_width(ch, self.wide);
+        self.put_cell(x, y, CanvasCell::Char(ch), w);
+    }
+
     fn get_char(&self, x: usize, y: usize) -> Option<char> {
         if x >= self.width || y >= self.height {
             return None;
         }
-        match self.cells[y * self.width + x] {
-            CanvasCell::Char(c) => Some(c),
-            CanvasCell::Cont => None,
+        match &self.cells[y * self.width + x] {
+            CanvasCell::Char(c) => Some(*c),
+            CanvasCell::Cluster(_) | CanvasCell::Cont => None,
         }
     }
 
     fn put_str(&mut self, mut x: usize, y: usize, text: &str) {
-        for ch in text.chars() {
-            let w = char_display_width(ch, self.wide);
+        let mut start = 0;
+        while start < text.len() {
+            let end = next_boundary(text, start);
+            if end <= start {
+                break;
+            }
+            let cluster = &text[start..end];
+            start = end;
+            let w = display_width_with(cluster, self.wide);
             if w == 0 {
                 continue;
             }
             if x + w > self.width {
                 break;
             }
-            self.put_char(x, y, ch);
+            let mut chars = cluster.chars();
+            let cell = match (chars.next(), chars.next()) {
+                (Some(ch), None) => CanvasCell::Char(ch),
+                _ => CanvasCell::Cluster(cluster.to_owned()),
+            };
+            self.put_cell(x, y, cell, w);
             x += w;
         }
     }
@@ -250,8 +265,10 @@ impl Canvas {
         for y in 0..self.height {
             let mut row = String::with_capacity(self.width);
             for x in 0..self.width {
-                if let CanvasCell::Char(ch) = self.cells[y * self.width + x] {
-                    row.push(ch);
+                match &self.cells[y * self.width + x] {
+                    CanvasCell::Char(ch) => row.push(*ch),
+                    CanvasCell::Cluster(cluster) => row.push_str(cluster),
+                    CanvasCell::Cont => {}
                 }
             }
             let trimmed = row.trim_end_matches(' ').to_owned();
@@ -277,7 +294,7 @@ pub fn render_mermaid_unicode(source: &str, max_width: usize, wide: bool) -> Res
     if source.len() > MAX_MERMAID_INPUT_BYTES {
         return Err(MermaidError::InputTooLarge);
     }
-    if source.chars().any(|ch| matches!(ch, '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{7f}')) {
+    if source.chars().any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t')) {
         return Err(MermaidError::ControlCharacter);
     }
     let effective_width = max_width.min(MAX_MERMAID_WIDTH);
@@ -307,8 +324,8 @@ pub fn render_mermaid_unicode(source: &str, max_width: usize, wide: bool) -> Res
 
 fn parse_diagram(source: &str) -> Result<Diagram, MermaidError> {
     let mut raw_lines = Vec::new();
-    for line in source.lines() {
-        if raw_lines.len() >= MAX_MERMAID_INPUT_LINES {
+    for (total_lines, line) in source.lines().enumerate() {
+        if total_lines >= MAX_MERMAID_INPUT_LINES {
             return Err(MermaidError::TooManyLines);
         }
         let trimmed = line.trim();
@@ -604,6 +621,14 @@ fn parse_node_spec(spec: &str) -> Result<(&str, Option<String>, NodeShape), Merm
     }
     let (inner, shape) = if let Some(rest) = tail.strip_prefix("([").and_then(|s| s.strip_suffix("])")) {
         (rest, NodeShape::Round)
+    } else if let Some(rest) = tail.strip_prefix("((").and_then(|s| s.strip_suffix("))")) {
+        (rest, NodeShape::Round)
+    } else if let Some(rest) = tail.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")) {
+        (rest, NodeShape::Rect)
+    } else if let Some(rest) = tail.strip_prefix("[(").and_then(|s| s.strip_suffix(")]")) {
+        (rest, NodeShape::Round)
+    } else if let Some(rest) = tail.strip_prefix("{{").and_then(|s| s.strip_suffix("}}")) {
+        (rest, NodeShape::Diamond)
     } else if let Some(rest) = tail.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         (rest, NodeShape::Rect)
     } else if let Some(rest) = tail.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
@@ -748,12 +773,38 @@ fn node_box_width(node: &FlowNode, wide: bool) -> usize {
 }
 
 fn assign_layers(node_count: usize, edges: &[FlowEdge]) -> Vec<usize> {
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); node_count];
+    for (edge_idx, edge) in edges.iter().enumerate() {
+        adj[edge.from].push(edge_idx);
+    }
+
+    // DFS cycle back-edge detection (0 = unvisited, 1 = on stack, 2 = done) so cycles never distort layers.
+    let mut state = vec![0u8; node_count];
+    let mut is_back_edge = vec![false; edges.len()];
+    fn dfs(u: usize, edges: &[FlowEdge], adj: &[Vec<usize>], state: &mut [u8], is_back_edge: &mut [bool]) {
+        state[u] = 1;
+        for &edge_idx in &adj[u] {
+            let v = edges[edge_idx].to;
+            if state[v] == 1 {
+                is_back_edge[edge_idx] = true;
+            } else if state[v] == 0 {
+                dfs(v, edges, adj, state, is_back_edge);
+            }
+        }
+        state[u] = 2;
+    }
+    for u in 0..node_count {
+        if state[u] == 0 {
+            dfs(u, edges, &adj, &mut state, &mut is_back_edge);
+        }
+    }
+
+    // Longest-path relaxation over the acyclic non-back-edge subgraph.
     let mut layer = vec![0usize; node_count];
-    // Bounded relaxation (at most node_count - 1 passes) so cycles terminate cleanly.
     for _ in 0..node_count.saturating_sub(1) {
         let mut changed = false;
-        for edge in edges {
-            if edge.from == edge.to {
+        for (edge_idx, edge) in edges.iter().enumerate() {
+            if is_back_edge[edge_idx] {
                 continue;
             }
             let candidate = layer[edge.from] + 1;
@@ -809,17 +860,9 @@ fn render_flowchart_vertical(
         let l_to = find_layer(groups, e.to);
         if reversed { l_to >= l_from } else { l_to <= l_from }
     });
-    let side_margin = if has_back_edge { 4 } else { 0 };
-    let total_width = content_width + side_margin;
-    if total_width > max_width {
-        return Err(MermaidError::WidthExceeded);
-    }
 
+    // Precompute node positions centered in `content_width` so collinear edge labels can reserve width.
     let gap_rows = 3usize;
-    let total_height = groups.len() * 3 + groups.len().saturating_sub(1) * gap_rows;
-    let mut canvas = Canvas::new(total_width, total_height, wide)?;
-
-    // Place boxes centered per layer.
     let mut coords: Vec<(usize, usize, usize)> = vec![(0, 0, 0); nodes.len()];
     for (layer_idx, layer) in groups.iter().enumerate() {
         let y = layer_idx * (3 + gap_rows);
@@ -827,10 +870,35 @@ fn render_flowchart_vertical(
         let mut x = content_width.saturating_sub(lw) / 2;
         for &node_idx in layer {
             let bw = box_widths[node_idx];
-            canvas.draw_box(x, y, bw, &nodes[node_idx].label, nodes[node_idx].shape);
             coords[node_idx] = (x, y, bw);
             x += bw + FLOW_H_GAP;
         }
+    }
+
+    let mut label_right = content_width;
+    for edge in edges {
+        if let Some(label) = &edge.label {
+            let (fx, _, fw) = coords[edge.from];
+            let (tx, _, tw) = coords[edge.to];
+            let fcx = fx + fw / 2;
+            let tcx = tx + tw / 2;
+            let lw = display_width_with(label, wide);
+            let needed = if fcx == tcx { fcx + 2 + lw } else { ((fcx + tcx).saturating_sub(lw) / 2) + lw };
+            label_right = label_right.max(needed);
+        }
+    }
+
+    let side_margin = if has_back_edge { 4 } else { 0 };
+    let total_width = label_right + side_margin;
+    if total_width > max_width {
+        return Err(MermaidError::WidthExceeded);
+    }
+
+    let total_height = groups.len() * 3 + groups.len().saturating_sub(1) * gap_rows;
+    let mut canvas = Canvas::new(total_width, total_height, wide)?;
+
+    for (node_idx, &(x, y, bw)) in coords.iter().enumerate() {
+        canvas.draw_box(x, y, bw, &nodes[node_idx].label, nodes[node_idx].shape);
     }
 
     // Draw edges.
@@ -850,8 +918,9 @@ fn render_flowchart_vertical(
             EdgeStyle::Thick => '═',
         };
 
-        if ty > fy + 2 {
-            // Downward edge.
+        let is_forward_down = !reversed && ty > fy + 2;
+        let is_forward_up = reversed && fy > ty + 2;
+        if is_forward_down {
             let y_start = fy + 3;
             let y_end = ty - 1;
             let y_mid = (y_start + y_end) / 2;
@@ -859,11 +928,7 @@ fn render_flowchart_vertical(
                 for y in y_start..y_end {
                     canvas.put_char(fcx, y, v_ch);
                 }
-                if edge.directed {
-                    canvas.put_char(tcx, y_end, '▼');
-                } else {
-                    canvas.put_char(tcx, y_end, v_ch);
-                }
+                canvas.put_char(tcx, y_end, if edge.directed { '▼' } else { v_ch });
             } else {
                 for y in y_start..y_mid {
                     canvas.put_char(fcx, y, v_ch);
@@ -877,11 +942,7 @@ fn render_flowchart_vertical(
                 for y in (y_mid + 1)..y_end {
                     canvas.put_char(tcx, y, v_ch);
                 }
-                if edge.directed {
-                    canvas.put_char(tcx, y_end, '▼');
-                } else {
-                    canvas.put_char(tcx, y_end, v_ch);
-                }
+                canvas.put_char(tcx, y_end, if edge.directed { '▼' } else { v_ch });
             }
             if let Some(label) = &edge.label {
                 let lw = display_width_with(label, wide);
@@ -890,49 +951,72 @@ fn render_flowchart_vertical(
                     canvas.put_str(anchor_x, y_mid, label);
                 }
             }
-        } else if fy > ty + 2 {
-            // Upward edge (BT direction or cycle back-edge routed along right margin).
-            if reversed {
-                let y_start = fy - 1;
-                let y_end = ty + 3;
-                let y_mid = (y_start + y_end) / 2;
-                if fcx == tcx {
-                    for y in (y_end + 1)..=y_start {
-                        canvas.put_char(fcx, y, v_ch);
-                    }
-                    canvas.put_char(tcx, y_end, if edge.directed { '▲' } else { v_ch });
-                } else {
-                    for y in (y_mid + 1)..=y_start {
-                        canvas.put_char(fcx, y, v_ch);
-                    }
-                    let (lo, hi) = if fcx < tcx { (fcx, tcx) } else { (tcx, fcx) };
-                    for x in (lo + 1)..hi {
-                        canvas.put_char(x, y_mid, h_ch);
-                    }
-                    canvas.put_char(fcx, y_mid, if fcx < tcx { '┌' } else { '┐' });
-                    canvas.put_char(tcx, y_mid, if fcx < tcx { '┘' } else { '└' });
-                    for y in (y_end + 1)..y_mid {
-                        canvas.put_char(tcx, y, v_ch);
-                    }
-                    canvas.put_char(tcx, y_end, if edge.directed { '▲' } else { v_ch });
+        } else if is_forward_up {
+            let y_start = fy - 1;
+            let y_end = ty + 3;
+            let y_mid = (y_start + y_end) / 2;
+            if fcx == tcx {
+                for y in (y_end + 1)..=y_start {
+                    canvas.put_char(fcx, y, v_ch);
                 }
+                canvas.put_char(tcx, y_end, if edge.directed { '▲' } else { v_ch });
             } else {
-                let track_x = total_width - 1;
-                let from_y = fy + 1;
-                let to_y = ty + 1;
-                for x in (fx + fw)..track_x {
-                    canvas.put_char(x, from_y, h_ch);
+                for y in (y_mid + 1)..=y_start {
+                    canvas.put_char(fcx, y, v_ch);
                 }
-                canvas.put_char(track_x, from_y, '┘');
-                for y in (to_y + 1)..from_y {
-                    canvas.put_char(track_x, y, v_ch);
+                let (lo, hi) = if fcx < tcx { (fcx, tcx) } else { (tcx, fcx) };
+                for x in (lo + 1)..hi {
+                    canvas.put_char(x, y_mid, h_ch);
                 }
-                canvas.put_char(track_x, to_y, '┐');
-                for x in (tx + tw + 1)..track_x {
-                    canvas.put_char(x, to_y, h_ch);
+                canvas.put_char(fcx, y_mid, if fcx < tcx { '┌' } else { '┐' });
+                canvas.put_char(tcx, y_mid, if fcx < tcx { '┘' } else { '└' });
+                for y in (y_end + 1)..y_mid {
+                    canvas.put_char(tcx, y, v_ch);
                 }
-                canvas.put_char(tx + tw, to_y, if edge.directed { '◄' } else { h_ch });
+                canvas.put_char(tcx, y_end, if edge.directed { '▲' } else { v_ch });
             }
+            if let Some(label) = &edge.label {
+                let lw = display_width_with(label, wide);
+                let anchor_x = if fcx == tcx { fcx + 2 } else { (fcx + tcx).saturating_sub(lw) / 2 };
+                if anchor_x + lw <= total_width {
+                    canvas.put_str(anchor_x, y_mid, label);
+                }
+            }
+        } else if edge.from == edge.to {
+            // Self-loop routed cleanly along the right margin of the node.
+            let track_x = total_width - 1;
+            for x in (fx + fw)..track_x {
+                canvas.put_char(x, fy, h_ch);
+            }
+            canvas.put_char(track_x, fy, '┐');
+            canvas.put_char(track_x, fy + 1, v_ch);
+            canvas.put_char(track_x, fy + 2, '┘');
+            for x in (fx + fw + 1)..track_x {
+                canvas.put_char(x, fy + 2, h_ch);
+            }
+            canvas.put_char(fx + fw, fy + 2, if edge.directed { '◄' } else { h_ch });
+        } else if fy != ty {
+            // Cycle back-edge (both TD upward and BT downward) routed along the right margin.
+            let track_x = total_width - 1;
+            let from_y = fy + 1;
+            let to_y = ty + 1;
+            let going_up = to_y < from_y;
+            for x in (fx + fw)..track_x {
+                canvas.put_char(x, from_y, h_ch);
+            }
+            canvas.put_char(track_x, from_y, if going_up { '┘' } else { '┐' });
+            let (top_y, bot_y) = if going_up { (to_y, from_y) } else { (from_y, to_y) };
+            for y in (top_y + 1)..bot_y {
+                canvas.put_char(track_x, y, v_ch);
+            }
+            canvas.put_char(track_x, to_y, if going_up { '┐' } else { '┘' });
+            for x in (tx + tw + 1)..track_x {
+                canvas.put_char(x, to_y, h_ch);
+            }
+            canvas.put_char(tx + tw, to_y, if edge.directed { '◄' } else { h_ch });
+        } else {
+            // Fail closed rather than silently dropping an unroutable same-layer edge.
+            return Err(MermaidError::UnsupportedSyntax);
         }
     }
 
@@ -969,15 +1053,21 @@ fn render_flowchart_horizontal(
         return Err(MermaidError::WidthExceeded);
     }
 
+    let has_back_edge = edges.iter().any(|e| {
+        let lf = find_layer(groups, e.from);
+        let lt = find_layer(groups, e.to);
+        if reversed { lt >= lf } else { lt <= lf }
+    });
     let max_nodes_in_col = groups.iter().map(Vec::len).max().unwrap_or(1);
-    let total_height = max_nodes_in_col * 3 + max_nodes_in_col.saturating_sub(1) * FLOW_V_GAP;
+    let base_height = max_nodes_in_col * 3 + max_nodes_in_col.saturating_sub(1) * FLOW_V_GAP;
+    let total_height = base_height + if has_back_edge { 3 } else { 0 };
     let mut canvas = Canvas::new(total_width, total_height, wide)?;
 
     let mut coords: Vec<(usize, usize, usize)> = vec![(0, 0, 0); nodes.len()];
     let mut x = 0usize;
     for (col_idx, layer) in groups.iter().enumerate() {
         let col_h = layer.len() * 3 + layer.len().saturating_sub(1) * FLOW_V_GAP;
-        let mut y = total_height.saturating_sub(col_h) / 2;
+        let mut y = base_height.saturating_sub(col_h) / 2;
         for &node_idx in layer {
             let bw = box_widths[node_idx];
             canvas.draw_box(x, y, bw, &nodes[node_idx].label, nodes[node_idx].shape);
@@ -1006,9 +1096,9 @@ fn render_flowchart_horizontal(
             EdgeStyle::Thick => '┃',
         };
 
-        let left_to_right = tx >= fx + fw;
-        let right_to_left = fx >= tx + tw;
-        if left_to_right {
+        let is_forward_lr = !reversed && tx >= fx + fw;
+        let is_forward_rl = reversed && fx >= tx + tw;
+        if is_forward_lr {
             let x_start = fx + fw;
             let x_end = tx - 1;
             let x_mid = (x_start + x_end) / 2;
@@ -1039,8 +1129,19 @@ fn render_flowchart_horizontal(
                     canvas.put_char(px, tcy, h_ch);
                 }
                 canvas.put_char(x_end, tcy, if edge.directed { '►' } else { h_ch });
+                if let Some(label) = &edge.label {
+                    let lw = display_width_with(label, wide);
+                    let target_span = x_end.saturating_sub(x_mid + 1);
+                    if lw <= target_span {
+                        let lx = x_mid + 1 + (target_span - lw) / 2;
+                        canvas.put_str(lx, tcy, label);
+                    } else if lw + 2 <= x_end.saturating_sub(x_start) {
+                        let lx = x_start + (x_end.saturating_sub(x_start) - lw) / 2;
+                        canvas.put_str(lx, tcy.saturating_sub(1), label);
+                    }
+                }
             }
-        } else if right_to_left && reversed {
+        } else if is_forward_rl {
             let x_start = fx - 1;
             let x_end = tx + tw;
             let x_mid = (x_start + x_end) / 2;
@@ -1049,6 +1150,14 @@ fn render_flowchart_horizontal(
                     canvas.put_char(px, fcy, h_ch);
                 }
                 canvas.put_char(x_end, tcy, if edge.directed { '◄' } else { h_ch });
+                if let Some(label) = &edge.label {
+                    let lw = display_width_with(label, wide);
+                    let span = x_start.saturating_sub(x_end);
+                    if lw + 2 <= span {
+                        let lx = x_end + 1 + (span - lw) / 2;
+                        canvas.put_str(lx, fcy, label);
+                    }
+                }
             } else {
                 for px in (x_mid + 1)..=x_start {
                     canvas.put_char(px, fcy, h_ch);
@@ -1063,7 +1172,56 @@ fn render_flowchart_horizontal(
                     canvas.put_char(px, tcy, h_ch);
                 }
                 canvas.put_char(x_end, tcy, if edge.directed { '◄' } else { h_ch });
+                if let Some(label) = &edge.label {
+                    let lw = display_width_with(label, wide);
+                    let target_span = x_mid.saturating_sub(x_end + 1);
+                    if lw <= target_span {
+                        let lx = x_end + 1 + (target_span - lw) / 2;
+                        canvas.put_str(lx, tcy, label);
+                    } else if lw + 2 <= x_start.saturating_sub(x_end) {
+                        let lx = x_end + 1 + (x_start.saturating_sub(x_end) - lw) / 2;
+                        canvas.put_str(lx, tcy.saturating_sub(1), label);
+                    }
+                }
             }
+        } else if edge.from == edge.to {
+            // Self-loop routed cleanly under the node on the bottom track.
+            let track_y = total_height - 1;
+            let exit_x = fx + fw.saturating_sub(2);
+            let enter_x = fx + 1;
+            for py in (fy + 3)..track_y {
+                canvas.put_char(exit_x, py, v_ch);
+            }
+            canvas.put_char(exit_x, track_y, '┘');
+            for px in (enter_x + 1)..exit_x {
+                canvas.put_char(px, track_y, h_ch);
+            }
+            canvas.put_char(enter_x, track_y, '└');
+            for py in (fy + 4)..track_y {
+                canvas.put_char(enter_x, py, v_ch);
+            }
+            canvas.put_char(enter_x, fy + 3, if edge.directed { '▲' } else { v_ch });
+        } else if fx != tx {
+            // Horizontal cycle back-edge routed cleanly along the bottom track.
+            let track_y = total_height - 1;
+            let fcx = fx + fw / 2;
+            let tcx = tx + tw / 2;
+            let going_left = tcx < fcx;
+            for py in (fy + 3)..track_y {
+                canvas.put_char(fcx, py, v_ch);
+            }
+            canvas.put_char(fcx, track_y, if going_left { '┘' } else { '└' });
+            let (lo, hi) = if going_left { (tcx, fcx) } else { (fcx, tcx) };
+            for px in (lo + 1)..hi {
+                canvas.put_char(px, track_y, h_ch);
+            }
+            canvas.put_char(tcx, track_y, if going_left { '└' } else { '┘' });
+            for py in (ty + 4)..track_y {
+                canvas.put_char(tcx, py, v_ch);
+            }
+            canvas.put_char(tcx, ty + 3, if edge.directed { '▲' } else { v_ch });
+        } else {
+            return Err(MermaidError::UnsupportedSyntax);
         }
     }
 
@@ -1088,6 +1246,17 @@ fn render_sequence(participants: &[SeqParticipant], messages: &[SeqMessage], max
 
     for msg in messages {
         if msg.from == msg.to {
+            if msg.from + 1 < n {
+                // Keep self-message loop + label clear of the next participant's lifeline.
+                let needed = 4 + display_width_with(&msg.label, wide) + 2;
+                let current = centers[msg.from + 1].saturating_sub(centers[msg.from]);
+                if needed > current {
+                    let delta = needed - current;
+                    for c in &mut centers[msg.from + 1..] {
+                        *c += delta;
+                    }
+                }
+            }
             continue;
         }
         let lo = msg.from.min(msg.to);
@@ -1249,6 +1418,53 @@ mod tests {
         let lines = render_mermaid_unicode(cyclic, 60, false).unwrap();
         let joined = lines.join("\n");
         assert!(joined.contains("Init") && joined.contains("Loop") && joined.contains('◄'), "{joined}");
+
+        // Horizontal LR cycle renders back-edge on bottom track rather than silently dropping it.
+        let lr_cyclic = "flowchart LR\n  A[Init] --> B[Loop]\n  B --> A\n";
+        let lr_lines = render_mermaid_unicode(lr_cyclic, 60, false).unwrap();
+        let lr_joined = lr_lines.join("\n");
+        assert!(lr_joined.contains("Init") && lr_joined.contains("Loop") && lr_joined.contains('▲'), "{lr_joined}");
+
+        // Self-loop renders rather than silently dropping the edge.
+        let self_td = "flowchart TD\n  A[Retry] --> A\n";
+        let self_lines = render_mermaid_unicode(self_td, 40, false).unwrap();
+        assert!(self_lines.join("\n").contains('◄'), "{self_lines:?}");
+    }
+
+    #[test]
+    fn renders_edge_labels_in_all_directions_and_preserves_graphemes_and_sequence_lifelines() {
+        // Narrow collinear TD boxes still expand canvas for edge label.
+        let td_label = "flowchart TD\n  A[A] -->|Proceed now| B[B]\n";
+        let td_joined = render_mermaid_unicode(td_label, 40, false).unwrap().join("\n");
+        assert!(td_joined.contains("Proceed now"), "{td_joined}");
+
+        // BT and RL preserve edge labels.
+        let bt = "flowchart BT\n  A[Start] -->|upward| B[End]\n";
+        let bt_joined = render_mermaid_unicode(bt, 40, false).unwrap().join("\n");
+        assert!(bt_joined.contains("upward") && bt_joined.contains('▲'), "{bt_joined}");
+
+        let rl = "flowchart RL\n  A[Start] -->|leftward| B[End]\n";
+        let rl_joined = render_mermaid_unicode(rl, 60, false).unwrap().join("\n");
+        assert!(rl_joined.contains("leftward") && rl_joined.contains('◄'), "{rl_joined}");
+
+        // Non-collinear LR edge labels are rendered.
+        let lr_branch = "flowchart LR\n  A[Check] -->|yes| B[Ok]\n  A -->|no| C[Err]\n";
+        let lr_joined = render_mermaid_unicode(lr_branch, 60, false).unwrap().join("\n");
+        assert!(lr_joined.contains("yes") && lr_joined.contains("no"), "{lr_joined}");
+
+        // Combining marks stay attached to their base glyph and keep borders aligned.
+        let accented = "flowchart TD\n  A[Cafe\u{0301}] --> B[Done]\n";
+        let acc_lines = render_mermaid_unicode(accented, 40, false).unwrap();
+        assert!(acc_lines.join("\n").contains("Cafe\u{0301}"), "{acc_lines:?}");
+        let widths: Vec<usize> = acc_lines.iter().take(3).map(|l| display_width_with(l, false)).collect();
+        assert_eq!(widths[0], widths[1], "{acc_lines:?}");
+        assert_eq!(widths[1], widths[2], "{acc_lines:?}");
+
+        // Self-message on first participant does not overwrite second participant's lifeline.
+        let seq = "sequenceDiagram\n  participant A\n  participant B\n  A->>A: long self check\n  A->>B: hi\n";
+        let seq_lines = render_mermaid_unicode(seq, 80, false).unwrap();
+        let self_row = seq_lines.iter().find(|l| l.contains("long self check")).expect("self-message row");
+        assert!(self_row.ends_with('│'), "B's lifeline must remain intact after A's self-message: {self_row:?}");
     }
 
     #[test]
@@ -1265,8 +1481,13 @@ mod tests {
         assert_eq!(render_mermaid_unicode("flowchart TD\n  subgraph G\n    A --> B\n  end\n", 80, false), Err(MermaidError::UnsupportedSyntax));
         assert_eq!(render_mermaid_unicode("sequenceDiagram\n  loop Every minute\n    A->>B: ping\n  end\n", 80, false), Err(MermaidError::UnsupportedSyntax));
 
-        // Control char injection rejected.
+        // C0 and C1 control char injection rejected.
         assert_eq!(render_mermaid_unicode("flowchart TD\n  A[\x1b[31mRed] --> B\n", 80, false), Err(MermaidError::ControlCharacter));
+        assert_eq!(render_mermaid_unicode("flowchart TD\n  A[\u{009b}31mRed] --> B\n", 80, false), Err(MermaidError::ControlCharacter));
+
+        // Blank/comment lines still count against MAX_MERMAID_INPUT_LINES.
+        let many_blank = format!("flowchart TD\n{}A --> B\n", "\n".repeat(MAX_MERMAID_INPUT_LINES));
+        assert_eq!(render_mermaid_unicode(&many_blank, 80, false), Err(MermaidError::TooManyLines));
 
         // Input size / node count / edge count / label length bounds.
         let huge = format!("flowchart TD\n  {}", "A --> B\n".repeat(3000));
