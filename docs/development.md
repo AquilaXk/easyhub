@@ -57,19 +57,42 @@ for how they work with prompt management and compaction.
 
 ## Development
 
-```bash
-npm install
+Requirements:
 
-npm test                       # discovered fast-lane tests
-npm test -- src/runtime/office  # narrow to one path
-npm run test:slow              # *.slow.test.mjs
+- Node.js `^22.19.0 || >=24.0.0` (declared in every package's `engines.node`)
+- Rust toolchain pinned in [`rust-toolchain.toml`](../rust-toolchain.toml) (`1.99.1`, with `clippy` and `rustfmt`) and `cargo-nextest` (`cargo install cargo-nextest`; CI uses `0.9.151`)
+- Bun (`1.4.4`) when working on `docs-site/`
+
+Install all npm package dependencies from the repository root:
+
+```bash
+npm run setup                  # npm ci in root, apps/desktop, packages/protocol-client, apps/mobile, apps/relay
+# For the documentation site (managed with Bun):
+cd docs-site && bun install --frozen-lockfile
 ```
 
-For desktop development, install the root dependencies above, then:
+Common root developer commands:
+
+```bash
+npm test                        # discovered root fast-lane tests
+npm test -- --changed           # fast-lane tests reached by local edits
+npm test -- src/runtime/office  # narrow to one path
+npm run test:slow               # *.slow.test.mjs
+npm run test:relay              # apps/relay test suite
+npm run test:mobile             # apps/mobile shell typecheck, unit tests, native config check
+npm run docs:check              # docs-site astro check, unit tests, build, and link verification
+npm run typecheck               # packages, apps/desktop, and apps/mobile TypeScript checks
+npm run typecheck:packages      # packages/protocol-client, packages/protocol, packages/workflows
+npm run lint                    # Biome lint check
+npm run format:check            # Biome formatting check
+npm run format                  # Biome format in place
+npm run gate:local              # local pre-push check mirroring release-gate Node/desktop lanes
+```
+
+For desktop development, run `npm run setup` above, then:
 
 ```bash
 cd apps/desktop
-npm install
 npm run dev
 ```
 
@@ -86,20 +109,84 @@ occupied, reuse the running dev app or choose another port with
 On Windows, `npm run e2e:direct` and `npm run e2e:direct:source` also use isolated
 profiles and port `9342` (override with `-- -Port 9343`).
 
-Both packages discover `*.test.mjs` and `*-test.mjs` under their `src/` and
-`scripts/` directories. Fast, slow, and live tests run in separate lanes;
-live checks need their corresponding built artifacts or services. See
+Both root and `apps/desktop` discover `*.test.mjs` and `*-test.mjs` under their
+`src/` and `scripts/` directories. Fast, slow, and live tests run in separate
+lanes; live checks need their corresponding built artifacts or services. See
 [testing practices](testing.md) for details.
+
+### Local Rust edit-compile-debug workflow
+
+`native/core/Cargo.toml` sets `[profile.dev]` to `debug = false` and
+`incremental = false` so parallel CI and shared-machine builds stay within disk
+budgets and link quickly. During local Rust iteration you can opt into
+incremental builds and line-table backtraces without editing tracked manifests
+or inflating CI artifacts:
+
+```bash
+# POSIX (bash/zsh) — per command or exported in your shell
+export CARGO_PROFILE_DEV_INCREMENTAL=true
+export CARGO_PROFILE_DEV_DEBUG=line-tables-only
+
+cargo nextest run --manifest-path native/core/Cargo.toml --profile agent -p <crate>
+```
+
+```powershell
+# PowerShell
+$env:CARGO_PROFILE_DEV_INCREMENTAL = "true"
+$env:CARGO_PROFILE_DEV_DEBUG = "line-tables-only"
+cargo nextest run --manifest-path native/core/Cargo.toml --profile agent -p <crate>
+```
+
+To keep those defaults across local Cargo invocations without touching the
+repository, add them to your user-level `~/.cargo/config.toml` (do not modify
+the tracked `native/core/.cargo/config.toml` or commit a root
+`.cargo/config.toml`):
+
+```toml
+[profile.dev]
+incremental = true
+debug = "line-tables-only"
+```
+
+Full Rust workspace lint and test commands:
+
+```bash
+cargo fmt --check --manifest-path native/core/Cargo.toml
+cargo clippy --locked --workspace --all-targets --manifest-path native/core/Cargo.toml -- -D warnings
+cargo nextest run --profile agent --manifest-path native/core/Cargo.toml   # fast local default (skips heavy migration matrices)
+cargo nextest run --profile ci --manifest-path native/core/Cargo.toml      # full CI profile (no retries)
+```
+
+### Platform-specific scripts
+
+- **VPS / fast remote deploy (`npm run deploy:vps`, `npm run deploy:fast`):**
+  Both wrap `scripts/deploy-remote.ps1` via `scripts/run-pwsh.mjs` and require
+  PowerShell 7 (`pwsh`) on `PATH`. `deploy:fast` (`-FastDirect`) also stages a
+  Windows installed-app snapshot; on macOS, update a local desktop build with
+  `npm run update:dev:mac --prefix apps/desktop` (`update:dev:mac:plan` for a
+  dry run).
+- **Windows desktop scripts (`apps/desktop`):** `e2e:direct`,
+  `e2e:direct:source`, `update:dev*`, and `acceptance:win` invoke Windows
+  PowerShell (`powershell`) and run on Windows only.
+- **Android APK builds (`apps/mobile`):** `npm run apk:debug --prefix apps/mobile`
+  and `npm run apk:release --prefix apps/mobile` run through
+  `apps/mobile/scripts/run-gradlew.mjs`, which launches `.\gradlew.bat` on
+  Windows and `./gradlew` (or `sh ./gradlew`) on macOS and Linux.
 
 Main directories:
 
 ```text
-src/            skills, workflows, agents, rules, and the extension host
-apps/desktop/   desktop app
-apps/relay/     remote web app and relay
-native/         Rust core (`native/core`), search, graph, patch, and support binaries
-scripts/        tests, diagnostics, benchmarks, and build scripts
-benchmarks/     reproducible benchmark harnesses, results, and raw artifacts
+src/                 skills, workflows, agents, rules, and the extension host
+bin/                 published `easyhub` and `easyhub-runtime` CLI launchers
+packages/            shared TypeScript packages (`protocol`, `protocol-client`, `workflows`)
+apps/desktop/        Electron desktop app (main, preload, React renderer)
+apps/mobile/         Capacitor mobile shell (iOS + Android)
+apps/relay/          remote web app and relay server
+apps/easyhubd-npm/   npm platform launcher package for `easyhubd`
+docs-site/           Astro Starlight documentation site (Bun)
+native/              Rust core workspace (`native/core`) and standalone native crates
+scripts/             tests, diagnostics, benchmarks, CI wiring, and build scripts
+benchmarks/          reproducible benchmark harnesses, results, and raw artifacts
 ```
 
 ## macOS signing and notarization

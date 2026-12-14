@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
   "description": "EasyHub phone app: a thin Capacitor shell (iOS + Android) around the relay web app, with native APNs/FCM push.",
   "scripts": {
     "build:web": "node scripts/build-web.mjs",
@@ -17,8 +20,8 @@
     "sync": "npm run build:web && cap sync",
     "sync:android": "npm run build:web && cap sync android",
     "sync:ios": "npm run build:web && cap sync ios",
-    "apk:debug": "npm run sync:android && cd android && gradlew assembleDebug",
-    "apk:release": "npm run sync:android && cd android && gradlew assembleRelease"
+    "apk:debug": "npm run sync:android && node scripts/run-gradlew.mjs assembleDebug",
+    "apk:release": "npm run sync:android && node scripts/run-gradlew.mjs assembleRelease"
   },
   "dependencies": {
     "@capacitor-mlkit/barcode-scanning": "^7.5.0",
@@ -31,10 +34,10 @@
   },
   "devDependencies": {
     "@capacitor/cli": "^7.4.0",
-    "@types/node": "^22.16.5",
-    "esbuild": "^0.25.12",
+    "@types/node": "^22.20.5",
+    "esbuild": "^0.28.2",
     "jsdom": "^27.0.0",
-    "tsx": "^4.20.6",
+    "tsx": "^4.23.15",
     "typescript": "^5.9.3"
   },
   "overrides": {

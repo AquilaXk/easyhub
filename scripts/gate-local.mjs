@@ -11,10 +11,11 @@
 // The whole run is at below-normal priority so the desktop stays responsive.
 // Not covered locally: runtime-macos, computer-backend (cargo + Linux X11),
 // desktop-tests `computer` lane (windows-latest, src/main/computer/ only),
-// relay (apps/relay tests), graph (cargo test), patch (cargo test of the
+// relay (`npm run test:relay`), mobile (`npm run test:mobile`), docs-site
+// (`npm run docs:check`), graph (cargo test), patch (cargo test of the
 // checked-out engine), mobile-scripts (Python unittest). The gate's path
-// filtering is not applied: every check and leg always runs. Run `npm ci`
-// (root and apps/desktop) first.
+// filtering is not applied: every check and leg always runs. Run `npm run setup`
+// (or `npm ci` in root, apps/desktop, and packages/protocol-client) first.
 // Usage: npm run gate:local [-- --test-concurrency=<workers>]
 // (EASYHUB_TEST_CONCURRENCY also sets the pool size; default: half the cores, at most 8).
 import { spawn, spawnSync } from 'node:child_process';

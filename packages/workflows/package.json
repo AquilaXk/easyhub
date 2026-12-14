@@ -3,6 +3,9 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
   "description": "Clean-room durable subject-keyed workflow state machine engine with bounded IR, YAML/JSON parser, 3-color cycle validator, and safe expression evaluator.",
   "types": "./src/index.ts",
   "exports": {

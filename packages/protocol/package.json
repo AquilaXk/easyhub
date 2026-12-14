@@ -3,6 +3,9 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
   "description": "EasyHub protocol 2 wire types, generated from native/core/crates/easyhub-app-protocol. Types and the method table.",
   "types": "./src/index.ts",
   "exports": {

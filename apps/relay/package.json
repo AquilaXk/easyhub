@@ -12,11 +12,11 @@
     "test": "node ../../scripts/test.mjs"
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": "^22.19.0 || >=24.0.0"
   },
   "dependencies": {
     "nodemailer": "^10.1.4",
-    "ws": "^8.21.0"
+    "ws": "^8.21.1"
   },
   "devDependencies": {
     "typescript": "^5.9.3"

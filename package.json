@@ -59,9 +59,17 @@
   "scripts": {
     "postinstall": "node scripts/prune-embedding-runtime.mjs && node bin/easyhub-runtime.mjs postinstall",
     "prepublishOnly": "node -e \"if(!process.env.CI){console.error('local npm publish is disabled — run npm run release:patch');process.exit(1)}\"",
+    "setup": "npm ci && npm ci --prefix apps/desktop && npm ci --prefix packages/protocol-client && npm ci --prefix apps/mobile && npm ci --prefix apps/relay",
+    "lint": "biome lint .",
+    "format": "biome format --write .",
+    "format:check": "biome format .",
+    "typecheck": "npm run typecheck:packages && npm run typecheck --prefix apps/desktop && npm run typecheck --prefix apps/mobile",
     "test": "node scripts/test.mjs",
     "test:slow": "node scripts/test.mjs --lane slow",
-    "typecheck:packages": "npm run typecheck --prefix packages/protocol-client && node packages/protocol-client/node_modules/typescript/bin/tsc -p packages/protocol && node packages/protocol-client/node_modules/typescript/bin/tsc -p packages/workflows",
+    "test:relay": "npm test --prefix apps/relay",
+    "test:mobile": "npm run check:source --prefix apps/mobile",
+    "docs:check": "npm run typecheck --prefix docs-site && npm test --prefix docs-site && npm run build --prefix docs-site && npm run verify:dist --prefix docs-site",
+    "typecheck:packages": "npm run typecheck --prefix packages/protocol-client && tsc -p packages/protocol && tsc -p packages/workflows",
     "test:bench-tools": "node scripts/test-direct.mjs --test-force-exit benchmarks/terminal-bench-2.1/harness/anthropic_oauth_preflight_rust.test.mjs benchmarks/terminal-bench-2.1/harness/prebake-rust.test.mjs",
     "gate:local": "node scripts/gate-local.mjs",
     "test:release-assets": "node scripts/test-direct.mjs scripts/check-release-version.test.mjs scripts/generate-voice-runtime-manifest.test.mjs",
@@ -76,8 +84,8 @@
     "bench:corpus": "node scripts/routing-corpus.mjs",
     "build:local": "npm run build:fast --prefix apps/desktop",
     "deploy:local": "npm run update:dev:fast --prefix apps/desktop",
-    "deploy:vps": "pwsh -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/deploy-remote.ps1",
-    "deploy:fast": "pwsh -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/deploy-remote.ps1 -FastDirect",
+    "deploy:vps": "node scripts/run-pwsh.mjs scripts/deploy-remote.ps1",
+    "deploy:fast": "node scripts/run-pwsh.mjs scripts/deploy-remote.ps1 -FastDirect",
     "release:patch": "gh workflow run deploy.yml --ref main -f bump=patch -f native=auto",
     "release:minor": "gh workflow run deploy.yml --ref main -f bump=minor -f native=auto",
     "release:major": "gh workflow run deploy.yml --ref main -f bump=major -f native=auto",
@@ -105,7 +113,7 @@
     "pptxgenjs": "^4.0.1",
     "sharp": "^0.35.5",
     "unpdf": "^1.8.0",
-    "ws": "^8.21.0",
+    "ws": "^8.21.1",
     "yaml": "^2.9.0"
   },
   "overrides": {
@@ -119,10 +127,12 @@
     }
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.8",
     "acorn": "^8.17.0",
-    "esbuild": "^0.28.1",
+    "esbuild": "^0.28.2",
     "lucide-static": "^1.41.0",
     "tsx": "^4.23.15",
+    "typescript": "5.9.3",
     "@easyhub/protocol": "file:packages/protocol",
     "jsdom": "^27.0.0"
   },

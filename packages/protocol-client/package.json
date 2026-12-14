@@ -76,8 +76,8 @@
     "test": "node --import ../../scripts/test-tsx.mjs --test test/*.test.ts test/*.test.mjs test/rows/*.test.mjs"
   },
   "devDependencies": {
-    "@types/node": "^22.0.0",
-    "typescript": "^5.9.0"
+    "@types/node": "^22.20.5",
+    "typescript": "^5.9.3"
   },
   "dependencies": {
     "@easyhub/protocol": "file:../protocol"
