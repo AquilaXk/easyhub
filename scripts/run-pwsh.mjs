@@ -1,17 +1,32 @@
 #!/usr/bin/env node
-// Cross-platform wrapper for PowerShell 7 (`pwsh`) repository scripts such as
-// `scripts/deploy-remote.ps1`. Fails closed with a clear diagnostic when `pwsh`
-// is not installed instead of letting the shell emit a cryptic command-not-found error.
+// Wrapper for PowerShell 7 (`pwsh`) repository scripts such as
+// `scripts/deploy-remote.ps1`. Fails closed with a clear diagnostic when a
+// script is Windows-only on a non-Windows host or when `pwsh` is not installed.
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
+function isRegularFile(filePath) {
+  return statSync(filePath, { throwIfNoEntry: false })?.isFile() === true;
+}
+
+export function parsePwshArgv(argv) {
+  const args = Array.isArray(argv) ? [...argv] : [];
+  let windowsOnly = false;
+  while (args[0] === '--windows-only') {
+    windowsOnly = true;
+    args.shift();
+  }
+  const [scriptPath, ...scriptArgs] = args;
+  return { windowsOnly, scriptPath, scriptArgs };
+}
+
 export function buildPwshInvocation({ scriptPath, scriptArgs = [], repoRoot = REPO_ROOT } = {}) {
   if (!scriptPath || typeof scriptPath !== 'string') {
-    throw new Error('Usage: node scripts/run-pwsh.mjs <script.ps1> [args...]');
+    throw new Error('Usage: node scripts/run-pwsh.mjs [--windows-only] <script.ps1> [args...]');
   }
   const cwd = resolve(repoRoot);
   const resolvedScript = resolve(cwd, scriptPath);
@@ -23,18 +38,25 @@ export function buildPwshInvocation({ scriptPath, scriptArgs = [], repoRoot = RE
   };
 }
 
-export function formatMissingPwshError({ scriptPath, scriptArgs = [], platform = process.platform } = {}) {
+export function formatWindowsOnlyError({ scriptPath, scriptArgs = [], platform = process.platform } = {}) {
   const hasFastDirect = scriptArgs.includes('-FastDirect');
+  const lines = [
+    `[pwsh] ${scriptPath} is Windows-only (it uses Windows paths and tooling) and cannot run on ${platform}.`,
+  ];
+  if (platform === 'darwin' && (hasFastDirect || scriptPath.endsWith('deploy-remote.ps1'))) {
+    lines.push(
+      '[pwsh] For a local macOS desktop update, run `npm run update:dev:mac --prefix apps/desktop` (`update:dev:mac:plan` for a dry run).'
+    );
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+export function formatMissingPwshError({ scriptPath, platform = process.platform } = {}) {
   const lines = [
     `[pwsh] PowerShell 7 (\`pwsh\`) is required to run ${scriptPath}, but \`pwsh\` was not found on PATH.`,
   ];
   if (platform === 'darwin') {
     lines.push('[pwsh] Install PowerShell 7 with: brew install --cask powershell');
-    if (hasFastDirect) {
-      lines.push(
-        '[pwsh] Note: -FastDirect stages a Windows installed-app snapshot; on macOS use `npm run update:dev:mac --prefix apps/desktop`.'
-      );
-    }
   } else if (platform === 'linux') {
     lines.push(
       '[pwsh] Install PowerShell 7: https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-linux'
@@ -48,10 +70,16 @@ export function formatMissingPwshError({ scriptPath, scriptArgs = [], platform =
 }
 
 export function runPwsh(argv, options = {}) {
-  const [scriptPath, ...scriptArgs] = argv;
+  const { windowsOnly, scriptPath, scriptArgs } = parsePwshArgv(argv);
   const invocation = buildPwshInvocation({ scriptPath, scriptArgs, repoRoot: options.repoRoot });
-  if (!existsSync(invocation.resolvedScript)) {
+  if (!isRegularFile(invocation.resolvedScript)) {
     throw new Error(`PowerShell script not found: ${invocation.resolvedScript}`);
+  }
+  const platform = options.platform ?? process.platform;
+  const writeErr = options.writeErr ?? ((text) => process.stderr.write(text));
+  if (windowsOnly && platform !== 'win32') {
+    writeErr(formatWindowsOnlyError({ scriptPath, scriptArgs, platform }));
+    return 1;
   }
   const spawnFn = options.spawnSync ?? spawnSync;
   const result = spawnFn(invocation.command, invocation.args, {
@@ -61,14 +89,7 @@ export function runPwsh(argv, options = {}) {
   });
   if (result.error) {
     if (result.error.code === 'ENOENT') {
-      const writeErr = options.writeErr ?? ((text) => process.stderr.write(text));
-      writeErr(
-        formatMissingPwshError({
-          scriptPath,
-          scriptArgs,
-          platform: options.platform ?? process.platform,
-        })
-      );
+      writeErr(formatMissingPwshError({ scriptPath, platform }));
       return 1;
     }
     throw new Error(`Failed to launch ${invocation.command}: ${result.error.message}`);

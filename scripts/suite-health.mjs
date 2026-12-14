@@ -13,6 +13,10 @@ export const WORKSPACES = [
     exclusions: {
       test: 'the release gate runtime job runs the default lane on every gated push',
       'test:slow': 'the release gate runtime-slow job runs it on every gated push',
+      'test:relay':
+        'the release gate relay job runs npm test --prefix apps/relay on every gated push (suite-health does not install apps/relay)',
+      'test:mobile':
+        'the release gate relay-rust job runs npm run check:source --prefix apps/mobile on every gated push (suite-health does not install apps/mobile)',
       'test:release-critical': 'alias of test:release-assets, swept on its own',
       'test:bench-tools':
         'the terminal-bench harness suites for the Rust core; the release gate core-real job runs them',

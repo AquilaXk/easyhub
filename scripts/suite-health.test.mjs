@@ -129,4 +129,12 @@ test('the configured workspaces select real, non-empty suite catalogs', () => {
       assert.ok(!names.includes(excluded), `${excluded} must stay excluded`);
     }
   }
+  const root = WORKSPACES.find((ws) => ws.dir === '.');
+  const rootPkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  const rootSwept = selectSuiteScripts(rootPkg.scripts || {}, root.exclusions);
+  assert.ok(!rootSwept.includes('test:relay'), 'test:relay must stay excluded (apps/relay is not installed in sweep)');
+  assert.ok(
+    !rootSwept.includes('test:mobile'),
+    'test:mobile must stay excluded (apps/mobile is not installed in sweep)'
+  );
 });

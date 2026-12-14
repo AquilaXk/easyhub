@@ -160,14 +160,17 @@ cargo nextest run --profile ci --manifest-path native/core/Cargo.toml      # ful
 ### Platform-specific scripts
 
 - **VPS / fast remote deploy (`npm run deploy:vps`, `npm run deploy:fast`):**
-  Both wrap `scripts/deploy-remote.ps1` via `scripts/run-pwsh.mjs` and require
-  PowerShell 7 (`pwsh`) on `PATH`. `deploy:fast` (`-FastDirect`) also stages a
-  Windows installed-app snapshot; on macOS, update a local desktop build with
+  Both wrap `scripts/deploy-remote.ps1` via `scripts/run-pwsh.mjs --windows-only`
+  and run on Windows only with PowerShell 7 (`pwsh`) on `PATH` (the script uses
+  Windows paths, `pwsh.exe`, and `apps/desktop/scripts/dev-update-windows.ps1`).
+  On macOS, update a local desktop build with
   `npm run update:dev:mac --prefix apps/desktop` (`update:dev:mac:plan` for a
   dry run).
-- **Windows desktop scripts (`apps/desktop`):** `e2e:direct`,
-  `e2e:direct:source`, `update:dev*`, and `acceptance:win` invoke Windows
-  PowerShell (`powershell`) and run on Windows only.
+- **Windows desktop scripts (`npm run deploy:local`, `apps/desktop`):**
+  Root `deploy:local` (which delegates to `apps/desktop` `update:dev:fast`),
+  `e2e:direct`, `e2e:direct:source`, `update:dev*` (non-mac variants), and
+  `acceptance:win` invoke Windows PowerShell (`powershell`) and run on Windows
+  only.
 - **Android APK builds (`apps/mobile`):** `npm run apk:debug --prefix apps/mobile`
   and `npm run apk:release --prefix apps/mobile` run through
   `apps/mobile/scripts/run-gradlew.mjs`, which launches `.\gradlew.bat` on

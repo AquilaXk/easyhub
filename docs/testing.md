@@ -609,8 +609,9 @@ third only points.
   Set `EASYHUB_PACKAGED_OUTPUT` to the exact Electron Builder output directory
   name under `apps/desktop/dist` (for example, `win-unpacked` on Windows x64).
   The smoke rejects a missing handoff or an output created before that build.
-- `npm run typecheck:packages` type-checks `packages/protocol-client` and
-  `packages/protocol` (it needs `npm ci --prefix packages/protocol-client`).
+- `npm run typecheck:packages` type-checks `packages/protocol-client`,
+  `packages/protocol`, and `packages/workflows` (it needs root and
+  `packages/protocol-client` dependencies installed, e.g. `npm run setup`).
 - `npm run test:bench-tools` runs the two terminal-bench harness suites for
   the Rust core (`benchmarks/terminal-bench-2.1/harness/anthropic_oauth_preflight_rust.test.mjs`
   and `prebake-rust.test.mjs`); the release gate core-real job runs the same two.
