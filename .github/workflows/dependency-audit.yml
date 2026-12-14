@@ -16,8 +16,10 @@ name: dependency-audit
 on:
   pull_request:
     paths:
+      - .npmrc
       - package.json
       - package-lock.json
+      - apps/desktop/.npmrc
       - apps/desktop/package.json
       - apps/desktop/package-lock.json
       - apps/relay/package.json
@@ -34,8 +36,10 @@ on:
   push:
     branches: [main]
     paths:
+      - .npmrc
       - package.json
       - package-lock.json
+      - apps/desktop/.npmrc
       - apps/desktop/package.json
       - apps/desktop/package-lock.json
       - apps/relay/package.json
@@ -106,6 +110,19 @@ jobs:
             echo "::error::no tracked package-lock.json files found"
             exit 1
           fi
+          exit "$status"
+      - name: npm audit signatures (production dependencies)
+        if: ${{ !cancelled() }}
+        env:
+          ONNXRUNTIME_NODE_INSTALL: skip
+        run: |
+          status=0
+          for directory in . apps/desktop apps/relay apps/mobile; do
+            echo "::group::npm audit signatures ${directory}"
+            (cd "$directory" && npm ci --omit=dev --ignore-scripts --silent && npm audit signatures --omit=dev) \
+              || { echo "::error::npm audit signatures failed in ${directory}"; status=1; }
+            echo "::endgroup::"
+          done
           exit "$status"
 
   # Every tracked Cargo.lock, so a new crate is audited without touching this
