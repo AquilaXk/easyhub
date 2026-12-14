@@ -2,8 +2,14 @@ import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { promisify } from 'node:util';
+import { buildChimeNotes, clampChimeVolume } from '../shared/notification-chime';
 
 const execute = promisify(execFile);
+
+// WHY: Standard 44.1 kHz 16-bit mono PCM matches OS audio mixers without resampling artifacts.
+const CHIME_WAV_SAMPLE_RATE = 44_100;
+// WHY: Short fade-in prevents click transients in the synthesized PCM chime fallback.
+const CHIME_WAV_ATTACK_SEC = 0.012;
 
 // Win32/Electron toasts cannot use an arbitrary WAV as toast audio, so it plays in Windows' SYSTEM notification audio session.
 const WINDOWS_SOUND = String.raw`
@@ -66,12 +72,73 @@ export function notificationSoundPath(input: { packaged: boolean; resourcesPath:
   return join(root, 'notification-sounds', 'soft-rise.wav');
 }
 
+/** Synthesizes an asset-free 16-bit mono PCM WAV buffer from the Web Audio chime schedule. */
+export function synthesizeChimeWavBuffer(options: {
+  ok?: boolean;
+  volume?: number;
+  sampleRate?: number;
+} = {}): Buffer {
+  const sampleRate = Math.max(8_000, Math.min(96_000, Math.round(options.sampleRate ?? CHIME_WAV_SAMPLE_RATE)));
+  const notes = buildChimeNotes({ ok: options.ok, volume: clampChimeVolume(options.volume) });
+  const totalSec = notes.reduce((max, note) => Math.max(max, note.startSec + note.durationSec), 0);
+  const frameCount = Math.max(1, Math.ceil(totalSec * sampleRate));
+  const dataBytes = frameCount * 2;
+  const wav = Buffer.alloc(44 + dataBytes);
+
+  wav.write('RIFF', 0, 'ascii');
+  wav.writeUInt32LE(36 + dataBytes, 4);
+  wav.write('WAVE', 8, 'ascii');
+  wav.write('fmt ', 12, 'ascii');
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(sampleRate, 24);
+  wav.writeUInt32LE(sampleRate * 2, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write('data', 36, 'ascii');
+  wav.writeUInt32LE(dataBytes, 40);
+
+  for (let frame = 0; frame < frameCount; frame += 1) {
+    const t = frame / sampleRate;
+    let mixed = 0;
+    for (const note of notes) {
+      if (t < note.startSec || t > note.startSec + note.durationSec) continue;
+      const local = t - note.startSec;
+      const attack = Math.min(CHIME_WAV_ATTACK_SEC, note.durationSec * 0.25);
+      const env =
+        local < attack
+          ? local / Math.max(attack, 1e-6)
+          : Math.exp((-6 * (local - attack)) / Math.max(note.durationSec - attack, 1e-6));
+      mixed += Math.sin(2 * Math.PI * note.frequencyHz * local) * note.peakGain * env;
+    }
+    const clamped = Math.max(-1, Math.min(1, mixed));
+    wav.writeInt16LE(Math.round(clamped * 32767), 44 + frame * 2);
+  }
+  return wav;
+}
+
 /** The notification WAV at `volume` percent: 16-bit PCM samples scaled and
- *  clamped into a cached copy under `directory`; 100% is the source itself. */
-export function scaledNotificationSound(sourcePath: string, volume: number, directory: string): string {
-  if (volume === 100) return sourcePath;
-  const target = join(directory, `${basename(sourcePath, '.wav')}-${volume}.wav`);
+ *  clamped into a cached copy under `directory`; 100% is the source itself.
+ *  Falls back to synthesized chime PCM if the WAV asset is missing on disk. */
+export function scaledNotificationSound(
+  sourcePath: string,
+  volume: number,
+  directory: string,
+  options: { ok?: boolean } = {}
+): string {
+  const hasSource = existsSync(sourcePath);
+  if (hasSource && volume === 100) return sourcePath;
+  const suffix = hasSource ? `${basename(sourcePath, '.wav')}-${volume}` : `chime-${options.ok === false ? 'error' : 'ok'}-${volume}`;
+  const target = join(directory, `${suffix}.wav`);
   if (existsSync(target)) return target;
+  if (!hasSource) {
+    mkdirSync(directory, { recursive: true });
+    const temporary = `${target}.${process.pid}.tmp`;
+    writeFileSync(temporary, synthesizeChimeWavBuffer({ ok: options.ok, volume }));
+    renameSync(temporary, target);
+    return target;
+  }
   const wav = readFileSync(sourcePath);
   let bits = 0;
   for (let offset = 12; offset + 8 <= wav.length; ) {

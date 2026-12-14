@@ -215,6 +215,7 @@ export function createDesktopResourceDisposer(options: {
   disposeSubscriptions: () => void;
   disposeComputerUseOverlay: () => void;
   disposeDesktopPet: () => void;
+  disposeMacNotificationPanel?: () => void;
 }): () => Promise<void> {
   let disposalPromise: Promise<void> | null = null;
   return function disposeDesktopResources(): Promise<void> {
@@ -229,6 +230,7 @@ export function createDesktopResourceDisposer(options: {
     options.awakeService.dispose();
     options.disposeComputerUseOverlay();
     options.disposeDesktopPet();
+    options.disposeMacNotificationPanel?.();
     if (!disposalPromise) {
       const diagnostics = options.getDiagnostics();
       diagnostics?.write('desktop-stop');

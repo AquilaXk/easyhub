@@ -345,6 +345,8 @@ export default defineConfig({
           'desktop-pet': resolve(__dirname, 'src/preload/desktop-pet.ts'),
           // Main's own confirm surface, e.g. "Allow all actions" (main/developer-risk-confirm.ts).
           'host-confirm': resolve(__dirname, 'src/preload/host-confirm.ts'),
+          // Unsigned macOS floating notification panel (main/macos-notification-panel.ts).
+          'macos-notification-panel': resolve(__dirname, 'src/preload/macos-notification-panel.ts'),
           // The hidden WebRTC live-view sender (main/remote-webrtc/sender-window.ts).
           'remote-webrtc-sender': resolve(__dirname, 'src/preload/remote-webrtc-sender.ts'),
           // The hidden direct-transport peer host (main/remote-transport/peer-window.ts).

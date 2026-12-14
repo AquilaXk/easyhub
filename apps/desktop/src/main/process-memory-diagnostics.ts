@@ -11,6 +11,7 @@ type TaggedRendererRole =
   | 'desktop-pet'
   | 'file-snapshot'
   | 'host-confirm'
+  | 'macos-notification-panel'
   | 'remote-host'
   | 'remote-screen-indicator'
   | 'remote-webrtc-sender'

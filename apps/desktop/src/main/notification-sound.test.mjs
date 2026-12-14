@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { notificationSoundPath, scaledNotificationSound } from './notification-sound.ts';
+import { notificationSoundPath, scaledNotificationSound, synthesizeChimeWavBuffer } from './notification-sound.ts';
 
 test('scaled notification sound multiplies PCM samples, clamps, and caches per volume', async () => {
   const source = fileURLToPath(new URL('../renderer/public/notification-sounds/soft-rise.wav', import.meta.url));
@@ -75,3 +75,32 @@ for (const [name, duration] of [
     assert.ok(Math.abs(samples.reduce((sum, value) => sum + value, 0) / samples.length) < 30);
   });
 }
+
+test('synthesizeChimeWavBuffer produces valid non-clipping PCM WAV and fallback when source WAV is missing', async () => {
+  const okWav = synthesizeChimeWavBuffer({ ok: true, volume: 100 });
+  const errWav = synthesizeChimeWavBuffer({ ok: false, volume: 100 });
+  for (const wav of [okWav, errWav]) {
+    assert.equal(wav.toString('ascii', 0, 4), 'RIFF');
+    assert.equal(wav.toString('ascii', 8, 12), 'WAVE');
+    assert.equal(wav.readUInt16LE(20), 1);
+    assert.equal(wav.readUInt16LE(34), 16);
+    assert.ok(wav.length > 44);
+  }
+  const peak = (wav) => {
+    let max = 0;
+    for (let i = 44; i < wav.length; i += 2) max = Math.max(max, Math.abs(wav.readInt16LE(i)));
+    return max;
+  };
+  assert.ok(peak(okWav) > peak(errWav), 'error chime has lower peak gain than ok chime');
+
+  const directory = await mkdtemp(join(tmpdir(), 'easyhub-notification-fallback-'));
+  try {
+    const missing = join(directory, 'does-not-exist.wav');
+    const fallback = scaledNotificationSound(missing, 80, directory, { ok: false });
+    assert.equal(fallback, join(directory, 'chime-error-80.wav'));
+    const bytes = await readFile(fallback);
+    assert.equal(bytes.toString('ascii', 0, 4), 'RIFF');
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});

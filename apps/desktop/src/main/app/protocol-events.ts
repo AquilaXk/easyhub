@@ -11,6 +11,7 @@ import type { DesktopDiagnostics } from '../desktop-diagnostics';
 import { readHostWindowDisplayPreferences } from '../host-display-preferences';
 import { notifyHostListsChanged } from '../host-lists-changed';
 import { nativeT } from '../native-i18n';
+import type { MacNotificationPanelManager } from '../macos-notification-panel';
 import { decideNotification, type NotificationConversation } from '../notification-decision';
 import { activateDesktopWindow, openDesktopNotificationSession, retainNotification } from '../notification-window';
 import type { ProtocolConnection } from '../protocol/connection';
@@ -37,7 +38,9 @@ export function configureBrowserApprovalHooks(options: {
   getDiagnostics: () => DesktopDiagnostics | null;
   trayIconPath: () => string | null;
   liveNotifications: Set<unknown>;
-  playNotificationSound: () => Promise<string>;
+  playNotificationSound: (volume?: number) => Promise<string>;
+  getMacNotificationPanel?: () => MacNotificationPanelManager | null;
+  useMacNotificationPanel?: () => boolean;
 }): void {
   const browserApprovalGrants = createBrowserApprovalGrants(options.localService);
   setBrowserApprovalHooks({
@@ -60,7 +63,8 @@ export function configureBrowserApprovalHooks(options: {
     // These Electron dialogs are not core requests. Paired phones get only their waiting session ids.
     onPendingSessions: (sessionIds) => options.getHostRole().host.reports.browserApprovalSessions(sessionIds),
     notify: (window, { sessionId, name }) => {
-      if (!Notification.isSupported()) return;
+      const useCustomMacPanel = options.useMacNotificationPanel?.() === true;
+      if (!useCustomMacPanel && !Notification.isSupported()) return;
       const target = sessionId ? approvalSurfaceSessionId(sessionId, options.approvalSources) : '';
       // Raised only while EasyHub is in the background: nothing is on screen.
       const decision = decideNotification({
@@ -77,14 +81,18 @@ export function configureBrowserApprovalHooks(options: {
         });
         return;
       }
-      const notification = new Notification({
-        ...boundedNotification({
-          title: name ? `${name} · ${nativeT('Browser Use approval')}` : nativeT('Browser Use approval'),
-          body: nativeT('A tool is waiting for your approval.'),
-        }),
-        ...(process.platform === 'win32' ? {} : { icon: options.trayIconPath() ?? undefined }),
-        silent: process.platform === 'win32',
+      const content = boundedNotification({
+        title: name ? `${name} · ${nativeT('Browser Use approval')}` : nativeT('Browser Use approval'),
+        body: nativeT('A tool is waiting for your approval.'),
       });
+      const panel = useCustomMacPanel ? options.getMacNotificationPanel?.() : null;
+      const notification = panel
+        ? panel.createNotification(content)
+        : new Notification({
+            ...content,
+            ...(process.platform === 'win32' ? {} : { icon: options.trayIconPath() ?? undefined }),
+            silent: process.platform === 'win32',
+          });
       retainNotification(options.liveNotifications, notification);
       notification.on('click', () => {
         if (!target || !openDesktopNotificationSession(window, target)) activateDesktopWindow(window);
@@ -95,7 +103,7 @@ export function configureBrowserApprovalHooks(options: {
         options.liveNotifications.delete(notification);
         throw error;
       }
-      if (process.platform === 'win32') void options.playNotificationSound().catch(() => undefined);
+      if (process.platform === 'win32' || panel) void options.playNotificationSound().catch(() => undefined);
     },
   });
 }

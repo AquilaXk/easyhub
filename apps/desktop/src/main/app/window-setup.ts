@@ -75,6 +75,7 @@ export interface WindowSetupContext {
   getLaunchFollowsUpdate: () => Promise<boolean> | null;
   getLocalCoreConfirmation: () => (() => Promise<void>) | undefined;
   playNotificationSound: () => Promise<string>;
+  useMacNotificationPanel?: () => boolean;
   desktopWindowHeldHidden: boolean;
   writeBootDiagnostic: (event: string, data: Record<string, unknown>) => void;
   publishWindowFocus: () => void;
@@ -139,7 +140,9 @@ function installWindowIpc(
     corePort: ctx.corePortRelay,
     // The updater and the notification sound are this PC's: a server window
     // gets neither (its channels are refused by the feature gates).
-    ...(local && process.platform === 'win32' ? { previewNotificationSound: ctx.playNotificationSound } : {}),
+    ...(local && (process.platform === 'win32' || ctx.useMacNotificationPanel?.())
+      ? { previewNotificationSound: ctx.playNotificationSound }
+      : {}),
     ...(local ? { updater: desktopUpdater } : {}),
     // This PC's settings, Browser Use, Computer Use and phone access exist only
     // in this PC's window; a server window refuses them (feature gates).

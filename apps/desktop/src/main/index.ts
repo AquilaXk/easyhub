@@ -115,6 +115,9 @@ import { readHostWindowDisplayPreferences } from './host-display-preferences';
 import { notifyHostListsChanged } from './host-lists-changed';
 import type { IdleReclaim } from './idle-reclaim';
 import { LAUNCH_VERSION_FILE, recordLaunchVersion } from './launch-version';
+import { isUnsignedMacApp, primeMacCodeSignature } from './macos-code-signature';
+import type { MacNotificationPanelManager } from './macos-notification-panel';
+import { createElectronMacNotificationPanel } from './macos-notification-panel-window';
 import { MEDIA_SCHEME, registerMediaProtocol, registerMediaScheme } from './media-protocol';
 import { readDesktopModelBootstrapSnapshot } from './model-bootstrap';
 import { nativeT } from './native-i18n';
@@ -648,8 +651,23 @@ let unsubscribeUpdaterRelay: (() => void) | null = null;
 let unsubscribeCoreObservers: (() => void) | null = null;
 const pcNotificationView = createPcNotificationView({ snapshot: () => localProtocol.snapshot() });
 let notificationVolume = NOTIFICATION_VOLUME_DEFAULT;
-const playNotificationSound = async (): Promise<string> => {
-  if (notificationVolume === 0) return 'suppressed:volume-muted';
+let macNotificationPanel: MacNotificationPanelManager | null = null;
+void primeMacCodeSignature({ platform: process.platform, isPackaged: app.isPackaged, execPath: process.execPath });
+const useMacNotificationPanel = (): boolean =>
+  isUnsignedMacApp({ platform: process.platform, isPackaged: app.isPackaged });
+const getMacNotificationPanel = (): MacNotificationPanelManager | null => {
+  if (!useMacNotificationPanel()) return null;
+  macNotificationPanel ??= createElectronMacNotificationPanel({ translate: (key) => nativeT(key) });
+  return macNotificationPanel;
+};
+const playNotificationSound = async (volume?: number): Promise<string> => {
+  const effectiveVolume = typeof volume === 'number' ? volume : notificationVolume;
+  if (effectiveVolume === 0) return 'suppressed:volume-muted';
+  if (useMacNotificationPanel()) {
+    const panel = getMacNotificationPanel();
+    return panel ? panel.playChime({ volume: effectiveVolume }) : 'unsupported';
+  }
+  if (process.platform !== 'win32') return 'unsupported';
   return playWindowsNotificationSound(
     scaledNotificationSound(
       notificationSoundPath({
@@ -657,7 +675,7 @@ const playNotificationSound = async (): Promise<string> => {
         resourcesPath: process.resourcesPath,
         appPath: app.getAppPath(),
       }),
-      notificationVolume,
+      effectiveVolume,
       join(app.getPath('userData'), 'notification-sounds')
     ),
     false,
@@ -687,6 +705,8 @@ configureBrowserApprovalHooks({
   trayIconPath,
   liveNotifications,
   playNotificationSound,
+  getMacNotificationPanel,
+  useMacNotificationPanel,
 });
 let unsubscribeSessionSources: (() => void) | null = null;
 const applyDesktopSettings = (settings: DesktopSettings): void => {
@@ -826,6 +846,8 @@ const hostRole = createAppHostRole({
   reportVisualizePublishFailure,
   trayIconPath,
   playNotificationSound,
+  getMacNotificationPanel,
+  useMacNotificationPanel,
   activatePrimary: (threadId) => primaryActivation.activate(threadId),
   focusConnectionWindow,
   getBrowserHost: () => browserHost,
@@ -1175,6 +1197,10 @@ const disposeDesktopResources = createDesktopResourceDisposer({
     desktopPet?.dispose();
     desktopPet = null;
   },
+  disposeMacNotificationPanel: () => {
+    macNotificationPanel?.dispose();
+    macNotificationPanel = null;
+  },
 });
 
 const deferredServices = createDeferredServicesController({
@@ -1244,6 +1270,7 @@ const windowSetupContext: WindowSetupContext = {
   getLaunchFollowsUpdate: () => launchFollowsUpdate,
   getLocalCoreConfirmation: () => localCoreConfirmation,
   playNotificationSound,
+  useMacNotificationPanel,
   desktopWindowHeldHidden,
   writeBootDiagnostic,
   publishWindowFocus,

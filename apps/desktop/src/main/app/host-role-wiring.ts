@@ -17,6 +17,7 @@ import { createTranscriptTap } from '../host/browser-engine/transcript';
 import { claimResources } from '../host/claim-resources';
 import type { createComputerSwitch } from '../host/computer-scope';
 import { nativeT } from '../native-i18n';
+import type { MacNotificationPanelManager } from '../macos-notification-panel';
 import { activateDesktopWindow, openDesktopNotificationSession } from '../notification-window';
 import type { ProtocolConnection } from '../protocol/connection';
 import { createLocalHostRole, readOrCreateHostId } from '../protocol/desktop-host-wiring';
@@ -88,7 +89,9 @@ export function createAppHostRole(options: {
   computerSwitch: ReturnType<typeof createComputerSwitch>;
   reportVisualizePublishFailure: (target: 'host', error: unknown) => void;
   trayIconPath: () => string | null;
-  playNotificationSound: () => Promise<string>;
+  playNotificationSound: (volume?: number) => Promise<string>;
+  getMacNotificationPanel?: () => MacNotificationPanelManager | null;
+  useMacNotificationPanel?: () => boolean;
   activatePrimary: (threadId?: string) => void;
   focusConnectionWindow: (connectionId: string, sessionId: string | undefined) => void;
   getBrowserHost: () => BrowserHost | null;
@@ -164,19 +167,34 @@ export function createAppHostRole(options: {
     },
     notifications: {
       // A server's fixed words arrive in English (its core has no UI language): shown in this PC's.
-      createNotification: (content) =>
-        new Notification({
-          ...localizeServerNotice(content, nativeT),
+      // Unsigned macOS builds cannot deliver OS NotificationCenter toasts, so route them to the custom floating panel.
+      createNotification: (content) => {
+        const localized = localizeServerNotice(content, nativeT);
+        if (options.useMacNotificationPanel?.()) {
+          const panel = options.getMacNotificationPanel?.();
+          if (panel) return panel.createNotification(localized);
+        }
+        return new Notification({
+          ...localized,
           ...(process.platform === 'win32' ? {} : { icon: options.trayIconPath() ?? undefined }),
           silent: process.platform === 'win32',
-        }),
-      ...(process.platform === 'win32' ? { playSound: () => options.playNotificationSound() } : {}),
+        });
+      },
+      ...(process.platform === 'win32' || options.useMacNotificationPanel
+        ? {
+            playSound: (volume?: number) => {
+              if (process.platform === 'win32') return options.playNotificationSound(volume);
+              if (options.useMacNotificationPanel?.()) return options.playNotificationSound(volume);
+              return Promise.resolve('skipped');
+            },
+          }
+        : {}),
       // A click opens the session the toast names; a session the pet overlay shows has no toast.
       activate: (threadId) => options.activatePrimary(threadId),
       showsThread: (threadId) => options.getDesktopPet()?.showsSession(threadId) ?? false,
       diagnostic: (event, details) => options.getDiagnostics()?.write(event, details),
       translate: (key) => nativeT(key),
-      isSupported: () => Notification.isSupported(),
+      isSupported: () => (options.useMacNotificationPanel?.() ? true : Notification.isSupported()),
       idleSeconds: () => powerMonitor.getSystemIdleTime(),
       // A click on a server's notification brings that server's window forward (on the thread it names).
       focusConnection: (connectionId, threadId) => options.focusConnectionWindow(connectionId, threadId),
