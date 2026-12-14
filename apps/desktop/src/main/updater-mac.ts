@@ -113,7 +113,8 @@ export function parseLatestMacYml(yamlText: string): LatestMacManifest {
     if (!trimmed || trimmed.startsWith('#')) continue;
 
     const indent = rawLine.length - rawLine.trimStart().length;
-    if (indent === 0) {
+    // Standard YAML allows block sequence items (`- ...`) under `files:` at indent 0.
+    if (indent === 0 && !(inFiles && trimmed.startsWith('- '))) {
       commitCurrent();
       inFiles = false;
       const sep = trimmed.indexOf(':');
@@ -174,16 +175,21 @@ function isZipArtifact(url: string): boolean {
   return clean.endsWith('.zip');
 }
 
-function matchesMacArch(url: string, targetArch: MacUpdaterArch): boolean {
+function archRankForMacUrl(url: string, targetArch: MacUpdaterArch): number {
   const name = url.split(/[?#]/, 1)[0].toLowerCase();
   const isArm64 = /(?:^|[-_.])arm64(?:[-_.]|$)/.test(name);
   const isUniversal = /(?:^|[-_.])universal(?:[-_.]|$)/.test(name);
   const isX64 = /(?:^|[-_.])(?:x64|x86_64|amd64)(?:[-_.]|$)/.test(name);
   if (targetArch === 'arm64') {
-    // Strict ARM64 pin: never silently fall back to an x64 zip on Apple Silicon / Rosetta.
-    return isArm64 || isUniversal;
+    // Match MacUpdater.filterFilesForArch precedence: prefer arm64 over universal; never fall back to x64.
+    if (isArm64) return 0;
+    if (isUniversal) return 1;
+    return -1;
   }
-  return !isArm64 && (isX64 || isUniversal || !isArm64);
+  if (isArm64) return -1;
+  if (isX64) return 0;
+  if (isUniversal) return 1;
+  return 2;
 }
 
 /** Verifies that `updateInfo` (or parsed `latest-mac.yml`) contains a `.zip` entry matching
@@ -211,7 +217,15 @@ export function verifyMacUpdateInfoForArch(
   }
 
   const zipCandidates = candidates.filter((entry) => isZipArtifact(entry.url));
-  const matched = zipCandidates.find((entry) => matchesMacArch(entry.url, targetArch));
+  let matched: { url: string; sha512: string } | undefined;
+  let bestRank = Number.POSITIVE_INFINITY;
+  for (const entry of zipCandidates) {
+    const rank = archRankForMacUrl(entry.url, targetArch);
+    if (rank >= 0 && rank < bestRank) {
+      bestRank = rank;
+      matched = entry;
+    }
+  }
   if (!matched) {
     throw new Error(`No ${targetArch} macOS update archive found in latest-mac.yml.`);
   }

@@ -8,6 +8,7 @@ import { projectAddDialogModule } from '../first-screen-deferred';
 import { studioViewModule } from '../studio-loader';
 import { waitFor } from '../test-support/wait-for.mjs';
 import { useAppWorkspaceWarmup } from '../use-app-boot';
+import { useDesktopUpdater } from '../use-desktop-updater';
 import { useAppFrameBootEffects } from './app-frame-boot-effects';
 import { AppSidebarDrawer } from './AppSidebarDrawer.tsx';
 import { AppShellOverlays } from './AppShellOverlays.tsx';
@@ -319,4 +320,61 @@ test('desktop Settings and hidden rail panes wait for a request and stay mounted
   assert.notEqual(reopenedDialog, null, 'reopening mounts a fresh Settings dialog');
   assert.equal(reopenedDialog.getAttribute('data-surface-active'), 'true');
   assert.equal(loads.mock.callCount(), firstOpenLoads, 'reopening reuses the loaded module without re-importing');
+});
+
+test('useDesktopUpdater closes DesktopUpdateDialog after opening unsigned macOS manual download', async (t) => {
+  const { dom, root } = mountShell(t, true);
+  const manualState = {
+    status: 'ready',
+    version: '0.2.0',
+    manualDownloadUrl: 'https://github.com/AquilaXk/easyhub/releases/tag/v0.2.0',
+  };
+  let showCalls = 0;
+  dom.window.easyhubDesktop = {
+    getUpdaterState: async () => manualState,
+    subscribeUpdaterState: () => () => {},
+    showDesktopUpdate: async () => {
+      showCalls += 1;
+      return manualState;
+    },
+    setTitleBarDimmed: () => {},
+  };
+
+  function Harness() {
+    const updater = useDesktopUpdater(async (action) => {
+      await action();
+    });
+    return React.createElement(
+      React.Fragment,
+      null,
+      React.createElement('button', { type: 'button', id: 'open-update', onClick: updater.openDialog }, 'Open'),
+      React.createElement(AppShellOverlays, {
+        ...defaultProps,
+        updateDialogOpen: updater.dialogOpen,
+        updaterState: updater.state,
+        closeDesktopUpdate: updater.closeDialog,
+        installDesktopUpdate: updater.install,
+      })
+    );
+  }
+
+  await act(async () => {
+    root.render(React.createElement(Harness));
+  });
+  await waitFor(() => Boolean(dom.window.document.getElementById('open-update')));
+
+  await act(async () => {
+    dom.window.document.getElementById('open-update').click();
+  });
+  const dialog = dom.window.document.querySelector('[data-desktop-update-dialog]');
+  assert.ok(dialog, 'manual download dialog opens');
+  assert.ok(dialog.textContent.includes('Download EasyHub 0.2.0?'));
+  const confirmButton = dialog.querySelector('button.primary');
+  assert.equal(confirmButton.textContent, 'Open releases page');
+
+  await act(async () => {
+    confirmButton.click();
+  });
+  await waitFor(() => dom.window.document.querySelector('[data-desktop-update-dialog]') === null);
+  assert.equal(showCalls, 1);
 });

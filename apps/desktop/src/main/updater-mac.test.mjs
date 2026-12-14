@@ -45,6 +45,19 @@ sha512: ${VALID_SHA512_X64}
   assert.equal(manifest.files[1].url, 'easyhub-desktop-mac-arm64.zip');
   assert.equal(manifest.files[1].sha512, VALID_SHA512_ARM64);
 
+  // Standard YAML also allows zero-indented block sequence items directly under `files:`.
+  const zeroIndent = parseLatestMacYml(`
+version: 0.2.1
+files:
+- url: easyhub-desktop-mac-arm64.zip
+  sha512: ${VALID_SHA512_ARM64}
+  size: 102
+`);
+  assert.equal(zeroIndent.version, '0.2.1');
+  assert.equal(zeroIndent.files.length, 1);
+  assert.equal(zeroIndent.files[0].url, 'easyhub-desktop-mac-arm64.zip');
+  assert.equal(zeroIndent.files[0].sha512, VALID_SHA512_ARM64);
+
   assert.throws(() => parseLatestMacYml('files:\n  - url: a.zip\n'), /missing a version/i);
   assert.throws(() => parseLatestMacYml(`version: 1.0.0\n#${'a'.repeat(MAX_LATEST_MAC_YML_BYTES)}`), /maximum allowed size/i);
 
@@ -83,6 +96,27 @@ files:
     files: [{ url: 'easyhub-desktop-mac-x64.zip', sha512: VALID_SHA512_X64 }],
   };
   assert.throws(() => verifyMacUpdateInfoForArch(x64Only, 'arm64'), /No arm64 macOS update archive/i);
+
+  // Exact architecture entry takes precedence over universal even when universal is listed first.
+  const VALID_SHA512_UNIVERSAL = createHash('sha512').update('universal-archive').digest('base64');
+  const universalFirst = {
+    version: '0.2.0',
+    files: [
+      { url: 'easyhub-desktop-mac-universal.zip', sha512: VALID_SHA512_UNIVERSAL },
+      { url: 'easyhub-desktop-mac-arm64.zip', sha512: VALID_SHA512_ARM64 },
+      { url: 'easyhub-desktop-mac-x64.zip', sha512: VALID_SHA512_X64 },
+    ],
+  };
+  assert.deepEqual(verifyMacUpdateInfoForArch(universalFirst, 'arm64'), {
+    arch: 'arm64',
+    url: 'easyhub-desktop-mac-arm64.zip',
+    sha512: VALID_SHA512_ARM64,
+  });
+  assert.deepEqual(verifyMacUpdateInfoForArch(universalFirst, 'x64'), {
+    arch: 'x64',
+    url: 'easyhub-desktop-mac-x64.zip',
+    sha512: VALID_SHA512_X64,
+  });
 
   // Reject missing or truncated/invalid sha512 checksums fail-closed.
   const badSha = {

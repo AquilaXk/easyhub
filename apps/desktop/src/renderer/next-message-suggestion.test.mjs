@@ -147,3 +147,31 @@ test('an in-flight guess times out after 15s, aborts, cancels on the runtime, an
   await asked;
   assert.deepEqual(shown, []);
 });
+
+test('a synchronous invoke throw cleans up the 15s timeout timer and never dispatches cancelSide', async () => {
+  const calls = [];
+  const timers = new Map();
+  let nextId = 1;
+  const controller = createSuggestionController(
+    (request) => {
+      calls.push(request);
+      throw new Error('bridge unavailable');
+    },
+    () => {},
+    {
+      setTimeout: (fn, ms) => {
+        const id = nextId++;
+        timers.set(id, { fn, ms });
+        return id;
+      },
+      clearTimeout: (id) => {
+        timers.delete(id);
+      },
+    }
+  );
+
+  await controller.request('s-sync-err');
+  assert.equal(timers.size, 0, 'timeout timer must be cleared immediately on sync throw');
+  assert.equal(controller.signal(), null, 'in-flight state must be cleared on sync throw');
+  assert.deepEqual(calls, [{ capability: 'askSide', sessionId: 's-sync-err', args: [NEXT_MESSAGE_PROMPT, true] }]);
+});

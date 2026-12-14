@@ -147,7 +147,21 @@ export function createSuggestionController(
     }, requestPolicy.timeoutMs);
     (entry.timer as { unref?: () => void }).unref?.();
 
-    return Promise.resolve(invoke({ capability: 'askSide', sessionId, args: [NEXT_MESSAGE_PROMPT, true] }))
+    let invocation: Promise<unknown>;
+    try {
+      invocation = Promise.resolve(invoke({ capability: 'askSide', sessionId, args: [NEXT_MESSAGE_PROMPT, true] }));
+    } catch (error) {
+      if (inFlight === entry) {
+        if (entry.timer !== null) {
+          cancelTimer(entry.timer);
+          entry.timer = null;
+        }
+        inFlight = null;
+      }
+      invocation = Promise.reject(error);
+    }
+
+    return invocation
       .then(
         (result) => {
           if (mine === ticket && !controller.signal.aborted) {

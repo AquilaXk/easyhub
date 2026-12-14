@@ -154,7 +154,8 @@ test('panel configures macOS workspace/mouse-ignore flags, emits show/click/clos
   assert.equal(windows.length, 1);
   const win = windows[0];
   assert.deepEqual(events, ['show']);
-  assert.equal(win.isVisible(), true);
+  // First show waits for renderer ready before calling showInactive so no blank frame flashes.
+  assert.equal(win.isVisible(), false);
   assert.ok(
     win.calls.some(
       (call) =>
@@ -167,10 +168,11 @@ test('panel configures macOS workspace/mouse-ignore flags, emits show/click/clos
   assert.ok(
     win.calls.some((call) => call[0] === 'setIgnoreMouseEvents' && call[1] === true && call[2]?.forward === true)
   );
-  assert.ok(win.calls.some((call) => call[0] === 'showInactive'));
 
-  // Renderer ready pushes current state with dark theme.
+  // Renderer ready pushes current state with dark theme and reveals the panel inactively.
   win.ipc.emit(MACOS_NOTIFICATION_PANEL_IPC.ready, {});
+  assert.equal(win.isVisible(), true);
+  assert.ok(win.calls.some((call) => call[0] === 'showInactive'));
   const stateMsg = win.sent.find((m) => m.channel === MACOS_NOTIFICATION_PANEL_IPC.state);
   assert.equal(stateMsg.args[0].theme, 'dark');
   assert.equal(stateMsg.args[0].cards.length, 1);
@@ -196,6 +198,13 @@ test('panel configures macOS workspace/mouse-ignore flags, emits show/click/clos
   win.ipc.emit(MACOS_NOTIFICATION_PANEL_IPC.click, {}, cardId);
   assert.deepEqual(events, ['show', 'click']);
   assert.equal(manager.activeCount(), 0);
+  assert.equal(win.isVisible(), false);
+
+  // Subsequent notification after panelReady reveals immediately without waiting for another ready IPC.
+  const second = manager.createNotification({ title: 'Lead', body: 'Second notice' });
+  second.show();
+  assert.equal(win.isVisible(), true);
+  second.close();
   assert.equal(win.isVisible(), false);
 
   manager.dispose();
@@ -232,6 +241,11 @@ test('panel caps stacked cards at MAX_CARDS and forwards Web Audio chime payload
   assert.equal(await manager.playChime({ volume: 80 }), 'played');
   const chimeMsg = win.sent.filter((m) => m.channel === MACOS_NOTIFICATION_PANEL_IPC.chime).at(-1);
   assert.deepEqual(chimeMsg.args[0], { ok: false, volume: 80 });
+
+  // Explicit ok: true (e.g., sound preview) overrides a previous error tone.
+  assert.equal(await manager.playChime({ ok: true, volume: 75 }), 'played');
+  const previewChimeMsg = win.sent.filter((m) => m.channel === MACOS_NOTIFICATION_PANEL_IPC.chime).at(-1);
+  assert.deepEqual(previewChimeMsg.args[0], { ok: true, volume: 75 });
 
   manager.dispose();
 });

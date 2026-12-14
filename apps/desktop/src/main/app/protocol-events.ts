@@ -38,7 +38,7 @@ export function configureBrowserApprovalHooks(options: {
   getDiagnostics: () => DesktopDiagnostics | null;
   trayIconPath: () => string | null;
   liveNotifications: Set<unknown>;
-  playNotificationSound: (volume?: number) => Promise<string>;
+  playNotificationSound: (volume?: number, options?: { ok?: boolean }) => Promise<string>;
   getMacNotificationPanel?: () => MacNotificationPanelManager | null;
   useMacNotificationPanel?: () => boolean;
 }): void {
@@ -103,7 +103,8 @@ export function configureBrowserApprovalHooks(options: {
         options.liveNotifications.delete(notification);
         throw error;
       }
-      if (process.platform === 'win32' || panel) void options.playNotificationSound().catch(() => undefined);
+      if (process.platform === 'win32' || panel)
+        void options.playNotificationSound(undefined, { ok: true }).catch(() => undefined);
     },
   });
 }

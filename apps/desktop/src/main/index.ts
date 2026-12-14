@@ -660,12 +660,12 @@ const getMacNotificationPanel = (): MacNotificationPanelManager | null => {
   macNotificationPanel ??= createElectronMacNotificationPanel({ translate: (key) => nativeT(key) });
   return macNotificationPanel;
 };
-const playNotificationSound = async (volume?: number): Promise<string> => {
+const playNotificationSound = async (volume?: number, options?: { ok?: boolean }): Promise<string> => {
   const effectiveVolume = typeof volume === 'number' ? volume : notificationVolume;
   if (effectiveVolume === 0) return 'suppressed:volume-muted';
   if (useMacNotificationPanel()) {
     const panel = getMacNotificationPanel();
-    return panel ? panel.playChime({ volume: effectiveVolume }) : 'unsupported';
+    return panel ? panel.playChime({ volume: effectiveVolume, ...(options?.ok !== undefined ? { ok: options.ok } : {}) }) : 'unsupported';
   }
   if (process.platform !== 'win32') return 'unsupported';
   return playWindowsNotificationSound(

@@ -506,8 +506,10 @@ export function createMacNotificationPanelManager(deps: MacNotificationPanelDeps
           cards.push(card);
           const win = ensureWindow();
           win.setBounds(macNotificationPanelBounds(deps.getDisplayWorkArea()));
-          pushState();
-          win.showInactive();
+          if (panelReady) {
+            pushState();
+            win.showInactive();
+          }
           armCardTimer(card);
           emitter.emit('show');
         },

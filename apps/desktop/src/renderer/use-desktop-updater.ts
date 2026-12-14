@@ -104,12 +104,16 @@ export function useDesktopUpdater(invoke: Invoke) {
   }, [state.status]);
   const closeDialog = useCallback(() => setDialogOpen(false), []);
   // The dialog stays up when the install is held back for the user to confirm;
-  // a started install leaves `ready`, which closes it.
+  // a started install leaves `ready`, and unsigned macOS manual download closes it
+  // once the releases page has been opened.
   const install = useCallback(
     (confirmed?: boolean) => {
       void invoke(async () => {
         const next = await window.easyhubDesktop.showDesktopUpdate(confirmed === true);
         setState(next);
+        if (next.status === 'ready' && next.manualDownloadUrl) {
+          setDialogOpen(false);
+        }
       });
     },
     [invoke, setState]

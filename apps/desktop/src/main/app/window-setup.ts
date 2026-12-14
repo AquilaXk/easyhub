@@ -74,7 +74,7 @@ export interface WindowSetupContext {
   launchRecordWriteFailure: (error: unknown) => void;
   getLaunchFollowsUpdate: () => Promise<boolean> | null;
   getLocalCoreConfirmation: () => (() => Promise<void>) | undefined;
-  playNotificationSound: () => Promise<string>;
+  playNotificationSound: (volume?: number, options?: { ok?: boolean }) => Promise<string>;
   useMacNotificationPanel?: () => boolean;
   desktopWindowHeldHidden: boolean;
   writeBootDiagnostic: (event: string, data: Record<string, unknown>) => void;
@@ -141,7 +141,7 @@ function installWindowIpc(
     // The updater and the notification sound are this PC's: a server window
     // gets neither (its channels are refused by the feature gates).
     ...(local && (process.platform === 'win32' || ctx.useMacNotificationPanel?.())
-      ? { previewNotificationSound: ctx.playNotificationSound }
+      ? { previewNotificationSound: () => ctx.playNotificationSound(undefined, { ok: true }) }
       : {}),
     ...(local ? { updater: desktopUpdater } : {}),
     // This PC's settings, Browser Use, Computer Use and phone access exist only

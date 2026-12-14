@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { writeJsonAtomicAsync } from '../../../../src/runtime/shared/atomic-file.mjs';
 import type { DesktopUpdaterState } from '../shared/contract';
 import { flushEditorBackups } from './editor-backup-flush';
-import { detectMacCodeSignature } from './macos-code-signature';
+import { primeMacCodeSignature } from './macos-code-signature';
 import {
   createUpdaterController,
   startUnattendedInstall,
@@ -148,7 +148,7 @@ export function startAutoUpdater(
     }
     const macSignature =
       process.platform === 'darwin'
-        ? await detectMacCodeSignature({
+        ? await primeMacCodeSignature({
             platform: process.platform,
             isPackaged: app.isPackaged,
             execPath: process.execPath,
@@ -180,7 +180,9 @@ export function startAutoUpdater(
               ? downloaded.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0)
               : [];
             const zipFile = files.find((filePath) => filePath.toLowerCase().endsWith('.zip'));
-            if (!zipFile) return;
+            if (!zipFile) {
+              throw new Error(`Downloaded ${macArch} update archive path is missing for sha512 verification.`);
+            }
             const ok = await verifyFileSha512(zipFile, expected.sha512);
             if (!ok) {
               throw new Error(`Downloaded ${macArch} update archive failed sha512 verification.`);

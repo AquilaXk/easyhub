@@ -12,11 +12,17 @@ import { playWebAudioChime } from '../shared/notification-chime';
 // click/dismiss IPC, and Web Audio sine-wave chime playback.
 
 let hovering = false;
+let lastPointer: { x: number; y: number } | null = null;
 
 function reportHover(next: boolean): void {
   if (hovering === next) return;
   hovering = next;
   ipcRenderer.send(MACOS_NOTIFICATION_PANEL_IPC.hover, next);
+}
+
+function updateHoverFromPoint(clientX: number, clientY: number): void {
+  const target = document.elementFromPoint(clientX, clientY);
+  reportHover(Boolean(target?.closest('.notice-card')));
 }
 
 function renderCard(card: MacNotificationCardPayload): HTMLElement {
@@ -71,24 +77,37 @@ function applyState(state: MacNotificationPanelState): void {
   const stack = document.getElementById('notice-stack');
   if (!stack) return;
   stack.replaceChildren(...state.cards.map(renderCard));
-  if (state.cards.length === 0) reportHover(false);
+  if (state.cards.length === 0) {
+    lastPointer = null;
+    reportHover(false);
+    return;
+  }
+  if (lastPointer) {
+    // Re-evaluate hit-testing after card mutations so dismissing/evicting a card under a
+    // stationary cursor immediately restores click-through and auto-dismiss timers.
+    updateHoverFromPoint(lastPointer.x, lastPointer.y);
+  } else {
+    reportHover(false);
+  }
 }
 
 window.addEventListener('DOMContentLoaded', () => {
-  const updateHoverFromPoint = (clientX: number, clientY: number) => {
-    const target = document.elementFromPoint(clientX, clientY);
-    reportHover(Boolean(target?.closest('.notice-card')));
-  };
-
   window.addEventListener(
     'mousemove',
     (event) => {
+      lastPointer = { x: event.clientX, y: event.clientY };
       updateHoverFromPoint(event.clientX, event.clientY);
     },
     { passive: true }
   );
-  document.addEventListener('mouseleave', () => reportHover(false));
-  window.addEventListener('blur', () => reportHover(false));
+  document.addEventListener('mouseleave', () => {
+    lastPointer = null;
+    reportHover(false);
+  });
+  window.addEventListener('blur', () => {
+    lastPointer = null;
+    reportHover(false);
+  });
 
   ipcRenderer.on(MACOS_NOTIFICATION_PANEL_IPC.state, (_event, state: MacNotificationPanelState) => {
     if (!state || !Array.isArray(state.cards)) return;
