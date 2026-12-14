@@ -15,8 +15,8 @@ pub const KITTY_CHUNK_SIZE: usize = 4096;
 // WHY: bounds encoded terminal writes to avoid multi-megabyte TTY stalls and memory spikes.
 pub const MAX_INLINE_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 
-// WHY: fail-closed cap on Kitty APC chunks per image (4 MiB base64 is 1366 chunks of 4096B).
-pub const MAX_INLINE_IMAGE_CHUNKS: usize = 1536;
+// WHY: fail-closed cap on Kitty APC chunks per image (exact ceiling for 4 MiB base64 in 4096B chunks).
+pub const MAX_INLINE_IMAGE_CHUNKS: usize = 1366;
 
 // WHY: bounds image pixel width and height against malformed headers or extreme scaling.
 pub const MAX_INLINE_IMAGE_DIMENSION: u32 = 16_384;
@@ -55,6 +55,7 @@ pub enum InlineImageError {
     TooManyChunks { chunks: usize, max: usize },
     InvalidCells { cols: Option<u16>, rows: Option<u16>, max: u16 },
     DimensionOutOfBounds { width: u32, height: u32, max: u32 },
+    MalformedHeader,
     UnsupportedFormat,
     InvalidName,
 }
@@ -69,6 +70,7 @@ impl fmt::Display for InlineImageError {
             InlineImageError::DimensionOutOfBounds { width, height, max } => {
                 write!(f, "inline image dimensions {width}x{height} out of bounds (1..={max})")
             }
+            InlineImageError::MalformedHeader => f.write_str("inline image header is truncated or malformed"),
             InlineImageError::UnsupportedFormat => f.write_str("inline image format is unsupported by this protocol"),
             InlineImageError::InvalidName => f.write_str("inline image filename is invalid"),
         }
@@ -138,6 +140,9 @@ pub fn detect_inline_image_protocol_with(env: Env<'_>) -> Option<InlineImageProt
 
     let term = env_value(env, "TERM");
     if env_set(env, "KITTY_WINDOW_ID")
+        || env_set(env, "GHOSTTY_RESOURCES_DIR")
+        || env_set(env, "WEZTERM_PANE")
+        || env_set(env, "WEZTERM_EXECUTABLE")
         || term.as_deref().is_some_and(|t| t.contains("kitty") || t == "xterm-ghostty")
         || matches!(term_program.as_deref(), Some("kitty" | "ghostty" | "WezTerm"))
     {
@@ -254,11 +259,11 @@ fn sniff_jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
 }
 
 fn sniff_webp_dimensions(data: &[u8]) -> Option<(u32, u32)> {
-    if data.len() < 30 {
+    if data.len() < 25 {
         return None;
     }
     match &data[12..16] {
-        b"VP8X" => {
+        b"VP8X" if data.len() >= 30 => {
             let width = 1 + (u32::from(data[24]) | (u32::from(data[25]) << 8) | (u32::from(data[26]) << 16));
             let height = 1 + (u32::from(data[27]) | (u32::from(data[28]) << 8) | (u32::from(data[29]) << 16));
             Some((width, height))
@@ -269,7 +274,7 @@ fn sniff_webp_dimensions(data: &[u8]) -> Option<(u32, u32)> {
             let height = ((bits >> 14) & 0x3FFF) + 1;
             Some((width, height))
         }
-        b"VP8 " if data[23] == 0x9D && data[24] == 0x01 && data[25] == 0x2A => {
+        b"VP8 " if data.len() >= 30 && (data[20] & 1) == 0 && data[23] == 0x9D && data[24] == 0x01 && data[25] == 0x2A => {
             let width = u32::from(u16::from_le_bytes([data[26], data[27]]) & 0x3FFF);
             let height = u32::from(u16::from_le_bytes([data[28], data[29]]) & 0x3FFF);
             Some((width, height))
@@ -288,6 +293,9 @@ fn validate_common(data: &[u8], options: &InlineImageOptions<'_>) -> Result<Inli
     if options.cols.is_some_and(|c| c == 0 || c > MAX_INLINE_IMAGE_CELLS) || options.rows.is_some_and(|r| r == 0 || r > MAX_INLINE_IMAGE_CELLS) {
         return Err(InlineImageError::InvalidCells { cols: options.cols, rows: options.rows, max: MAX_INLINE_IMAGE_CELLS });
     }
+    if let Some(name) = options.name {
+        validate_name(name)?;
+    }
     let format = sniff_image_format(data).ok_or(InlineImageError::UnsupportedFormat)?;
 
     if let (Some(w), Some(h)) = (options.width_px, options.height_px)
@@ -305,9 +313,9 @@ fn validate_common(data: &[u8], options: &InlineImageOptions<'_>) -> Result<Inli
     {
         return Err(InlineImageError::DimensionOutOfBounds { width: options.width_px.unwrap_or(1), height: h, max: MAX_INLINE_IMAGE_DIMENSION });
     }
-    if let Some((w, h)) = sniff_image_dimensions(data)
-        && (w == 0 || h == 0 || w > MAX_INLINE_IMAGE_DIMENSION || h > MAX_INLINE_IMAGE_DIMENSION)
-    {
+    // Fail closed if the container header is truncated or malformed so dimension limits cannot be bypassed.
+    let (w, h) = sniff_image_dimensions(data).ok_or(InlineImageError::MalformedHeader)?;
+    if w == 0 || h == 0 || w > MAX_INLINE_IMAGE_DIMENSION || h > MAX_INLINE_IMAGE_DIMENSION {
         return Err(InlineImageError::DimensionOutOfBounds { width: w, height: h, max: MAX_INLINE_IMAGE_DIMENSION });
     }
     Ok(format)
@@ -323,10 +331,7 @@ fn validate_name(name: &str) -> Result<(), InlineImageError> {
     Ok(())
 }
 
-/// Encodes a PNG payload using the Kitty Graphics Protocol (`ESC _ G ... ESC \`), split into 4096-byte base64 chunks.
-///
-/// Non-PNG payloads are rejected fail-closed (`f=100` in Kitty Graphics accepts PNG only).
-pub fn encode_kitty_image(data: &[u8], options: &InlineImageOptions<'_>) -> Result<String, InlineImageError> {
+fn encode_kitty_image_bounded(data: &[u8], options: &InlineImageOptions<'_>, max_chunks: usize) -> Result<String, InlineImageError> {
     let format = validate_common(data, options)?;
     if format != InlineImageFormat::Png {
         return Err(InlineImageError::UnsupportedFormat);
@@ -334,8 +339,8 @@ pub fn encode_kitty_image(data: &[u8], options: &InlineImageOptions<'_>) -> Resu
 
     let b64 = base64::engine::general_purpose::STANDARD.encode(data);
     let total_chunks = b64.len().div_ceil(KITTY_CHUNK_SIZE);
-    if total_chunks > MAX_INLINE_IMAGE_CHUNKS {
-        return Err(InlineImageError::TooManyChunks { chunks: total_chunks, max: MAX_INLINE_IMAGE_CHUNKS });
+    if total_chunks > max_chunks {
+        return Err(InlineImageError::TooManyChunks { chunks: total_chunks, max: max_chunks });
     }
 
     let mut header = String::from("a=T,f=100,q=2");
@@ -360,20 +365,30 @@ pub fn encode_kitty_image(data: &[u8], options: &InlineImageOptions<'_>) -> Resu
     Ok(out)
 }
 
+/// Encodes a PNG payload using the Kitty Graphics Protocol (`ESC _ G ... ESC \`), split into 4096-byte base64 chunks.
+///
+/// Non-PNG payloads are rejected fail-closed (`f=100` in Kitty Graphics accepts PNG only).
+pub fn encode_kitty_image(data: &[u8], options: &InlineImageOptions<'_>) -> Result<String, InlineImageError> {
+    encode_kitty_image_bounded(data, options, MAX_INLINE_IMAGE_CHUNKS)
+}
+
 /// Encodes an image payload using the iTerm2 Inline Images Protocol (`ESC ] 1337 ; File=... BEL`).
 pub fn encode_iterm2_image(data: &[u8], options: &InlineImageOptions<'_>) -> Result<String, InlineImageError> {
     let _format = validate_common(data, options)?;
     let mut params = format!("inline=1;size={}", data.len());
     if let Some(name) = options.name {
-        validate_name(name)?;
         let b64_name = base64::engine::general_purpose::STANDARD.encode(name.as_bytes());
         params.push_str(&format!(";name={b64_name}"));
     }
     if let Some(cols) = options.cols {
         params.push_str(&format!(";width={cols}"));
+    } else if let Some(width_px) = options.width_px {
+        params.push_str(&format!(";width={width_px}px"));
     }
     if let Some(rows) = options.rows {
         params.push_str(&format!(";height={rows}"));
+    } else if let Some(height_px) = options.height_px {
+        params.push_str(&format!(";height={height_px}px"));
     }
     if !options.preserve_aspect_ratio {
         params.push_str(";preserveAspectRatio=0");
@@ -433,6 +448,14 @@ mod tests {
         assert_eq!(detect_inline_image_protocol_with(&env_of(&[("TERM", "xterm-ghostty")])), Some(InlineImageProtocol::Kitty));
         assert_eq!(detect_inline_image_protocol_with(&env_of(&[("TERM_PROGRAM", "ghostty")])), Some(InlineImageProtocol::Kitty));
         assert_eq!(detect_inline_image_protocol_with(&env_of(&[("TERM_PROGRAM", "WezTerm")])), Some(InlineImageProtocol::Kitty));
+        assert_eq!(
+            detect_inline_image_protocol_with(&env_of(&[("TERM", "tmux-256color"), ("TERM_PROGRAM", "tmux"), ("GHOSTTY_RESOURCES_DIR", "/app")])),
+            Some(InlineImageProtocol::Kitty)
+        );
+        assert_eq!(
+            detect_inline_image_protocol_with(&env_of(&[("TERM", "tmux-256color"), ("TERM_PROGRAM", "tmux"), ("WEZTERM_PANE", "1")])),
+            Some(InlineImageProtocol::Kitty)
+        );
         assert_eq!(detect_inline_image_protocol_with(&env_of(&[("TERM_PROGRAM", "iTerm.app")])), Some(InlineImageProtocol::ITerm2));
         assert_eq!(detect_inline_image_protocol_with(&env_of(&[("ITERM_SESSION_ID", "w0t0p0")])), Some(InlineImageProtocol::ITerm2));
         assert_eq!(detect_inline_image_protocol_with(&env_of(&[("LC_TERMINAL", "iTerm2")])), Some(InlineImageProtocol::ITerm2));
@@ -499,6 +522,10 @@ mod tests {
         let tmux_seq = encode_iterm2_image(&gif, &InlineImageOptions { tmux_passthrough: true, ..opts }).unwrap();
         assert!(tmux_seq.starts_with("\x1bPtmux;\x1b\x1b]1337;File="));
         assert!(tmux_seq.ends_with("\x07\x1b\\"));
+
+        // Explicit pixel dimensions are emitted as `Npx` when cell dimensions are omitted.
+        let px_seq = encode_iterm2_image(&gif, &InlineImageOptions { width_px: Some(120), height_px: Some(80), ..Default::default() }).unwrap();
+        assert!(px_seq.contains(";width=120px;height=80px:"), "{px_seq}");
     }
 
     #[test]
@@ -506,6 +533,23 @@ mod tests {
         let valid_png = fake_png(10, 10, 0);
         assert_eq!(encode_kitty_image(&[], &InlineImageOptions::default()), Err(InlineImageError::EmptyData));
         assert_eq!(encode_iterm2_image(&[], &InlineImageOptions::default()), Err(InlineImageError::EmptyData));
+
+        // Truncated PNG/GIF/WebP headers fail closed instead of bypassing dimension bounds.
+        assert_eq!(encode_kitty_image(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x00", &InlineImageOptions::default()), Err(InlineImageError::MalformedHeader));
+        assert_eq!(encode_iterm2_image(b"GIF89a", &InlineImageOptions::default()), Err(InlineImageError::MalformedHeader));
+
+        // Valid 25-byte VP8L WebP header is sniffed and accepted.
+        let mut vp8l = Vec::from(*b"RIFF\x11\x00\x00\x00WEBPVP8L\x05\x00\x00\x00\x2f");
+        // width=16 (15), height=8 (7) -> bits = 15 | (7 << 14).
+        let bits: u32 = 15 | (7 << 14);
+        vp8l.extend_from_slice(&bits.to_le_bytes());
+        assert_eq!(vp8l.len(), 25);
+        assert_eq!(sniff_image_dimensions(&vp8l), Some((16, 8)));
+        assert!(encode_iterm2_image(&vp8l, &InlineImageOptions::default()).is_ok());
+
+        // Chunk limit fails closed.
+        let multi_png = fake_png(16, 16, 4000);
+        assert_eq!(encode_kitty_image_bounded(&multi_png, &InlineImageOptions::default(), 1), Err(InlineImageError::TooManyChunks { chunks: 2, max: 1 }));
 
         let oversized = fake_png(10, 10, MAX_INLINE_IMAGE_BYTES - 24 + 1);
         assert_eq!(

@@ -82,7 +82,10 @@ impl<W: Write> FrameWriter<W> {
 
     /// Whether OSC 8 hyperlinks are emitted (off when the host terminal or tmux client does not forward OSC 8).
     pub fn set_hyperlinks(&mut self, on: bool) {
-        self.hyperlinks = on;
+        if self.hyperlinks != on {
+            self.hyperlinks = on;
+            self.clear_next = true;
+        }
     }
 
     pub fn hyperlinks(&self) -> bool {
