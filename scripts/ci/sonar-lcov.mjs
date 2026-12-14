@@ -37,6 +37,7 @@ const EXCLUDED_DIRS = new Set([
 const EXCLUDED_PREFIXES = [
   'benchmarks/',
   'native/core/vendor/',
+  'packages/protocol/src/',
   'apps/desktop/src/renderer/locales/',
   'changelog/',
   'docs-site/src/content/',
