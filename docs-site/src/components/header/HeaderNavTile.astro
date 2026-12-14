@@ -1,0 +1,60 @@
+---
+interface Props {
+	glyph: string;
+}
+
+const { glyph } = Astro.props;
+---
+
+<span class="nav-tile" aria-hidden="true">
+	<svg
+		viewBox="0 0 24 24"
+		fill="none"
+		stroke="currentColor"
+		stroke-width="1.8"
+		stroke-linecap="round"
+		stroke-linejoin="round"
+	>
+		<path d={glyph} />
+	</svg>
+</span>
+
+<style>
+	.nav-tile {
+		display: inline-flex;
+		flex: none;
+		align-items: center;
+		justify-content: center;
+		width: 2.125rem;
+		height: 2.125rem;
+		border-radius: 0.625rem;
+		color: var(--sl-color-white);
+		background: color-mix(in srgb, var(--sl-color-white) 6%, transparent);
+		box-shadow:
+			inset 0 0 0 1px color-mix(in srgb, var(--sl-color-white) 10%, transparent),
+			inset 0 1px 0 0 color-mix(in srgb, var(--sl-color-white) 8%, transparent);
+		transition:
+			background-color 0.25s cubic-bezier(0.22, 1, 0.36, 1),
+			color 0.25s cubic-bezier(0.22, 1, 0.36, 1),
+			box-shadow 0.25s cubic-bezier(0.22, 1, 0.36, 1);
+	}
+
+	.nav-tile svg {
+		width: 1rem;
+		height: 1rem;
+		stroke-width: 1.7;
+	}
+
+	:global(a:hover) > .nav-tile,
+	:global(a:focus-visible) > .nav-tile {
+		background: var(--sl-color-white);
+		color: var(--sl-color-black);
+		box-shadow: 0 4px 12px -4px rgba(0, 0, 0, 0.35);
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		.nav-tile {
+			transition: none !important;
+		}
+	}
+</style>

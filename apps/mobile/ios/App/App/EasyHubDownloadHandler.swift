@@ -1,3 +1,4 @@
+import Capacitor
 import UIKit
 import WebKit
 

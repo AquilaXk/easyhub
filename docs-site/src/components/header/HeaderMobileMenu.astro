@@ -1,4 +1,5 @@
 ---
+import HeaderNavTile from './HeaderNavTile.astro';
 import HeaderThemeToggle from './HeaderThemeToggle.astro';
 import type { NavSection } from './nav-data';
 
@@ -39,11 +40,7 @@ const { quickStartLink, navSections } = Astro.props;
 						{section.entries.map((entry) => (
 							<li>
 								<a href={entry.href}>
-									<span class="nav-tile" aria-hidden="true">
-										<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-											<path d={entry.glyph} />
-										</svg>
-									</span>
+									<HeaderNavTile glyph={entry.glyph} />
 									{entry.label}
 								</a>
 							</li>

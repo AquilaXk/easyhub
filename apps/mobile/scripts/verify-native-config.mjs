@@ -39,6 +39,10 @@ for (const name of [
   'NativePushCrypto',
   'EasyHubFileSave',
   'FileSaveSessions',
+  'FileSaveStorage',
+  'FileSaveSharer',
+  'AppUpdateReleaseLookup',
+  'AppUpdateVerifier',
 ]) {
   check(existsSync(join(root, `android/app/src/main/java/io/easyhub/app/${name}.java`)), `android ${name}.java`);
 }
@@ -70,6 +74,9 @@ for (const id of used) check(defined.has(id), `pbxproj references undefined obje
 check(pbx.split('{').length === pbx.split('}').length, 'pbxproj braces balance');
 for (const file of [
   'App/EasyHubNativeBridge.swift',
+  'App/EasyHubOriginPolicy.swift',
+  'App/EasyHubDownloadHandler.swift',
+  'App/EasyHubPendingActions.swift',
   'App/EasyHubViewController.swift',
   'App/AppDelegate.swift',
   'Shared/NativePushCrypto.swift',
@@ -283,8 +290,11 @@ check(
   swiftBridge.includes('decidePolicyFor') && viewController.includes('EasyHubNavigationDelegate'),
   'ios navigation guard'
 );
+const swiftPendingActions = read('ios/App/App/EasyHubPendingActions.swift');
 check(
-  !swiftBridge.includes('"takePendingAction"') && !swiftBridge.includes('func takePendingAction'),
+  !swiftBridge.includes('"takePendingAction"') &&
+    !swiftBridge.includes('func takePendingAction') &&
+    !swiftPendingActions.includes('func takePendingAction'),
   'ios retires cross-host takePendingAction'
 );
 const policyCases = JSON.parse(read('test-vectors/origin-policy.json'));

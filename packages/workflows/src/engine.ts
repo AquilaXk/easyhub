@@ -150,7 +150,7 @@ export class WorkflowEngine {
     }
 
     const node = ir.states[instance.currentState];
-    if (!node || node.kind !== 'wait_event') {
+    if (node?.kind !== 'wait_event') {
       throw new WorkflowError(
         'RUNTIME_ERROR',
         `Instance "${subjectKey}" state "${instance.currentState}" is not wait_event`
@@ -207,7 +207,7 @@ export class WorkflowEngine {
           return toSnapshot(instance);
         }
         const node = ir.states[instance.currentState];
-        if (!node || node.kind !== 'delay') {
+        if (node?.kind !== 'delay') {
           throw new WorkflowError('RUNTIME_ERROR', `State "${instance.currentState}" is not a delay state`);
         }
         this.recordTransition(instance, node.id, node.target, nowMs);
@@ -223,7 +223,7 @@ export class WorkflowEngine {
           return toSnapshot(instance);
         }
         const node = ir.states[instance.currentState];
-        if (!node || node.kind !== 'wait_event' || !node.timeoutTarget) {
+        if (node?.kind !== 'wait_event' || !node.timeoutTarget) {
           return toSnapshot(instance);
         }
         this.recordTransition(instance, node.id, node.timeoutTarget, nowMs, '$timeout');

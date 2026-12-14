@@ -11,7 +11,6 @@ import HeaderDesktopNav from './header/HeaderDesktopNav.astro';
 import HeaderMobileMenu from './header/HeaderMobileMenu.astro';
 import HeaderThemeToggle from './header/HeaderThemeToggle.astro';
 import { buildHeaderNavigation } from './header/nav-data';
-import './header/nav-tile.css';
 
 const isSplashPage = Astro.locals.starlightRoute.entry.data.template === 'splash';
 const baseUrl = import.meta.env.BASE_URL.replace(/\/?$/, '/');
