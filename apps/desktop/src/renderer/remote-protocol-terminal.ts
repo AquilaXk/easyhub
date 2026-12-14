@@ -219,7 +219,10 @@ export function followTerminalOutput(
     const named = terminalOf(row.terminal);
     const order = named ? compare(named, held) : undefined;
     if (!named || order === undefined || order < 0) return;
-    if (row.running === false) return forget(id);
+    if (row.running === false) {
+      forget(id);
+      return;
+    }
     if (order > 0) tab.terminal = { id: named };
     tab.terminal.listed = true;
   };
@@ -237,7 +240,10 @@ export function followTerminalOutput(
     hold(id: string, terminal?: unknown) {
       if (!id) return;
       let tab = tabs.get(id);
-      if (!tab) tabs.set(id, (tab = { terminal: {} }));
+      if (!tab) {
+        tab = { terminal: {} };
+        tabs.set(id, tab);
+      }
       follow(id, tab, terminalOf(terminal));
     },
     forget,

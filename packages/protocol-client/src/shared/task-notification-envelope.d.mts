@@ -1,3 +1,9 @@
+export {
+  backgroundTaskHeaderStatus,
+  isBracketedShellNotificationEnvelope,
+  isInternalRuntimeNotificationText,
+} from './tool-execution-contract.mjs';
+
 export interface ParsedTaskNotification {
   taskId: string;
   tag: string;
@@ -32,7 +38,7 @@ export function parseTaskNotification(text: unknown): ParsedTaskNotification | n
 export function taskNotificationHasBody(text: unknown): boolean;
 export function taskNotificationId(text: unknown): string;
 export function renderShellCompletionEnvelope(options?: Record<string, unknown>): string;
-export function renderShellCompletionNotice(options?: Record<string, unknown>): string;
+export function renderShellCompletionNotice(options: Record<string, unknown>): string;
 export function shellCompletionInstruction(options?: {
   jobId?: string;
   status?: string;

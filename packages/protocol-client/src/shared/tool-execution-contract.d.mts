@@ -27,4 +27,4 @@ export function modelVisibleToolCompletionMessage(
   text: unknown,
   meta?: Record<string, unknown>
 ): Record<string, unknown> | null;
-export function notifyToolCompletion(options: Record<string, unknown>): void;
+export function notifyToolCompletion(options?: Record<string, unknown>): void;
