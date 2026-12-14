@@ -27,14 +27,14 @@ pub trait Native: Send + 'static {
 type Hwnd = isize;
 
 #[link(name = "user32", kind = "raw-dylib")]
-extern "system" {
+unsafe extern "system" {
     fn GetForegroundWindow() -> Hwnd;
     fn GetWindowThreadProcessId(hwnd: Hwnd, process_id: *mut u32) -> u32;
     fn LockSetForegroundWindow(code: u32) -> i32;
 }
 
 #[link(name = "kernel32", kind = "raw-dylib")]
-extern "system" {
+unsafe extern "system" {
     fn QueryPerformanceCounter(count: *mut i64) -> i32;
     fn QueryPerformanceFrequency(frequency: *mut i64) -> i32;
 }

@@ -39,7 +39,6 @@ export function useEditorActiveDocument({
   relPath: string;
   updateOutline(): Promise<void>;
 }) {
-  // biome-ignore lint/correctness/useExhaustiveDependencies: editorRef and editorLayoutSize are stable refs owned by the pane; only the listed values re-run the relayout.
   useLayoutEffect(() => {
     if (!active || !loaded) return;
     const editor = editorRef.current;
@@ -49,8 +48,7 @@ export function useEditorActiveDocument({
       layoutEditorToHost(editor, layoutHost);
     }
     if (autoFocus && focused && revealed && viewMode === 'source') editor?.focus();
-  }, [active, autoFocus, focused, layoutEditorToHost, loaded, revealed, viewMode]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: editorRef and onNavigationLocationRef are stable refs owned by the pane; only the listed values re-run the publish.
+  }, [active, autoFocus, editorLayoutSize, editorRef, focused, layoutEditorToHost, loaded, revealed, viewMode]);
   useEffect(() => {
     if (!modelUri) return;
     const model = editorRef.current?.getModel();
@@ -70,5 +68,5 @@ export function useEditorActiveDocument({
     } else {
       clearActiveEditorDocument(modelUri);
     }
-  }, [active, focused, modelUri, projectPath, relPath, updateOutline]);
+  }, [active, editorRef, focused, modelUri, onNavigationLocationRef, projectPath, relPath, updateOutline]);
 }

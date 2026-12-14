@@ -46,14 +46,14 @@ const WA_INACTIVE: usize = 0;
 const SUBCLASS_ID: usize = 0x4d49_4341; // 'MICA'
 
 #[link(name = "comctl32", kind = "raw-dylib")]
-extern "system" {
+unsafe extern "system" {
     fn SetWindowSubclass(hwnd: Hwnd, proc: SubclassProc, id: usize, data: usize) -> i32;
     fn RemoveWindowSubclass(hwnd: Hwnd, proc: SubclassProc, id: usize) -> i32;
     fn DefSubclassProc(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> isize;
 }
 
 #[link(name = "user32", kind = "raw-dylib")]
-extern "system" {
+unsafe extern "system" {
     fn IsIconic(hwnd: Hwnd) -> i32;
     fn IsWindow(hwnd: Hwnd) -> i32;
     fn DefWindowProcW(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> isize;
@@ -67,27 +67,29 @@ fn as_active(wparam: usize) -> usize {
 
 /// # Safety
 /// Invoked by Windows subclass dispatch with a valid `hwnd` and message arguments for `SUBCLASS_ID`.
-// SAFETY: all Win32 subclass and window-proc FFI calls receive the live `hwnd` provided by the OS callback.
 unsafe extern "system" fn keep_active(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize, _id: usize, _data: usize) -> isize {
-    match message {
-        // A minimized window's activation change goes through unchanged.
-        WM_NCACTIVATE if IsIconic(hwnd) == 0 => DefSubclassProc(hwnd, message, as_active(wparam), lparam),
-        WM_ACTIVATE if wparam & 0xffff == WA_INACTIVE => {
-            let result = DefSubclassProc(hwnd, message, wparam, lparam);
-            // Handling it may have minimized or destroyed the window.
-            if IsWindow(hwnd) != 0 && IsIconic(hwnd) == 0 {
-                // -1: the frame state changes without painting the native
-                // caption over the custom title bar.
-                DefWindowProcW(hwnd, WM_NCACTIVATE, 1, -1);
+    // SAFETY: all Win32 subclass and window-proc FFI calls receive the live `hwnd` provided by the OS callback.
+    unsafe {
+        match message {
+            // A minimized window's activation change goes through unchanged.
+            WM_NCACTIVATE if IsIconic(hwnd) == 0 => DefSubclassProc(hwnd, message, as_active(wparam), lparam),
+            WM_ACTIVATE if wparam & 0xffff == WA_INACTIVE => {
+                let result = DefSubclassProc(hwnd, message, wparam, lparam);
+                // Handling it may have minimized or destroyed the window.
+                if IsWindow(hwnd) != 0 && IsIconic(hwnd) == 0 {
+                    // -1: the frame state changes without painting the native
+                    // caption over the custom title bar.
+                    DefWindowProcW(hwnd, WM_NCACTIVATE, 1, -1);
+                }
+                result
             }
-            result
+            // Remove the subclass with the window's last message, then forward it.
+            WM_NCDESTROY => {
+                RemoveWindowSubclass(hwnd, keep_active, SUBCLASS_ID);
+                DefSubclassProc(hwnd, message, wparam, lparam)
+            }
+            _ => DefSubclassProc(hwnd, message, wparam, lparam),
         }
-        // Remove the subclass with the window's last message, then forward it.
-        WM_NCDESTROY => {
-            RemoveWindowSubclass(hwnd, keep_active, SUBCLASS_ID);
-            DefSubclassProc(hwnd, message, wparam, lparam)
-        }
-        _ => DefSubclassProc(hwnd, message, wparam, lparam),
     }
 }
 

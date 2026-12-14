@@ -46,7 +46,6 @@ export function useComposerIme({
   setCaretOffset: (offset: number) => void;
 }): RefObject<ComposerImeNewline> {
   const newlineRef = useRef<ComposerImeNewline>({ pending: null, done: false });
-  // biome-ignore lint/correctness/useExhaustiveDependencies: mounts listeners once on the textarea; refs and setters are stable and read at event time
   useEffect(() => {
     const element = textarea.current;
     if (!element) return undefined;
@@ -112,6 +111,6 @@ export function useComposerIme({
       element.removeEventListener('compositionend', onCompositionEnd);
       element.removeEventListener('beforeinput', onBeforeInput);
     };
-  }, []);
+  }, [composingRef, draftRef, setCaretOffset, setDraft, suppressImeLineBreakRef, textarea]);
   return newlineRef;
 }

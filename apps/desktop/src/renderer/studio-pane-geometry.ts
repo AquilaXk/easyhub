@@ -8,7 +8,6 @@ export function useStudioPaneObserver(
   studioRootRef: RefObject<HTMLDivElement | null>,
   setNarrowPane: (narrow: boolean) => void
 ) {
-  // biome-ignore lint/correctness/useExhaustiveDependencies: refs and the state setter are stable; the observer attaches once on mount
   useLayoutEffect(() => {
     const element = studioRootRef.current;
     if (!element) return undefined;
@@ -25,7 +24,7 @@ export function useStudioPaneObserver(
     return () => {
       observer.disconnect();
     };
-  }, []);
+  }, [setNarrowPane, studioRootRef]);
 }
 
 // Track the real grid width so rows stay flush when the window resizes.
@@ -38,7 +37,6 @@ export function useStudioGridWidth(
   setGridMotionReady: (ready: boolean) => void,
   setGridWidth: (width: number) => void
 ) {
-  // biome-ignore lint/correctness/useExhaustiveDependencies: refs and state setters are stable; the observer must only restart when `active` changes
   useLayoutEffect(() => {
     const element = gridRef.current;
     if (!active || !element) return undefined;
@@ -72,5 +70,5 @@ export function useStudioGridWidth(
         gridMotionFrame.current = null;
       }
     };
-  }, [active]);
+  }, [active, gridMotionFrame, gridRef, setGridMotionReady, setGridWidth]);
 }

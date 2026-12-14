@@ -70,7 +70,6 @@ function resumeCopy(card: ComposerQuotaCardModel, time: string, stopGuidance: st
 
 function useGuidanceOverflow(guideRef: RefObject<HTMLSpanElement | null>, watched: readonly unknown[]): boolean {
   const [hidden, setHidden] = useState(false);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the watched values change the guidance text, so the overflow must be re-measured.
   useEffect(() => {
     const guide = guideRef.current;
     if (!guide) return undefined;

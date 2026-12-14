@@ -62,8 +62,8 @@ export function screenSessionIds(window: ScreenWindow | null | undefined): strin
 }
 
 interface ScreenWindowContents {
-  on(event: string, listener: (...args: any[]) => void): unknown;
-  removeListener(event: string, listener: (...args: any[]) => void): unknown;
+  on(event: string, listener: (...args: never[]) => void): unknown;
+  removeListener(event: string, listener: (...args: never[]) => void): unknown;
 }
 
 interface ScreenWindowIpc {

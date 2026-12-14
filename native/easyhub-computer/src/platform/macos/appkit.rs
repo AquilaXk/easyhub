@@ -8,7 +8,7 @@ use objc2::{class, msg_send};
 use objc2_foundation::NSString;
 
 #[link(name = "AppKit", kind = "framework")]
-extern "C" {}
+unsafe extern "C" {}
 
 // SAFETY: these layouts are the C structs whose Objective-C encodings follow.
 unsafe impl Encode for CGPoint {

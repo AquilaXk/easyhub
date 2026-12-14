@@ -352,7 +352,8 @@ fn win32_code(error: &Error) -> u32 {
 /// `primary` must be a valid access token handle with `TOKEN_DUPLICATE` rights.
 unsafe fn token_is_admin_member(primary: HANDLE) -> bool {
     let mut impersonation = HANDLE::default();
-    if DuplicateToken(primary, SecurityImpersonation, &mut impersonation).is_err() {
+    // SAFETY: caller guarantees `primary` is a valid access token handle with `TOKEN_DUPLICATE` rights.
+    if unsafe { DuplicateToken(primary, SecurityImpersonation, &mut impersonation) }.is_err() {
         return false;
     }
     let Some(impersonation) = OwnedHandle::new(impersonation) else {
@@ -362,7 +363,8 @@ unsafe fn token_is_admin_member(primary: HANDLE) -> bool {
         return false;
     };
     let mut is_member = BOOL::default();
-    if CheckTokenMembership(Some(impersonation.get()), PSID(admins.as_mut_ptr().cast()), &mut is_member).is_err() {
+    // SAFETY: `impersonation` is a valid impersonation token and `admins` holds a valid SID buffer.
+    if unsafe { CheckTokenMembership(Some(impersonation.get()), PSID(admins.as_mut_ptr().cast()), &mut is_member) }.is_err() {
         return false;
     }
     is_member.as_bool()
@@ -375,13 +377,16 @@ unsafe fn token_is_admin_member(primary: HANDLE) -> bool {
 unsafe fn token_elevation_type(token: HANDLE) -> TOKEN_ELEVATION_TYPE {
     let mut elevation = TOKEN_ELEVATION_TYPE::default();
     let mut needed = 0u32;
-    let _ = GetTokenInformation(
-        token,
-        TokenElevationType,
-        Some(&mut elevation as *mut _ as *mut core::ffi::c_void),
-        std::mem::size_of::<TOKEN_ELEVATION_TYPE>() as u32,
-        &mut needed,
-    );
+    // SAFETY: caller guarantees `token` is a valid access token handle with `TOKEN_QUERY` rights; `elevation` is a valid out-pointer.
+    let _ = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevationType,
+            Some(&mut elevation as *mut _ as *mut core::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+            &mut needed,
+        )
+    };
     elevation
 }
 

@@ -2,7 +2,7 @@
 # Crate list and layering: SPEC §3.2. Edition 2024, one [[bin]] `easyhubd` in `easyhub-cli`.
 #
 # The existing native tools (native/easyhub-spawn, -patch, -graph, -computer,
-# -secure-desktop) are NOT members: each is a standalone edition-2021 package with its
+# -secure-desktop) are NOT members: each is a standalone edition-2024 package with its
 # own Cargo.lock, `--locked --manifest-path` CI/release builds and per-crate target/ dirs
 # (see .github/workflows/{spawn,patch,graph}-release.yml, release-gate.yml). The core links
 # the libraries of four of them through packages inside this root that build their sources

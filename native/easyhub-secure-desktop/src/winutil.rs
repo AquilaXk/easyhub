@@ -138,21 +138,24 @@ impl Drop for SecurityDescriptor {
 /// `token` must be a valid Win32 access token handle opened with at least `TOKEN_QUERY`.
 unsafe fn token_user_sid(token: HANDLE) -> windows::core::Result<String> {
     let mut needed = 0u32;
-    // First call sizes the buffer; it is expected to fail with
-    // ERROR_INSUFFICIENT_BUFFER, so its result is intentionally ignored.
-    let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
-    if needed == 0 {
-        return Err(windows::core::Error::from_thread());
-    }
-    let mut buffer = vec![0u8; needed as usize];
-    GetTokenInformation(token, TokenUser, Some(buffer.as_mut_ptr() as *mut _), needed, &mut needed)?;
+    // SAFETY: caller guarantees `token` is a valid Win32 access token handle opened with `TOKEN_QUERY`; `buffer` is sized by the first `GetTokenInformation` call and `string_sid` is freed with `LocalFree`.
+    unsafe {
+        // First call sizes the buffer; it is expected to fail with
+        // ERROR_INSUFFICIENT_BUFFER, so its result is intentionally ignored.
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            return Err(windows::core::Error::from_thread());
+        }
+        let mut buffer = vec![0u8; needed as usize];
+        GetTokenInformation(token, TokenUser, Some(buffer.as_mut_ptr() as *mut _), needed, &mut needed)?;
 
-    let token_user = &*(buffer.as_ptr() as *const TOKEN_USER);
-    let mut string_sid = PWSTR::null();
-    ConvertSidToStringSidW(token_user.User.Sid, &mut string_sid)?;
-    let sid = string_sid.to_string().map_err(|_| windows::core::Error::from_thread())?;
-    let _ = LocalFree(Some(HLOCAL(string_sid.0 as *mut _)));
-    Ok(sid)
+        let token_user = &*(buffer.as_ptr() as *const TOKEN_USER);
+        let mut string_sid = PWSTR::null();
+        ConvertSidToStringSidW(token_user.User.Sid, &mut string_sid)?;
+        let sid = string_sid.to_string().map_err(|_| windows::core::Error::from_thread())?;
+        let _ = LocalFree(Some(HLOCAL(string_sid.0 as *mut _)));
+        Ok(sid)
+    }
 }
 
 /// The string SID (`S-1-5-...`) of the user running this process. For an

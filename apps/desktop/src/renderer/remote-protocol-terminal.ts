@@ -28,7 +28,7 @@ import type { PhoneProtocolAdapter, PhoneProtocolHost } from './remote-shim-prot
 
 type Client = ProtocolClient<SessionFold>;
 /** A domain error says its text in `data.message` (the workspace's `ENOENT: ...`): that text is what Node's call threw. */
-const rpc = async (client: Client, method: string, params: unknown): Promise<any> => {
+const rpc = async (client: Client, method: string, params: unknown): Promise<unknown> => {
   try {
     return await (client.call as (m: string, p: unknown) => Promise<unknown>)(method, params);
   } catch (error) {
@@ -51,7 +51,8 @@ const hostDeviceOf = (host: PhoneProtocolHost): Promise<string> => {
   let device = hostDevices.get(host.ctx);
   if (!device) {
     device = rpc(host.client(), 'projectFs/statLocal', { paths: ['\\'] }).then((entries) => {
-      const root = String(entries?.[0]?.absolutePath ?? '');
+      const first = Array.isArray(entries) ? (entries[0] as { absolutePath?: unknown } | undefined) : undefined;
+      const root = String(first?.absolutePath ?? '');
       return /^[A-Za-z]:/.test(root) ? root.slice(0, 2) : root.replace(/\\+$/, '');
     });
     hostDevices.set(host.ctx, device);
@@ -243,7 +244,9 @@ export function followTerminalOutput(
     /** The `terminalTabs` section the store holds now; a row with `tab: false` is a size claim on an id with no tab. */
     listed(section: unknown) {
       list = Array.isArray(section)
-        ? new Map((section as ListedTab[]).filter((row) => row.tab !== false).map((row) => [String(row.id), row] as const))
+        ? new Map(
+            (section as ListedTab[]).filter((row) => row.tab !== false).map((row) => [String(row.id), row] as const)
+          )
         : undefined;
       for (const [id, tab] of tabs) judge(id, tab);
     },
@@ -335,7 +338,11 @@ function wire(host: PhoneProtocolHost, client: Client): () => void {
     const offEvents = client.on((event) => {
       if (event.type === 'status' && event.status.state === 'ready') output.ready();
       if (event.type !== 'notification') return;
-      const { method, params, feed } = event.notification as { method: string; params?: any; feed?: { id: string } };
+      const { method, params, feed } = event.notification as {
+        method: string;
+        params?: Record<string, unknown>;
+        feed?: { id: string };
+      };
       if (method === 'process/outputDelta' && feed?.id === LANE_FEED) {
         output.frame(String(params?.processHandle ?? ''), params);
       } else if (method === 'process/exited' && feed?.id === LANE_FEED) {
@@ -384,7 +391,7 @@ export const adapter: PhoneProtocolAdapter = {
     termEnsure: async ([id, cwd, shell], host) => {
       const { method, params } = terminalEnsureRequest(id, cwd, shell);
       const held = remembered.get(host.ctx);
-      const reply = await rpc(host.client(), method, params);
+      const reply = (await rpc(host.client(), method, params)) as Record<string, unknown>;
       if (held === remembered.get(host.ctx)) held?.remember(reply);
       // Which terminal it is, is the adapter's own: Node's answer carries none.
       const { terminal: _terminal, ...answer } = reply;
@@ -392,7 +399,9 @@ export const adapter: PhoneProtocolAdapter = {
     },
     termAttach: async ([id], host) => {
       const held = remembered.get(host.ctx);
-      const reply = await rpc(host.client(), 'terminal/attach', { tabId: requiredString(id, 'terminal id', 128) });
+      const reply = (await rpc(host.client(), 'terminal/attach', {
+        tabId: requiredString(id, 'terminal id', 128),
+      })) as Record<string, unknown> | null | undefined;
       if (reply == null) return null;
       if (held === remembered.get(host.ctx)) held?.remember(reply);
       // The output subscription and which terminal it is are the adapter's own: Node's answer carries neither.

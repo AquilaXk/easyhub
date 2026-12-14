@@ -106,7 +106,6 @@ function useRowOverflowDismiss({
       return true;
     },
   });
-  // biome-ignore lint/correctness/useExhaustiveDependencies: panel and subPanel are refs and setOpen a useState setter (all stable); listeners attach per open.
   useEffect(() => {
     if (!menuOpen) return undefined;
     queueMicrotask(() => panel.current?.querySelector<HTMLButtonElement>(ENABLED_MENU_ITEM_SELECTOR)?.focus());
@@ -119,7 +118,7 @@ function useRowOverflowDismiss({
       window.removeEventListener('resize', close);
       stopScrollDismiss();
     };
-  }, [menuOpen]);
+  }, [menuOpen, panel, setOpen, subPanel]);
 }
 
 /** Roving focus over the items of the panel (menu or submenu) the key was pressed in. */

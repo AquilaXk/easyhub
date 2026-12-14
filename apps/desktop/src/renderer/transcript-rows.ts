@@ -5,9 +5,10 @@ import { completionTone, isTakenOverTurnEnd } from './transcript-primitives';
 import { isVisibleTranscriptItem } from './transcript-row';
 import { streamingTextPaints } from './use-transcript-text-reveal';
 import { isLiveOnlyTranscriptRow } from '../../../../packages/protocol-client/src/rows.ts';
-// biome-ignore format: @ts-expect-error must precede the specifier
-// @ts-expect-error The shared runtime module is plain ESM and has no declaration file.
-import { isProcessRestartStatusText, isTranscriptCancelledStatusText } from '../../../../packages/protocol-client/src/shared/tool-execution-contract.mjs';
+import {
+  isProcessRestartStatusText,
+  isTranscriptCancelledStatusText,
+} from '../../../../packages/protocol-client/src/shared/tool-execution-contract.mjs';
 
 /** Where the turn end `items` close with is (-1: they close with none): their last item, or the one before it when the
  *  last is the reply that end names (`finalAssistantId`; an end can settle before its reply does). */

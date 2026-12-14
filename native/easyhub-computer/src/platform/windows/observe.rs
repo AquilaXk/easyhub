@@ -114,57 +114,61 @@ fn key_process(desktop: &impl Lookup) -> u32 {
 /// # Safety
 /// Invoked by Win32 as a `WH_MOUSE_LL` `HOOKPROC`; when `code >= 0`, `data` points to a valid `MSLLHOOKSTRUCT`.
 unsafe extern "system" fn on_mouse(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
-    if code >= 0 {
-        if let Some(source) = SOURCE.get() {
-            let event = &*(data.0 as *const MSLLHOOKSTRUCT);
-            let kind = message.0 as u32;
-            let own = event.flags & INJECTED_MOUSE != 0 && event.dwExtraInfo == source.marker;
-            let processes = if own { None } else { mouse_processes(kind, event.pt.x, event.pt.y, &Live) };
-            source.shared.record_event(own, event.time, true, processes.as_ref().map_or(&[], |found| found.as_slice()));
-            if !own {
-                // A button's down message holds it, its up message lets go.
-                let button = match kind {
-                    0x201 => Some((1, true)),
-                    0x202 => Some((1, false)),
-                    0x204 => Some((2, true)),
-                    0x205 => Some((2, false)),
-                    0x207 => Some((4, true)),
-                    0x208 => Some((4, false)),
-                    _ => None,
-                };
-                if let Some((slot, held)) = button {
-                    note_foreign(slot, held);
-                }
+    if code >= 0
+        && let Some(source) = SOURCE.get()
+    {
+        // SAFETY: Win32 guarantees `data` points to a valid `MSLLHOOKSTRUCT` when `code >= 0`.
+        let event = unsafe { &*(data.0 as *const MSLLHOOKSTRUCT) };
+        let kind = message.0 as u32;
+        let own = event.flags & INJECTED_MOUSE != 0 && event.dwExtraInfo == source.marker;
+        let processes = if own { None } else { mouse_processes(kind, event.pt.x, event.pt.y, &Live) };
+        source.shared.record_event(own, event.time, true, processes.as_ref().map_or(&[], |found| found.as_slice()));
+        if !own {
+            // A button's down message holds it, its up message lets go.
+            let button = match kind {
+                0x201 => Some((1, true)),
+                0x202 => Some((1, false)),
+                0x204 => Some((2, true)),
+                0x205 => Some((2, false)),
+                0x207 => Some((4, true)),
+                0x208 => Some((4, false)),
+                _ => None,
+            };
+            if let Some((slot, held)) = button {
+                note_foreign(slot, held);
             }
         }
     }
-    CallNextHookEx(None, code, message, data)
+    // SAFETY: forwards the hook notification to the next hook in the chain as required by `HOOKPROC`.
+    unsafe { CallNextHookEx(None, code, message, data) }
 }
 
 /// # Safety
 /// Invoked by Win32 as a `WH_KEYBOARD_LL` `HOOKPROC`; when `code >= 0`, `data` points to a valid `KBDLLHOOKSTRUCT`.
 unsafe extern "system" fn on_key(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
-    if code >= 0 {
-        if let Some(source) = SOURCE.get() {
-            let event = &*(data.0 as *const KBDLLHOOKSTRUCT);
-            let injected = event.flags.0 & INJECTED_KEY != 0;
-            if injected && unassigned(event.vkCode) {
-                // The system injects a reserved key while a packaged app takes
-                // the foreground; counting it as a person's input would block
-                // every restore of the person's focus. It still moves the
-                // system's input clock, so the ledger keeps pace with it.
-                source.shared.with_ledger(|ledger| ledger.record_neutral(event.time));
-            } else {
-                let own = injected && event.dwExtraInfo == source.marker;
-                let process = if own { 0 } else { key_process(&Live) };
-                source.shared.record_event(own, event.time, false, &[process]);
-                if !own {
-                    note_foreign(event.vkCode, event.flags.0 & KEY_UP == 0);
-                }
+    if code >= 0
+        && let Some(source) = SOURCE.get()
+    {
+        // SAFETY: Win32 guarantees `data` points to a valid `KBDLLHOOKSTRUCT` when `code >= 0`.
+        let event = unsafe { &*(data.0 as *const KBDLLHOOKSTRUCT) };
+        let injected = event.flags.0 & INJECTED_KEY != 0;
+        if injected && unassigned(event.vkCode) {
+            // The system injects a reserved key while a packaged app takes
+            // the foreground; counting it as a person's input would block
+            // every restore of the person's focus. It still moves the
+            // system's input clock, so the ledger keeps pace with it.
+            source.shared.with_ledger(|ledger| ledger.record_neutral(event.time));
+        } else {
+            let own = injected && event.dwExtraInfo == source.marker;
+            let process = if own { 0 } else { key_process(&Live) };
+            source.shared.record_event(own, event.time, false, &[process]);
+            if !own {
+                note_foreign(event.vkCode, event.flags.0 & KEY_UP == 0);
             }
         }
     }
-    CallNextHookEx(None, code, message, data)
+    // SAFETY: forwards the hook notification to the next hook in the chain as required by `HOOKPROC`.
+    unsafe { CallNextHookEx(None, code, message, data) }
 }
 
 /// InputTick (MixWin32.cs): the system's last-input clock.
@@ -254,7 +258,8 @@ impl Hooks {
     unsafe fn remove(&mut self, shared: &Shared) {
         shared.set_ready(false);
         for hook in [self.mouse.take(), self.keyboard.take()].into_iter().flatten() {
-            let _ = UnhookWindowsHookEx(hook);
+            // SAFETY: caller guarantees this runs on the thread that installed `hook`.
+            let _ = unsafe { UnhookWindowsHookEx(hook) };
         }
     }
 
@@ -264,17 +269,21 @@ impl Hooks {
     /// # Safety
     /// Must run on the dedicated hook thread whose message loop pumps low-level hooks.
     unsafe fn install(&mut self, shared: &Shared, initial: bool) {
-        self.remove(shared);
-        let module = GetModuleHandleW(None).ok().map(|module| module.into());
-        self.mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), module, 0).ok();
-        self.keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), module, 0).ok();
+        // SAFETY: caller guarantees this runs on the dedicated hook thread; `on_mouse`/`on_key` match `HOOKPROC`.
+        unsafe {
+            self.remove(shared);
+            let module = GetModuleHandleW(None).ok().map(|module| module.into());
+            self.mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), module, 0).ok();
+            self.keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), module, 0).ok();
+        }
         if !initial {
             shared.with_ledger(|ledger| ledger.latch());
         }
         if self.installed() {
             shared.set_ready(true);
         } else {
-            self.remove(shared);
+            // SAFETY: caller guarantees this runs on the dedicated hook thread.
+            unsafe { self.remove(shared) };
         }
     }
 }
@@ -289,7 +298,8 @@ unsafe fn account(shared: &Shared) {
     let matches = shared.with_ledger(|ledger| ledger.gap() || tick == Some(ledger.latest_tick()));
     if !matches {
         let mut pending = MSG::default();
-        let _ = PeekMessageW(&mut pending, None, 0, 0, PM_NOREMOVE);
+        // SAFETY: caller guarantees this runs on the dedicated hook thread with an initialized message queue.
+        let _ = unsafe { PeekMessageW(&mut pending, None, 0, 0, PM_NOREMOVE) };
         tick = input_tick();
     }
     shared.with_ledger(|ledger| match tick {
@@ -335,23 +345,31 @@ fn confirm_quiet(shared: &Shared, clock: &Instant) {
 unsafe fn run(shared: &Shared, hub: &Hub, started: std::sync::mpsc::Sender<()>) {
     let mut message = MSG::default();
     // The thread needs its queue before a reader may post to it.
-    let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+    // SAFETY: caller guarantees this is the dedicated Win32 hook thread; all Win32 hook/message calls run on this thread.
+    unsafe {
+        let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+    }
     let initial = input_tick();
     shared.with_ledger(|ledger| match initial {
         Some(tick) => ledger.record_neutral(tick),
         None => ledger.latch(),
     });
     let mut hooks = Hooks::default();
-    hooks.install(shared, true);
-    hub.thread.store(GetCurrentThreadId(), Ordering::SeqCst);
+    // SAFETY: running on the dedicated hook thread with an initialized message queue.
+    unsafe {
+        hooks.install(shared, true);
+        hub.thread.store(GetCurrentThreadId(), Ordering::SeqCst);
+    }
     let clock = Instant::now();
     let _ = started.send(());
     let mut timer = 0usize;
     let mut reinstalled_for_gap = false;
-    while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+    // SAFETY: message pump and timer/hook maintenance run exclusively on this dedicated hook thread.
+    while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
         let timer_tick = timer != 0 && message.message == WM_TIMER && message.hwnd.0.is_null() && message.wParam.0 == timer;
         if message.message == DRAIN {
-            account(shared);
+            // SAFETY: running on the dedicated hook thread with an initialized message queue.
+            unsafe { account(shared) };
             hub.answered.fetch_max(message.wParam.0, Ordering::SeqCst);
             hub.signal();
         }
@@ -362,23 +380,28 @@ unsafe fn run(shared: &Shared, hub: &Hub, started: std::sync::mpsc::Sender<()>) 
         if !hooks.installed() || (gap && !reinstalled_for_gap) {
             // Windows may stop calling a hook without telling its owner, so
             // an unaccounted gap always gets fresh hooks.
-            hooks.install(shared, false);
+            // SAFETY: running on the dedicated hook thread.
+            unsafe { hooks.install(shared, false) };
             reinstalled_for_gap = true;
         } else if gap && timer_tick {
             confirm_quiet(shared, &clock);
         }
         let recovering = !hooks.installed() || shared.with_ledger(|ledger| ledger.gap());
         if recovering && timer == 0 {
-            timer = SetTimer(None, 0, RECOVERY_INTERVAL_MS, None);
+            // SAFETY: creates a thread timer owned by this hook thread's message loop.
+            timer = unsafe { SetTimer(None, 0, RECOVERY_INTERVAL_MS, None) };
         } else if !recovering && timer != 0 {
-            let _ = KillTimer(None, timer);
+            // SAFETY: destroys the thread timer created above on the same thread.
+            let _ = unsafe { KillTimer(None, timer) };
             timer = 0;
         }
     }
     if timer != 0 {
-        let _ = KillTimer(None, timer);
+        // SAFETY: destroys the thread timer created above on the same thread.
+        let _ = unsafe { KillTimer(None, timer) };
     }
-    hooks.remove(shared);
+    // SAFETY: removes hooks on the same thread that installed them.
+    unsafe { hooks.remove(shared) };
 }
 
 /// Installs both hooks and serves them from their own thread for the life of

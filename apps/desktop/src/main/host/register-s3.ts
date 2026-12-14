@@ -8,7 +8,8 @@ import { registerComputerPermissions, type ComputerPermissionReads } from './com
 import { coreDrivesComputer } from './computer-user-control';
 import type { HostConnection } from './connection';
 
-type EnvironmentSource = Parameters<typeof bindComputerEnvironment>[0];
+type PowerEventSource = Parameters<typeof bindComputerEnvironment>[0];
+type DisplayEventSource = Parameters<typeof bindComputerEnvironment>[1];
 
 export interface ComputerHostWiring {
   /** The presence mirror the `computer` section feeds: the arrow of app input is drawn through it, and it says who drives the computer. */
@@ -21,7 +22,7 @@ export interface ComputerHostWiring {
    *  (`computer/userControl` takeover). Electron's `powerMonitor` and `screen` exist once the app is ready, so they are read then. */
   environment: {
     ready: Promise<unknown>;
-    sources(): { power: EnvironmentSource; screen: EnvironmentSource };
+    sources(): { power: PowerEventSource; screen: DisplayEventSource };
     onError?: (error: unknown) => void;
   };
   /** The desktop's own computer host's screen reads (`host/computer/capture`, `displays`) while it runs, else null. */

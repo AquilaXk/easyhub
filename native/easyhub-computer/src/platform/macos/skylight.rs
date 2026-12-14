@@ -49,7 +49,8 @@ pub unsafe fn set_window_location(event: CGEventRef, point: CGPoint) {
         (!pointer.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, SetWindowLocation>(pointer) })
     });
     if let Some(set) = set {
-        set(event, point);
+        // SAFETY: caller guarantees `event` is a live CGEvent and `set` was resolved from `CGEventSetWindowLocation`.
+        unsafe { set(event, point) };
     }
 }
 

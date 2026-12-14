@@ -105,7 +105,9 @@ function setupScrollReveals(
 		},
 		{ rootMargin: '0px 0px -80px 0px' },
 	);
-	document.querySelectorAll('[data-reveal]').forEach((el) => observer.observe(el));
+	document.querySelectorAll('[data-reveal]').forEach((el) => {
+		observer.observe(el);
+	});
 	scheduler.onReducedMotion(() => observer.disconnect());
 }
 
@@ -310,7 +312,7 @@ function setupFooterStarCounter(
 					el.textContent = finalLabel;
 					return;
 				}
-				const eased = 1 - Math.pow(2, -10 * progress);
+				const eased = 1 - 2 ** (-10 * progress);
 				el.textContent = formatStarCount(Math.round(targetTotal * eased));
 				rafId = requestAnimationFrame(animate);
 			};

@@ -14,7 +14,7 @@ use core_foundation::string::CFString;
 use serde_json::json;
 use std::rc::Rc;
 
-extern "C" {
+unsafe extern "C" {
     fn CFHash(value: core_foundation::base::CFTypeRef) -> usize;
 }
 

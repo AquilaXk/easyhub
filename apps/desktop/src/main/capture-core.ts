@@ -75,9 +75,7 @@ export interface CaptureProviderModule {
 async function loadProviderModule(): Promise<CaptureProviderModule> {
   // The live runner's own provider and ids: one scripted endpoint for every harness. They are plain modules without
   // declarations, and the capture is a development harness (a packaged build excludes it).
-  // @ts-expect-error TS7016: no declaration file beside scripts/live/lib
   const provider = await import('../../../../scripts/live/lib/provider.mjs');
-  // @ts-expect-error TS7016: no declaration file beside scripts/live/lib
   const paths = await import('../../../../scripts/live/lib/paths.mjs');
   return {
     startProvider: provider.startProvider,

@@ -1,11 +1,19 @@
 [package]
 name = "easyhub-main-native"
 version = "0.1.0"
-edition = "2021"
-rust-version = "1.87"
+edition = "2024"
 description = "Node-API module of the EasyHub desktop main process: the Browser Use URL and redaction rules, on every platform"
 license = "Apache-2.0"
 publish = false
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
 
 # Loaded by apps/desktop/src/main/native-module.ts as easyhub_main_native.node
 [lib]

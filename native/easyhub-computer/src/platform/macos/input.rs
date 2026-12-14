@@ -168,10 +168,13 @@ unsafe fn route_to_window(event: CGEventRef, dest: Dest, x: f64, y: f64) {
         return;
     }
     let window = dest.window as i64;
-    CGEventSetIntegerValueField(event, kCGMouseEventWindowUnderMousePointer, window);
-    CGEventSetIntegerValueField(event, kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent, window);
-    CGEventSetIntegerValueField(event, kCGEventWindowNumber, window);
-    super::skylight::set_window_location(event, CGPoint { x: x - dest.origin.x, y: y - dest.origin.y });
+    // SAFETY: caller guarantees `event` is a live CGEvent.
+    unsafe {
+        CGEventSetIntegerValueField(event, kCGMouseEventWindowUnderMousePointer, window);
+        CGEventSetIntegerValueField(event, kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent, window);
+        CGEventSetIntegerValueField(event, kCGEventWindowNumber, window);
+        super::skylight::set_window_location(event, CGPoint { x: x - dest.origin.x, y: y - dest.origin.y });
+    }
 }
 
 pub(crate) use crate::port::macos::MacHold;

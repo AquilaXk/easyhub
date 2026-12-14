@@ -1,7 +1,5 @@
 import { ChevronRight } from 'lucide-react';
 import React, { lazy, type ReactNode, Suspense, useLayoutEffect, useRef, useState } from 'react';
-// biome-ignore format: @ts-expect-error must precede the specifier
-// @ts-expect-error The shared runtime module is plain ESM and has no declaration file.
 import { splitLineDeltaTokens } from '../../../../../packages/protocol-client/src/rows/tool-card-model.mjs';
 import { t } from '../i18n';
 import { LocalPathMention } from '../MarkdownLink';

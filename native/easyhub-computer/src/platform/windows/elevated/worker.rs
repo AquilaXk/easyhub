@@ -56,11 +56,14 @@ pub fn worker(args: &[String], validate: fn(&Req) -> Result<(), String>) -> i32 
         let _ = std::fs::write(launch.dir.join(RESPONSE_FILE), response_text(&launch.token, me, &body));
         1
     };
-    if let Some(marker) = launch.marker {
-        std::env::set_var("EASYHUB_COMPUTER_INPUT_MARKER", marker.to_string());
-    }
-    if let Some(ledger) = &launch.ledger {
-        std::env::set_var("EASYHUB_COMPUTER_INACTIVE_LEDGER", ledger);
+    // SAFETY: runs at elevated worker startup on the single main thread before any worker threads are spawned.
+    unsafe {
+        if let Some(marker) = launch.marker {
+            std::env::set_var("EASYHUB_COMPUTER_INPUT_MARKER", marker.to_string());
+        }
+        if let Some(ledger) = &launch.ledger {
+            std::env::set_var("EASYHUB_COMPUTER_INACTIVE_LEDGER", ledger);
+        }
     }
     let started = Instant::now();
     let mut deadline = started + WORKER_DEADLINE;

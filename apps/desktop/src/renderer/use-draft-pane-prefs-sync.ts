@@ -108,7 +108,6 @@ export function useHydrateDraftPrefs({
   persistDraftPanePrefs(): void;
   repaintDrafts(): void;
 }): void {
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the prefs and route refs are stable
   useEffect(() => {
     // Hydrate BEFORE the focused-draft restore effect (declaration order), so
     // a restored layout's drafts reopen with their saved prefs.
@@ -182,7 +181,7 @@ export function useHydrateDraftPrefs({
     return () => {
       cancelled = true;
     };
-  }, [persistDraftPanePrefs, refreshHostMainRoute, repaintDrafts]);
+  }, [draftPanePrefs, lastNewTaskPrefs, persistDraftPanePrefs, refreshHostMainRoute, repaintDrafts]);
 }
 
 /** Once the project catalog is validated, every draft's (and the last-used)
@@ -208,7 +207,6 @@ export function useReresolveDraftProjects({
   persistDraftPanePrefs(): void;
   repaintDrafts(): void;
 }): void {
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the prefs refs are stable
   useEffect(() => {
     if (!projectCatalogValidated) return;
     let changed = reresolveDraftEntries(draftPanePrefs.current, effectiveDraftProjectPath);
@@ -223,7 +221,9 @@ export function useReresolveDraftProjects({
     repaintDrafts();
   }, [
     activeDraftKey,
+    draftPanePrefs,
     effectiveDraftProjectPath,
+    lastNewTaskPrefs,
     persistDraftPanePrefs,
     projectCatalogValidated,
     repaintDrafts,

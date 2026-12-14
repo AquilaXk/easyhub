@@ -46,7 +46,6 @@ export function useComposerExternalDraft({
   useComposerShareIntake({ active: shareActive, attachFiles, appendText: appendSharedText });
   const surfaceActive = useSurfaceActive();
   const takesText = shareActive && surfaceActive;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: refs and setters are stable and read at take time
   useEffect(() => {
     if (!takesText) return undefined;
     const take = () => {
@@ -63,5 +62,5 @@ export function useComposerExternalDraft({
     };
     take();
     return subscribeComposerText(take);
-  }, [takesText]);
+  }, [draftRef, historyNavigation, setDraft, takesText, textarea]);
 }

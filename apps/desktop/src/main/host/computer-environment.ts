@@ -9,13 +9,14 @@ import type { ComputerUserControlParams, ComputerTakeoverReason } from '../../..
 import { bindComputerEnvironmentGuard } from '../computer/host/environment-guard';
 import { COMPUTER_USER_CONTROL, type CallCore } from './computer-user-control';
 
-type EventSource = Parameters<typeof bindComputerEnvironmentGuard>[0];
+type PowerEventSource = Parameters<typeof bindComputerEnvironmentGuard>[0];
+type DisplayEventSource = Parameters<typeof bindComputerEnvironmentGuard>[1];
 
 /** Starts the reports; the returned function stops them. A failed send is reported once per transition, never thrown into Electron.
  *  `coreDrives` is read at each transition: whether the core's own computer sessions are the ones running now. */
 export function bindComputerEnvironment(
-  power: EventSource,
-  screen: EventSource,
+  power: PowerEventSource,
+  screen: DisplayEventSource,
   callCore: CallCore,
   coreDrives: () => boolean,
   onError: (error: unknown) => void = () => undefined

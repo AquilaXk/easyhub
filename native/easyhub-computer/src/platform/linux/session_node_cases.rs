@@ -17,9 +17,12 @@ fn every_recorded_environment_names_nodes_session() {
         for check in case["checks"].as_array().expect("checks") {
             let env = check["env"].as_object().expect("env");
             for var in VARS {
-                match env.get(var).and_then(Value::as_str) {
-                    Some(value) => std::env::set_var(var, value),
-                    None => std::env::remove_var(var),
+                // SAFETY: this test is the sole reader/writer of the session display env vars in its module.
+                unsafe {
+                    match env.get(var).and_then(Value::as_str) {
+                        Some(value) => std::env::set_var(var, value),
+                        None => std::env::remove_var(var),
+                    }
                 }
             }
             let got = if wayland_session() { "wayland" } else { "x11" };

@@ -217,7 +217,8 @@ unsafe extern "system" fn control_handler(control: u32, event_type: u32, _event_
 /// Invoked by the Windows Service Control Manager following the `LPSERVICE_MAIN_FUNCTIONW` ABI contract.
 unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     let name = wide(paths::SERVICE_NAME);
-    let handle = match RegisterServiceCtrlHandlerExW(PCWSTR(name.as_ptr()), Some(control_handler), None) {
+    // SAFETY: `name` is a NUL-terminated UTF-16 service name and `control_handler` matches `LPHANDLER_FUNCTION_EX`.
+    let handle = match unsafe { RegisterServiceCtrlHandlerExW(PCWSTR(name.as_ptr()), Some(control_handler), None) } {
         Ok(handle) => handle,
         Err(error) => {
             log::event("service", &format!("register handler failed: {error}"));
@@ -228,7 +229,8 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     set_status(SERVICE_START_PENDING, 0, SERVICE_START_WAIT_HINT_MS);
 
     // Auto-reset event used to break the poll wait on stop / session change.
-    let event = match CreateEventW(None, false, false, PCWSTR::null()) {
+    // SAFETY: creates an unnamed auto-reset event with default security attributes.
+    let event = match unsafe { CreateEventW(None, false, false, PCWSTR::null()) } {
         Ok(event) => event,
         Err(error) => {
             log::event("service", &format!("create event failed: {error}"));

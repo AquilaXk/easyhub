@@ -95,7 +95,6 @@ export function useRemoteWebrtc({
   const geometryLocked = remoteWebrtcHost(api);
   const enabled = active && geometryLocked && typeof RTCPeerConnection === 'function';
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: refs are stable; the viewer follows the host, page and queue.
   useEffect(() => {
     // Read with the check, once: the shim's members go when the relay drops.
     const listen = remoteWebrtcHost(api) ? api.onRemoteBrowserWebrtc : undefined;
@@ -133,7 +132,7 @@ export function useRemoteWebrtc({
       viewerRef.current = null;
       setStream(null);
     };
-  }, [enabled, api, sessionId, queue, statsIntervalMs]);
+  }, [enabled, api, frameRef, sessionId, queue, statsIntervalMs]);
 
   // The track plays muted inline; each presented frame reports its size
   // (media-ready, input geometry) and capture time (input → visible).

@@ -182,7 +182,6 @@ export function useOnboardingModality({
   requestSkip(trigger?: HTMLButtonElement | null): void;
 }): void {
   const priorFocus = useRef<HTMLElement | null>(null);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: opened once for the wizard's life; the refs are stable
   useLayoutEffect(() => {
     priorFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const layer = layerRef.current;
@@ -192,7 +191,7 @@ export function useOnboardingModality({
       restoreBackground();
       if (priorFocus.current?.isConnected) priorFocus.current.focus();
     };
-  }, []);
+  }, [closeRef, layerRef]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the handler reaches state only through refs and stable setters, so one registration serves every render (requestSkip is a per-render closure).
   useEffect(() => {

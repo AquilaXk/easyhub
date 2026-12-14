@@ -1,9 +1,17 @@
 [package]
 name = "easyhub-computer"
 version = "0.1.0"
-edition = "2021"
-rust-version = "1.87"
+edition = "2024"
 description = "Computer Use desktop backend for Windows, macOS and Linux"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
 
 [[bin]]
 name = "easyhub-computer"

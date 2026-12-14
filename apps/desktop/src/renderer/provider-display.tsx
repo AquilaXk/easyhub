@@ -5,7 +5,6 @@ import type { DesktopModelOption } from '../shared/contract';
 import { formatAutoEffortLabel, useAutoEffortShown } from './auto-effort-store';
 import { t } from './i18n';
 import { agentModelName, agentNameInDisplay } from './model-catalog-cache';
-// @ts-expect-error Shared runtime ESM intentionally has no separate declaration file.
 import { canonicalModelDisplay } from '../../../../packages/protocol-client/src/rows/model-display.mjs';
 
 const PROVIDER_LABELS: Readonly<Record<string, string>> = {

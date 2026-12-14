@@ -2,7 +2,6 @@ import React, { Component, useEffect, useRef, type ErrorInfo, type ReactNode } f
 import { X } from 'lucide-react';
 import { t } from './i18n';
 import { scrimDismiss } from './scrim-dismiss';
-// @ts-expect-error Shared runtime module is plain ESM.
 import { safeErrorDetails } from '../../../../packages/protocol-client/src/rows/error-presentation.mjs';
 
 import type { DesktopRendererFailureDiagnostic } from '../shared/contract';

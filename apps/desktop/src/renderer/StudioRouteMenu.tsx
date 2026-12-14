@@ -146,12 +146,11 @@ export function StudioRouteMenu({
 
   useStudioViewportRelayout(mounted, layout);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the close timer is a stable ref owned by the hook above; unmount-only cleanup
   useEffect(
     () => () => {
       if (closeTimer.current !== null) window.clearTimeout(closeTimer.current);
     },
-    []
+    [closeTimer]
   );
 
   useStudioMenuFontWarmup(rows, slider, entries);

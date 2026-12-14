@@ -56,8 +56,8 @@ import { serverUploadCoordinatorFor } from './server-upload-coordinator';
 export interface DesktopIpcMain {
   handle: IpcMain['handle'];
   removeHandler: IpcMain['removeHandler'];
-  on(channel: string, listener: (event: IpcMainEvent, ...args: any[]) => void): unknown;
-  removeListener(channel: string, listener: (event: IpcMainEvent, ...args: any[]) => void): unknown;
+  on(channel: string, listener: (event: IpcMainEvent, ...args: unknown[]) => void): unknown;
+  removeListener(channel: string, listener: (event: IpcMainEvent, ...args: unknown[]) => void): unknown;
 }
 
 /** A sender-guarded `ipcMain.handle`, shared by every handler family. */

@@ -6,7 +6,6 @@ import { uiNumber } from './ui-format';
 import { record } from './record-utils';
 import MarkdownBody from './MarkdownBody';
 import { CopyControl } from './transcript-primitives';
-// @ts-expect-error Shared context map has no separate declaration file.
 import { buildContextMap } from '../../../../packages/protocol-client/src/rows/context-inspection.mjs';
 import { emptyStateHost } from './empty-state-host';
 

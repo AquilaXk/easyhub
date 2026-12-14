@@ -27,7 +27,6 @@ export function useVisualizePaneVideo(
   /** The pane's video while Comment mode is on (it may mount later). */
   const [video, setVideo] = useState<HTMLVideoElement | null>(null);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the layer ref is stable; the keys are those the layer had
   useEffect(() => {
     const cell = comment && media ? layer.current?.parentElement : null;
     if (!cell) {
@@ -39,7 +38,7 @@ export function useVisualizePaneVideo(
     const observer = new window.MutationObserver(find);
     observer.observe(cell, { childList: true, subtree: true });
     return () => observer.disconnect();
-  }, [comment, media]);
+  }, [comment, layer, media]);
 
   // That video pauses for comments, and its time is followed.
   useEffect(() => {

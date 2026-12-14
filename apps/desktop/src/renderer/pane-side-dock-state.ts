@@ -178,7 +178,6 @@ function usePaneSideDockPatch({
   groupsRef: { current: readonly WorkbenchSideViewGroup[] };
   setDocks: Dispatch<SetStateAction<Record<string, PaneSideDockEntry>>>;
 }) {
-  // biome-ignore lint/correctness/useExhaustiveDependencies: groupsRef is a ref read at call time; setDocks is a useState setter owned by usePaneSideDocks
   return useCallback(
     (
       leafId: string,
@@ -202,7 +201,7 @@ function usePaneSideDockPatch({
         return same && current[leafId] ? current : { ...current, [leafId]: next };
       });
     },
-    []
+    [groupsRef, setDocks]
   );
 }
 

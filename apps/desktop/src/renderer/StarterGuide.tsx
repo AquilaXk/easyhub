@@ -289,7 +289,6 @@ function useGuideDiskSync(
   setState: (update: (current: GuideState) => GuideState) => void,
   setDiskRead: (read: boolean) => void
 ) {
-  // biome-ignore lint/correctness/useExhaustiveDependencies: api is the window bridge read each render, listed so the read follows a replaced bridge
   useEffect(() => {
     let live = true;
     Promise.resolve(invokeOrHeld(api, { capability: 'getOnboardingStatus' }))

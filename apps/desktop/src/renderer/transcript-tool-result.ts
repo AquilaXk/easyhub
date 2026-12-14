@@ -2,7 +2,6 @@ import type { TranscriptItem } from './desktop-types';
 import { t } from './i18n';
 import { asRecord } from './text-format';
 import { boundedTextOf } from './transcript-tool-core';
-// @ts-expect-error Shared runtime module is JavaScript.
 import { parseTaskNotification } from '../../../../packages/protocol-client/src/shared/task-notification-envelope.mjs';
 import {
   TOOL_ACTIVITY_ROUTINE_RESULT,

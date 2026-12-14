@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::ffi::c_void;
 
 #[link(name = "Vision", kind = "framework")]
-extern "C" {}
+unsafe extern "C" {}
 
 #[repr(C)]
 #[derive(Clone, Copy)]

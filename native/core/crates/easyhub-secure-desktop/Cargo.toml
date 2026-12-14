@@ -6,12 +6,20 @@
 [package]
 name = "easyhub-secure-desktop"
 version = "0.1.0"
-edition = "2021"
-rust-version = "1.87"
+edition = "2024"
 description = "Secure-desktop (UAC/lock screen) capture and input bridge for the EasyHub remote-desktop feature"
 license = "Apache-2.0"
 publish = false
 build = false
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
 
 [lib]
 name = "easyhub_secure_desktop"

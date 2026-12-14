@@ -255,7 +255,7 @@ fn content_pid(handle: Wid, host_pid: u32, class: &str) -> i64 {
     // SAFETY: `EnumChildWindows` synchronously invokes `visit` with the `&mut Search` pointer passed in `LPARAM`.
     unsafe extern "system" fn visit(child: HWND, state: LPARAM) -> BOOL {
         // SAFETY: `state.0` points to the live `Search` struct owned by `content_pid` for the duration of `EnumChildWindows`.
-        let search = &mut *(state.0 as *mut Search);
+        let search = unsafe { &mut *(state.0 as *mut Search) };
         if class_name(wid(child)) != "Windows.UI.Core.CoreWindow" {
             return BOOL(1);
         }
@@ -329,7 +329,8 @@ fn is_shown(info: &WindowInfo, handle: Wid) -> bool {
 
 fn enumerate(mut visit: impl FnMut(Wid)) {
     unsafe extern "system" fn each(handle: HWND, state: LPARAM) -> BOOL {
-        let visit = &mut *(state.0 as *mut &mut dyn FnMut(Wid));
+        // SAFETY: `state.0` points to the live `&mut dyn FnMut(Wid)` stack local for the duration of `EnumWindows`.
+        let visit = unsafe { &mut *(state.0 as *mut &mut dyn FnMut(Wid)) };
         visit(wid(handle));
         BOOL(1)
     }

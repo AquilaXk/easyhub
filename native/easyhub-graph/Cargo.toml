@@ -1,7 +1,16 @@
 [package]
 name = "easyhub-graph"
 version = "0.1.2"
-edition = "2021"
+edition = "2024"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
 
 # The resident search engine is a library so the standalone executable and
 # protocol tests share one implementation.

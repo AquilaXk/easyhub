@@ -8,19 +8,20 @@ interface RoutedEvent {
   readonly sender: RoutedSender;
 }
 
-// Handlers declare Electron's own event and argument types, so the listener
-// types must accept any of them (the same looseness as ipcMain's own API).
-// biome-ignore lint/suspicious/noExplicitAny: handlers are typed by their registrants.
-type InvokeListener = (event: any, ...args: any[]) => unknown;
-// biome-ignore lint/suspicious/noExplicitAny: handlers are typed by their registrants.
-type EventListener = (event: any, ...args: any[]) => void;
+// Handlers declare Electron's own event and argument types, so the scope listener
+// types accept any handler signature contravariantly via `never`, while RouterIpcMain
+// only calls Electron's ipcMain with the router's own `(event: RoutedEvent, ...args: unknown[])` wrappers.
+type InvokeListener = (event: never, ...args: never[]) => unknown;
+type EventListener = (event: never, ...args: never[]) => void;
+type RoutedInvokeListener = (event: RoutedEvent, ...args: unknown[]) => unknown;
+type RoutedEventListener = (event: RoutedEvent, ...args: unknown[]) => void;
 
 /** The ipcMain surface the router drives. */
 export interface RouterIpcMain {
-  handle(channel: string, listener: InvokeListener): void;
+  handle(channel: string, listener: RoutedInvokeListener): void;
   removeHandler(channel: string): void;
-  on(channel: string, listener: EventListener): unknown;
-  removeListener(channel: string, listener: EventListener): unknown;
+  on(channel: string, listener: RoutedEventListener): unknown;
+  removeListener(channel: string, listener: RoutedEventListener): unknown;
 }
 
 /** What one window's IPC registration sees in place of ipcMain. */
@@ -43,7 +44,7 @@ export interface ConnectionIpcRouterOptions {
 interface ScopeState {
   readonly connectionId: string;
   readonly handlers: Map<string, InvokeListener>;
-  readonly listeners: Map<EventListener, Array<{ channel: string; wrapped: EventListener }>>;
+  readonly listeners: Map<EventListener, Array<{ channel: string; wrapped: RoutedEventListener }>>;
 }
 
 export function createConnectionIpcRouter({ ipcMain, resolveSender }: ConnectionIpcRouterOptions) {
@@ -67,7 +68,7 @@ export function createConnectionIpcRouter({ ipcMain, resolveSender }: Connection
     ipcMain.handle(channel, (event: RoutedEvent, ...args: unknown[]) => {
       const handler = routedScope(event).handlers.get(channel);
       if (!handler) throw new Error(`This window does not handle ${channel}.`);
-      return handler(event, ...args);
+      return (handler as (event: RoutedEvent, ...args: unknown[]) => unknown)(event, ...args);
     });
   };
 
@@ -105,14 +106,14 @@ export function createConnectionIpcRouter({ ipcMain, resolveSender }: Connection
           if (disposed) throw new Error('The window IPC scope is disposed.');
           // Fire-and-forget lanes answer nobody: a call from another window,
           // or from one whose route is gone, is dropped.
-          const wrapped: EventListener = (event: RoutedEvent, ...args: unknown[]) => {
+          const wrapped: RoutedEventListener = (event: RoutedEvent, ...args: unknown[]) => {
             if (event?.sender?.id !== webContentsId) return;
             try {
               routedScope(event);
             } catch {
               return;
             }
-            listener(event, ...args);
+            (listener as (event: RoutedEvent, ...args: unknown[]) => void)(event, ...args);
           };
           const registered = state.listeners.get(listener) ?? [];
           registered.push({ channel, wrapped });

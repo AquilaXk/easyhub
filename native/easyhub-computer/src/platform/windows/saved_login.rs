@@ -245,28 +245,31 @@ fn signer_organization(path: &[u16]) -> Option<String> {
 /// `store` and `message` come from one successful CryptQueryObject.
 unsafe fn signer_name(store: HCERTSTORE, message: *mut c_void) -> Option<String> {
     let mut size = 0u32;
-    CryptMsgGetParam(message, CMSG_SIGNER_INFO_PARAM, 0, None, &mut size).ok()?;
-    // The signer info holds pointers into its own buffer: keep it aligned.
-    let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
-    CryptMsgGetParam(message, CMSG_SIGNER_INFO_PARAM, 0, Some(buffer.as_mut_ptr() as *mut c_void), &mut size).ok()?;
-    let signer = &*(buffer.as_ptr() as *const CMSG_SIGNER_INFO);
-    let find = CERT_INFO { Issuer: signer.Issuer, SerialNumber: signer.SerialNumber, ..Default::default() };
-    let certificate = CertFindCertificateInStore(
-        store,
-        CERT_QUERY_ENCODING_TYPE(X509_ASN_ENCODING.0 | PKCS_7_ASN_ENCODING.0),
-        0,
-        CERT_FIND_SUBJECT_CERT,
-        Some(&find as *const CERT_INFO as *const c_void),
-        None,
-    );
-    if certificate.is_null() {
-        return None;
+    // SAFETY: caller guarantees `store` and `message` come from a successful `CryptQueryObject`; `buffer` is 8-byte aligned and sized from the first `CryptMsgGetParam` call.
+    unsafe {
+        CryptMsgGetParam(message, CMSG_SIGNER_INFO_PARAM, 0, None, &mut size).ok()?;
+        // The signer info holds pointers into its own buffer: keep it aligned.
+        let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+        CryptMsgGetParam(message, CMSG_SIGNER_INFO_PARAM, 0, Some(buffer.as_mut_ptr() as *mut c_void), &mut size).ok()?;
+        let signer = &*(buffer.as_ptr() as *const CMSG_SIGNER_INFO);
+        let find = CERT_INFO { Issuer: signer.Issuer, SerialNumber: signer.SerialNumber, ..Default::default() };
+        let certificate = CertFindCertificateInStore(
+            store,
+            CERT_QUERY_ENCODING_TYPE(X509_ASN_ENCODING.0 | PKCS_7_ASN_ENCODING.0),
+            0,
+            CERT_FIND_SUBJECT_CERT,
+            Some(&find as *const CERT_INFO as *const c_void),
+            None,
+        );
+        if certificate.is_null() {
+            return None;
+        }
+        let mut name = [0u16; 256];
+        let length = CertGetNameStringW(certificate, CERT_NAME_ATTR_TYPE, 0, Some(szOID_ORGANIZATION_NAME.as_ptr() as *const c_void), Some(&mut name)) as usize;
+        let _ = CertFreeCertificateContext(Some(certificate));
+        // The count includes the terminating NUL.
+        (length > 1).then(|| String::from_utf16_lossy(&name[..length - 1]))
     }
-    let mut name = [0u16; 256];
-    let length = CertGetNameStringW(certificate, CERT_NAME_ATTR_TYPE, 0, Some(szOID_ORGANIZATION_NAME.as_ptr() as *const c_void), Some(&mut name)) as usize;
-    let _ = CertFreeCertificateContext(Some(certificate));
-    // The count includes the terminating NUL.
-    (length > 1).then(|| String::from_utf16_lossy(&name[..length - 1]))
 }
 
 /// The process image of live process `pid`, verified afresh and bound to that

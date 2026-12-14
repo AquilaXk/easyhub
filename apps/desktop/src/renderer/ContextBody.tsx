@@ -22,9 +22,10 @@ import {
   unpricedTurns,
   usageFloor,
 } from './usage-stats-model';
-// biome-ignore format: @ts-expect-error must precede the specifier
-// @ts-expect-error Shared presentation contract has no separate declaration file.
-import { contextMeasurementStats, contextMeasurementLabel } from '../../../../packages/protocol-client/src/rows/context-measurement.mjs';
+import {
+  contextMeasurementStats,
+  contextMeasurementLabel,
+} from '../../../../packages/protocol-client/src/rows/context-measurement.mjs';
 import { emptyStateHost } from './empty-state-host';
 import { agentRouteProvider } from './provider-display';
 

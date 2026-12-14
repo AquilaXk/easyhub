@@ -1,31 +1,46 @@
-interface EventSource {
-  on(event: string, listener: (...args: any[]) => void): unknown;
-  removeListener(event: string, listener: (...args: any[]) => void): unknown;
+interface PowerEventSource {
+  on(event: 'lock-screen' | 'suspend', listener: () => void): unknown;
+  removeListener(event: 'lock-screen' | 'suspend', listener: () => void): unknown;
+}
+
+type DisplayMetricsListener = (event: unknown, display: unknown, changedMetrics: string[]) => void;
+
+interface DisplayEventSource {
+  on(event: 'display-added' | 'display-removed', listener: () => void): unknown;
+  on(event: 'display-metrics-changed', listener: DisplayMetricsListener): unknown;
+  removeListener(event: 'display-added' | 'display-removed', listener: () => void): unknown;
+  removeListener(event: 'display-metrics-changed', listener: DisplayMetricsListener): unknown;
 }
 
 /** Geometry and desktop transitions invalidate observations; never auto-resume. */
 export function bindComputerEnvironmentGuard(
-  power: EventSource,
-  displays: EventSource,
+  power: PowerEventSource,
+  displays: DisplayEventSource,
   invalidate: (reason: string) => void
 ): () => void {
-  const subscriptions: Array<[EventSource, string, (...args: any[]) => void]> = [];
-  const bind = (source: EventSource, event: string, listener: (...args: any[]) => void) => {
-    source.on(event, listener);
-    subscriptions.push([source, event, listener]);
+  const unbinders: Array<() => void> = [];
+  const bindPower = (event: 'lock-screen' | 'suspend', listener: () => void) => {
+    power.on(event, listener);
+    unbinders.push(() => power.removeListener(event, listener));
   };
-  for (const event of ['lock-screen', 'suspend']) {
-    bind(power, event, () => invalidate('desktop_unavailable'));
+  const bindDisplay = (event: 'display-added' | 'display-removed', listener: () => void) => {
+    displays.on(event, listener);
+    unbinders.push(() => displays.removeListener(event, listener));
+  };
+  for (const event of ['lock-screen', 'suspend'] as const) {
+    bindPower(event, () => invalidate('desktop_unavailable'));
   }
-  for (const event of ['display-added', 'display-removed']) {
-    bind(displays, event, () => invalidate('display_changed'));
+  for (const event of ['display-added', 'display-removed'] as const) {
+    bindDisplay(event, () => invalidate('display_changed'));
   }
-  bind(displays, 'display-metrics-changed', (_event, _display, metrics: string[]) => {
+  const onMetricsChanged: DisplayMetricsListener = (_event, _display, metrics) => {
     if (metrics?.some((metric) => ['bounds', 'workArea', 'scaleFactor', 'rotation'].includes(metric))) {
       invalidate('display_changed');
     }
-  });
+  };
+  displays.on('display-metrics-changed', onMetricsChanged);
+  unbinders.push(() => displays.removeListener('display-metrics-changed', onMetricsChanged));
   return () => {
-    for (const [source, event, listener] of subscriptions) source.removeListener(event, listener);
+    for (const unbind of unbinders) unbind();
   };
 }

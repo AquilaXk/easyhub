@@ -46,9 +46,11 @@ import { type BackgroundWorkCounts, CompletionStatus, ModelSwitchDivider } from 
 import { ToolCard } from './transcript-tool-ui';
 import { SteerStatus } from './transcript-steer-status';
 import { AppliedSkills, SkillMentionText, appliedSkillsOf } from './composer-skill-mentions';
-// biome-ignore format: @ts-expect-error must precede the specifier
-// @ts-expect-error The shared runtime module is plain ESM and has no declaration file.
-import { isInternalTranscriptDisplayText, isProcessRestartStatusText, isTranscriptCancelledStatusText } from '../../../../packages/protocol-client/src/shared/tool-execution-contract.mjs';
+import {
+  isInternalTranscriptDisplayText,
+  isProcessRestartStatusText,
+  isTranscriptCancelledStatusText,
+} from '../../../../packages/protocol-client/src/shared/tool-execution-contract.mjs';
 import { isTranscriptHiddenToolRow } from '../../../../packages/protocol-client/src/rows.ts';
 import { stripInjectedDisplayText, stripSessionEnvelope } from '../shared/session-title.mjs';
 import { routineNoticeText } from './routine-notice';

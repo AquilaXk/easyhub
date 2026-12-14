@@ -6,9 +6,18 @@
 [package]
 name = "easyhub-graph"
 version = "0.1.2"
-edition = "2021"
+edition = "2024"
 publish = false
 build = "build.rs"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
 
 [lib]
 name = "easyhub_graph"

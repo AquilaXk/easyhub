@@ -54,15 +54,18 @@ unsafe extern "system" fn fixture_proc(window: HWND, message: u32, wparam: WPARA
             if (wparam.0 >> 16) as u32 == 0 {
                 CLICKS.fetch_add(1, Ordering::SeqCst);
                 raise();
-                let _ = SetFocus(Some(HWND(EDIT.load(Ordering::SeqCst) as _)));
+                // SAFETY: `EDIT` holds the live child edit HWND owned by this fixture thread.
+                let _ = unsafe { SetFocus(Some(HWND(EDIT.load(Ordering::SeqCst) as _))) };
             }
             LRESULT(0)
         }
         WM_DESTROY => {
-            PostQuitMessage(0);
+            // SAFETY: ends this fixture thread's message loop when its window is destroyed.
+            unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
-        _ => DefWindowProcW(window, message, wparam, lparam),
+        // SAFETY: forwards unhandled messages to Win32 default window procedure.
+        _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
     }
 }
 

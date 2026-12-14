@@ -43,7 +43,6 @@ import { localizedTurnFailureReason } from './transcript-failure-text';
 import { activityVerb, thinkingEffortLabel } from './activity-verbs';
 import { QuietCue, useLaneSpinnerQuiet } from './quiet-cue';
 import type { QuietProgressParts } from '../../../../packages/protocol-client/src/rows/quiet-progress.mjs';
-// @ts-expect-error The shared TUI module is plain ESM and has no declaration file.
 import { buildSpinnerMeta } from '../../../../src/tui/spinner-meta.mjs';
 
 const CONTEXT_USAGE_MEMORY_LIMIT = 64;
@@ -751,11 +750,9 @@ function backgroundWaitingLabel({ shell, agent }: BackgroundWorkCounts): string 
 function AnimatedCompletionMark() {
   return (
     <span className="turn-status-mark" aria-hidden="true">
-      {/* biome-ignore lint/a11y/noSvgWithoutTitle: decorative; the wrapping mark is aria-hidden. */}
-      <svg className="turn-status-logo" viewBox="0 0 24 24">
+      <svg className="turn-status-logo" viewBox="0 0 24 24" aria-hidden="true">
         <path className="arc" d={LIVE_ACTIVITY_ARC_PATH} />
       </svg>
-      {/* biome-ignore lint/a11y/noSvgWithoutTitle: decorative; the wrapping mark is aria-hidden. */}
       <svg
         className="turn-status-icon turn-status-check mx-icon lucide-check"
         viewBox="0 0 24 24"
@@ -765,6 +762,7 @@ function AnimatedCompletionMark() {
         stroke="currentColor"
         strokeLinecap="round"
         strokeLinejoin="round"
+        aria-hidden="true"
       >
         <path d="M20 6 9 17l-5-5" pathLength="1" />
       </svg>

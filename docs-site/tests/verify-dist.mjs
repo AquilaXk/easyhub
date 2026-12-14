@@ -22,7 +22,7 @@ const pages = new Map();
 for (const entry of readdirSync(distDir, { withFileTypes: true, recursive: true })) {
   if (!entry.isFile()) continue;
   const abs = join(entry.parentPath, entry.name);
-  const rel = "/" + relative(distDir, abs).split(sep).join("/");
+  const rel = `/${relative(distDir, abs).split(sep).join('/')}`;
   files.add(rel);
   if (rel.endsWith(".html")) {
     pages.set(rel, scanHtml(readFileSync(abs, "utf8")));

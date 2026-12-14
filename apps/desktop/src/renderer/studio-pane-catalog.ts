@@ -147,10 +147,9 @@ export function useStudioLaneChoice({
     () => lanes.some((entry) => entry.authenticated && entry.catalogPending && entry.supportedKinds?.includes(kind)),
     [kind, lanes]
   );
-  // biome-ignore lint/correctness/useExhaustiveDependencies: setKind is a state setter
   useEffect(() => {
     if (kindsOffered.length && !kindsOffered.includes(kind) && !kindPending) setKind(kindsOffered[0]);
-  }, [kind, kindPending, kindsOffered]);
+  }, [kind, kindPending, kindsOffered, setKind]);
   const lanePending = useMemo(
     () =>
       Boolean(

@@ -19,11 +19,10 @@ export function useStudioDetailPaging({
 }) {
   const selectedIndex = selected ? visibleAssets.findIndex((asset) => asset.id === selected.id) : -1;
   const selectedLane = selected ? lanes.find((entry) => entry.id === selected.lane) || null : null;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: setError is a state setter
   useEffect(() => {
     if (selectedIndex < 0 || selectedIndex < visibleAssets.length - 3) return;
     void loadMoreAssets(kind).catch((reason) => setError(rawNotice(reason)));
-  }, [kind, loadMoreAssets, selectedIndex, visibleAssets.length]);
+  }, [kind, loadMoreAssets, selectedIndex, setError, visibleAssets.length]);
   return {
     previousAsset: selectedIndex > 0 ? visibleAssets[selectedIndex - 1] || null : null,
     nextAsset: selectedIndex >= 0 ? visibleAssets[selectedIndex + 1] || null : null,

@@ -18,10 +18,4 @@
 
 ## Code readability & maintainability
 
-- Break up `packages/protocol-client/src/client.ts` (2,524 lines) by responsibility once `remote-protocol-chat-{live,refusals}.core` fixtures can be re-recorded on Windows (its exact SHA-256 is pinned in both fixture manifests alongside `service-route.ts`).
-
-## Developer experience (DX)
-
-- Clean up `biome.json`: remove the duplicate ignore entries on lines 37-42 (`!**/.tmp*`, `!**/.easyhub*`, `!**/.bench*`), include `bin/**`, `apps/easyhubd-npm/**`, and `docs-site/**` (JS/TS/CSS) in `files.includes`, and pay down avoidable `biome-ignore` suppressions (currently 709 across non-test JS/TS files, 735 total).
-- Align standalone Rust crate manifests with `native/core` (`edition = "2024"`, removing stale `rust-version = "1.87"` in favor of the inherited repo-root `rust-toolchain.toml`, and adding `[lints.rust]`/`[lints.clippy]` deny rules `unsafe_op_in_unsafe_fn`, `unused_must_use`, `await_holding_lock`, `await_holding_refcell_ref`, `dbg_macro`): `native/easyhub-computer/Cargo.toml`, `native/easyhub-secure-desktop/Cargo.toml`, `native/easyhub-window/Cargo.toml`, `native/easyhub-main-native/Cargo.toml` (all `edition = "2021"`, `rust-version = "1.87"`, no `[lints]`), and `native/easyhub-graph/Cargo.toml` (`edition = "2021"`, no `[lints]`); also normalize CRLF line endings in `native/easyhub-spawn/Cargo.toml`.
-- Tighten TypeScript diagnostics by eliminating the remaining 51 production explicit `any` annotations (led by `apps/desktop/src/main/browser/auto-sign-in.ts` with 8) and auditing the 54 non-test `@ts-expect-error` suppressions (56 total).
+- Break up `packages/protocol-client/src/client.ts` (2,524 lines) by responsibility and replace the final 4 explicit `any` annotations in `apps/desktop/src/shared/core-lanes/service-route.ts` once `remote-protocol-chat-{live,refusals}.core` fixtures can be re-recorded on Windows (both files' exact SHA-256s are pinned in the fixture manifests).

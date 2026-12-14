@@ -8,8 +8,6 @@ import {
   useEffect,
   useRef,
 } from 'react';
-// biome-ignore format: @ts-expect-error must precede the specifier
-// @ts-expect-error The shared TUI module is plain ESM and has no declaration file.
 import { shouldFoldPastedText } from '../../../../../src/tui/paste-text-policy.mjs';
 import { restoreDraftHandoff } from '../composer-attachment-restore';
 import {

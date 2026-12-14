@@ -61,7 +61,6 @@ export function useEditorSurfaceLifecycle({
     cancelLayoutFrame(editor);
     if (editorRef.current === editor) editorRef.current = null;
   };
-  // biome-ignore lint/correctness/useExhaustiveDependencies: modelRef and graphContextRef are stable refs owned by the pane; the cleanup re-runs only when disposeLsp changes.
   useEffect(
     () => () => {
       modelChangeListener.current?.dispose();
@@ -71,7 +70,7 @@ export function useEditorSurfaceLifecycle({
       }
       disposeLsp(model);
     },
-    [disposeLsp]
+    [disposeLsp, graphContextRef, modelRef]
   );
   return { onMonacoMount, releaseEditorSurface };
 }

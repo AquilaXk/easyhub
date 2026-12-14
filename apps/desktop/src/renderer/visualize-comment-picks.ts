@@ -51,7 +51,6 @@ export function useVisualizePickAnswers({
   setNote(note: string): void;
   setNotice(notice: string): void;
 }): void {
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the refs and state setters passed in are stable; the keys are those the layer had
   useEffect(() => {
     if (!picks) return;
     const onMessage = (event: MessageEvent) => {
@@ -126,5 +125,5 @@ export function useVisualizePickAnswers({
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [picks, pickGate, sessionId, tabId, index]);
+  }, [index, keys, layer, live, pickGate, pickReason, picks, sessionId, setDraft, setNote, setNotice, tabId]);
 }

@@ -101,7 +101,7 @@ pub const kAXValueAXErrorType: u32 = 5;
 pub type CGEventTapCallBack = extern "C" fn(proxy: *mut c_void, kind: u32, event: CGEventRef, user_info: *mut c_void) -> CGEventRef;
 
 #[link(name = "CoreGraphics", kind = "framework")]
-extern "C" {
+unsafe extern "C" {
     pub fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
     pub fn CGEventCreateMouseEvent(source: CGEventSourceRef, kind: u32, position: CGPoint, button: u32) -> CGEventRef;
     pub fn CGEventCreateKeyboardEvent(source: CGEventSourceRef, keycode: u16, down: bool) -> CGEventRef;
@@ -130,7 +130,7 @@ extern "C" {
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
-extern "C" {
+unsafe extern "C" {
     pub fn AXIsProcessTrusted() -> bool;
     pub fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
     pub fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
@@ -151,7 +151,7 @@ extern "C" {
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
-extern "C" {
+unsafe extern "C" {
     pub fn CFMachPortCreateRunLoopSource(allocator: *const c_void, port: CFMachPortRef, order: isize) -> CFRunLoopSourceRef;
     pub fn CFRunLoopGetCurrent() -> CFRunLoopRef;
     pub fn CFRunLoopAddSource(run_loop: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
@@ -233,7 +233,7 @@ pub fn is_ax_error(value: &CFType) -> bool {
 }
 
 fn ax_value_type_id() -> usize {
-    extern "C" {
+    unsafe extern "C" {
         fn AXValueGetTypeID() -> usize;
     }
     // SAFETY: returns a constant type id.
@@ -241,7 +241,7 @@ fn ax_value_type_id() -> usize {
 }
 
 pub fn ax_ui_element_type_id() -> usize {
-    extern "C" {
+    unsafe extern "C" {
         fn AXUIElementGetTypeID() -> usize;
     }
     // SAFETY: returns a constant type id.

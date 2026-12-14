@@ -5,7 +5,7 @@ import { scrimDismiss } from '../scrim-dismiss';
 import { OpenSelect } from '../OpenSelect';
 import { CompactSwitch } from './capability-controls';
 import { DialogCloseGlyphs } from '../ui/primitives';
-import type { RecordValue } from './capability-data';
+import type { PanelContext, RecordValue } from './capability-data';
 import { record } from '../record-utils';
 import { useMobileBack } from '../mobile-back';
 import { acquireTitleBarDim } from '../titlebar-dim';
@@ -121,8 +121,7 @@ export function CustomModelEditor({
   protocol: string;
   row: RecordValue;
   override?: RecordValue;
-  // biome-ignore lint/suspicious/noExplicitAny: callers pass any capability runner, down to a bare async callback.
-  run: (capability: any, args?: unknown[], key?: string, refresh?: boolean, ...rest: any[]) => Promise<unknown>;
+  run: PanelContext['run'];
   onClose(): void;
   /** Receives the save's answer: the provider row as stored. */
   onSaved?(provider: RecordValue): void;

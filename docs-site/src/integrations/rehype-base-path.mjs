@@ -20,9 +20,9 @@ export default function rehypeBasePath(basePath = "/") {
     if (!value.startsWith("/") || value.startsWith("//")) return false;
     return (
       value !== prefix
-      && !value.startsWith(prefix + "/")
-      && !value.startsWith(prefix + "?")
-      && !value.startsWith(prefix + "#")
+      && !value.startsWith(`${prefix}/`)
+      && !value.startsWith(`${prefix}?`)
+      && !value.startsWith(`${prefix}#`)
     );
   };
 

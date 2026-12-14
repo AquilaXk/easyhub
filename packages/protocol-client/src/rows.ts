@@ -1109,8 +1109,7 @@ function handoffFiles(value: unknown): Obj[] {
       path: text(f.path).slice(0, 1024),
       kind: ['image', 'file', 'text'].includes(text(f.kind)) ? text(f.kind) : 'file',
       mimeType: String(f.mimeType || 'application/octet-stream').slice(0, 100),
-      // biome-ignore lint/complexity/useMathMinMax: a NaN size must become 0, which Math.max would keep as NaN.
-      size: Number(f.size) >= 0 ? Number(f.size) : 0,
+      size: Number.isNaN(Number(f.size)) ? 0 : Math.max(0, Number(f.size)),
       ...(/^[a-f0-9]{64}$/.test(text(f.id)) ? { id: f.id as Json } : {}),
     }));
 }

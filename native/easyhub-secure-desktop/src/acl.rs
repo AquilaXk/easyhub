@@ -43,10 +43,13 @@ unsafe fn sid_to_string(sid: PSID) -> Option<String> {
         return None;
     }
     let mut text = PWSTR::null();
-    ConvertSidToStringSidW(sid, &mut text).ok()?;
-    let value = text.to_string().ok();
-    let _ = LocalFree(Some(HLOCAL(text.0 as *mut _)));
-    value
+    // SAFETY: caller guarantees `sid` points to a valid Windows SID; `text` is allocated by Win32 and freed once with `LocalFree`.
+    unsafe {
+        ConvertSidToStringSidW(sid, &mut text).ok()?;
+        let value = text.to_string().ok();
+        let _ = LocalFree(Some(HLOCAL(text.0 as *mut _)));
+        value
+    }
 }
 
 /// Verify one path element: not a reparse point, owned by a trusted SID, and
@@ -113,39 +116,42 @@ unsafe fn verify_dacl(path: &Path, kind: PathKind, dacl: *const ACL) -> Result<(
     if dacl.is_null() {
         return Err(format!("{} has no DACL", path.display()));
     }
-    let ace_count = (*dacl).AceCount as u32;
-    for index in 0..ace_count {
-        let mut ace_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
-        // An ACE that cannot be read cannot be judged: fail closed rather than skip it.
-        if GetAce(dacl, index, &mut ace_ptr).is_err() || ace_ptr.is_null() {
-            return Err(format!("{} has an unreadable ACE at index {index} that cannot be verified", path.display()));
-        }
-        let header = ace_ptr as *const windows::Win32::Security::ACE_HEADER;
-        match classify_ace_type((*header).AceType) {
-            // Deny ACEs only reduce access; safe to skip.
-            AceClass::Deny => continue,
-            // An object/callback allow or unknown ACE does not have its
-            // SID at the plain `ACCESS_ALLOWED_ACE` offset, so we cannot
-            // read the grantee. Fail closed rather than ignore it.
-            AceClass::Unsupported => {
-                return Err(format!("{} has an unsupported ACE type {} that cannot be verified", path.display(), (*header).AceType));
+    // SAFETY: caller guarantees `dacl` points to a valid ACL that outlives this call; every ACE pointer from `GetAce` borrows from `dacl`.
+    unsafe {
+        let ace_count = (*dacl).AceCount as u32;
+        for index in 0..ace_count {
+            let mut ace_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+            // An ACE that cannot be read cannot be judged: fail closed rather than skip it.
+            if GetAce(dacl, index, &mut ace_ptr).is_err() || ace_ptr.is_null() {
+                return Err(format!("{} has an unreadable ACE at index {index} that cannot be verified", path.display()));
             }
-            AceClass::Allow => {}
-        }
-        // An inherit-only ACE does not control access to this element. Whatever
-        // reaches a child through it is an effective ACE in the child's own
-        // DACL, judged when the child is verified.
-        if !ace_controls_access((*header).AceFlags) {
-            continue;
-        }
-        let ace = ace_ptr as *const ACCESS_ALLOWED_ACE;
-        if !mask_can_modify_path((*ace).Mask, kind) {
-            continue;
-        }
-        let sid = PSID(&(*ace).SidStart as *const u32 as *mut core::ffi::c_void);
-        let sid_string = sid_to_string(sid).unwrap_or_default();
-        if !is_trusted_path_sid(&sid_string) {
-            return Err(format!("{} grants modify rights to untrusted SID {sid_string}", path.display()));
+            let header = ace_ptr as *const windows::Win32::Security::ACE_HEADER;
+            match classify_ace_type((*header).AceType) {
+                // Deny ACEs only reduce access; safe to skip.
+                AceClass::Deny => continue,
+                // An object/callback allow or unknown ACE does not have its
+                // SID at the plain `ACCESS_ALLOWED_ACE` offset, so we cannot
+                // read the grantee. Fail closed rather than ignore it.
+                AceClass::Unsupported => {
+                    return Err(format!("{} has an unsupported ACE type {} that cannot be verified", path.display(), (*header).AceType));
+                }
+                AceClass::Allow => {}
+            }
+            // An inherit-only ACE does not control access to this element. Whatever
+            // reaches a child through it is an effective ACE in the child's own
+            // DACL, judged when the child is verified.
+            if !ace_controls_access((*header).AceFlags) {
+                continue;
+            }
+            let ace = ace_ptr as *const ACCESS_ALLOWED_ACE;
+            if !mask_can_modify_path((*ace).Mask, kind) {
+                continue;
+            }
+            let sid = PSID(&(*ace).SidStart as *const u32 as *mut core::ffi::c_void);
+            let sid_string = sid_to_string(sid).unwrap_or_default();
+            if !is_trusted_path_sid(&sid_string) {
+                return Err(format!("{} grants modify rights to untrusted SID {sid_string}", path.display()));
+            }
         }
     }
     Ok(())

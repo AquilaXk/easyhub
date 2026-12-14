@@ -3,9 +3,7 @@
 // Monaco keeps editing and tokenization only.
 import { loader } from '@monaco-editor/react';
 import * as monaco from 'monaco-editor';
-// @ts-expect-error Monaco internal service accessor used to stop the idle editor worker when no surface is mounted.
 import { IEditorWorkerService } from 'monaco-editor/esm/vs/editor/common/services/editorWorker.js';
-// @ts-expect-error Monaco internal standalone service registry.
 import { StandaloneServices } from 'monaco-editor/esm/vs/editor/standalone/browser/standaloneServices.js';
 import { LOG_LANGUAGE_CONFIGURATION, LOG_MONARCH_LANGUAGE } from './monaco-log-language';
 import {

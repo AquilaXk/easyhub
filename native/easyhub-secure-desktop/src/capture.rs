@@ -63,23 +63,26 @@ impl GdiCapture {
     /// Caller must invoke on a thread attached to a valid desktop with positive `width` and `height`.
     unsafe fn open(width: i32, height: i32) -> io::Result<Self> {
         let display = wide("DISPLAY");
-        let screen_dc = CreateDCW(PCWSTR(display.as_ptr()), PCWSTR::null(), PCWSTR::null(), None);
-        if screen_dc.is_invalid() {
-            return Err(io::Error::new(io::ErrorKind::Other, "CreateDCW(DISPLAY) failed"));
+        // SAFETY: caller guarantees this thread is attached to a valid desktop with positive `width` and `height`; partially created handles are cleaned up on error.
+        unsafe {
+            let screen_dc = CreateDCW(PCWSTR(display.as_ptr()), PCWSTR::null(), PCWSTR::null(), None);
+            if screen_dc.is_invalid() {
+                return Err(io::Error::other("CreateDCW(DISPLAY) failed"));
+            }
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
+            if mem_dc.is_invalid() {
+                let _ = DeleteDC(screen_dc);
+                return Err(io::Error::other("CreateCompatibleDC failed"));
+            }
+            let bitmap = CreateCompatibleBitmap(screen_dc, width, height);
+            if bitmap.is_invalid() {
+                let _ = DeleteDC(mem_dc);
+                let _ = DeleteDC(screen_dc);
+                return Err(io::Error::other("CreateCompatibleBitmap failed"));
+            }
+            let previous = SelectObject(mem_dc, HGDIOBJ(bitmap.0));
+            Ok(GdiCapture { screen_dc, mem_dc, bitmap, previous })
         }
-        let mem_dc = CreateCompatibleDC(Some(screen_dc));
-        if mem_dc.is_invalid() {
-            let _ = DeleteDC(screen_dc);
-            return Err(io::Error::new(io::ErrorKind::Other, "CreateCompatibleDC failed"));
-        }
-        let bitmap = CreateCompatibleBitmap(screen_dc, width, height);
-        if bitmap.is_invalid() {
-            let _ = DeleteDC(mem_dc);
-            let _ = DeleteDC(screen_dc);
-            return Err(io::Error::new(io::ErrorKind::Other, "CreateCompatibleBitmap failed"));
-        }
-        let previous = SelectObject(mem_dc, HGDIOBJ(bitmap.0));
-        Ok(GdiCapture { screen_dc, mem_dc, bitmap, previous })
     }
 }
 

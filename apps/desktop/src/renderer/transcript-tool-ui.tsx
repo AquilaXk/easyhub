@@ -16,12 +16,15 @@ import {
   Sparkles,
 } from 'lucide-react';
 import React, { useContext, useEffect, useId, useMemo, useRef } from 'react';
-// biome-ignore format: @ts-expect-error must precede the specifier
-// @ts-expect-error The shared runtime module is plain ESM and has no declaration file.
-import { deriveToolCardModel, deriveToolOutcomeTone, splitLineDeltaTokens } from '../../../../packages/protocol-client/src/rows/tool-card-model.mjs';
-// biome-ignore format: @ts-expect-error must precede the specifier
-// @ts-expect-error The shared runtime module is plain ESM and has no declaration file.
-import { classifyToolCategory, formatToolSurface } from '../../../../packages/protocol-client/src/rows/tool-surface.mjs';
+import {
+  deriveToolCardModel,
+  deriveToolOutcomeTone,
+  splitLineDeltaTokens,
+} from '../../../../packages/protocol-client/src/rows/tool-card-model.mjs';
+import {
+  classifyToolCategory,
+  formatToolSurface,
+} from '../../../../packages/protocol-client/src/rows/tool-surface.mjs';
 import { BrowserPeekLine, browserOpenedPage, SavedSignInLines } from './browser-peek-line';
 import { useToolOutcomeUnknown } from './connection-link-store';
 import type { TranscriptItem } from './desktop-types';

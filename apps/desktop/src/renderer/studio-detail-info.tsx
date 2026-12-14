@@ -131,7 +131,6 @@ export function StudioDetailPrompt({
           </button>
         </span>
       </div>
-      {/* biome-ignore lint/a11y/noStaticElementInteractions: pointer shortcut that expands the prompt; keyboard users use the Show all / Show less button above */}
       <p
         ref={promptNode}
         className="studio-detail-prompt"

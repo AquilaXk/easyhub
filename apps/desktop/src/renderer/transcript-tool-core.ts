@@ -3,19 +3,26 @@ import type { PatchSectionDigest } from './renderer-logic.mjs';
 import { t, uiFormatLocale } from './i18n';
 import { asRecord, oneLine } from './text-format';
 import { textIdentity } from '../shared/tool-output-revision';
-// biome-ignore format: @ts-expect-error must precede the specifier
-// @ts-expect-error The shared runtime module is plain ESM and has no declaration file.
-import { aggregateToolCategoryEntry, classifyToolCategory, formatToolSurface, toolLoadingTargets } from '../../../../packages/protocol-client/src/rows/tool-surface.mjs';
-// biome-ignore format: @ts-expect-error must precede the specifier
-// @ts-expect-error The shared runtime module is plain ESM and has no declaration file.
-import { parseMcpToolName, titleCaseMcpServer, toolCallDisplayIdentity } from '../../../../packages/protocol-client/src/rows/tool-primitives.mjs';
-// biome-ignore format: @ts-expect-error must precede the specifier
-// @ts-expect-error The shared runtime module is plain ESM and has no declaration file.
-import { bridgeDescribeResult, deriveToolOutcomeTone, resultTerminalStatus } from '../../../../packages/protocol-client/src/rows/tool-card-model.mjs';
-// biome-ignore format: @ts-expect-error must precede the specifier
-// @ts-expect-error The shared runtime module is plain ESM and has no declaration file.
-import { cancelledCallWasStopped, toolResultControlStatus } from '../../../../packages/protocol-client/src/rows/tool-status.mjs';
-// @ts-expect-error The shared runtime module is plain ESM and has no declaration file.
+import {
+  aggregateToolCategoryEntry,
+  classifyToolCategory,
+  formatToolSurface,
+  toolLoadingTargets,
+} from '../../../../packages/protocol-client/src/rows/tool-surface.mjs';
+import {
+  parseMcpToolName,
+  titleCaseMcpServer,
+  toolCallDisplayIdentity,
+} from '../../../../packages/protocol-client/src/rows/tool-primitives.mjs';
+import {
+  bridgeDescribeResult,
+  deriveToolOutcomeTone,
+  resultTerminalStatus,
+} from '../../../../packages/protocol-client/src/rows/tool-card-model.mjs';
+import {
+  cancelledCallWasStopped,
+  toolResultControlStatus,
+} from '../../../../packages/protocol-client/src/rows/tool-status.mjs';
 import { isEmptyLookupResult } from '../../../../packages/protocol-client/src/rows/tool-result-summary.mjs';
 
 export interface ToolCardModel {
@@ -410,7 +417,7 @@ function namedToolActivityUnit(
     const server = titleCaseMcpServer(mcp?.server || '');
     // Named units read as "<what> <which>" like every other unit: a bare
     // server or skill name in the summary line looked like a versioned token.
-    if (server) return { unitKey: `MCP|${mcp.server}`, label: t('MCP {{value0}}', { value0: server }) };
+    if (mcp && server) return { unitKey: `MCP|${mcp.server}`, label: t('MCP {{value0}}', { value0: server }) };
   }
   if (category === 'Skill') {
     const skills = toolLoadingTargets(modeledName, surface.args);

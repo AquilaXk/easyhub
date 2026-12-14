@@ -229,7 +229,20 @@ async function stats(connectionId: string, requestId: number): Promise<void> {
     return;
   }
   const report = await connection.pc.getStats();
-  let outbound: Record<string, any> | null = null;
+  let outbound: {
+    codecId?: string;
+    encoderImplementation?: string;
+    powerEfficientEncoder?: boolean;
+    framesEncoded?: number;
+    framesSent?: number;
+    totalEncodeTime?: number;
+    qualityLimitationReason?: string;
+    frameWidth?: number;
+    frameHeight?: number;
+    framesPerSecond?: number;
+    targetBitrate?: number;
+    bytesSent?: number;
+  } | null = null;
   let pair: RemoteWebrtcCandidatePairStats | undefined;
   for (const entry of report.values()) {
     if (entry.type === 'outbound-rtp' && entry.kind === 'video') outbound = entry;

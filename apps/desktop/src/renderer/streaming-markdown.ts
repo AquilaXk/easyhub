@@ -1,6 +1,5 @@
 import { isPendingLocalPathMention } from './markdown-plugins';
 import { markdownWorkCounts } from './markdown-work-counts';
-// @ts-expect-error Shared runtime ESM intentionally has no separate declaration file.
 import { healStreamingMarkdownTail as healMarkdownTail } from '../shared/desktop-runtime/ui/streaming-markdown-heal.mjs';
 
 export function healStreamingMarkdownTail(text: string): string {

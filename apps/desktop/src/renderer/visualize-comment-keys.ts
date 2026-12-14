@@ -33,7 +33,6 @@ export function useVisualizeCommentKeys(
   live: RefObject<{ draft: unknown }>,
   keys: RefObject<{ close(): void; step(dir: 'up' | 'down'): void }>
 ): void {
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the refs passed in are stable; the keys are those the layer had
   useEffect(() => {
     const own = layer.current;
     if (!comment || (!picks && !media) || !own) return;
@@ -74,5 +73,5 @@ export function useVisualizeCommentKeys(
       keyLayers.delete(own);
       if (activeKeyLayer === own) activeKeyLayer = null;
     };
-  }, [comment, picks, media]);
+  }, [comment, keys, layer, live, media, picks]);
 }

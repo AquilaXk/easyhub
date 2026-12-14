@@ -2,9 +2,7 @@ import { monaco } from './monaco-setup';
 import { confirmAction } from './app-confirm';
 import { t } from './i18n';
 import { WordedError } from './worded-error';
-// @ts-expect-error The Peek submenu registry is internal and has no declarations.
 import { MenuId, MenuRegistry } from 'monaco-editor/esm/vs/platform/actions/common/actions.js';
-// @ts-expect-error See the menu-registry import above.
 import { ContextKeyExpr } from 'monaco-editor/esm/vs/platform/contextkey/common/contextkey.js';
 import type { DesktopLspCapabilities, DesktopWorkspaceTextWrite } from '../shared/contract';
 import { codeGraphOutlineItems } from './editor-code-graph';

@@ -10,13 +10,22 @@
     "ignoreUnknown": true,
     "includes": [
       "src/**",
+      "bin/**",
       "apps/desktop/src/**",
       "apps/desktop/scripts/**",
+      "apps/easyhubd-npm/**",
       "apps/relay/**",
       "scripts/**",
       "apps/mobile/**",
       "packages/**",
       "benchmarks/token-lang/**",
+      "docs-site/**/*.js",
+      "docs-site/**/*.mjs",
+      "docs-site/**/*.cjs",
+      "docs-site/**/*.ts",
+      "docs-site/**/*.tsx",
+      "docs-site/**/*.css",
+      "!docs-site/.astro",
       "!**/vendor",
       "!**/native/easyhub-graph/tests",
       "!benchmarks/token-lang/data",
@@ -35,10 +44,7 @@
       "!!**/dist",
       "!!**/artifacts",
       "!**/.tmp*",
-      "!**/.tmp*",
       "!**/.easyhub*",
-      "!**/.easyhub*",
-      "!**/.bench*",
       "!**/.bench*",
       "!**/node_modules",
       "!**/*.min.js",
@@ -111,11 +117,33 @@
       }
     },
     {
-      "includes": ["apps/desktop/src/renderer/**/*.css"],
+      "includes": ["apps/desktop/src/renderer/**/*.css", "docs-site/src/styles/**/*.css"],
       "linter": {
         "rules": {
           "complexity": {
             "noImportantStyles": "off"
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/**",
+        "bin/**",
+        "scripts/**",
+        "apps/desktop/src/main/**",
+        "apps/desktop/src/preload/**",
+        "apps/desktop/scripts/**",
+        "apps/easyhubd-npm/**",
+        "apps/relay/**",
+        "packages/**",
+        "docs-site/**"
+      ],
+      "linter": {
+        "rules": {
+          "correctness": {
+            "useHookAtTopLevel": "off",
+            "noComponentHookFactories": "off"
           }
         }
       }

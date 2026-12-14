@@ -395,7 +395,8 @@ unsafe fn privilege_name(luid: &LUID) -> Option<String> {
     // (`SeDelegateSessionUserImpersonatePrivilege`, 39 characters).
     let mut buffer = [0u16; 128];
     let mut length = buffer.len() as u32;
-    LookupPrivilegeNameW(PCWSTR::null(), luid, Some(PWSTR(buffer.as_mut_ptr())), &mut length).ok()?;
+    // SAFETY: caller guarantees `luid` is valid; `buffer` has `length` UTF-16 units available.
+    unsafe { LookupPrivilegeNameW(PCWSTR::null(), luid, Some(PWSTR(buffer.as_mut_ptr())), &mut length) }.ok()?;
     Some(String::from_utf16_lossy(&buffer[..length as usize]))
 }
 
