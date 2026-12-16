@@ -40,6 +40,8 @@ export const CORE_INPUTS = [
   /^package(-lock)?\.json$/,
   // easyhub-cli build.rs (the Windows icon), easyhub-relay tests/tool_coturn.rs and tests/pages.rs.
   /^apps\/desktop\/build\/easyhub\.ico$/,
+  // easyhub-relay tests/pages.rs compares the relay logo twins against the ribbon master.
+  /^design\/brand\/easyhub-ribbon\.svg$/,
   /^apps\/relay\/deploy\/coturn\//,
   /^apps\/mobile\/src\/index\.html$/,
   /^apps\/desktop\/src\/renderer\/remote-pairing-screen\.ts$/,
