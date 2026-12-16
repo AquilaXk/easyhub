@@ -241,7 +241,9 @@ mod tests {
     /// A directory junction, made with the system's own tool so no privilege is needed.
     #[cfg(windows)]
     fn junction(target: &Path, link: &Path) {
-        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
+        // WHY: `mklink` is a `cmd` builtin that reads a `/` segment in a path as a switch; paths built from joined strings can carry one.
+        let backslashed = |path: &Path| path.to_string_lossy().replace('/', "\\");
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(backslashed(link)).arg(backslashed(target)).output().unwrap();
         assert!(made.status.success(), "mklink: {}", String::from_utf8_lossy(&made.stderr));
     }
 
@@ -276,7 +278,7 @@ mod tests {
         put(outside.path().join("a.json"), "{}".to_owned()).await;
         put(linked.path().join("easyhub-config.json"), json!({ "agent": {} }).to_string()).await;
         std::fs::create_dir(linked.path().join("provider-accounts")).unwrap();
-        junction(outside.path(), &linked.path().join("provider-accounts/antigravity-oauth"));
+        junction(outside.path(), &linked.path().join("provider-accounts").join("antigravity-oauth"));
         let config = open(linked.path()).await;
         config.separate_defaults(NOW).await.unwrap();
         assert!(std::fs::symlink_metadata(linked.path().join("provider-accounts/antigravity-oauth")).unwrap().file_type().is_symlink());
@@ -287,7 +289,7 @@ mod tests {
         put(outside.path().join("keep.json"), "{}".to_owned()).await;
         put(nested.path().join("easyhub-config.json"), json!({ "agent": {} }).to_string()).await;
         std::fs::create_dir_all(nested.path().join("provider-accounts/antigravity-oauth")).unwrap();
-        junction(outside.path(), &nested.path().join("provider-accounts/antigravity-oauth/a.json"));
+        junction(outside.path(), &nested.path().join("provider-accounts").join("antigravity-oauth").join("a.json"));
         let config = open(nested.path()).await;
         config.separate_defaults(NOW).await.unwrap();
         assert!(std::fs::symlink_metadata(nested.path().join("provider-accounts/antigravity-oauth/a.json")).unwrap().file_type().is_symlink());
