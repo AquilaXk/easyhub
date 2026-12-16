@@ -74,6 +74,19 @@ on:
         required: false
       AZURE_CLIENT_SECRET:
         required: false
+      AZURE_SIGNING_ENDPOINT:
+        required: false
+      AZURE_SIGNING_ACCOUNT_NAME:
+        required: false
+      AZURE_SIGNING_CERTIFICATE_PROFILE:
+        required: false
+      # The certificate's publisher subject and certificate-profile EKU: the
+      # secure-desktop helper's release signer pin and the installer's publisher
+      # identity. All eight Windows signing values or none: a partial set fails.
+      WINDOWS_SIGNER_SUBJECT:
+        required: false
+      WINDOWS_SIGNER_EKU:
+        required: false
 
 permissions:
   contents: read
@@ -102,10 +115,10 @@ jobs:
     env:
       # The toolchain installed for the macOS native builds.
       RUST_TOOLCHAIN: "1.99.1"
-      # No code-signing identity is pinned: EasyHub ships unsigned installers. The Windows secure-desktop helper reads its
-      # pin from EASYHUB_SECURE_DESKTOP_SIGNER_SUBJECT and EASYHUB_SECURE_DESKTOP_SIGNER_EKU at build time
-      # (option_env! in native/easyhub-secure-desktop/src/signature.rs); a build without them is unpinned and its
-      # elevated install is refused, so the helper's install path stays closed until a signer is configured.
+      # The Windows secure-desktop helper reads its release signer pin from EASYHUB_SECURE_DESKTOP_SIGNER_SUBJECT and
+      # EASYHUB_SECURE_DESKTOP_SIGNER_EKU at build time (option_env! in native/easyhub-secure-desktop/src/signature.rs).
+      # The caller passes them when the Windows signing secrets are set; a build without them is unpinned and its
+      # elevated install is refused.
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -139,6 +152,9 @@ jobs:
       - name: Resolve package and native build cache keys
         id: runtime-dependencies
         shell: bash
+        env:
+          EASYHUB_SECURE_DESKTOP_SIGNER_SUBJECT: ${{ secrets.WINDOWS_SIGNER_SUBJECT }}
+          EASYHUB_SECURE_DESKTOP_SIGNER_EKU: ${{ secrets.WINDOWS_SIGNER_EKU }}
         run: |
           npm_key=$(node scripts/dependency-lock-cache-key.mjs apps/desktop/package-lock.json)
           echo "npm_key=$npm_key" >> "$GITHUB_OUTPUT"
@@ -281,6 +297,8 @@ jobs:
         env:
           INPUT_ARCH: ${{ inputs.arch }}
           INPUT_PLATFORM: ${{ inputs.platform }}
+          EASYHUB_SECURE_DESKTOP_SIGNER_SUBJECT: ${{ secrets.WINDOWS_SIGNER_SUBJECT }}
+          EASYHUB_SECURE_DESKTOP_SIGNER_EKU: ${{ secrets.WINDOWS_SIGNER_EKU }}
         run: |
           for attempt in 1 2 3; do
             EASYHUB_RUNTIME_NPM_CACHE="$(npm config get cache)" \
@@ -565,10 +583,34 @@ jobs:
         if: inputs.platform == 'win32'
         shell: pwsh
         working-directory: apps/desktop
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT_NAME: ${{ secrets.AZURE_SIGNING_ACCOUNT_NAME }}
+          AZURE_SIGNING_CERTIFICATE_PROFILE: ${{ secrets.AZURE_SIGNING_CERTIFICATE_PROFILE }}
+          WINDOWS_SIGNER_SUBJECT: ${{ secrets.WINDOWS_SIGNER_SUBJECT }}
+          WINDOWS_SIGNER_EKU: ${{ secrets.WINDOWS_SIGNER_EKU }}
         run: |
-          # Code signing is disabled: the installer is packaged unsigned.
-          "signed=false" >> $env:GITHUB_OUTPUT
-          npx --no-install electron-builder --win --x64 --publish never
+          # All-or-nothing: sign only with the complete credential set so the
+          # installer and the pinned helper cannot ship with different publishers.
+          $configPath = Join-Path $env:RUNNER_TEMP 'windows-signing-config.json'
+          $planJson = node ../../scripts/ci/windows-signing.mjs $configPath
+          if ($LASTEXITCODE -ne 0) {
+            Write-Output $planJson
+            exit $LASTEXITCODE
+          }
+          $plan = $planJson | ConvertFrom-Json
+          if ($plan.signed) {
+            "signed=true" >> $env:GITHUB_OUTPUT
+            npx --no-install electron-builder --win --x64 --publish never --config $plan.configPath
+          } else {
+            Write-Output "::warning title=Unsigned Windows package::Windows signing secrets are not configured; packaging an unsigned installer."
+            "signed=false" >> $env:GITHUB_OUTPUT
+            npx --no-install electron-builder --win --x64 --publish never
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify Windows signatures
         if: inputs.platform == 'win32' && steps.windows-package.outputs.signed == 'true'
         shell: pwsh

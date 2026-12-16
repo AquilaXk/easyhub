@@ -88,13 +88,25 @@ on:
         required: false
       APPLE_API_ISSUER:
         required: false
-      # Azure Artifact Signing for the Windows installer; without them it is
-      # packaged unsigned.
+      # Azure Artifact Signing for the Windows installer; without the full set
+      # of these and WINDOWS_SIGNER_* it is packaged unsigned.
       AZURE_TENANT_ID:
         required: false
       AZURE_CLIENT_ID:
         required: false
       AZURE_CLIENT_SECRET:
+        required: false
+      AZURE_SIGNING_ENDPOINT:
+        required: false
+      AZURE_SIGNING_ACCOUNT_NAME:
+        required: false
+      AZURE_SIGNING_CERTIFICATE_PROFILE:
+        required: false
+      # The certificate's publisher subject and certificate-profile EKU, compiled
+      # into the secure-desktop helper as its release signer pin.
+      WINDOWS_SIGNER_SUBJECT:
+        required: false
+      WINDOWS_SIGNER_EKU:
         required: false
       # Android APK signing and Firebase config; only read with mobile_version.
       ANDROID_KEYSTORE_B64:
@@ -701,7 +713,8 @@ jobs:
   # prepared runtime (and Windows join receipt) to package by artifact ID with
   # digest verification. Calling desktop-package.yml asks statically for
   # contents: write because its `package` job declares it, while `prepare`
-  # narrows its own token to contents: read and receives no signing secrets.
+  # narrows its own token to contents: read and receives only the Windows
+  # publisher-pin values (the helper compiles them in), never signing credentials.
   desktop-windows-prepare:
     needs: [identity]
     uses: ./.github/workflows/desktop-package.yml
@@ -713,6 +726,9 @@ jobs:
       runner: windows-2022
       platform: win32
       arch: x64
+    secrets:
+      WINDOWS_SIGNER_SUBJECT: ${{ secrets.WINDOWS_SIGNER_SUBJECT }}
+      WINDOWS_SIGNER_EKU: ${{ secrets.WINDOWS_SIGNER_EKU }}
 
   desktop-windows:
     needs: [prepare-github-release, desktop-build, easyhubd, server-cores, desktop-windows-prepare]
@@ -736,6 +752,11 @@ jobs:
       AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
       AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
       AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+      AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+      AZURE_SIGNING_ACCOUNT_NAME: ${{ secrets.AZURE_SIGNING_ACCOUNT_NAME }}
+      AZURE_SIGNING_CERTIFICATE_PROFILE: ${{ secrets.AZURE_SIGNING_CERTIFICATE_PROFILE }}
+      WINDOWS_SIGNER_SUBJECT: ${{ secrets.WINDOWS_SIGNER_SUBJECT }}
+      WINDOWS_SIGNER_EKU: ${{ secrets.WINDOWS_SIGNER_EKU }}
 
   desktop-darwin-arm64-prepare:
     needs: [identity]

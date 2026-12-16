@@ -210,6 +210,31 @@ signed but un-notarized app.
 The hardened-runtime entitlements live in
 `apps/desktop/build/entitlements.mac.plist`.
 
+## Windows signing
+
+Release builds sign the Windows installer and the secure-desktop helper with
+Artifact Signing when all eight repository secrets below are set. With none of
+them the installer is packaged unsigned and the verification step is skipped; a
+partial set fails the Windows job instead of shipping an unsigned or mis-pinned
+installer.
+
+| Secret                              | Value                                                                     |
+| ----------------------------------- | ------------------------------------------------------------------------- |
+| `AZURE_TENANT_ID`                   | Entra tenant ID                                                           |
+| `AZURE_CLIENT_ID`                   | Service-principal application (client) ID                                 |
+| `AZURE_CLIENT_SECRET`               | Service-principal client secret                                           |
+| `AZURE_SIGNING_ENDPOINT`            | Artifact Signing account endpoint                                         |
+| `AZURE_SIGNING_ACCOUNT_NAME`        | Artifact Signing account name                                             |
+| `AZURE_SIGNING_CERTIFICATE_PROFILE` | Certificate profile name                                                  |
+| `WINDOWS_SIGNER_SUBJECT`            | The profile certificate's subject DN, as printed by the signer check      |
+| `WINDOWS_SIGNER_EKU`                | The profile certificate's `1.3.6.1.4.1.311.97.<profile>` EKU OID          |
+
+`WINDOWS_SIGNER_SUBJECT` and `WINDOWS_SIGNER_EKU` are compiled into the
+secure-desktop helper as its release signer pin
+(`EASYHUB_SECURE_DESKTOP_SIGNER_SUBJECT` / `_EKU`); the verification step checks
+every packaged executable for a valid signature and runs the helper's pinned
+`verify-image` check. Do not set placeholder values.
+
 ## Optional publish targets
 
 Deploy publishes the GitHub Release (desktop packages and the runtime, graph and

@@ -320,7 +320,12 @@ test('a release builds server bundles once and verifies its actual Linux package
     const packageJob = release.jobs[name];
     assert.equal(prepareJob.uses, './.github/workflows/desktop-package.yml', prepareName);
     assert.equal(prepareJob.with.phase, 'prepare', prepareName);
-    assert.equal(prepareJob.secrets, undefined, `${prepareName} receives no signing secrets`);
+    if (name === 'desktop-windows') {
+      // The helper compiles the public publisher pin from these values; no signing credential reaches prepare.
+      assert.deepEqual(Object.keys(prepareJob.secrets ?? {}).sort(), ['WINDOWS_SIGNER_EKU', 'WINDOWS_SIGNER_SUBJECT']);
+    } else {
+      assert.equal(prepareJob.secrets, undefined, `${prepareName} receives no signing secrets`);
+    }
     assert.ok(needsOf(prepareJob).includes('identity'), `${prepareName} starts after identity`);
     assert.ok(!needsOf(prepareJob).includes('server-cores'), `${prepareName} does not wait on server-cores`);
     assert.ok(!needsOf(prepareJob).includes('easyhubd'), `${prepareName} does not wait on easyhubd`);
@@ -353,7 +358,12 @@ test('a release builds server bundles once and verifies its actual Linux package
   assert.deepEqual(needsOf(desktopPkg.jobs.package), []);
   assert.deepEqual(desktopPkg.jobs.prepare.permissions, { contents: 'read' });
   const prepareText = JSON.stringify(desktopPkg.jobs.prepare.steps);
-  assert.doesNotMatch(prepareText, /secrets\.|security (?:delete|list)-keychain/, 'prepare holds no secrets or keychains');
+  const prepareSecrets = [...prepareText.matchAll(/secrets\.([A-Z0-9_]+)/g)].map((match) => match[1]);
+  assert.ok(
+    prepareSecrets.every((name) => ['WINDOWS_SIGNER_SUBJECT', 'WINDOWS_SIGNER_EKU'].includes(name)),
+    'prepare holds only the public Windows publisher-pin values, no signing credentials'
+  );
+  assert.doesNotMatch(prepareText, /security (?:delete|list)-keychain/, 'prepare touches no keychains');
   // Prepared runtime is prepared fresh each release (no prepared-runtime cache or manifest refresh) and handed to package by artifact ID with digest verification.
   for (const jobName of ['prepare', 'package']) {
     const steps = desktopPkg.jobs[jobName].steps;
