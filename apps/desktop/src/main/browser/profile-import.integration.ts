@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createCipheriv, randomBytes } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { makeTempDirSync, removeTempDir } from '../../../../../scripts/lib/scoped-temp.mjs';
 import { DatabaseSync } from 'node:sqlite';
@@ -171,9 +172,11 @@ function createImportService(fixture: ImportFixture): {
     temporaryDirectory: fixture.temporaryDirectory,
     chromeExecutablePath: fixture.chromeExecutable,
     chromeUserDataDirectory: fixture.sourceUserData,
+    downloadsDirectory: join(fixture.temporaryDirectory, 'Downloads'),
     prepareChromeForImport: async () => {
       chromePreparationCalls += 1;
     },
+    platform: 'win32',
     dpapiUnprotect: fakeDpapi,
   });
   return { service, preparationCalls: () => chromePreparationCalls };
@@ -238,7 +241,7 @@ async function verifyFullImport(
   assert.equal(result.counts.passwords, 1, JSON.stringify(result));
   assert.equal(result.counts.history, 1, JSON.stringify(result));
   assert.deepEqual(result.errors, {});
-  assert.deepEqual(result.passwordReport, { skippedV20: 1, failed: 0 });
+  assert.deepEqual(result.passwordReport, { skippedV20: 1, failed: 0, unchanged: 0, conflicts: 0, canUndo: true });
   assert.deepEqual(
     progress.slice(0, 2).map((entry) => [entry.item, entry.state, entry.count]),
     [
@@ -314,6 +317,58 @@ async function verifyCsvImport(service: BrowserProfileImportService, fixture: Im
   );
 }
 
+/** Chrome's download lands as a partial file and is renamed into place. The guide watches the real
+ *  Downloads folder of this fixture, offers the finished file by token, imports it and deletes it. */
+async function verifyGuidedImport(service: BrowserProfileImportService, fixture: ImportFixture): Promise<void> {
+  const downloads = join(fixture.temporaryDirectory, 'Downloads');
+  await mkdir(downloads, { recursive: true });
+  const started = await service.passwordImport({ kind: 'guide-start' }, async () => null);
+  assert.equal(started.syncedFolder, false);
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const partial = join(downloads, 'Guided Passwords.csv.crdownload');
+    const file = join(downloads, 'Guided Passwords.csv');
+    await writeFile(
+      partial,
+      [
+        'name,url,username,password,note',
+        'guided,https://guided.example.test/login,guided-user,"guided,password",',
+        '',
+      ].join('\r\n')
+    );
+    await rename(partial, file);
+    const deadline = Date.now() + 5_000;
+    let found: { token: string; name: string } | undefined;
+    while (Date.now() < deadline) {
+      const status = await service.passwordImport({ kind: 'guide-status' }, async () => null);
+      if (status.state === 'found' && status.candidate) {
+        found = status.candidate;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.ok(found, 'the guide found the finished download');
+    assert.equal(found.name, 'Guided Passwords.csv');
+    assert.equal(JSON.stringify(found).includes(downloads), false, 'the path never leaves main');
+    const imported = await service.passwordImport(
+      { kind: 'import-file', token: found.token, deleteAfter: true },
+      async () => null
+    );
+    assert.deepEqual(
+      [imported.format, imported.added, imported.unchanged, imported.conflicts, imported.malformed, imported.deletion],
+      ['chrome', 1, 0, 0, 0, 'deleted']
+    );
+    assert.equal(existsSync(file), false, 'the CSV was deleted after import');
+    await verifyVault(fixture, [
+      ['https://accounts.example.test/', 'fixture-user', 'fixture,password-2'],
+      ['https://other.example.test/login', 'csv-user', 'csv-password'],
+      ['https://guided.example.test/login', 'guided-user', 'guided,password'],
+    ]);
+  } finally {
+    await service.passwordImport({ kind: 'close' }, async () => null);
+  }
+}
+
 /** A stored credential is offered only to the matching origin, and the plain
  *  values reach the fill callback without appearing in the suggestion. */
 async function verifyStoredCredentialAccess(service: BrowserProfileImportService): Promise<void> {
@@ -362,10 +417,12 @@ async function verifyConcurrentImportRejected(fixture: ImportFixture): Promise<v
     temporaryDirectory: fixture.temporaryDirectory,
     chromeExecutablePath: fixture.chromeExecutable,
     chromeUserDataDirectory: fixture.sourceUserData,
+    downloadsDirectory: join(fixture.temporaryDirectory, 'Downloads'),
     prepareChromeForImport: async () => {
       announcePreparation();
       await preparationRelease;
     },
+    platform: 'win32',
   });
   const request = (jobId: string) => ({
     jobId,
@@ -405,6 +462,7 @@ async function run(): Promise<void> {
   await verifyApprovalIsRequired(service, preparationCalls);
   await verifyFullImport(service, fixture, preparationCalls);
   await verifyCsvImport(service, fixture);
+  await verifyGuidedImport(service, fixture);
   await verifyStoredCredentialAccess(service);
   await verifyHistoryResult(service);
   await verifyConcurrentImportRejected(fixture);

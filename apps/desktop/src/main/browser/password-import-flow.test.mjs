@@ -36,7 +36,7 @@ const EXPORT =
   'name,url,username,password,note\nsite,https://a.test/,alice,csv-pw,\nsite,https://b.test/,bob,csv-pw-b,\n';
 const none = async () => null;
 
-function setup(t, { downloads = 'Downloads', vaultOverride } = {}) {
+function setup(t, { downloads = 'Downloads', vaultOverride, guide } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'easyhub-flow-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const downloadsDirectory = join(root, downloads);
@@ -52,6 +52,7 @@ function setup(t, { downloads = 'Downloads', vaultOverride } = {}) {
     encryptionAvailable: () => true,
     openChrome: async () => true,
     env: {},
+    ...(guide ? { guide } : {}),
   });
   t.after(() => flow.close());
   const file = (name, text = EXPORT) => {
@@ -91,6 +92,52 @@ test('a failed Chrome launch is reported with the address to copy', async (t) =>
     opened: false,
     address: 'chrome://password-manager/settings',
   });
+});
+
+test('a synthetic Chrome export appears in Downloads, is found by the real watcher, imported and deleted', async (t) => {
+  const { flow, downloadsDirectory, vault } = setup(t, { guide: { debounceMs: 10, settleMs: 10 } });
+  assert.deepEqual(await flow.run({ kind: 'guide-start' }, none), { syncedFolder: false });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const partial = join(downloadsDirectory, 'Chrome Passwords.csv.crdownload');
+  const file = join(downloadsDirectory, 'Chrome Passwords.csv');
+  writeFileSync(
+    partial,
+    [
+      'name,url,username,password,note',
+      'site,https://a.test/login,alice,"p,w",note',
+      'site,https://b.test/,bob,csv-pw-b,',
+      '',
+    ].join('\r\n')
+  );
+  renameSync(partial, file);
+  let candidate;
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    const status = await flow.run({ kind: 'guide-status' }, none);
+    if (status.state === 'found' && status.candidate) {
+      candidate = status.candidate;
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.ok(candidate, 'the guide found the renamed export');
+  assert.equal(candidate.name, 'Chrome Passwords.csv');
+  assert.ok(!JSON.stringify(candidate).includes(downloadsDirectory), 'the path never leaves main');
+  const result = await flow.run({ kind: 'import-file', token: candidate.token, deleteAfter: true }, none);
+  assert.deepEqual(result, {
+    format: 'chrome',
+    added: 2,
+    unchanged: 0,
+    conflicts: 0,
+    malformed: 0,
+    deletion: 'deleted',
+    canUndo: true,
+  });
+  assert.equal(existsSync(file), false);
+  assert.deepEqual((await vault.list()).map((row) => [row.origin, row.username, row.source]).sort(), [
+    ['https://a.test', 'alice', 'csv'],
+    ['https://b.test', 'bob', 'csv'],
+  ]);
 });
 
 test('a picked file is checked, then imported once by its token, and deleted when asked', async (t) => {
