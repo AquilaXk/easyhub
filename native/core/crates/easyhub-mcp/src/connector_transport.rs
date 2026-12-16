@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use easyhub_rt::{Liveness, MaintenanceIo, TaskClass};
@@ -27,10 +28,16 @@ pub struct AccountRuntime {
     pub maintenance: MaintenanceIo,
 }
 
+/// Headroom past the longest startup budget a connector and its accounts set, so an account's own
+/// timeout publishes its failure before the group wait ends.
+/// COUPLING: the same 5s headroom the sign-in and scope waits add to a startup budget.
+const CONNECTOR_INITIALIZE_GRACE: Duration = Duration::from_secs(5);
+
 pub(crate) struct AccountGroup {
     pub choice: Arc<ConnectorAccounts>,
     pub servers: Vec<Arc<McpServer>>,
     service: String,
+    startup_timeout: Option<Duration>,
     catalogs: Mutex<HashMap<String, AccountCatalog>>,
     /// The union of the accounts' tools, shared by every call until an account's tools change.
     listed: Mutex<Option<Arc<Vec<Value>>>>,
@@ -197,6 +204,57 @@ mod tests {
         assert_eq!(asked.await.unwrap_err(), "failed: the last attempt failed");
     }
 
+    /// A group whose accounts stay in `Starting` ends the wait at the startup budget plus settle
+    /// grace, naming the service, instead of waiting forever.
+    #[tokio::test(start_paused = true)]
+    async fn a_group_whose_account_stays_starting_times_out_with_the_service_named() {
+        let tokens = easyhub_rt::testing::tokens();
+        let io = crate::McpIo { spawn: tokens.spawn_io, durability: tokens.durability_io, cpu: tokens.cpu_bulk };
+        let dir = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:9/mcp";
+        let entry = json!({"connector": "linear", "url": url, "accounts": [{"name": "work", "url": url, "oauthKey": "work"}]});
+        let mut config = McpServerConfig::from_entry("linear", &entry, &Default::default()).unwrap();
+        config.startup_timeout = Some(Duration::from_millis(40));
+        // The account handshake budget is off: only the group wait ends this Starting state.
+        config.accounts[0].server.startup_timeout = None;
+        let spiller = crate::result::Spiller::new(dir.path().to_path_buf(), io.durability);
+        let server = McpServer::new(config.accounts[0].server.clone(), io, spiller, crate::result::OutputPolicy::default(), None);
+        let runtime = AccountRuntime { health: Arc::new(AccountHealth::default()), data_dir: dir.path().to_path_buf(), maintenance: tokens.maintenance_io };
+        let group = AccountGroup::new(&config, vec![server], &runtime);
+
+        let started = easyhub_rt::time::Instant::now();
+        let result = easyhub_rt::time::timeout(Duration::from_secs(60), group.initialize()).await.expect("initialize returns instead of hanging");
+        assert_eq!(result.unwrap_err(), "No Linear account became ready within 5040ms");
+        assert_eq!(started.elapsed(), Duration::from_millis(40) + CONNECTOR_INITIALIZE_GRACE);
+    }
+
+    /// A timed-out group wait keeps the failure a settled account reported before the stuck one.
+    #[tokio::test(start_paused = true)]
+    async fn a_timed_out_group_wait_keeps_the_first_account_failure() {
+        let tokens = easyhub_rt::testing::tokens();
+        let io = crate::McpIo { spawn: tokens.spawn_io, durability: tokens.durability_io, cpu: tokens.cpu_bulk };
+        let dir = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:9/mcp";
+        let entry = json!({"connector": "linear", "url": url, "accounts": [
+            {"name": "work", "url": url, "oauthKey": "work"},
+            {"name": "home", "url": url, "oauthKey": "home"},
+        ]});
+        let mut config = McpServerConfig::from_entry("linear", &entry, &Default::default()).unwrap();
+        config.startup_timeout = Some(Duration::from_millis(40));
+        config.accounts[0].server.startup_timeout = None;
+        config.accounts[0].server.blocked = Some("the last attempt failed".to_owned());
+        config.accounts[1].server.startup_timeout = None;
+        let spiller = crate::result::Spiller::new(dir.path().to_path_buf(), io.durability);
+        let failed = McpServer::new(config.accounts[0].server.clone(), io, spiller.clone(), crate::result::OutputPolicy::default(), None);
+        failed.connect().await.unwrap_err();
+        let stuck = McpServer::new(config.accounts[1].server.clone(), io, spiller, crate::result::OutputPolicy::default(), None);
+        let runtime = AccountRuntime { health: Arc::new(AccountHealth::default()), data_dir: dir.path().to_path_buf(), maintenance: tokens.maintenance_io };
+        let group = AccountGroup::new(&config, vec![failed, stuck], &runtime);
+
+        let result = easyhub_rt::time::timeout(Duration::from_secs(60), group.initialize()).await.expect("initialize returns instead of hanging");
+        assert_eq!(result.unwrap_err(), "failed: the last attempt failed; No Linear account became ready within 5040ms");
+    }
+
     /// Calls with no change in an account's tools share one catalog snapshot.
     #[test]
     fn the_catalog_is_one_shared_snapshot_until_an_accounts_tools_change() {
@@ -251,6 +309,7 @@ impl AccountGroup {
             choice: ConnectorAccounts::new(connector, seeds, runtime.health.clone(), runtime.data_dir.clone(), runtime.maintenance).expect("live accounts"),
             servers,
             service: crate::connectors::connector(connector).map_or(connector, |entry| entry.name).to_owned(),
+            startup_timeout: config.startup_timeout,
             catalogs: Mutex::new(HashMap::new()),
             listed: Mutex::new(None),
         })
@@ -332,6 +391,14 @@ impl AccountGroup {
         self.catalog().1
     }
 
+    /// The group wait lasts as long as the slowest configured startup budget, plus the settle grace:
+    /// any account can become the ready one, and its own timeout must publish first. `None` when
+    /// every budget is disabled.
+    fn startup_wait_bound(&self) -> Option<Duration> {
+        let longest = self.startup_timeout.into_iter().chain(self.servers.iter().filter_map(|server| server.config().startup_timeout)).max()?;
+        Some(longest.saturating_add(CONNECTOR_INITIALIZE_GRACE))
+    }
+
     async fn initialize(&self) -> Result<Value, String> {
         // Connections are started and retried by the hub. A ready account makes the
         // namespace usable; siblings continue on their own per-server startup budgets.
@@ -351,19 +418,31 @@ impl AccountGroup {
             })
             .collect::<futures::stream::FuturesUnordered<_>>();
         let mut first_error = None;
-        let mut ready = false;
-        while let Some(state) = settled.next().await {
-            match state.as_deref() {
-                Some(ServerState::Ready(_)) => {
-                    ready = true;
-                    break;
+        let ready = async {
+            while let Some(state) = settled.next().await {
+                match state.as_deref() {
+                    Some(ServerState::Ready(_)) => return true,
+                    Some(state) => {
+                        first_error.get_or_insert_with(|| state.describe());
+                    }
+                    None => {}
                 }
-                Some(state) => {
-                    first_error.get_or_insert_with(|| state.describe());
-                }
-                None => {}
             }
-        }
+            false
+        };
+        let ready = match self.startup_wait_bound() {
+            Some(bound) => match easyhub_rt::time::timeout(bound, ready).await {
+                Ok(ready) => ready,
+                Err(_) => {
+                    let timed_out = format!("No {} account became ready within {}ms", self.service, bound.as_millis());
+                    return Err(match first_error {
+                        Some(error) => format!("{error}; {timed_out}"),
+                        None => timed_out,
+                    });
+                }
+            },
+            None => ready.await,
+        };
         if !ready {
             return Err(first_error.unwrap_or_else(|| format!("No {} account is connected", self.service)));
         }
