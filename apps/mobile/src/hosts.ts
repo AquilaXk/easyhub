@@ -148,9 +148,10 @@ export function readHostBook(raw: string | null | undefined): HostBook {
   }
 }
 
-/** Build-time relay (scripts/build-web.mjs, EASYHUB_MOBILE_RELAY_ORIGIN). EasyHub
- *  ships no default relay: a build made without it is empty, and a code typed
- *  on a fresh phone cannot be redeemed (`redeemCode` answers `no-relay`). */
+/** Build-time relay (scripts/build-web.mjs, EASYHUB_MOBILE_RELAY_ORIGIN,
+ *  validated and normalized by scripts/relay-origin.mjs). EasyHub ships no
+ *  default relay: a build made without it is empty, and a code typed on a
+ *  fresh phone cannot be redeemed (`redeemCode` answers `no-relay`). */
 declare const __EASYHUB_RELAY_ORIGIN__: string | undefined;
 
 /** The relay a 6-digit code typed on a fresh phone is redeemed at; empty when

@@ -1,3 +1,45 @@
+# Run a relay
+
+The relay is one Linux x86_64 binary serving HTTPS/WSS on `:443` with an
+in-process TLS certificate for one public domain: DNS A/AAAA must point at the
+host and ports 80 and 443 must be reachable. The host needs Ubuntu 22.04+ and
+root. `deploy.sh` is the first install: it installs certbot when the certificate
+is absent, gets a standalone Let's Encrypt certificate on port 80, creates the
+`easyhub-relay` system user, installs `/opt/easyhub-relay` and the systemd unit,
+and serves the renderer uploaded beside it.
+
+1. Build the desktop renderer and stage it for the relay:
+   `npm run build --prefix apps/desktop`, then
+   `npm run stage:web --prefix apps/relay`.
+2. Get the Linux x86_64 relay binary from a successful `easyhubd-build.yml` run:
+   `gh run download <run-id> --name easyhub-relay-x86_64-unknown-linux-gnu --dir <upload>`.
+3. Copy `deploy/` (from `apps/relay/deploy`) and `renderer/` (from
+   `apps/relay/renderer`) beside `easyhub-relay` in `<upload>`.
+4. Upload `<upload>` to the VPS and run as root:
+   `bash <upload>/deploy/deploy.sh <relay-domain>`.
+
+The installer ends by printing the two values clients need:
+`EASYHUB_RELAY_URL=wss://<relay-domain>` for desktops and
+`EASYHUB_MOBILE_RELAY_ORIGIN=https://<relay-domain>` for phone builds. Later
+releases use `deploy-release.sh` (called by `scripts/deploy-remote.ps1`);
+STUN/TURN is a separate opt-in step in the coturn section below.
+
+## Phone relay origin
+
+The phone app has no built-in relay. Its bundler reads
+`EASYHUB_MOBILE_RELAY_ORIGIN`, which must be the relay's bare
+`https://<relay-domain>` origin (no path, query or credentials; `http://` only
+on loopback development hosts). The build validates and normalizes it and fails
+on a malformed value. Build with
+`EASYHUB_MOBILE_RELAY_ORIGIN=https://<relay-domain> npm run build:web --prefix apps/mobile`
+(or export the variable before `npm run sync:android` / `apk:release`; also set
+the Android updater's `relay_origin` string in
+`apps/mobile/android/app/src/main/res/values/strings.xml` to the same origin). An
+unset value leaves the build without a relay: a typed 6-digit code fails as
+`no-relay`, and only QR-code or pairing-link pairing works. The domain,
+certificate and server belong to the operator; the repository contains no relay
+URL.
+
 # Release safety
 
 `deploy-release.sh` stages a release under the deployment lock, then uses

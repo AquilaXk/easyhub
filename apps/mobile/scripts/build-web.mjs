@@ -5,8 +5,17 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
+import { resolveMobileRelayOrigin } from './relay-origin.mjs';
+
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const out = join(root, 'www');
+let relayOrigin;
+try {
+  relayOrigin = resolveMobileRelayOrigin(process.env.EASYHUB_MOBILE_RELAY_ORIGIN);
+} catch (error) {
+  console.error(`[mobile] ${error instanceof Error ? error.message : String(error)}`);
+  process.exit(1);
+}
 
 rmSync(out, { recursive: true, force: true });
 mkdirSync(join(out, 'assets'), { recursive: true });
@@ -18,9 +27,9 @@ await build({
   target: ['es2022', 'safari15', 'chrome100'],
   minify: true,
   logLevel: 'info',
-  // Verification builds pair against a staging relay; release builds leave it
-  // empty and use the production relay.
-  define: { __EASYHUB_RELAY_ORIGIN__: JSON.stringify(process.env.EASYHUB_MOBILE_RELAY_ORIGIN || '') },
+  // Empty means the build names no relay; a configured origin was validated
+  // and normalized above.
+  define: { __EASYHUB_RELAY_ORIGIN__: JSON.stringify(relayOrigin) },
 });
 cpSync(join(root, 'src', 'index.html'), join(out, 'index.html'));
 cpSync(join(root, '..', 'desktop', 'src', 'renderer', 'public', 'easyhub.svg'), join(out, 'easyhub.svg'));

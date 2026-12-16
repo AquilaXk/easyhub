@@ -7,9 +7,14 @@ one works. That covers RPCs, state sync, file transfer and media, and the JPEG
 view.
 
 EasyHub ships no default relay. Pairing needs one you run (`apps/relay`): set `EASYHUB_RELAY_URL` to its `wss://`
-address before starting EasyHub, and build the phone app with `EASYHUB_MOBILE_RELAY_ORIGIN` (the Android updater reads
-`relay_origin` from `strings.xml`). Without it a pairing view answers "No relay is configured" and the phone app asks
-for the QR code instead of a typed code.
+address before starting EasyHub, and build the phone app with `EASYHUB_MOBILE_RELAY_ORIGIN` set to the relay's
+`https://` origin (bare `scheme://host[:port]`, no path, query or credentials; `http://` only on loopback development
+hosts). The build validates and normalizes this value and fails on a malformed one; it is the one home for the bundled
+pairing screen's default relay. The Android updater reads a separate `relay_origin` string resource from `strings.xml`
+(empty by default; set it to the same origin). Without `EASYHUB_RELAY_URL` a PC pairing view answers "No relay is
+configured". Without a phone relay origin, the phone app still offers the 6-digit code screen, but redeeming a code
+sends no request and shows "No connection server is set up" under the input; pairing then works only by scanning the QR
+code (or pasting a pairing link).
 
 The relay (`apps/relay`) keeps these jobs:
 

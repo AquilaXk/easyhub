@@ -118,4 +118,4 @@ systemctl enable easyhub-relay
 systemctl restart easyhub-relay
 sleep 1
 systemctl --no-pager status easyhub-relay | head -5
-echo "[deploy] relay live: https://$DOMAIN/healthz  (desktop: EASYHUB_RELAY_URL=wss://$DOMAIN)"
+echo "[deploy] relay live: https://$DOMAIN/healthz  (desktop: EASYHUB_RELAY_URL=wss://$DOMAIN, mobile: EASYHUB_MOBILE_RELAY_ORIGIN=https://$DOMAIN)"

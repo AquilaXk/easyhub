@@ -29,7 +29,8 @@ The reason the app exists is **reliable native push**:
   (`mobile-v*` with an `.apk` asset). Every 10 minutes and on a manual check it
   asks the relay's public `GET /app/latest.json` (`{"version","url"}`) of the origin
   in the `relay_origin` string resource (empty by default: EasyHub has no default
-  relay, and without one the updater uses GitHub only); only when that version is newer than the installed one
+  relay, and without one the updater uses GitHub only; set it to the same origin
+  as `EASYHUB_MOBILE_RELAY_ORIGIN` when a relay exists); only when that version is newer than the installed one
   does it call the GitHub releases API (selection and checks unchanged). If the
   relay is unavailable (unreachable, 404 from an older relay, any non-200 or a
   malformed answer) it falls back to GitHub, at most once an hour; only a valid
@@ -67,13 +68,28 @@ which calls `openHostPicker` to return to the pairing screen.
 
 ## Layout
 
-| Path                               | What                                                                                                                             |
-| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `src/`                             | Bundled pairing screen (`main.ts`, `hosts.ts`) + tests                                                                           |
+| Path                               | What                                                                                                                                 |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `src/`                             | Bundled pairing screen (`main.ts`, `hosts.ts`) + tests                                                                               |
 | `android/`                         | Gradle project; `io.easyhub.app` Java sources (`EasyHubNativeHost`, `EasyHubMessagingService`, `EasyHubKeys`, `NativePushCrypto`, …) |
-| `ios/App/`                         | Xcode project (CocoaPods); `App` target, `NotificationService` extension, `Shared/` (compiled into both)                         |
-| `test-vectors/native-push-v1.json` | Cross-check vector for the native decryptors (mirrors `NATIVE_PUSH_TEST_VECTOR`)                                                 |
-| `scripts/`                         | `build-web.mjs`, `verify-native-config.mjs` (static native-config checks)                                                        |
+| `ios/App/`                         | Xcode project (CocoaPods); `App` target, `NotificationService` extension, `Shared/` (compiled into both)                             |
+| `test-vectors/native-push-v1.json` | Cross-check vector for the native decryptors (mirrors `NATIVE_PUSH_TEST_VECTOR`)                                                     |
+| `scripts/`                         | `build-web.mjs`, `verify-native-config.mjs` (static native-config checks)                                                            |
+
+## Relay origin
+
+`npm run build:web` reads `EASYHUB_MOBILE_RELAY_ORIGIN`: the one build-time home
+for the bundled pairing screen's default relay. An unset value leaves the build
+with no relay (`redeemCode` answers `no-relay` without a network request, and the
+code screen shows "No connection server is set up"; QR scanning and pasted links
+still work). A set value must be a bare `https://` origin (`scheme://host[:port]`,
+no path, query or credentials; `http://` only on `localhost` / `127.0.0.1` /
+`[::1]` for local development): `scripts/relay-origin.mjs` validates and
+normalizes it, and the build exits 1 with a message naming the variable when it
+is malformed. EasyHub ships no default relay URL. The Android updater's
+`relay_origin` string resource in
+`android/app/src/main/res/values/strings.xml` is a separate manual value (empty
+by default) and should name the same origin once a relay runs.
 
 ## Commands
 
@@ -130,17 +146,17 @@ xcodebuild build -workspace ios/App/App.xcworkspace -scheme App -configuration R
 
 ## Repository secrets
 
-| Secret                              | Used by | Content                                                                                                     |
-| ----------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------- |
-| `APPLE_API_KEY_P8`                  | iOS     | App Store Connect API key (`.p8` file text)                                                                 |
-| `APPLE_API_KEY_ID`                  | iOS     | its key id                                                                                                  |
-| `APPLE_API_ISSUER`                  | iOS     | issuer id                                                                                                   |
-| `IOS_DIST_P12_BASE64`               | iOS     | base64 `.p12` of the Apple Distribution certificate + private key                                           |
-| `IOS_DIST_P12_PASSWORD`             | iOS     | password of that `.p12`                                                                                     |
-| `ANDROID_KEYSTORE_B64`              | Android | base64 of the release keystore                                                                              |
-| `ANDROID_KEYSTORE_PASSWORD`         | Android | keystore password                                                                                           |
+| Secret                              | Used by | Content                                                                                                      |
+| ----------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------ |
+| `APPLE_API_KEY_P8`                  | iOS     | App Store Connect API key (`.p8` file text)                                                                  |
+| `APPLE_API_KEY_ID`                  | iOS     | its key id                                                                                                   |
+| `APPLE_API_ISSUER`                  | iOS     | issuer id                                                                                                    |
+| `IOS_DIST_P12_BASE64`               | iOS     | base64 `.p12` of the Apple Distribution certificate + private key                                            |
+| `IOS_DIST_P12_PASSWORD`             | iOS     | password of that `.p12`                                                                                      |
+| `ANDROID_KEYSTORE_B64`              | Android | base64 of the release keystore                                                                               |
+| `ANDROID_KEYSTORE_PASSWORD`         | Android | keystore password                                                                                            |
 | `ANDROID_KEY_ALIAS`                 | Android | key alias (`easyhub`)                                                                                        |
-| `ANDROID_KEY_PASSWORD`              | Android | key password                                                                                                |
+| `ANDROID_KEY_PASSWORD`              | Android | key password                                                                                                 |
 | `FIREBASE_GOOGLE_SERVICES_JSON_B64` | Android | base64 of `google-services.json` (project `easyhub-app`, app `1:72037110974:android:fe585242b693ba891a7aef`) |
 
 Apple identifiers: team `Q6C35DQU78`, App Store Connect app `6821430566`, bundle
