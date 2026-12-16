@@ -4,6 +4,7 @@ import {
   mkdirSync,
   mkdtempSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
   realpathSync,
   lstatSync,
@@ -93,7 +94,9 @@ test('profile escape, unverified target, and junction descendants are rejected b
     /link or junction/
   );
   // Remove only the junction itself; no recursive traversal of its target.
-  rmSync(linked);
+  // WHY: Node rmSync refuses a symlink to a directory on macOS (ERR_FS_EISDIR);
+  // unlinkSync removes the link itself.
+  unlinkSync(linked);
 });
 
 test('the CLI splits package names on whitespace, never on the letter s', () => {
