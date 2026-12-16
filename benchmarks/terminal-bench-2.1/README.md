@@ -177,9 +177,13 @@ Versions: Claude Code **2.1.220**
 `terminal-bench/terminal-bench-2-1` (per-trial `task_checksum` recorded in
 each archived `config.json`).
 
-Both EasyHub runs install the published npm package **0.9.150** as a dependency
-shell and overlay the local source tree on top of it, so the package version
-alone does not name the code that ran. That source is commit **`09eea819`**,
+Both EasyHub runs install the published upstream npm package **`mixdog`
+0.9.150** as a dependency shell and overlay the local source tree on top of it,
+so the package version alone does not name the code that ran. `mixdog@0.9.150`
+is still published on the npm registry, while the renamed `easyhub` package is
+not (`npm view easyhub` returns 404); the current harness installs a staged core
+bundle built from the tree instead of an npm package. That source is commit
+**`09eea819`**,
 pinned in `records/source-provenance.json` and checkable with
 `node analysis/verify-source-commit.mjs`: it extracts the commit into a clean
 tree, recomputes the rules, prompt-surface, and tool-contract digests there
