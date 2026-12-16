@@ -3,6 +3,9 @@ node_modules/
 vendor/pi/node_modules/
 refs/
 
+# Local-only task list (kept on the Mac, never tracked)
+TODO.md
+
 # Local leftovers: PowerShell module cache, screen recordings
 /Microsoft/
 /design/recordings/
