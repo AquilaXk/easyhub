@@ -7,7 +7,7 @@ SVG masters in this folder.
 | File | Use |
 | --- | --- |
 | `easyhub.svg` | The tile master: ribbon on the navy squircle, transparent corners. Desktop, macOS, Windows, Linux icons, favicon, mobile source art. |
-| `easyhub-ribbon.svg` | The ribbon alone on a transparent canvas (same gradients, no tile). Adaptive-icon foreground, splash screens, titanium logo, docs-site mark and in-app marks. |
+| `easyhub-ribbon.svg` | The ribbon alone on a transparent canvas (same gradients, no tile). Adaptive-icon foreground, splash screens, titanium logo, docs-site mark, in-app marks and relay public pages. |
 
 The two ribbon masters are the same approved artwork: `easyhub-ribbon.svg` is
 `easyhub.svg` with the tile and rim removed. The docs-site header logos

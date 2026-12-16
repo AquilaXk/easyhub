@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import { sendAppPage } from './app-page.mjs';
 import { LOGO_SRC, sendConnectPage } from './connect-page.mjs';
+
+const BRAND_RIBBON = readFileSync(new URL('../../../design/brand/easyhub-ribbon.svg', import.meta.url), 'utf8');
+const LOGO_SVG = decodeURIComponent(LOGO_SRC.split(',')[1]);
 
 const capture = (send) => {
   const result = { headers: {}, body: '' };
@@ -29,5 +33,12 @@ for (const [name, send] of [
     assert.doesNotMatch(body, /src="\/easyhub-logo-titanium\.svg"/);
     assert.match(headers['Content-Security-Policy'], /img-src data:;/);
     assert.equal(decodeURIComponent(LOGO_SRC.split(',')[1]).includes('<svg'), true);
+    assert.equal(LOGO_SVG, BRAND_RIBBON, `${name}: logo is the ribbon brand master`);
+    assert.match(LOGO_SVG, /<linearGradient id="main-grad"/);
+    assert.match(LOGO_SVG, /<linearGradient id="mid-grad"/);
+    assert.match(LOGO_SVG, /aria-label="EasyHub ribbon"/);
+    assert.doesNotMatch(LOGO_SVG, /#0A0A0A/i, 'no old black tile');
+    assert.doesNotMatch(LOGO_SVG, /M396\.800923/, 'no old white glyph');
+    assert.doesNotMatch(LOGO_SVG, /viewBox="0 0 1024 1024"/, 'no old glyph canvas');
   });
 }

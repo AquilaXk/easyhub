@@ -20,6 +20,9 @@ cp "$here/easyhub.svg" "$repo/docs-site/public/favicon.svg"
 cp "$here/easyhub-ribbon.svg" "$repo/apps/desktop/src/renderer/public/easyhub-logo-titanium.svg"
 cp "$here/easyhub-ribbon.svg" "$repo/docs-site/src/assets/easyhub-mark.svg"
 cp "$here/easyhub-ribbon.svg" "$repo/docs-site/src/assets/easyhub-mark-dark.svg"
+# The public relay pages carry the ribbon inline: the Node twin reads its copy, the Rust twin embeds its copy.
+cp "$here/easyhub-ribbon.svg" "$repo/apps/relay/lib/logo.svg"
+cp "$here/easyhub-ribbon.svg" "$repo/native/core/crates/easyhub-relay/assets/pages/logo.svg"
 
 # Mobile source art (capacitor-assets inputs). The icon is a full-bleed square: the OS rounds it.
 assets="$repo/apps/mobile/assets"

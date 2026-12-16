@@ -128,17 +128,44 @@ fn only_the_releases_list_and_a_release_apk_are_apk_links() {
 
 // ---- /connect ----
 
+fn percent_decode_uri(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).expect("ascii hex");
+            out.push(u8::from_str_radix(hex, 16).expect("hex byte"));
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).expect("utf-8")
+}
+
 #[test]
 fn connect_and_app_carry_their_logo_inline_and_not_from_a_relay_root_asset() {
     let connect = connect_page(request("GET", None));
     let app = AppPages::new(RELEASE_URL).app_page(request("GET", None));
-    for (name, reply) in [("/connect", &connect), ("/app", &app)] {
+    let update = update_pc_page("GET", "", "");
+    let master = repo_file("design/brand/easyhub-ribbon.svg");
+    for (name, reply) in [("/connect", &connect), ("/app", &app), ("/update-pc", &update)] {
         let body = text(reply);
         let logo = body.split("<img class=\"mxp-logo\" src=\"").nth(1).and_then(|rest| rest.split('"').next()).expect(name);
         assert!(logo.starts_with("data:image/svg+xml,%3Csvg"), "{name}");
         assert!(!body.contains("src=\"/easyhub-logo-titanium.svg\""), "{name}");
         assert!(header(reply, "Content-Security-Policy").expect("csp").contains("img-src data:;"), "{name}");
         assert!(logo.contains("%3Csvg"), "{name}");
+        let svg = percent_decode_uri(logo.split_once(',').expect("data url").1);
+        assert_eq!(svg, master, "{name}: logo is the ribbon brand master");
+        assert!(svg.contains("id=\"main-grad\"") && svg.contains("id=\"mid-grad\""), "{name}: ribbon gradients");
+        assert!(svg.contains("aria-label=\"EasyHub ribbon\""), "{name}: ribbon label");
+        assert!(
+            !svg.contains("#0A0A0A") && !svg.contains("M396.800923") && !svg.contains("viewBox=\"0 0 1024 1024\""),
+            "{name}: no old black tile / white glyph"
+        );
     }
 }
 
