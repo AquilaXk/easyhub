@@ -7,6 +7,7 @@ import test from 'node:test';
 import { parse as parseYaml } from 'yaml';
 
 import {
+  MOBILE_REQUIRED_SECRETS,
   androidReleaseCandidates,
   latestMobileTag,
   mobilePathsChangedSince,
@@ -59,6 +60,47 @@ test('auto releases only when mobile sources changed; force and skip override', 
   assert.deepEqual(planMobileRelease({ mode: 'auto', tags: [], changedSince: unasked }), first);
   assert.deepEqual(planMobileRelease({ mode: 'force', bump: 'minor', tags: ['v1.0.0', 'mobile-v0.1.x'], changedSince: unasked }), first);
   assert.equal(planMobileRelease({ mode: 'skip', tags: [], changedSince: unasked }).release, false);
+});
+
+test('auto skips with a reason when mobile signing secrets are missing; force still plans and fails in the workflow', () => {
+  const missing = [...MOBILE_REQUIRED_SECRETS];
+  const unasked = () => assert.fail('missing secrets must skip before asking for a diff');
+  // First mobile release with no secrets configured: skip, not 0.1.0.
+  const first = planMobileRelease({ mode: 'auto', tags: [], changedSince: unasked, missingSecrets: missing });
+  assert.equal(first.release, false);
+  assert.equal(first.version, '');
+  assert.equal(first.tag, '');
+  assert.deepEqual(first.missingSecrets, missing);
+  assert.match(first.reason, /mobile signing secrets are not set/);
+  for (const name of missing) assert.match(first.reason, new RegExp(name));
+  // With a tag to continue from, auto still skips with a partial set.
+  const partial = planMobileRelease({
+    mode: 'auto',
+    tags: TAGS,
+    changedSince: unasked,
+    missingSecrets: ['IOS_DIST_P12_PASSWORD'],
+  });
+  assert.equal(partial.release, false);
+  assert.match(partial.reason, /IOS_DIST_P12_PASSWORD/);
+  assert.deepEqual(planMobileRelease({ mode: 'auto', tags: TAGS, changedSince: () => true, missingSecrets: [] }), {
+    release: true,
+    version: '0.1.13',
+    tag: 'mobile-v0.1.13',
+    base: 'mobile-v0.1.12',
+    reason: 'mobile sources changed since mobile-v0.1.12',
+  });
+  // Explicit force is not silently skipped: the mobile workflow fails loudly on the missing secret.
+  const forced = planMobileRelease({ mode: 'force', tags: TAGS, changedSince: () => false, missingSecrets: missing });
+  assert.equal(forced.release, true);
+  assert.equal(forced.tag, 'mobile-v0.1.13');
+  assert.equal(
+    planMobileRelease({ mode: 'skip', tags: TAGS, changedSince: unasked, missingSecrets: missing }).reason,
+    'skipped by the mobile input'
+  );
+  assert.throws(
+    () => planMobileRelease({ mode: 'auto', tags: [], changedSince: unasked, missingSecrets: 'NOPE' }),
+    /missingSecrets must be an array/
+  );
 });
 
 test('change detection covers the app, its shared desktop import and the mobile workflows, not docs', () => {
@@ -178,10 +220,40 @@ test('Deploy plans the mobile release from its inputs and refuses fresh dispatch
   assert.deepEqual(inputs.mobile.options, ['auto', 'force', 'skip']);
   assert.equal(inputs.mobile.default, 'auto');
   assert.deepEqual(inputs.mobile_bump.options, ['patch', 'minor']);
+  const secretsStep = deploy.jobs.plan.steps.find((step) => step.id === 'mobile-secrets');
+  assert.equal(secretsStep.if, '${{ !inputs.rehearsal }}', 'a rehearsal holds no secrets');
+  for (const name of MOBILE_REQUIRED_SECRETS) {
+    assert.equal(secretsStep.env[name], `\${{ secrets.${name} }}`);
+  }
+  const loopStart = secretsStep.run.indexOf('for name in');
+  const loopEnd = secretsStep.run.indexOf('; do', loopStart);
+  assert.deepEqual(
+    secretsStep.run
+      .slice(loopStart + 'for name in'.length, loopEnd)
+      .replaceAll('\\', '')
+      .trim()
+      .split(/\s+/),
+    MOBILE_REQUIRED_SECRETS
+  );
+  assert.equal(secretsStep.run.trim().split('\n').at(-1).trim(), '} >> "$GITHUB_OUTPUT"');
+  assert.match(secretsStep.run, /echo "checked=true"/);
+  assert.match(secretsStep.run, /echo "missing=\$\{missing\[\*\]\}"/);
   const planStep = deploy.jobs.plan.steps.find((step) => step.id === 'mobile');
   assert.equal(planStep.run, 'node scripts/mobile-release.mjs plan');
+  assert.equal(planStep.env.MOBILE_SECRETS_CHECKED, '${{ steps.mobile-secrets.outputs.checked }}');
+  assert.equal(planStep.env.MOBILE_MISSING_SECRETS, '${{ steps.mobile-secrets.outputs.missing }}');
   assert.equal(deploy.jobs.plan.outputs.mobile_release, '${{ steps.mobile.outputs.mobile_release }}');
   assert.equal(deploy.jobs.plan.outputs.mobile_version, '${{ steps.mobile.outputs.mobile_version }}');
+  // The explicit release input path is not guarded on secret presence: its
+  // mobile workflows still fail loudly when a signing secret is missing.
+  for (const name of ['mobile-android.yml', 'mobile-ios.yml']) {
+    assert.match(
+      workflow(name)
+        .jobs[Object.keys(workflow(name).jobs)[0]].steps.map((step) => step.run ?? '')
+        .join('\n'),
+      /Missing secret/
+    );
+  }
   const appPlanStep = deploy.jobs.plan.steps.find((step) => step.id === 'plan');
   assert.match(
     appPlanStep.run,
