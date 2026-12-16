@@ -1,4 +1,8 @@
-import { EASYHUB_MARK_INK_VIEWBOX, EASYHUB_MARK_PATH } from '../../../shared/easyhub-mark-path';
+import {
+  EASYHUB_RIBBON_GRADIENTS,
+  EASYHUB_RIBBON_INK_VIEWBOX,
+  EASYHUB_RIBBON_PATHS,
+} from '../../../shared/easyhub-ribbon';
 import { translateNativeUi } from '../../../shared/native-ui';
 import { overlayStyles } from './content-styles';
 import { loadOverlayFont } from './font-asset';
@@ -24,6 +28,33 @@ const RESUME_ICON_PATH = 'M9 6.8v10.4a1 1 0 0 0 1.5.86l8.3-5.2a1 1 0 0 0 0-1.72l
 // than Segoe UI with a system Hangul fallback. Bundles embed these bytes.
 const OVERLAY_FONT = loadOverlayFont('pretendard/dist/web/static/woff2-subset/Pretendard-Medium.subset.woff2');
 
+// The ribbon EH mark in the overlay's single document: fixed IDs are safe here
+// because only one computer-use mark is ever in this page.
+function ribbonMark(): string {
+  const id = (key: string) => `eh-mark-${key}`;
+  const gradients = EASYHUB_RIBBON_GRADIENTS.map(
+    (gradient) =>
+      `<linearGradient id="${id(gradient.id)}" x1="${gradient.x1}" y1="${gradient.y1}" x2="${gradient.x2}" y2="${gradient.y2}" gradientUnits="userSpaceOnUse">${gradient.stops
+        .map(
+          (stop) =>
+            `<stop offset="${stop.offset}" stop-color="${stop.color}"${stop.opacity === undefined ? '' : ` stop-opacity="${stop.opacity}"`}/>`
+        )
+        .join('')}</linearGradient>`
+  ).join('');
+  const paths = EASYHUB_RIBBON_PATHS.map((path) => {
+    const paint = (value: string | undefined) => (value === undefined ? '' : `="${`url(#${id(value)})`}"`);
+    const fill = path.fill === undefined ? '' : ` fill${paint(path.fill)}`;
+    const stroke =
+      path.stroke === undefined
+        ? ''
+        : ` stroke${paint(path.stroke)}` +
+          (path.strokeWidth === undefined ? '' : ` stroke-width="${path.strokeWidth}"`) +
+          (path.strokeLinecap === undefined ? '' : ` stroke-linecap="${path.strokeLinecap}"`);
+    return `<path d="${path.d}"${fill}${stroke}/>`;
+  }).join('');
+  return `<svg id="mark" viewBox="${EASYHUB_RIBBON_INK_VIEWBOX}" fill="none" aria-hidden="true"><defs>${gradients}</defs><g id="arcs">${paths}</g></svg>`;
+}
+
 /** The wording the page starts with and the script re-renders, in one place. */
 function overlayLabels(locale: string, kind: OverlayKind) {
   const t = (key: string) => translateNativeUi(locale, key);
@@ -39,9 +70,7 @@ function overlayLabels(locale: string, kind: OverlayKind) {
 export function overlayHtml(locale: string, kind: OverlayKind = 'computer'): string {
   const labels = overlayLabels(locale, kind);
   const remote = kind === 'remote';
-  const mark = remote
-    ? `<svg id="mark" viewBox="0 0 24 24" aria-hidden="true">${PHONE_ICON}</svg>`
-    : `<svg id="mark" viewBox="${EASYHUB_MARK_INK_VIEWBOX}" aria-hidden="true"><path id="arcs" d="${EASYHUB_MARK_PATH}"/></svg>`;
+  const mark = remote ? `<svg id="mark" viewBox="0 0 24 24" aria-hidden="true">${PHONE_ICON}</svg>` : ribbonMark();
   const stopTitle = remote ? labels.stop : `${labels.stop} (Ctrl+Alt+Esc)`;
   return `<!doctype html><html><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; font-src data:; script-src 'none'">

@@ -472,10 +472,10 @@ separate from EasyHub's code, which stays under Apache-2.0.
 
 ### Inter — Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter)
 
-The EasyHub mark and wordmark (`design/brand/`, and every image drawn from them) are outlines of glyphs of Inter
-Display Bold: the `e` mirrored, the `h`, and the letters of "easyhub", joined and converted to paths. The font is
-licensed under the SIL Open Font License, Version 1.1; the license text is `design/brand/OFL-Inter.txt`. The
-font binary is not part of this repository and no font is loaded at runtime.
+The EasyHub wordmark in the docs-site header logos (`docs-site/src/assets/easyhub-logo-light.svg` and
+`easyhub-logo-dark.svg`) is made of outlines of glyphs of Inter Display Bold: the letters of "EasyHub", converted
+to paths. The font is licensed under the SIL Open Font License, Version 1.1; the license text is
+`design/brand/OFL-Inter.txt`. The font binary is not part of this repository and no font is loaded at runtime.
 
 ## CC0-1.0
 

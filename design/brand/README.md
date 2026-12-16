@@ -7,12 +7,13 @@ SVG masters in this folder.
 | File | Use |
 | --- | --- |
 | `easyhub.svg` | The tile master: ribbon on the navy squircle, transparent corners. Desktop, macOS, Windows, Linux icons, favicon, mobile source art. |
-| `easyhub-ribbon.svg` | The ribbon alone on a transparent canvas (same gradients, no tile). Adaptive-icon foreground, splash screens, titanium logo. |
-| `easyhub-icon-1024.svg`, `easyhub-icon-foreground-1024.svg`, `easyhub-icon-background-1024.svg`, `easyhub-icon.svg`, `easyhub-mark.svg`, `easyhub-mark-dark.svg`, `easyhub-logo-light.svg`, `easyhub-logo-dark.svg` | Legacy SVG masters of the 2026-12-04 single-path mark. They are no longer the source for app icons; they remain only for the in-app vector mark (`apps/desktop/src/shared/easyhub-mark-path.ts`) and the docs-site logos until those are migrated. |
+| `easyhub-ribbon.svg` | The ribbon alone on a transparent canvas (same gradients, no tile). Adaptive-icon foreground, splash screens, titanium logo, docs-site mark and in-app marks. |
 
 The two ribbon masters are the same approved artwork: `easyhub-ribbon.svg` is
-`easyhub.svg` with the tile and rim removed. To change the logo, edit the SVGs
-and regenerate (below); do not edit a generated icon in place.
+`easyhub.svg` with the tile and rim removed. The docs-site header logos
+(`docs-site/src/assets/easyhub-logo-light.svg` and `easyhub-logo-dark.svg`)
+pair the ribbon master with the EasyHub wordmark. To change the logo, edit the
+SVGs and regenerate (below); do not edit a generated icon in place.
 
 ## How the masters are rendered
 
@@ -54,25 +55,15 @@ the committed frames.
    ```
 
 2. The remaining rasters and copies (mobile source art, splash screens, the
-   public SVGs; needs `rsvg-convert` and ImageMagick 7 `magick`):
+   public SVGs, the docs-site mark copies; needs `rsvg-convert` and ImageMagick
+   7 `magick`):
 
    ```sh
    design/brand/render-assets.sh
    ```
 
-3. The legacy SVG masters (needs `fonttools`, `skia-pathops` and the
-   `InterDisplay-Bold.otf` of [Inter 4](https://github.com/rsms/inter/releases),
-   which is not committed):
-
-   ```sh
-   python3 -m venv .venv && .venv/bin/pip install fonttools skia-pathops
-   .venv/bin/python design/brand/build_logo.py design/brand InterDisplay-Bold.otf
-   ```
-
-   The default overlap (1.0) reproduces the committed SVG files byte for byte.
-
 ## License
 
 Inter is licensed under the SIL Open Font License 1.1 (`OFL-Inter.txt`); the
-outlines of the legacy SVG mark are derived from it. The font binary is not
-part of this repository.
+outlines of the EasyHub wordmark in the docs-site header logos are derived
+from it. The font binary is not part of this repository.

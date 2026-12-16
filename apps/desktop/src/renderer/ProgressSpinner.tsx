@@ -1,6 +1,7 @@
 import { LoaderCircle } from 'lucide-react';
 import type { ComponentProps, SVGProps } from 'react';
-import { EASYHUB_MARK_INK_VIEWBOX, EASYHUB_MARK_PATH } from '../shared/easyhub-mark-path';
+import { EASYHUB_RIBBON_INK_VIEWBOX } from '../shared/easyhub-ribbon';
+import { EasyHubRibbonContent } from './easyhub-mark';
 
 type ProgressSpinnerProps = Omit<ComponentProps<typeof LoaderCircle>, 'ref'>;
 type WindowLoadingMarkProps = SVGProps<SVGSVGElement> & {
@@ -41,14 +42,14 @@ export function WindowLoadingMark({ className, size = 24, style, ...props }: Win
     // biome-ignore lint/a11y/noSvgWithoutTitle: decorative loading mark; callers pass any aria-label/role through props.
     <svg
       {...props}
-      viewBox={EASYHUB_MARK_INK_VIEWBOX}
+      viewBox={EASYHUB_RIBBON_INK_VIEWBOX}
       width={size}
       height={size}
       fill="none"
       className={['window-loading-mark', className].filter(Boolean).join(' ')}
-      style={{ color: 'var(--mx-text-soft)', ...style }}
+      style={style}
     >
-      <path className="window-loading-mark-arc" d={EASYHUB_MARK_PATH} fill="currentColor" />
+      <EasyHubRibbonContent className="window-loading-mark-arc" />
     </svg>
   );
 }

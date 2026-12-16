@@ -42,9 +42,6 @@
   /* COUPLING: Must match .thread-welcome-task .welcome-logo in 12-transcript.css (pane-cover-mark.test.mjs). */
   width: 64px;
   height: 64px;
-  /* The mark inks itself with --mx-text-soft inline; the watermark's ink is
-     the full text tone. */
-  --mx-text-soft: var(--mx-text);
   opacity: 0.14;
 }
 /* A conversation cover (phone and wide pane alike) spans the transcript viewport only; the

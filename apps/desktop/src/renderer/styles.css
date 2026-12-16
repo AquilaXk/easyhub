@@ -346,6 +346,7 @@ button {
   }
 }
 .window-loading-mark-arc {
+  /* The ribbon group inside WindowLoadingMark: the pulse sets its weight. */
   opacity: 0.42;
   animation: window-loading-mark-wave 1.35s ease-in-out infinite;
 }

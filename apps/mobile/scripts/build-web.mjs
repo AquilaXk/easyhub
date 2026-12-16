@@ -24,5 +24,5 @@ await build({
 });
 cpSync(join(root, 'src', 'index.html'), join(out, 'index.html'));
 cpSync(join(root, '..', 'desktop', 'src', 'renderer', 'public', 'easyhub.svg'), join(out, 'easyhub.svg'));
-cpSync(join(root, '..', '..', 'design', 'brand', 'easyhub-mark-dark.svg'), join(out, 'easyhub-logo-titanium.svg'));
+cpSync(join(root, '..', '..', 'design', 'brand', 'easyhub-ribbon.svg'), join(out, 'easyhub-logo-titanium.svg'));
 console.log(`[mobile] built shell -> ${out}`);

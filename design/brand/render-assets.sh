@@ -18,6 +18,8 @@ ink_color='#0B1224'
 cp "$here/easyhub.svg" "$repo/apps/desktop/src/renderer/public/easyhub.svg"
 cp "$here/easyhub.svg" "$repo/docs-site/public/favicon.svg"
 cp "$here/easyhub-ribbon.svg" "$repo/apps/desktop/src/renderer/public/easyhub-logo-titanium.svg"
+cp "$here/easyhub-ribbon.svg" "$repo/docs-site/src/assets/easyhub-mark.svg"
+cp "$here/easyhub-ribbon.svg" "$repo/docs-site/src/assets/easyhub-mark-dark.svg"
 
 # Mobile source art (capacitor-assets inputs). The icon is a full-bleed square: the OS rounds it.
 assets="$repo/apps/mobile/assets"
