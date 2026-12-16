@@ -1,5 +1,3 @@
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "lane job bodies are the sanctioned home of blocking file I/O (clippy.toml)")]
-
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
@@ -10,6 +8,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use easyhub_fsio::IoLane;
+use easyhub_fsio::ReadProof;
+use easyhub_fsio::WriteLane;
 use easyhub_rt::InteractiveIo;
 use easyhub_rt::LaneToken;
 use easyhub_rt::PtyIo;
@@ -43,6 +44,7 @@ fn record_body(shared: &Shared) -> Vec<u8> {
 }
 
 /// Writes the ownership record again as it stands, once its logs' creation has written it.
+#[allow(clippy::disallowed_methods, reason = "the log record is written on the io-pty lane, which carries no write proof")]
 fn rewrite_record(shared: &Shared, owner: &Path) -> std::io::Result<()> {
     let _record = lock(&shared.record);
     if std::fs::exists(owner)? {
@@ -61,8 +63,8 @@ pub fn log_paths(dir: &Path, id: &str) -> [PathBuf; 2] {
     [dir.join(format!("{id}{STDOUT_SUFFIX}")), dir.join(format!("{id}{STDERR_SUFFIX}"))]
 }
 
-fn parse_record(path: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
-    match serde_json::from_slice(&std::fs::read(path).ok()?).ok()? {
+fn parse_record<P: ReadProof>(proof: &P, path: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
+    match serde_json::from_slice(&easyhub_fsio::read(proof, path).ok()?).ok()? {
         serde_json::Value::Object(record) => Some(record),
         _ => None,
     }
@@ -70,19 +72,19 @@ fn parse_record(path: &Path) -> Option<serde_json::Map<String, serde_json::Value
 
 /// The ownership record of job `id` in `dir`, for a runtime that does not hold the job (`readShellJobRecord`). `None` when
 /// there is none, it cannot be read, or `id` cannot name a job's files.
-pub async fn read_record(lane: impl LaneToken, cancel: &CancellationToken, dir: &Path, id: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+pub async fn read_record(lane: impl IoLane, cancel: &CancellationToken, dir: &Path, id: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
     if !job_file_id(id) {
         return None;
     }
     let path = dir.join(format!("{id}{OWNER_SUFFIX}"));
-    let job = lane.submit(cancel, move |_| parse_record(&path)).ok()?;
+    let job = lane.submit(cancel, move |lane| parse_record(lane, &path)).ok()?;
     job.await.ok()?
 }
 
 /// The ownership records of `dir` by task id, in name order, those last written more than `within` ago left out
 /// (`listShellJobRecords`). Best effort: a record that cannot be read is left out.
 pub async fn read_records(
-    lane: impl LaneToken,
+    lane: impl IoLane,
     cancel: &CancellationToken,
     dir: &Path,
     within: Option<std::time::Duration>,
@@ -93,15 +95,15 @@ pub async fn read_records(
 /// [`read_records`], and whether that is every record of `dir`: false when the directory or one of its records could not
 /// be read (a record read but not a JSON object is no record). A directory that is not there holds none.
 pub async fn scan_records(
-    lane: impl LaneToken,
+    lane: impl IoLane,
     cancel: &CancellationToken,
     dir: &Path,
     within: Option<std::time::Duration>,
 ) -> (Vec<(String, serde_json::Map<String, serde_json::Value>)>, bool) {
     let dir = dir.to_owned();
-    let Ok(job) = lane.submit(cancel, move |_| {
+    let Ok(job) = lane.submit(cancel, move |lane| {
         let since = within.and_then(|within| std::time::SystemTime::now().checked_sub(within));
-        let entries = match std::fs::read_dir(&dir) {
+        let entries = match easyhub_fsio::read_dir(lane, &dir) {
             Ok(entries) => entries,
             Err(error) => return (Vec::new(), error.kind() == std::io::ErrorKind::NotFound),
         };
@@ -118,11 +120,11 @@ pub async fn scan_records(
         for name in names {
             let Some(id) = name.strip_suffix(OWNER_SUFFIX).filter(|id| job_file_id(id)) else { continue };
             let path = dir.join(&name);
-            let fresh = since.is_none_or(|since| std::fs::metadata(&path).and_then(|m| m.modified()).is_ok_and(|at| at >= since));
+            let fresh = since.is_none_or(|since| easyhub_fsio::metadata(lane, &path).and_then(|m| m.modified()).is_ok_and(|at| at >= since));
             if !fresh {
                 continue;
             }
-            match std::fs::read(&path) {
+            match easyhub_fsio::read(lane, &path) {
                 Ok(bytes) => {
                     if let Ok(serde_json::Value::Object(record)) = serde_json::from_slice(&bytes) {
                         records.push((id.to_owned(), record));
@@ -142,13 +144,13 @@ pub async fn scan_records(
 
 /// Writes job `id`'s ownership record in `dir` as `record` (`completeShellJobRecord` of a job a runtime that is gone left
 /// running). Best effort, as Node's; whether it was written.
-pub async fn write_record(lane: impl LaneToken, cancel: &CancellationToken, dir: &Path, id: &str, record: serde_json::Map<String, serde_json::Value>) -> bool {
+pub async fn write_record(lane: impl WriteLane, cancel: &CancellationToken, dir: &Path, id: &str, record: serde_json::Map<String, serde_json::Value>) -> bool {
     if !job_file_id(id) {
         return false;
     }
     let path = dir.join(format!("{id}{OWNER_SUFFIX}"));
     let body = serde_json::Value::Object(record).to_string();
-    match lane.submit(cancel, move |_| std::fs::write(&path, body)) {
+    match lane.submit(cancel, move |lane| easyhub_fsio::write(lane, &path, body)) {
         Ok(job) => matches!(job.await, Ok(Ok(()))),
         Err(_) => false,
     }
@@ -164,9 +166,9 @@ pub(super) async fn read_capture_logs(
     oems: [Option<Label>; 2],
 ) -> Option<(String, String)> {
     let job = lane
-        .submit(cancel, move |_| {
+        .submit(cancel, move |lane| {
             let read = |i: usize| {
-                let bytes = match capture_log(&logs[i], sizes[i]) {
+                let bytes = match capture_log(lane, &logs[i], sizes[i]) {
                     Ok(bytes) => bytes?,
                     Err(_) if sizes[i] == 0 => Vec::new(),
                     Err(_) => return None,
@@ -188,10 +190,10 @@ pub(super) async fn read_capture_logs(
     job.await.ok()?
 }
 
-fn capture_log(path: &Path, size: u64) -> std::io::Result<Option<Vec<u8>>> {
+fn capture_log<P: ReadProof>(proof: &P, path: &Path, size: u64) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
-    if file.metadata()?.len() != size {
+    let mut file = easyhub_fsio::File::open(proof, path)?;
+    if file.metadata(proof)?.len() != size {
         return Ok(None);
     }
     let mut bytes = vec![0; size as usize];
@@ -208,17 +210,17 @@ pub const RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// (`sweepExpiredShellOutput`). A running job's logs, this process's or another's, are never taken, however long they
 /// have been silent; a file named like a log that has no ownership record (a user's, an older version's) stays, and
 /// is counted in a log line. Returns that count. Best effort: a file that cannot be read or removed stays.
-pub async fn sweep_expired(lane: impl LaneToken, cancel: &CancellationToken, dir: &Path) -> usize {
+pub async fn sweep_expired(lane: impl WriteLane, cancel: &CancellationToken, dir: &Path) -> usize {
     #[cfg(test)]
     sweep_gate::pass(dir).await;
     let dir = dir.to_owned();
-    let Ok(handle) = lane.submit(cancel, move |_| {
+    let Ok(handle) = lane.submit(cancel, move |lane| {
         let cutoff = std::time::SystemTime::now() - std::time::Duration::from_millis(RETENTION_MS);
-        let aged = |path: &Path| match std::fs::metadata(path).and_then(|m| m.modified()) {
+        let aged = |path: &Path| match easyhub_fsio::metadata(lane, path).and_then(|m| m.modified()) {
             Ok(modified) => modified < cutoff,
             Err(error) => error.kind() == std::io::ErrorKind::NotFound,
         };
-        let names: Vec<String> = std::fs::read_dir(&dir)?.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
+        let names: Vec<String> = easyhub_fsio::read_dir(lane, &dir)?.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
         let unowned = unowned_logs(&names);
         for name in &names {
             let Some(id) = name.strip_suffix(OWNER_SUFFIX) else { continue };
@@ -229,12 +231,12 @@ pub async fn sweep_expired(lane: impl LaneToken, cancel: &CancellationToken, dir
             if !(aged(&owner) && logs.iter().all(|log| aged(log))) {
                 continue;
             }
-            let finished = parse_record(&owner).is_some_and(|record| record.get("state").and_then(serde_json::Value::as_str) == Some("finished"));
+            let finished = parse_record(lane, &owner).is_some_and(|record| record.get("state").and_then(serde_json::Value::as_str) == Some("finished"));
             if finished {
                 for log in &logs {
-                    let _ = std::fs::remove_file(log);
+                    let _ = easyhub_fsio::remove_file(lane, log);
                 }
-                let _ = std::fs::remove_file(&owner);
+                let _ = easyhub_fsio::remove_file(lane, &owner);
             }
         }
         if unowned > 0 {
@@ -272,18 +274,17 @@ mod tests {
         let results: Vec<_> = threads.into_iter().map(|thread| thread.join().unwrap()).collect();
         *super::launcher_gate::GATE.lock().unwrap() = None;
         assert!(results.iter().all(Result::is_ok), "{results:?}");
-        assert_eq!(std::fs::read_to_string(dir.path().join("run")).unwrap(), "echo hi");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(easyhub_testkit::read_string(dir.path().join("run")), "echo hi");
+        assert_eq!(easyhub_testkit::entry_names(dir.path()).len(), 1);
     }
 
     #[test]
     fn a_launcher_that_cannot_be_published_leaves_no_temp_file() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("run").join("held")).unwrap();
+        easyhub_testkit::create_dir_all(dir.path().join("run").join("held"));
         let plan = super::LauncherPlan { dir: dir.path().to_owned(), files: vec![("run".into(), "echo hi".into())] };
         assert!(super::write_launchers(&plan).is_err());
-        let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
-        assert_eq!(names, ["run"]);
+        assert_eq!(easyhub_testkit::entry_names(dir.path()), vec![std::ffi::OsString::from("run")]);
     }
 
     /// Counting the logs without an ownership record looks each one up once: 20,000 jobs' names (half of them owned)
@@ -342,6 +343,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Creates (truncating) both logs of a job and their directory, after their ownership record. Best effort: a log that cannot be
 /// created fails its first append, which stops it.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "job logs are created on the io-pty lane, which carries no write proof")]
 fn create_logs(shared: &Shared) {
     let logs = &shared.logs;
     #[cfg(test)]
@@ -691,6 +693,7 @@ fn drain(shared: &Shared, exit: DrainExit) {
 }
 
 /// Appends, recreating a log that a sweep of another process removed under the running job.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "job logs are appended on the io-pty lane, which carries no write proof")]
 fn append(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut file| file.write_all(bytes))
 }
@@ -783,6 +786,7 @@ pub fn fresh_token() -> String {
 /// Writes a hoisted script to a new file in the temp directory (the exclusive flag refuses a
 /// name that exists). A PowerShell script gets a BOM: Windows PowerShell 5.1 reads UTF-8 without
 /// one as the active ANSI code page.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "a hoisted script is created on the io-spawn lane, which carries no write proof")]
 pub async fn write_hoist_file(lane: SpawnIo, cancel: &CancellationToken, extension: &'static str, body: &str) -> Option<PathBuf> {
     let path = std::env::temp_dir().join(hoist_file_name(extension));
     let content = if extension == ".ps1" { format!("\u{feff}{body}") } else { body.to_owned() };
@@ -800,9 +804,9 @@ pub async fn read_tee_tail(lane: InteractiveIo, cancel: &CancellationToken, path
     use std::io::Seek;
     let path = path.to_owned();
     let job = lane
-        .submit(cancel, move |_| -> Option<String> {
-            let mut file = std::fs::File::open(&path).ok()?;
-            let size = file.metadata().ok()?.len();
+        .submit(cancel, move |lane| -> Option<String> {
+            let mut file = easyhub_fsio::File::open(lane, &path).ok()?;
+            let size = file.metadata(lane).ok()?.len();
             if size == 0 {
                 return None;
             }
@@ -838,6 +842,7 @@ struct LauncherPlan {
 }
 
 /// Writes (atomically) every launcher file whose content differs.
+#[allow(clippy::disallowed_methods, reason = "launcher files are written on the io-spawn lane, which carries no write proof")]
 fn write_launchers(plan: &LauncherPlan) -> std::io::Result<()> {
     std::fs::create_dir_all(&plan.dir)?;
     for (name, content) in &plan.files {
@@ -864,6 +869,7 @@ fn write_launchers(plan: &LauncherPlan) -> std::io::Result<()> {
     Ok(())
 }
 
+#[allow(clippy::disallowed_methods, reason = "launcher files are published on the io-spawn lane, which carries no write proof")]
 fn publish_launcher(temp: &Path, file: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     launcher_gate::pass(file);
@@ -908,9 +914,9 @@ pub async fn ensure_launchers(lane: SpawnIo, cancel: &CancellationToken, kept: &
 
 /// Removes a file; best effort (an unconfirmed kill may keep it locked). Whether it is gone. Never
 /// the cancellable work of a call: a file the tool made goes when its command is over, stopped or not.
-pub async fn remove_file(lane: impl LaneToken, path: &Path) -> bool {
+pub async fn remove_file(lane: impl WriteLane, path: &Path) -> bool {
     let path = path.to_owned();
-    let Ok(job) = lane.submit_wait(&CancellationToken::new(), move |_| std::fs::remove_file(&path)).await else {
+    let Ok(job) = lane.submit_wait(&CancellationToken::new(), move |lane| easyhub_fsio::remove_file(lane, &path)).await else {
         return false;
     };
     match job.await {
@@ -921,6 +927,7 @@ pub async fn remove_file(lane: impl LaneToken, path: &Path) -> bool {
 }
 
 /// Creates a directory (and parents) for a session scratch folder. Best effort.
+#[allow(clippy::disallowed_methods, reason = "a session scratch folder is created on the io-spawn lane, which carries no write proof")]
 pub async fn create_dir(lane: SpawnIo, cancel: &CancellationToken, dir: &Path) {
     let dir = dir.to_owned();
     if let Ok(handle) = lane.submit(cancel, move |_| std::fs::create_dir_all(&dir)) {
