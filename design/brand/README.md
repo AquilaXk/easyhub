@@ -20,7 +20,9 @@ SVGs and regenerate (below); do not edit a generated icon in place.
 `apps/desktop/scripts/generate-brand-icons.mjs` renders the SVG masters in
 pure Node (no rsvg-convert, no ImageMagick), so
 `apps/desktop/scripts/brand-icons.test.mjs` can check the committed icons
-against a fresh render on any machine, including CI. The renderer supports
+against a fresh render on any machine, including CI. Its SVG parser
+(`apps/desktop/scripts/brand-svg.mjs`) is shared with the ribbon data
+generator. The renderer supports
 only the SVG subset the masters use — `linearGradient` (`userSpaceOnUse`),
 rounded `rect` (fill or stroke), `path` (`M`/`L`/`C`/`A`/`Z`, absolute,
 nonzero fill, gradient fill or stroke) and one rounded-rect `clipPath` — and
@@ -52,6 +54,14 @@ the committed frames.
 
    ```sh
    npm run brand:win --prefix apps/desktop
+   ```
+
+   The in-app ribbon geometry and gradients (`apps/desktop/src/shared/easyhub-ribbon.ts`)
+   are generated from `easyhub-ribbon.svg` by the same Node-only SVG parser.
+   `ribbon-mark.test.mjs` fails when the committed module differs from the master.
+
+   ```sh
+   npm run brand:ribbon --prefix apps/desktop
    ```
 
 2. The remaining rasters and copies (mobile source art, splash screens, the

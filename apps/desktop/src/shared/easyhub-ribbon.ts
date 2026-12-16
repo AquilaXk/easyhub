@@ -1,3 +1,4 @@
+// GENERATED FILE — do not edit by hand: run scripts/generate-ribbon-ts.mjs.
 // Geometry and paint stops of the ribbon EH artwork in design/brand/easyhub-ribbon.svg.
 // Kept as data so the renderer (JSX) and the computer-use overlay (HTML string)
 // draw the same paths and gradients from one owner.
