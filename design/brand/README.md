@@ -1,27 +1,42 @@
 # EasyHub brand
 
 The mark is the ribbon EH logo: a blue-purple to teal to orange gradient ribbon
-on a dark navy tile. Every app icon in the product comes from the PNG masters in
-this folder.
+on a midnight navy squircle tile. Every app icon in the product comes from the
+SVG masters in this folder.
 
 | File | Use |
 | --- | --- |
-| `easyhub-ribbon-1024.png` | Ribbon alone on transparent: adaptive-icon foreground, splash screens, titanium logo |
-| `easyhub-ribbon-tile-1024.png` | Ribbon on the navy rounded tile, transparent corners: desktop, macOS, Windows, Linux icons |
-| `easyhub-ribbon-fullbleed-1024.png` | Ribbon on full-bleed navy, no transparency: iOS app icon, PWA icons, mobile source art |
+| `easyhub.svg` | The tile master: ribbon on the navy squircle, transparent corners. Desktop, macOS, Windows, Linux icons, favicon, mobile source art. |
+| `easyhub-ribbon.svg` | The ribbon alone on a transparent canvas (same gradients, no tile). Adaptive-icon foreground, splash screens, titanium logo. |
 | `easyhub-icon-1024.svg`, `easyhub-icon-foreground-1024.svg`, `easyhub-icon-background-1024.svg`, `easyhub-icon.svg`, `easyhub-mark.svg`, `easyhub-mark-dark.svg`, `easyhub-logo-light.svg`, `easyhub-logo-dark.svg` | Legacy SVG masters of the 2026-12-04 single-path mark. They are no longer the source for app icons; they remain only for the in-app vector mark (`apps/desktop/src/shared/easyhub-mark-path.ts`) and the docs-site logos until those are migrated. |
 
-The three PNG masters are renders of the same approved artwork at 1024x1024. To
-change the logo, replace all three at 1024x1024 and regenerate (below); do not
-edit a generated icon in place.
+The two ribbon masters are the same approved artwork: `easyhub-ribbon.svg` is
+`easyhub.svg` with the tile and rim removed. To change the logo, edit the SVGs
+and regenerate (below); do not edit a generated icon in place.
+
+## How the masters are rendered
+
+`apps/desktop/scripts/generate-brand-icons.mjs` renders the SVG masters in
+pure Node (no rsvg-convert, no ImageMagick), so
+`apps/desktop/scripts/brand-icons.test.mjs` can check the committed icons
+against a fresh render on any machine, including CI. The renderer supports
+only the SVG subset the masters use — `linearGradient` (`userSpaceOnUse`),
+rounded `rect` (fill or stroke), `path` (`M`/`L`/`C`/`A`/`Z`, absolute,
+nonzero fill, gradient fill or stroke) and one rounded-rect `clipPath` — and
+fails closed on anything else. If a master starts using a feature outside
+that subset, extend the renderer first; do not silently drop the element.
+
+`render-assets.sh` (below) uses `rsvg-convert` for the remaining rasters, so
+its outputs and the generator's outputs must show the same artwork; if they
+ever disagree, the SVG master is the source of truth.
 
 ## Small sizes
 
-Every tile icon uses `easyhub-ribbon-tile-1024.png`, resampled by area averaging
-with premultiplied alpha (the tile master's transparent corners store light RGB,
-which must not bleed into the edge pixels). At 16 px the ribbon is about 11 px
-wide and still reads as EH; there is no separate pixel-snapped small master any
-more. The adaptive foreground fits the ribbon to the 66% safe zone of its canvas.
+Every icon is rendered from the SVG at 2048 px (2x supersampled) and
+area-averaged down. At 16 px the ribbon is about 11 px wide and still reads
+as EH; there is no separate pixel-snapped small master any more. The adaptive
+foreground fits the ribbon to the 66% safe zone of its canvas, measured from
+the ribbon paths' own bounds.
 
 `generate-brand-icons.mjs` applies this rule and `brand-icons.test.mjs` checks
 the committed frames.
@@ -39,7 +54,7 @@ the committed frames.
    ```
 
 2. The remaining rasters and copies (mobile source art, splash screens, the
-   public SVGs; needs ImageMagick 7 `magick`):
+   public SVGs; needs `rsvg-convert` and ImageMagick 7 `magick`):
 
    ```sh
    design/brand/render-assets.sh

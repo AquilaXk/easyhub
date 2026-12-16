@@ -38,7 +38,7 @@ test('the committed Windows, macOS and Linux icons are what the generator draws'
   mkdirSync(scripts, { recursive: true });
   mkdirSync(join(root, 'apps', 'desktop', 'src', 'renderer', 'public'), { recursive: true });
   copyFileSync(join(desktopDir, 'scripts', 'generate-brand-icons.mjs'), join(scripts, 'generate-brand-icons.mjs'));
-  // The drawing: the PNG ribbon masters of design/brand, which the generator reads from beside its own checkout.
+  // The drawing: the SVG ribbon masters of design/brand, which the generator reads from beside its own checkout.
   cpSync(join(desktopDir, '..', '..', 'design', 'brand'), join(root, 'design', 'brand'), { recursive: true });
   execFileSync(process.execPath, [join(scripts, 'generate-brand-icons.mjs')], { stdio: 'pipe' });
   for (const file of [

@@ -1,14 +1,26 @@
-import { deflateSync, inflateSync } from 'node:zlib';
+import { deflateSync } from 'node:zlib';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
 const iconSizes = [16, 24, 32, 48, 64, 128, 256];
-// The EasyHub mark (design/brand): the ribbon logo, a multi-colour gradient raster.
-// The masters are PNGs, not SVG paths: the ribbon cannot be drawn as a single
-// white path on a dark tile, so the generator resamples the masters instead.
-// Nothing here is hand-drawn: change the masters, run this, commit the files.
+// The EasyHub mark (design/brand): the ribbon EH logo as a vector master.
+// The masters are SVGs, not raster images: easyhub.svg is the midnight
+// obsidian squircle tile with the gradient ribbon, easyhub-ribbon.svg is the
+// ribbon alone on a transparent canvas. This generator renders them in pure
+// Node (no rsvg-convert, no ImageMagick) so the brand-icons test can run the
+// same render on any machine, including CI. Nothing here is hand-drawn:
+// change the masters, run this, commit the files.
+//
+// The renderer supports only the SVG subset the masters use, and fails closed
+// on anything else: linearGradient (userSpaceOnUse) with stop-color /
+// stop-opacity, rect (rounded, fill or stroke), path (M/L/C/A/Z, absolute,
+// nonzero fill, gradient fill or stroke), and one rounded-rect clipPath. If a
+// master starts using a feature outside this subset, extend the renderer
+// first; do not silently drop the element.
 const GRID = 1024;
+const SS = 2;
+const MASTER_PX = GRID * SS;
 // The adaptive-icon foreground layer keeps the ribbon inside the 66% safe zone
 // of its canvas (the Android 108dp layer's 66dp safe zone).
 const SAFE_ZONE = 0.66;
@@ -61,134 +73,563 @@ function encodePng(size, rgba, opaque = false) {
   ]);
 }
 
-/** Decode a non-interlaced 8-bit PNG (colour types 2 and 6) to RGBA. */
-function decodePng(file) {
-  const bytes = readFileSync(new URL(file, brandDir));
-  if (!bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) throw new Error(`${file} is not a PNG`);
-  let cursor = 8;
-  let width = 0;
-  let height = 0;
-  let bitDepth = 0;
-  let colourType = 0;
-  let interlace = 0;
-  const idat = [];
-  while (cursor < bytes.length) {
-    const length = bytes.readUInt32BE(cursor);
-    const type = bytes.toString('ascii', cursor + 4, cursor + 8);
-    const body = bytes.subarray(cursor + 8, cursor + 8 + length);
-    if (type === 'IHDR') {
-      width = body.readUInt32BE(0);
-      height = body.readUInt32BE(4);
-      bitDepth = body[8];
-      colourType = body[9];
-      interlace = body[12];
-    } else if (type === 'IDAT') {
-      idat.push(body);
-    } else if (type === 'IEND') {
+// ---------------------------------------------------------------------------
+// SVG parsing (bounded subset, fail-closed)
+// ---------------------------------------------------------------------------
+
+function parseAttrs(text) {
+  const attrs = new Map();
+  for (const match of text.matchAll(/([\w-]+)="([^"]*)"/g)) attrs.set(match[1], match[2]);
+  return attrs;
+}
+
+function parseColor(value) {
+  const match = /^#([0-9a-fA-F]{6})$/.exec(value);
+  if (!match) throw new Error(`unsupported colour ${value}`);
+  const n = Number.parseInt(match[1], 16);
+  return [(n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff];
+}
+
+function parseNumber(value, what) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) throw new Error(`bad ${what}: ${value}`);
+  return n;
+}
+
+/** Parse an SVG master into gradients, a clip rect, and draw elements. */
+function parseSvg(file) {
+  const text = readFileSync(new URL(file, brandDir), 'utf-8').replace(/<!--[\s\S]*?-->/g, '');
+  const svgMatch = /<svg\b([^>]*)>/.exec(text);
+  if (!svgMatch) throw new Error(`${file} has no <svg> root`);
+  const svgAttrs = parseAttrs(svgMatch[1]);
+  const viewBox = (svgAttrs.get('viewBox') ?? '')
+    .split(/[\s,]+/)
+    .filter(Boolean)
+    .map((v) => parseNumber(v, 'viewBox'));
+  if (viewBox.length !== 4) throw new Error(`${file} needs a 4-number viewBox`);
+
+  const gradients = new Map();
+  for (const match of text.matchAll(/<linearGradient\b([^>]*)>([\s\S]*?)<\/linearGradient>/g)) {
+    const attrs = parseAttrs(match[1]);
+    const id = attrs.get('id');
+    if (!id) throw new Error(`${file} has a linearGradient without id`);
+    if (attrs.get('gradientUnits') !== 'userSpaceOnUse') {
+      throw new Error(`${file} gradient ${id} must use gradientUnits="userSpaceOnUse"`);
+    }
+    const stops = [];
+    for (const stop of match[2].matchAll(/<stop\b([^>]*?)\/?>/g)) {
+      const s = parseAttrs(stop[1]);
+      const offset = s.get('offset') ?? '';
+      const pct = offset.endsWith('%')
+        ? parseNumber(offset.slice(0, -1), 'stop offset') / 100
+        : parseNumber(offset, 'stop offset');
+      if (pct < 0 || pct > 1) throw new Error(`${file} gradient ${id} has out-of-range stop offset ${offset}`);
+      stops.push({
+        offset: pct,
+        color: parseColor(s.get('stop-color') ?? '#000000'),
+        opacity: s.has('stop-opacity') ? parseNumber(s.get('stop-opacity'), 'stop-opacity') : 1,
+      });
+    }
+    if (stops.length < 2) throw new Error(`${file} gradient ${id} needs at least two stops`);
+    stops.sort((a, b) => a.offset - b.offset);
+    gradients.set(id, {
+      x1: parseNumber(attrs.get('x1'), 'gradient x1'),
+      y1: parseNumber(attrs.get('y1'), 'gradient y1'),
+      x2: parseNumber(attrs.get('x2'), 'gradient x2'),
+      y2: parseNumber(attrs.get('y2'), 'gradient y2'),
+      stops,
+    });
+  }
+
+  let clip = null;
+  const clipMatch = /<clipPath\b[^>]*>([\s\S]*?)<\/clipPath>/.exec(text);
+  if (clipMatch) {
+    const rectMatch = /<rect\b([^>]*?)\/?>/.exec(clipMatch[1]);
+    if (!rectMatch) throw new Error(`${file} clipPath has no rect`);
+    const a = parseAttrs(rectMatch[1]);
+    clip = {
+      x: parseNumber(a.get('x'), 'clip x'),
+      y: parseNumber(a.get('y'), 'clip y'),
+      width: parseNumber(a.get('width'), 'clip width'),
+      height: parseNumber(a.get('height'), 'clip height'),
+      rx: parseNumber(a.get('rx') ?? '0', 'clip rx'),
+    };
+  }
+
+  const groupMatch = /<g\b([^>]*)>([\s\S]*?)<\/g>/.exec(text);
+  if (!groupMatch) throw new Error(`${file} has no <g> group`);
+  const groupAttrs = parseAttrs(groupMatch[1]);
+  if (groupAttrs.has('transform'))
+    throw new Error(`${file} group uses a transform, which the renderer does not support`);
+  if (groupAttrs.get('clip-path') && !clip) throw new Error(`${file} group references a clipPath that was not parsed`);
+
+  const elements = [];
+  const body = groupMatch[2];
+  for (const match of body.matchAll(
+    /<(rect|path|circle|ellipse|line|polygon|polyline|text|g|use|image)\b([^>]*?)(\/?)>/g
+  )) {
+    const [kind, attrText, selfClosing] = [match[1], match[2], match[3]];
+    if (kind !== 'rect' && kind !== 'path')
+      throw new Error(`${file} uses <${kind}>, which the renderer does not support`);
+    if (!selfClosing) throw new Error(`${file} has a non-self-closing <${kind}>`);
+    const a = parseAttrs(attrText);
+    if (a.has('transform')) throw new Error(`${file} <${kind}> uses a transform, which the renderer does not support`);
+    const paint = (value, what) => {
+      if (value === undefined || value === 'none') return null;
+      const url = /^url\(#([\w-]+)\)$/.exec(value);
+      if (!url) throw new Error(`${file} ${what} must be none or url(#gradient), got ${value}`);
+      if (!gradients.has(url[1])) throw new Error(`${file} references unknown gradient ${url[1]}`);
+      return url[1];
+    };
+    if (kind === 'rect') {
+      elements.push({
+        kind,
+        x: parseNumber(a.get('x'), 'rect x'),
+        y: parseNumber(a.get('y'), 'rect y'),
+        width: parseNumber(a.get('width'), 'rect width'),
+        height: parseNumber(a.get('height'), 'rect height'),
+        rx: parseNumber(a.get('rx') ?? '0', 'rect rx'),
+        fill: paint(a.get('fill'), 'rect fill'),
+        stroke: paint(a.get('stroke'), 'rect stroke'),
+        strokeWidth: a.has('stroke-width') ? parseNumber(a.get('stroke-width'), 'stroke-width') : 0,
+      });
+    } else {
+      elements.push({
+        kind,
+        d: a.get('d') ?? '',
+        fill: paint(a.get('fill'), 'path fill'),
+        stroke: paint(a.get('stroke'), 'path stroke'),
+        strokeWidth: a.has('stroke-width') ? parseNumber(a.get('stroke-width'), 'stroke-width') : 0,
+        linecap: a.get('stroke-linecap') ?? 'butt',
+      });
+      if (!elements.at(-1).d) throw new Error(`${file} has a path without d`);
+    }
+  }
+  return { viewBox, gradients, clip: groupAttrs.has('clip-path') ? clip : null, elements };
+}
+
+// ---------------------------------------------------------------------------
+// Path parsing and flattening (M/L/C/A/Z, absolute only)
+// ---------------------------------------------------------------------------
+
+function parsePath(d) {
+  const tokens = d.match(/[MLCAZ]|-?\d*\.?\d+(?:[eE][-+]?\d+)?/g);
+  if (!tokens) throw new Error(`empty path d`);
+  const subpaths = [];
+  let current = null;
+  let start = null;
+  let i = 0;
+  const num = () => {
+    if (i >= tokens.length || /[MLCAZ]/.test(tokens[i]))
+      throw new Error(`path d is missing a number near ${tokens.slice(Math.max(0, i - 2), i + 2).join(' ')}`);
+    return Number(tokens[i++]);
+  };
+  const point = () => [num(), num()];
+  while (i < tokens.length) {
+    const cmd = tokens[i++];
+    if (!/[MLCAZ]/.test(cmd)) throw new Error(`path d has an unexpected token ${cmd}`);
+    if (cmd === 'Z') {
+      if (current && start) {
+        current.push([...start]);
+        current.closed = true;
+      }
+      current = null;
+      start = null;
+      continue;
+    }
+    if (cmd === 'M') {
+      const p = point();
+      current = [p];
+      current.closed = false;
+      subpaths.push(current);
+      start = p;
+      while (i < tokens.length && !/[MLCAZ]/.test(tokens[i])) current.push(point());
+      continue;
+    }
+    if (!current) throw new Error(`path d has ${cmd} before M`);
+    if (cmd === 'L') {
+      while (i < tokens.length && !/[MLCAZ]/.test(tokens[i])) current.push(point());
+    } else if (cmd === 'C') {
+      while (i < tokens.length && !/[MLCAZ]/.test(tokens[i])) {
+        const [x1, y1] = point();
+        const [x2, y2] = point();
+        const [x, y] = point();
+        const [x0, y0] = current.at(-1);
+        for (let s = 1; s <= 32; s += 1) {
+          const t = s / 32;
+          const mt = 1 - t;
+          current.push([
+            mt * mt * mt * x0 + 3 * mt * mt * t * x1 + 3 * mt * t * t * x2 + t * t * t * x,
+            mt * mt * mt * y0 + 3 * mt * mt * t * y1 + 3 * mt * t * t * y2 + t * t * t * y,
+          ]);
+        }
+      }
+    } else if (cmd === 'A') {
+      while (i < tokens.length && !/[MLCAZ]/.test(tokens[i])) {
+        const rx = num();
+        const ry = num();
+        const rotation = num();
+        const largeArc = num();
+        const sweep = num();
+        const [x, y] = point();
+        if (rotation !== 0) throw new Error('path arc with x-axis-rotation is not supported');
+        flattenArc(current, rx, ry, largeArc, sweep, x, y);
+      }
+    }
+  }
+  return subpaths;
+}
+
+// Endpoint-to-centre arc conversion (SVG spec F.6.5), flattened to segments.
+function flattenArc(current, rx, ry, largeArc, sweep, x, y) {
+  const [x0, y0] = current.at(-1);
+  if (rx === 0 || ry === 0) {
+    current.push([x, y]);
+    return;
+  }
+  const rxAbs = Math.abs(rx);
+  const ryAbs = Math.abs(ry);
+  const dx = (x0 - x) / 2;
+  const dy = (y0 - y) / 2;
+  const lambda = (dx * dx) / (rxAbs * rxAbs) + (dy * dy) / (ryAbs * ryAbs);
+  const rxFix = lambda > 1 ? Math.sqrt(lambda) * rxAbs : rxAbs;
+  const ryFix = lambda > 1 ? Math.sqrt(lambda) * ryAbs : ryAbs;
+  const sign = largeArc === sweep ? -1 : 1;
+  const num = rxFix * rxFix * ryFix * ryFix - rxFix * rxFix * dy * dy - ryFix * ryFix * dx * dx;
+  const den = rxFix * rxFix * dy * dy + ryFix * ryFix * dx * dx;
+  const factor = sign * Math.sqrt(Math.max(0, num / den));
+  const cxp = (factor * rxFix * dy) / ryFix;
+  const cyp = (-factor * ryFix * dx) / rxFix;
+  const cx = cxp + (x0 + x) / 2;
+  const cy = cyp + (y0 + y) / 2;
+  const angle = (ux, uy, vx, vy) => {
+    const dot = ux * vx + uy * vy;
+    const len = Math.hypot(ux, uy) * Math.hypot(vx, vy);
+    const a = Math.acos(Math.max(-1, Math.min(1, dot / len)));
+    return ux * vy - uy * vx < 0 ? -a : a;
+  };
+  const theta1 = angle(1, 0, (dx - cxp) / rxFix, (dy - cyp) / ryFix);
+  let dTheta = angle((dx - cxp) / rxFix, (dy - cyp) / ryFix, (-dx - cxp) / rxFix, (-dy - cyp) / ryFix);
+  if (!sweep && dTheta > 0) dTheta -= 2 * Math.PI;
+  if (sweep && dTheta < 0) dTheta += 2 * Math.PI;
+  const steps = Math.max(2, Math.ceil(Math.abs(dTheta) / (Math.PI / 16)));
+  for (let s = 1; s <= steps; s += 1) {
+    const t = theta1 + (dTheta * s) / steps;
+    current.push([cx + rxFix * Math.cos(t), cy + ryFix * Math.sin(t)]);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Rasterizer: premultiplied float buffer, supersampled, area-averaged down
+// ---------------------------------------------------------------------------
+
+/** Evaluate a userSpaceOnUse linear gradient at SVG point (x, y). Returns [r, g, b, a] in 0..1. */
+function gradientAt(grad, x, y) {
+  const dx = grad.x2 - grad.x1;
+  const dy = grad.y2 - grad.y1;
+  const len2 = dx * dx + dy * dy;
+  let t = len2 === 0 ? 0 : ((x - grad.x1) * dx + (y - grad.y1) * dy) / len2;
+  t = Math.max(0, Math.min(1, t));
+  const { stops } = grad;
+  let a = stops[0];
+  let b = stops.at(-1);
+  for (let s = 0; s < stops.length - 1; s += 1) {
+    if (t >= stops[s].offset && t <= stops[s + 1].offset) {
+      a = stops[s];
+      b = stops[s + 1];
       break;
     }
-    cursor += 12 + length;
   }
-  if (bitDepth !== 8 || (colourType !== 2 && colourType !== 6) || interlace !== 0) {
-    throw new Error(`${file} must be a non-interlaced 8-bit RGB/RGBA PNG`);
-  }
-  const channels = colourType === 6 ? 4 : 3;
-  const stride = width * channels;
-  const raw = inflateSync(Buffer.concat(idat));
-  if (raw.length !== (stride + 1) * height) throw new Error(`${file} has unexpected pixel data`);
-  const rgba = Buffer.alloc(width * height * 4);
-  let previous = Buffer.alloc(stride);
-  for (let y = 0; y < height; y += 1) {
-    const filter = raw[y * (stride + 1)];
-    const row = raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1));
-    const out = Buffer.alloc(stride);
-    for (let x = 0; x < stride; x += 1) {
-      const left = x >= channels ? out[x - channels] : 0;
-      const up = previous[x];
-      const upLeft = x >= channels ? previous[x - channels] : 0;
-      let value = row[x];
-      if (filter === 1) value += left;
-      else if (filter === 2) value += up;
-      else if (filter === 3) value += (left + up) >> 1;
-      else if (filter === 4) {
-        const p = left + up - upLeft;
-        const pa = Math.abs(p - left);
-        const pb = Math.abs(p - up);
-        const pc = Math.abs(p - upLeft);
-        value += pa <= pb && pa <= pc ? left : pb <= pc ? up : upLeft;
-      } else if (filter !== 0) {
-        throw new Error(`${file} uses unsupported PNG filter ${filter}`);
+  const span = b.offset - a.offset;
+  const f = span === 0 ? 0 : (t - a.offset) / span;
+  const r = (a.color[0] + (b.color[0] - a.color[0]) * f) / 255;
+  const g = (a.color[1] + (b.color[1] - a.color[1]) * f) / 255;
+  const bl = (a.color[2] + (b.color[2] - a.color[2]) * f) / 255;
+  return [r, g, bl, a.opacity + (b.opacity - a.opacity) * f];
+}
+
+// Scanline nonzero fill of flattened polygons. paint(xSvg, ySvg, coverage)
+// is called once per covered supersampled pixel with the pixel's SVG coords.
+function scanlineFill(subpaths, width, height, scale, tx, ty, paint) {
+  for (const points of subpaths) {
+    const edges = [];
+    const n = points.length;
+    const closed = points.closed;
+    const count = closed ? n : n - 1;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (let i = 0; i < count; i += 1) {
+      const [x0, y0] = points[i];
+      const [x1, y1] = points[(i + 1) % n];
+      if (y0 === y1) continue;
+      edges.push([x0, y0, x1, y1]);
+      minY = Math.min(minY, y0, y1);
+      maxY = Math.max(maxY, y0, y1);
+    }
+    if (edges.length === 0) continue;
+    const row0 = Math.max(0, Math.floor(minY * scale + ty));
+    const row1 = Math.min(height - 1, Math.ceil(maxY * scale + ty));
+    for (let row = row0; row <= row1; row += 1) {
+      const ySvg = (row + 0.5 - ty) / scale;
+      const crossings = [];
+      for (const [x0, y0, x1, y1] of edges) {
+        if ((y0 <= ySvg && ySvg < y1) || (y1 <= ySvg && ySvg < y0)) {
+          crossings.push([x0 + ((ySvg - y0) * (x1 - x0)) / (y1 - y0), y0 < y1 ? 1 : -1]);
+        }
       }
-      out[x] = value & 0xff;
-    }
-    for (let x = 0; x < width; x += 1) {
-      const offset = (y * width + x) * 4;
-      rgba[offset] = out[x * channels];
-      rgba[offset + 1] = out[x * channels + 1];
-      rgba[offset + 2] = out[x * channels + 2];
-      rgba[offset + 3] = channels === 4 ? out[x * channels + 3] : 255;
-    }
-    previous = out;
-  }
-  return { width, height, rgba };
-}
-
-const masters = new Map();
-/** A master as RGBA, read once. Every master is a 1024x1024 render of the ribbon. */
-function master(file) {
-  if (!masters.has(file)) {
-    const image = decodePng(file);
-    if (image.width !== GRID || image.height !== GRID) throw new Error(`${file} must be ${GRID}x${GRID}`);
-    masters.set(file, image);
-  }
-  return masters.get(file);
-}
-
-/** The bounding box of the ribbon's opaque pixels, for fitting it to a safe zone. */
-function ribbonBounds() {
-  const { rgba } = master('easyhub-ribbon-1024.png');
-  let minX = GRID;
-  let maxX = -1;
-  let minY = GRID;
-  let maxY = -1;
-  for (let y = 0; y < GRID; y += 1) {
-    for (let x = 0; x < GRID; x += 1) {
-      if (rgba[(y * GRID + x) * 4 + 3] > 10) {
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
+      if (crossings.length === 0) continue;
+      crossings.sort((p, q) => p[0] - q[0]);
+      let winding = 0;
+      for (let c = 0; c < crossings.length - 1; c += 1) {
+        winding += crossings[c][1];
+        if (winding === 0) continue;
+        const xStart = crossings[c][0];
+        const xEnd = crossings[c + 1][0];
+        const px0 = Math.max(0, Math.ceil(xStart * scale + tx - 0.5));
+        const px1 = Math.min(width - 1, Math.floor(xEnd * scale + tx - 0.5));
+        for (let px = px0; px <= px1; px += 1) {
+          paint((px + 0.5 - tx) / scale, ySvg, row * width + px);
+        }
       }
     }
   }
-  if (maxX < minX) throw new Error('easyhub-ribbon-1024.png has no opaque pixels');
-  return { minX, maxX, minY, maxY };
 }
 
-// Area-average resampling with premultiplied alpha, so the light RGB stored in
-// the tile master's fully transparent corners never bleeds into the edge pixels.
-const resampled = new Map();
-function resample(file, size) {
-  const key = `${file}:${size}`;
-  if (resampled.has(key)) return resampled.get(key);
-  const { rgba } = master(file);
-  if (size === GRID) {
-    const copy = Buffer.from(rgba);
-    resampled.set(key, copy);
-    return copy;
+// Signed distance to a rounded rect (negative inside), in buffer pixels.
+function roundedRectSdf(px, py, x, y, w, h, r) {
+  const cx = x + w / 2;
+  const cy = y + h / 2;
+  const qx = Math.abs(px - cx) - (w / 2 - r);
+  const qy = Math.abs(py - cy) - (h / 2 - r);
+  const ox = Math.max(qx, 0);
+  const oy = Math.max(qy, 0);
+  return Math.hypot(ox, oy) + Math.min(Math.max(qx, qy), 0) - r;
+}
+
+function paintRect(buf, width, height, scale, tx, ty, svg, el) {
+  const x0 = Math.max(0, Math.floor(el.x * scale + tx));
+  const x1 = Math.min(width - 1, Math.ceil((el.x + el.width) * scale + tx));
+  const y0 = Math.max(0, Math.floor(el.y * scale + ty));
+  const y1 = Math.min(height - 1, Math.ceil((el.y + el.height) * scale + ty));
+  const rx = el.rx * scale;
+  const rect = {
+    x: el.x * scale + tx,
+    y: el.y * scale + ty,
+    w: el.width * scale,
+    h: el.height * scale,
+    r: rx,
+  };
+  const halfStroke = (el.strokeWidth * scale) / 2;
+  for (let py = y0; py <= y1; py += 1) {
+    for (let px = x0; px <= x1; px += 1) {
+      const sdf = roundedRectSdf(px + 0.5, py + 0.5, rect.x, rect.y, rect.w, rect.h, rect.r);
+      const offset = (py * width + px) * 4;
+      const svgX = (px + 0.5 - tx) / scale;
+      const svgY = (py + 0.5 - ty) / scale;
+      if (el.fill) {
+        const coverage = Math.max(0, Math.min(1, 0.5 - sdf));
+        if (coverage > 0) {
+          const [r, g, b, a] = gradientAt(svg.gradients.get(el.fill), svgX, svgY);
+          const sa = a * coverage;
+          buf[offset] = r * sa + buf[offset] * (1 - sa);
+          buf[offset + 1] = g * sa + buf[offset + 1] * (1 - sa);
+          buf[offset + 2] = b * sa + buf[offset + 2] * (1 - sa);
+          buf[offset + 3] = sa + buf[offset + 3] * (1 - sa);
+        }
+      }
+      if (el.stroke) {
+        const coverage = Math.max(0, Math.min(1, 0.5 - (Math.abs(sdf) - halfStroke)));
+        if (coverage > 0) {
+          const [r, g, b, a] = gradientAt(svg.gradients.get(el.stroke), svgX, svgY);
+          const sa = a * coverage;
+          buf[offset] = r * sa + buf[offset] * (1 - sa);
+          buf[offset + 1] = g * sa + buf[offset + 1] * (1 - sa);
+          buf[offset + 2] = b * sa + buf[offset + 2] * (1 - sa);
+          buf[offset + 3] = sa + buf[offset + 3] * (1 - sa);
+        }
+      }
+    }
   }
+}
+
+// Build stroke geometry (round caps/joins) as polygons for the scanline fill.
+function strokePolygons(points, closed, halfWidth) {
+  const polys = [];
+  const n = points.length;
+  const segCount = closed ? n : n - 1;
+  for (let i = 0; i < segCount; i += 1) {
+    const [x0, y0] = points[i];
+    const [x1, y1] = points[(i + 1) % n];
+    const dx = x1 - x0;
+    const dy = y1 - y0;
+    const len = Math.hypot(dx, dy);
+    if (len === 0) continue;
+    const nx = (-dy / len) * halfWidth;
+    const ny = (dx / len) * halfWidth;
+    const quad = [
+      [x0 + nx, y0 + ny],
+      [x1 + nx, y1 + ny],
+      [x1 - nx, y1 - ny],
+      [x0 - nx, y0 - ny],
+    ];
+    quad.closed = true;
+    polys.push(quad);
+  }
+  const circleAt = (cx, cy) => {
+    const poly = [];
+    for (let s = 0; s < 16; s += 1) {
+      const a = (s / 16) * 2 * Math.PI;
+      poly.push([cx + Math.cos(a) * halfWidth, cy + Math.sin(a) * halfWidth]);
+    }
+    poly.closed = true;
+    return poly;
+  };
+  if (closed) {
+    for (const [x, y] of points) polys.push(circleAt(x, y));
+  } else {
+    polys.push(circleAt(points[0][0], points[0][1]));
+    polys.push(circleAt(points.at(-1)[0], points.at(-1)[1]));
+    for (let i = 1; i < n - 1; i += 1) polys.push(circleAt(points[i][0], points[i][1]));
+  }
+  return polys;
+}
+
+function paintPath(buf, width, height, scale, tx, ty, svg, el) {
+  const subpaths = parsePath(el.d);
+  if (el.fill) {
+    const grad = svg.gradients.get(el.fill);
+    scanlineFill(subpaths, width, height, scale, tx, ty, (svgX, svgY, index) => {
+      const [r, g, b, a] = gradientAt(grad, svgX, svgY);
+      const offset = index * 4;
+      buf[offset] = r * a + buf[offset] * (1 - a);
+      buf[offset + 1] = g * a + buf[offset + 1] * (1 - a);
+      buf[offset + 2] = b * a + buf[offset + 2] * (1 - a);
+      buf[offset + 3] = a + buf[offset + 3] * (1 - a);
+    });
+  }
+  if (el.stroke) {
+    if (el.linecap !== 'round') throw new Error(`stroke-linecap ${el.linecap} is not supported`);
+    const grad = svg.gradients.get(el.stroke);
+    const half = el.strokeWidth / 2;
+    const polys = [];
+    for (const sub of subpaths) polys.push(...strokePolygons(sub, sub.closed, half));
+    scanlineFill(polys, width, height, scale, tx, ty, (svgX, svgY, index) => {
+      const [r, g, b, a] = gradientAt(grad, svgX, svgY);
+      const offset = index * 4;
+      buf[offset] = r * a + buf[offset] * (1 - a);
+      buf[offset + 1] = g * a + buf[offset + 1] * (1 - a);
+      buf[offset + 2] = b * a + buf[offset + 2] * (1 - a);
+      buf[offset + 3] = a + buf[offset + 3] * (1 - a);
+    });
+  }
+}
+
+/** Render an SVG master into a premultiplied float buffer at MASTER_PX. */
+function renderSvg(svg, { scale, tx, ty }) {
+  const width = MASTER_PX;
+  const height = MASTER_PX;
+  const buf = new Float32Array(width * height * 4);
+  for (const el of svg.elements) {
+    if (el.kind === 'rect') paintRect(buf, width, height, scale, tx, ty, svg, el);
+    else paintPath(buf, width, height, scale, tx, ty, svg, el);
+  }
+  if (svg.clip) {
+    const { x, y, width: w, height: h, rx } = svg.clip;
+    const rect = { x: x * scale + tx, y: y * scale + ty, w: w * scale, h: h * scale, r: rx * scale };
+    for (let py = 0; py < height; py += 1) {
+      for (let px = 0; px < width; px += 1) {
+        const sdf = roundedRectSdf(px + 0.5, py + 0.5, rect.x, rect.y, rect.w, rect.h, rect.r);
+        if (sdf > 0.5) {
+          const offset = (py * width + px) * 4;
+          buf[offset] = 0;
+          buf[offset + 1] = 0;
+          buf[offset + 2] = 0;
+          buf[offset + 3] = 0;
+        }
+      }
+    }
+  }
+  return buf;
+}
+
+// ---------------------------------------------------------------------------
+// Masters: one 2048px premultiplied render per shape family, downsampled
+// ---------------------------------------------------------------------------
+
+const tileSvg = parseSvg('easyhub.svg');
+const ribbonSvg = parseSvg('easyhub-ribbon.svg');
+const tileScale = MASTER_PX / tileSvg.viewBox[2];
+const tileMaster = renderSvg(tileSvg, { scale: tileScale, tx: 0, ty: 0 });
+
+/** The ribbon's bounds in SVG coords, measured from its flattened paths. */
+function ribbonBoundsSvg() {
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const el of ribbonSvg.elements) {
+    if (el.kind !== 'path') continue;
+    for (const sub of parsePath(el.d)) {
+      for (const [x, y] of sub) {
+        minX = Math.min(minX, x);
+        maxX = Math.max(maxX, x);
+        minY = Math.min(minY, y);
+        maxY = Math.max(maxY, y);
+      }
+    }
+  }
+  if (maxX < minX) throw new Error('easyhub-ribbon.svg has no path points');
+  return { minX, maxX, minY, maxY, cx: (minX + maxX) / 2, cy: (minY + maxY) / 2 };
+}
+
+const ribbonBounds = ribbonBoundsSvg();
+const ribbonScale = (SAFE_ZONE * MASTER_PX) / (ribbonBounds.maxX - ribbonBounds.minX);
+const ribbonMaster = renderSvg(ribbonSvg, {
+  scale: ribbonScale,
+  tx: MASTER_PX / 2 - ribbonBounds.cx * ribbonScale,
+  ty: MASTER_PX / 2 - ribbonBounds.cy * ribbonScale,
+});
+
+// Full-bleed tile: the tile's background gradient extended across the whole
+// canvas, with the rendered tile composited over it.
+const fullMaster = new Float32Array(MASTER_PX * MASTER_PX * 4);
+{
+  const bgGrad = tileSvg.gradients.get('bg-grad');
+  if (!bgGrad) throw new Error('easyhub.svg has no bg-grad gradient for the full-bleed tile');
+  for (let py = 0; py < MASTER_PX; py += 1) {
+    for (let px = 0; px < MASTER_PX; px += 1) {
+      const [r, g, b, a] = gradientAt(bgGrad, (px + 0.5) / tileScale, (py + 0.5) / tileScale);
+      const offset = (py * MASTER_PX + px) * 4;
+      fullMaster[offset] = r * a;
+      fullMaster[offset + 1] = g * a;
+      fullMaster[offset + 2] = b * a;
+      fullMaster[offset + 3] = a;
+    }
+  }
+  for (let i = 0; i < fullMaster.length; i += 4) {
+    const sa = tileMaster[i + 3];
+    const inv = 1 - sa;
+    fullMaster[i] = tileMaster[i] + fullMaster[i] * inv;
+    fullMaster[i + 1] = tileMaster[i + 1] + fullMaster[i + 1] * inv;
+    fullMaster[i + 2] = tileMaster[i + 2] + fullMaster[i + 2] * inv;
+    fullMaster[i + 3] = sa + fullMaster[i + 3] * inv;
+  }
+}
+
+/** Area-average downsample of a premultiplied float master to an RGBA buffer. */
+function downsample(master, size) {
   const out = Buffer.alloc(size * size * 4);
-  const scale = GRID / size;
+  const scale = MASTER_PX / size;
   for (let y = 0; y < size; y += 1) {
     const y0 = y * scale;
     const y1 = (y + 1) * scale;
     const sy0 = Math.floor(y0);
-    const sy1 = Math.min(GRID, Math.ceil(y1));
+    const sy1 = Math.min(MASTER_PX, Math.ceil(y1));
     for (let x = 0; x < size; x += 1) {
       const x0 = x * scale;
       const x1 = (x + 1) * scale;
       const sx0 = Math.floor(x0);
-      const sx1 = Math.min(GRID, Math.ceil(x1));
+      const sx1 = Math.min(MASTER_PX, Math.ceil(x1));
       let red = 0;
       let green = 0;
       let blue = 0;
@@ -199,63 +640,48 @@ function resample(file, size) {
         for (let sx = sx0; sx < sx1; sx += 1) {
           const wx = Math.min(x1, sx + 1) - Math.max(x0, sx);
           const w = wx * wy;
-          const offset = (sy * GRID + sx) * 4;
-          const a = rgba[offset + 3] / 255;
-          red += rgba[offset] * a * w;
-          green += rgba[offset + 1] * a * w;
-          blue += rgba[offset + 2] * a * w;
-          alpha += a * w;
+          const offset = (sy * MASTER_PX + sx) * 4;
+          red += master[offset] * w;
+          green += master[offset + 1] * w;
+          blue += master[offset + 2] * w;
+          alpha += master[offset + 3] * w;
           weight += w;
         }
       }
       const offset = (y * size + x) * 4;
-      const covered = alpha / weight;
-      out[offset] = covered > 0 ? Math.round(red / alpha) : 0;
-      out[offset + 1] = covered > 0 ? Math.round(green / alpha) : 0;
-      out[offset + 2] = covered > 0 ? Math.round(blue / alpha) : 0;
-      out[offset + 3] = Math.round((alpha / weight) * 255);
+      const a = alpha / weight;
+      out[offset] = a > 0 ? Math.round((red / weight / a) * 255) : 0;
+      out[offset + 1] = a > 0 ? Math.round((green / weight / a) * 255) : 0;
+      out[offset + 2] = a > 0 ? Math.round((blue / weight / a) * 255) : 0;
+      out[offset + 3] = Math.round(a * 255);
     }
   }
-  resampled.set(key, out);
   return out;
 }
 
-// shape: 'rounded' / 'rounded-flat' (the tile master with its rounded corners),
-// 'circle' / 'full' (the OS masks mobile icons; the full-bleed master fills the
-// canvas), or 'none' (the adaptive-icon foreground layer: the ribbon alone on a
-// transparent canvas, fitted to the safe zone).
+// shape: 'rounded' / 'rounded-flat' (the squircle tile as drawn), 'circle' /
+// 'full' (the full-bleed tile; the OS masks mobile icons), or 'none' (the
+// adaptive-icon foreground layer: the ribbon alone on a transparent canvas,
+// fitted to the safe zone).
 function renderIcon(size, { shape = 'rounded' } = {}) {
-  if (shape === 'none') {
-    const bounds = ribbonBounds();
-    const ribbonWidth = bounds.maxX - bounds.minX + 1;
-    const fit = Math.max(1, Math.round((size * SAFE_ZONE * GRID) / ribbonWidth));
-    const small = resample('easyhub-ribbon-1024.png', fit);
-    const rgba = Buffer.alloc(size * size * 4);
-    const offsetX = Math.floor((size - fit) / 2);
-    const offsetY = Math.floor((size - fit) / 2);
-    for (let y = 0; y < fit; y += 1) {
-      small.copy(rgba, ((y + offsetY) * size + offsetX) * 4, y * fit * 4, (y + 1) * fit * 4);
-    }
-    return rgba;
-  }
+  if (shape === 'none') return downsample(ribbonMaster, size);
   if (shape === 'circle') {
-    const rgba = resample('easyhub-ribbon-fullbleed-1024.png', size);
-    const out = Buffer.from(rgba);
+    const rgba = downsample(fullMaster, size);
     for (let y = 0; y < size; y += 1) {
       for (let x = 0; x < size; x += 1) {
         if (Math.hypot(x + 0.5 - size / 2, y + 0.5 - size / 2) > size / 2) {
           const offset = (y * size + x) * 4;
-          out[offset] = 0;
-          out[offset + 1] = 0;
-          out[offset + 2] = 0;
-          out[offset + 3] = 0;
+          rgba[offset] = 0;
+          rgba[offset + 1] = 0;
+          rgba[offset + 2] = 0;
+          rgba[offset + 3] = 0;
         }
       }
     }
-    return out;
+    return rgba;
   }
-  if (shape === 'full') return resample('easyhub-ribbon-fullbleed-1024.png', size);
-  return resample('easyhub-ribbon-tile-1024.png', size);
+  if (shape === 'full') return downsample(fullMaster, size);
+  return downsample(tileMaster, size);
 }
 
 const pngEntries = iconSizes.map((size) => ({ size, png: encodePng(size, renderIcon(size)) }));
@@ -348,13 +774,13 @@ for (const [density, legacySize, foregroundSize] of hasMobile ? androidDensities
   await writeFile(`${dir}/ic_launcher_round.png`, encodePng(legacySize, renderIcon(legacySize, { shape: 'circle' })));
   await writeFile(
     `${dir}/ic_launcher_foreground.png`,
-    encodePng(foregroundSize, renderIcon(foregroundSize, { shape: 'none' })),
+    encodePng(foregroundSize, renderIcon(foregroundSize, { shape: 'none' }))
   );
 }
 if (hasMobile) {
   await writeFile(
     `${mobileRoot}ios/App/App/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png`,
-    encodePng(1024, renderIcon(1024, { shape: 'full' }), true),
+    encodePng(1024, renderIcon(1024, { shape: 'full' }), true)
   );
 }
 await writeFile(`${publicDir}easyhub-192.png`, encodePng(192, renderIcon(192, { shape: 'full' }), true));
