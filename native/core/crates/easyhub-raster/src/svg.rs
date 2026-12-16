@@ -97,13 +97,26 @@ fn load_faces<P: ReadProof>(database: &mut fontdb::Database, proof: &P, registry
     // What the font parser says of each distinct file, by the file's bytes and the face's index in it.
     let mut parsed: HashMap<(usize, u32), fontdb::FaceInfo> = HashMap::new();
     let mut files: HashSet<usize> = HashSet::new();
+    let mut scanned: HashMap<std::path::PathBuf, Option<Arc<[u8]>>> = HashMap::new();
     let mut order: Vec<(FaceId, (usize, u32))> = Vec::new();
     for id in 0..registry.len() {
         let face = registry.face(id);
-        let Ok(data) = face.ensure_loaded(proof) else { continue };
+        // A directory scan keeps a face's path and no bytes, and the faces of a collection share one file: read each
+        // scanned file once here, rather than once per face (a collection holds up to eighteen faces on macOS, and
+        // reading the whole file for each kept gigabytes per process). The database already keeps one source per
+        // collection for its faces (`FaceInfo`), so the shared bytes stay shared.
+        let data = match face.bytes() {
+            Some(data) => Arc::clone(data),
+            None => {
+                let Some(path) = face.path() else { continue };
+                let bytes = scanned.entry(path.to_path_buf()).or_insert_with(|| easyhub_fsio::read(proof, path).ok().map(Arc::from));
+                let Some(data) = bytes else { continue };
+                Arc::clone(data)
+            }
+        };
         let file = data.as_ptr() as usize;
         if files.insert(file) {
-            for loaded in database.load_font_source(fontdb::Source::Binary(Arc::new(SharedBytes(Arc::clone(data))))) {
+            for loaded in database.load_font_source(fontdb::Source::Binary(Arc::new(SharedBytes(data)))) {
                 if let Some(info) = database.face(loaded) {
                     parsed.insert((file, info.index), info.clone());
                 }
@@ -1470,6 +1483,61 @@ mod tests {
         let mut registry = Registry::new();
         registry.register_file(&easyhub_fsio::Unlaned, &path, Some("Twin Lisu")).expect("the repository face registers");
         SvgFonts::from_registry(&easyhub_fsio::Unlaned, &registry)
+    }
+
+    /// The repository's regular and bold faces wrapped in one TrueType collection, table offsets made absolute.
+    fn collection_bytes() -> Vec<u8> {
+        let assets = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../easyhub-pdf/assets/standard_fonts");
+        let fonts = ["LiberationSans-Regular.ttf", "LiberationSans-Bold.ttf"]
+            .map(|name| easyhub_fsio::read(&easyhub_fsio::Unlaned, assets.join(name)).expect("the repository face"));
+        let mut bytes = b"ttcf\0\x01\0\0\0\0\0\x02".to_vec();
+        bytes.resize(20, 0);
+        for (index, mut font) in fonts.into_iter().enumerate() {
+            while !bytes.len().is_multiple_of(4) {
+                bytes.push(0);
+            }
+            let base = u32::try_from(bytes.len()).expect("an offset");
+            bytes[12 + index * 4..16 + index * 4].copy_from_slice(&base.to_be_bytes());
+            let tables = usize::from(u16::from_be_bytes([font[4], font[5]]));
+            for table in 0..tables {
+                let at = 12 + table * 16 + 8;
+                let offset = u32::from_be_bytes(font[at..at + 4].try_into().expect("a table offset"));
+                font[at..at + 4].copy_from_slice(&(offset + base).to_be_bytes());
+            }
+            bytes.extend(font);
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_scanned_collection_is_read_and_kept_once_for_all_its_faces() {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir =
+            std::env::temp_dir().join(format!("easyhub-svg-collection-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, &dir).expect("the scratch folder");
+        easyhub_fsio::write(&easyhub_fsio::Unlaned, dir.join("faces.ttc"), collection_bytes()).expect("the collection");
+        let mut registry = Registry::new();
+        assert_eq!(registry.register_dir(&easyhub_fsio::Unlaned, &dir), 2);
+        let fonts = SvgFonts::from_registry(&easyhub_fsio::Unlaned, &registry);
+        let _ = easyhub_fsio::remove_dir_all(&easyhub_fsio::Unlaned, &dir);
+
+        let sources: Vec<usize> = fonts
+            .database
+            .faces()
+            .map(|info| match &info.source {
+                fontdb::Source::Binary(bytes) => Arc::as_ptr(bytes) as *const () as usize,
+                other => panic!("a scanned face is kept as bytes, not {other:?}"),
+            })
+            .collect();
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0], sources[1], "both faces of a collection share the one file loaded for them");
+        assert!(registry.face(0).bytes().is_none(), "building the SVG fonts does not pin every face in the registry");
+        assert!(registry.face(1).bytes().is_none());
+        let page = svg(
+            "width=\"60\" height=\"40\"",
+            "<text x=\"4\" y=\"30\" font-size=\"30\" font-family=\"Liberation Sans\" font-weight=\"700\" fill=\"#000\">H</text>",
+        );
+        assert!(rasterize(&fonts, &page, 72.0).unwrap().rgba().as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0), "the collection's bold face still draws");
     }
 
     fn text_ink(fonts: &SvgFonts, family: &str) -> bool {
