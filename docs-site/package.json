@@ -14,7 +14,8 @@
     "astro": "astro",
     "typecheck": "astro check",
     "test": "node --test tests/*.test.mjs",
-    "verify:dist": "node tests/verify-dist.mjs"
+    "verify:dist": "node tests/verify-dist.mjs",
+    "verify:browser": "node tests/verify-browser.mjs"
   },
   "dependencies": {
     "@astrojs/starlight": "^0.41.7",

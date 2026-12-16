@@ -43,6 +43,10 @@ jobs:
           package-manager: bun@1.4.4
       - name: Verify built docs links
         run: node docs-site/tests/verify-dist.mjs
+      - name: Verify built docs in a real browser
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
+        run: npm run verify:browser --prefix docs-site
 
   deploy:
     needs: build
