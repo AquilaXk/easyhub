@@ -238,6 +238,74 @@ mod tests {
         assert!(outside.path().join("tokens.json").exists());
     }
 
+    /// A directory junction, made with the system's own tool so no privilege is needed.
+    #[cfg(windows)]
+    fn junction(target: &Path, link: &Path) {
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
+        assert!(made.status.success(), "mklink: {}", String::from_utf8_lossy(&made.stderr));
+    }
+
+    /// A junction named like a retired file or a model cache is not followed or removed and its target stays whole, while a
+    /// plain retired file beside them is still removed.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_junction_in_a_retired_file_name_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        put(outside.path().join("tokens.json"), "{\"keep\":true}".to_owned()).await;
+        put(dir.path().join("easyhub-config.json"), json!({ "agent": {} }).to_string()).await;
+        put(dir.path().join("studio-models-antigravity-oauth-plain.json"), "{}".to_owned()).await;
+        junction(outside.path(), &dir.path().join("antigravity-oauth.json"));
+        junction(outside.path(), &dir.path().join("studio-models-antigravity-oauth-link.json"));
+
+        let config = open(dir.path()).await;
+        config.separate_defaults(NOW).await.unwrap();
+        assert!(!dir.path().join("studio-models-antigravity-oauth-plain.json").exists(), "a plain retired file is removed");
+        assert!(std::fs::symlink_metadata(dir.path().join("antigravity-oauth.json")).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(dir.path().join("studio-models-antigravity-oauth-link.json")).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(outside.path().join("tokens.json")).unwrap(), "{\"keep\":true}");
+    }
+
+    /// A junction standing in for the account folder or for `provider-accounts`, or sitting inside the account folder in a
+    /// retired file's name, is never followed or removed: its target and the files there stay whole.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn junctions_on_and_inside_the_account_folder_are_left_alone() {
+        let linked = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        put(outside.path().join("a.json"), "{}".to_owned()).await;
+        put(linked.path().join("easyhub-config.json"), json!({ "agent": {} }).to_string()).await;
+        std::fs::create_dir(linked.path().join("provider-accounts")).unwrap();
+        junction(outside.path(), &linked.path().join("provider-accounts/antigravity-oauth"));
+        let config = open(linked.path()).await;
+        config.separate_defaults(NOW).await.unwrap();
+        assert!(std::fs::symlink_metadata(linked.path().join("provider-accounts/antigravity-oauth")).unwrap().file_type().is_symlink());
+        assert!(outside.path().join("a.json").exists());
+
+        let nested = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        put(outside.path().join("keep.json"), "{}".to_owned()).await;
+        put(nested.path().join("easyhub-config.json"), json!({ "agent": {} }).to_string()).await;
+        std::fs::create_dir_all(nested.path().join("provider-accounts/antigravity-oauth")).unwrap();
+        junction(outside.path(), &nested.path().join("provider-accounts/antigravity-oauth/a.json"));
+        let config = open(nested.path()).await;
+        config.separate_defaults(NOW).await.unwrap();
+        assert!(std::fs::symlink_metadata(nested.path().join("provider-accounts/antigravity-oauth/a.json")).unwrap().file_type().is_symlink());
+        assert!(nested.path().join("provider-accounts/antigravity-oauth").exists());
+        assert!(outside.path().join("keep.json").exists());
+
+        let parent = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(outside.path().join("antigravity-oauth")).unwrap();
+        put(outside.path().join("antigravity-oauth/a.json"), "{}".to_owned()).await;
+        put(parent.path().join("easyhub-config.json"), json!({ "agent": {} }).to_string()).await;
+        junction(outside.path(), &parent.path().join("provider-accounts"));
+        let config = open(parent.path()).await;
+        config.separate_defaults(NOW).await.unwrap();
+        assert!(std::fs::symlink_metadata(parent.path().join("provider-accounts")).unwrap().file_type().is_symlink());
+        assert!(outside.path().join("antigravity-oauth/a.json").exists());
+    }
+
     const ROSTER: &str = "provider-accounts.json";
     const VERSIONS: &str = "client-versions.json";
 
