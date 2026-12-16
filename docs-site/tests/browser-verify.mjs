@@ -2,7 +2,8 @@
 // using Node 24 built-in WebSocket (no Playwright dependency required).
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const CHROME_PATH =
@@ -11,8 +12,29 @@ const CHROME_PATH =
 const BASE_URL = process.env.DOCS_URL ?? "http://127.0.0.1:4330/easyhub/";
 const SHOT_DIR = process.env.SHOT_DIR ?? "";
 const CDP_PORT = Number(process.env.CDP_PORT ?? "9229");
+const STARTUP_TIMEOUT_MS = 20_000;
+const CDP_TIMEOUT_MS = 20_000;
+const SHUTDOWN_GRACE_MS = 3_000;
+const CHROME_STDERR_LIMIT = 8_192;
+const PROFILE_DIR = mkdtempSync(join(tmpdir(), "easyhub-docs-chrome-"));
 
 if (SHOT_DIR) mkdirSync(SHOT_DIR, { recursive: true });
+
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+
+let chromeExit;
+let chromeStderr = "";
+
+function chromeExitText() {
+  if (chromeExit?.error) return `Chrome failed to launch: ${chromeExit.error.message}`;
+  if (chromeExit?.signal) return `Chrome exited with signal ${chromeExit.signal}`;
+  return `Chrome exited with code ${chromeExit?.code ?? "unknown"}`;
+}
+
+function chromeStderrHint() {
+  const text = chromeStderr.trim();
+  return text ? `\nChrome stderr:\n${text}` : "";
+}
 
 class CdpClient {
   constructor(wsUrl) {
@@ -20,14 +42,44 @@ class CdpClient {
     this.seq = 0;
     this.pending = new Map();
     this.listeners = new Map();
+    this.closed = false;
     this.ready = new Promise((resolve, reject) => {
-      this.ws.addEventListener("open", () => resolve());
-      this.ws.addEventListener("error", (err) => reject(err));
+      const timer = setTimeout(
+        () => reject(new Error(`CDP WebSocket did not open within ${CDP_TIMEOUT_MS}ms`)),
+        CDP_TIMEOUT_MS,
+      );
+      this.ws.addEventListener(
+        "open",
+        () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        { once: true },
+      );
+      this.ws.addEventListener(
+        "error",
+        (err) => {
+          clearTimeout(timer);
+          reject(err instanceof Error ? err : new Error("CDP WebSocket error"));
+        },
+        { once: true },
+      );
+    });
+    this.ready.catch(() => {});
+    this.ws.addEventListener("close", () => {
+      this.closed = true;
+      const error = new Error("CDP WebSocket closed");
+      for (const entry of this.pending.values()) {
+        clearTimeout(entry.timer);
+        entry.reject(error);
+      }
+      this.pending.clear();
     });
     this.ws.addEventListener("message", (event) => {
       const msg = JSON.parse(String(event.data));
       if (msg.id && this.pending.has(msg.id)) {
-        const { resolve, reject } = this.pending.get(msg.id);
+        const { resolve, reject, timer } = this.pending.get(msg.id);
+        clearTimeout(timer);
         this.pending.delete(msg.id);
         if (msg.error) reject(new Error(`${msg.error.code}: ${msg.error.message}`));
         else resolve(msg.result);
@@ -43,12 +95,23 @@ class CdpClient {
     return () => this.listeners.get(method)?.delete(fn);
   }
 
-  async send(method, params = {}) {
+  async send(method, params = {}, timeoutMs = CDP_TIMEOUT_MS) {
     await this.ready;
+    if (this.closed) throw new Error(`CDP socket closed before ${method}`);
     const id = ++this.seq;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP ${method} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      this.pending.set(id, { resolve, reject, timer });
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (error) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(error);
+      }
     });
   }
 
@@ -67,25 +130,34 @@ class CdpClient {
   }
 
   async close() {
-    this.ws.close();
+    this.closed = true;
+    try {
+      this.ws.close();
+    } catch {
+      // already closed
+    }
   }
 }
 
-async function waitForJson(url, timeoutMs = 10000) {
+async function waitForJson(url, timeoutMs = STARTUP_TIMEOUT_MS) {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  for (;;) {
+    if (chromeExit) {
+      throw new Error(`${chromeExitText()} before its CDP endpoint was ready${chromeStderrHint()}`);
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new Error(`Timed out after ${timeoutMs}ms waiting for ${url}${chromeStderrHint()}`);
+    }
     try {
-      const res = await fetch(url);
+      const res = await fetch(url, { signal: AbortSignal.timeout(Math.min(1000, remaining)) });
       if (res.ok) return await res.json();
     } catch {
       // retry until Chrome CDP endpoint is listening
     }
-    await new Promise((r) => setTimeout(r, 150));
+    await pause(Math.min(150, Math.max(0, deadline - Date.now())));
   }
-  throw new Error(`Timed out waiting for ${url}`);
 }
-
-const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // WCAG 2.x relative luminance & contrast ratio for rgb(...) strings.
 function parseRgb(str) {
@@ -106,19 +178,48 @@ function contrastRatio(fg, bg) {
   return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
 }
 
-const chrome = spawn(
-  CHROME_PATH,
-  [
-    "--headless=new",
-    `--remote-debugging-port=${CDP_PORT}`,
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--disable-background-networking",
-    "--enable-unsafe-swiftshader",
-    "about:blank",
-  ],
-  { stdio: "ignore" },
-);
+const chromeArgs = [
+  "--headless=new",
+  `--user-data-dir=${PROFILE_DIR}`,
+  `--remote-debugging-port=${CDP_PORT}`,
+  "--no-first-run",
+  "--no-default-browser-check",
+  "--disable-background-networking",
+  "--disable-dev-shm-usage",
+  "--password-store=basic",
+  "--use-mock-keychain",
+  "--enable-unsafe-swiftshader",
+];
+if (process.platform === "linux") chromeArgs.push("--no-sandbox");
+chromeArgs.push("about:blank");
+
+const chrome = spawn(CHROME_PATH, chromeArgs, { stdio: ["ignore", "ignore", "pipe"] });
+chrome.stderr?.setEncoding("utf8");
+chrome.stderr?.on("data", (chunk) => {
+  chromeStderr = (chromeStderr + chunk).slice(-CHROME_STDERR_LIMIT);
+});
+const chromeClosed = new Promise((resolve) => {
+  chrome.once("exit", (code, signal) => {
+    chromeExit = { code, signal };
+    resolve();
+  });
+  chrome.once("error", (error) => {
+    chromeExit = { error };
+    resolve();
+  });
+});
+
+async function stopChrome() {
+  if (chromeExit) return;
+  chrome.kill("SIGTERM");
+  const stopped = await Promise.race([
+    chromeClosed.then(() => true),
+    pause(SHUTDOWN_GRACE_MS).then(() => false),
+  ]);
+  if (stopped) return;
+  chrome.kill("SIGKILL");
+  await Promise.race([chromeClosed, pause(SHUTDOWN_GRACE_MS)]);
+}
 
 let client;
 try {
@@ -155,16 +256,20 @@ try {
   };
 
   const goto = async (url, waitMs = 1100) => {
-    await client.send("Page.navigate", { url });
-    await pause(300);
-    await client.evaluate(`
-      new Promise((resolve) => {
-        const done = () => document.fonts.ready.then(() => resolve(true));
-        if (document.readyState === 'complete') done();
-        else window.addEventListener('load', done, { once: true });
-      })
-    `);
-    await pause(waitMs);
+    try {
+      await client.send("Page.navigate", { url });
+      await pause(300);
+      await client.evaluate(`
+        new Promise((resolve) => {
+          const done = () => document.fonts.ready.then(() => resolve(true));
+          if (document.readyState === 'complete') done();
+          else window.addEventListener('load', done, { once: true });
+        })
+      `);
+      await pause(waitMs);
+    } catch (error) {
+      throw new Error(`navigate ${url}: ${error instanceof Error ? error.message : String(error)}`);
+    }
   };
 
   const snap = async (filename) => {
@@ -720,5 +825,10 @@ try {
   console.log("All browser E2E, keyboard, WCAG contrast, WebGL2, release-API, layout, theme, responsive, and reduced-motion checks passed.");
 } finally {
   if (client) await client.close().catch(() => {});
-  chrome.kill("SIGTERM");
+  await stopChrome();
+  try {
+    rmSync(PROFILE_DIR, { recursive: true, force: true });
+  } catch {
+    // best-effort cleanup of the temporary browser profile
+  }
 }

@@ -44,6 +44,7 @@ jobs:
       - name: Verify built docs links
         run: node docs-site/tests/verify-dist.mjs
       - name: Verify built docs in a real browser
+        timeout-minutes: 5
         env:
           CHROME_PATH: /usr/bin/google-chrome
         run: npm run verify:browser --prefix docs-site

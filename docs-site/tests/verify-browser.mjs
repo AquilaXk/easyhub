@@ -13,6 +13,10 @@ const BASE_PATH = '/easyhub';
 const DEFAULT_URL = `http://${HOST}:${PORT}${BASE_PATH}/`;
 const distDir = fileURLToPath(new URL('../dist', import.meta.url));
 const browserVerify = fileURLToPath(new URL('./browser-verify.mjs', import.meta.url));
+const SERVER_LISTEN_TIMEOUT_MS = 10_000;
+const BROWSER_TIMEOUT_MS = 180_000;
+const CHILD_STOP_GRACE_MS = 5_000;
+const SERVER_CLOSE_TIMEOUT_MS = 5_000;
 
 const MIME_TYPES = {
   '.avif': 'image/avif',
@@ -127,9 +131,18 @@ async function startServer() {
     });
   });
   await new Promise((resolvePromise, reject) => {
-    server.once('error', reject);
+    const timer = setTimeout(
+      () => reject(new Error(`Timed out listening on ${HOST}:${PORT} after ${SERVER_LISTEN_TIMEOUT_MS}ms`)),
+      SERVER_LISTEN_TIMEOUT_MS
+    );
+    const fail = (error) => {
+      clearTimeout(timer);
+      reject(error);
+    };
+    server.once('error', fail);
     server.listen(PORT, HOST, () => {
-      server.off('error', reject);
+      clearTimeout(timer);
+      server.off('error', fail);
       resolvePromise();
     });
   });
@@ -142,37 +155,76 @@ function runBrowserVerify(docsUrl) {
     env: { ...process.env, DOCS_URL: docsUrl },
   });
   return new Promise((resolvePromise, reject) => {
-    child.once('error', reject);
-    child.once('exit', (code, signal) => resolvePromise({ code, signal }));
+    let settled = false;
+    let timedOut = false;
+    let forceTimer;
+    let timer;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (forceTimer) clearTimeout(forceTimer);
+      resolvePromise(result);
+    };
+    timer = setTimeout(() => {
+      timedOut = true;
+      console.error(`browser verification exceeded ${BROWSER_TIMEOUT_MS}ms; stopping`);
+      child.kill('SIGTERM');
+      forceTimer = setTimeout(() => {
+        if (!settled) child.kill('SIGKILL');
+      }, CHILD_STOP_GRACE_MS);
+      forceTimer.unref?.();
+    }, BROWSER_TIMEOUT_MS);
+    child.once('error', (error) => {
+      clearTimeout(timer);
+      if (!settled) {
+        settled = true;
+        if (forceTimer) clearTimeout(forceTimer);
+        reject(error);
+      }
+    });
+    child.once('exit', (code, signal) => {
+      finish({ ok: code === 0 && signal === null && !timedOut, code, signal, timedOut });
+    });
   });
 }
 
 function closeServer(server) {
   return new Promise((resolvePromise) => {
-    server.close(() => resolvePromise());
+    let settled = false;
+    let timer;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolvePromise();
+    };
+    timer = setTimeout(() => {
+      server.closeAllConnections?.();
+      done();
+    }, SERVER_CLOSE_TIMEOUT_MS);
+    timer.unref?.();
+    server.close(done);
     server.closeAllConnections?.();
   });
+}
+
+function exitCodeOf(result) {
+  if (result.ok) return 0;
+  if (result.timedOut) return result.code || 1;
+  if (result.signal) console.error(`browser verification stopped by ${result.signal}`);
+  return result.code ?? 1;
 }
 
 try {
   const externalUrl = process.env.DOCS_URL;
   if (externalUrl) {
-    const { code, signal } = await runBrowserVerify(externalUrl);
-    if (code !== 0) {
-      if (signal) console.error(`browser verification stopped by ${signal}`);
-      process.exitCode = code ?? 1;
-    }
+    process.exitCode = exitCodeOf(await runBrowserVerify(externalUrl));
   } else {
     const server = await startServer();
     let exitCode = 1;
     try {
-      const { code, signal } = await runBrowserVerify(DEFAULT_URL);
-      if (code !== 0) {
-        if (signal) console.error(`browser verification stopped by ${signal}`);
-        exitCode = code ?? 1;
-      } else {
-        exitCode = 0;
-      }
+      exitCode = exitCodeOf(await runBrowserVerify(DEFAULT_URL));
     } finally {
       await closeServer(server);
     }

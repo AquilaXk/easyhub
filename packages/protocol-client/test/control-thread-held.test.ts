@@ -12,7 +12,9 @@ const SUB = { subscription: { epoch: 'e1', startSeq: 1 } };
 const tick = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 const parse = async (conn: MockConn) => JSON.parse(await conn.nextSent());
 
-async function opened(extra: { requestTimeoutMs?: number } = {}) {
+async function opened(
+  extra: { requestTimeoutMs?: number; onDiagnostic?: (event: string, fields: Record<string, unknown>) => void } = {}
+) {
   const net = new MockNetwork();
   const open = () =>
     connect({
@@ -60,6 +62,31 @@ async function started(rig: Awaited<ReturnType<typeof opened>>, id: string) {
 const resize = (id: string) => ({ threadId: id, images: [] }) as never;
 const heldOf = (client: object, id: string): boolean =>
   (client as { threadSubscription(id: string): { held: boolean } }).threadSubscription(id).held;
+
+// The reconnect's restore outcome settles only once the held threads it resumed have settled, so the restore a request
+// found registered when the link became ready is part of the same restore the reconnect reports.
+test('a reconnect waits for held-thread restores before reporting the restore outcome', async () => {
+  let markSettled!: () => void;
+  const restoreSettled = new Promise<void>((resolve) => (markSettled = resolve));
+  const rig = await opened({
+    onDiagnostic: (event) => {
+      if (event === 'link-restore-settled') markSettled();
+    },
+  });
+  await started(rig, 'ctl-1');
+  rig.conn().serverClose(1006);
+  const second = await rig.redial();
+  let reported = false;
+  void restoreSettled.then(() => (reported = true));
+  const resume = await parse(second);
+  assert.deepEqual([resume.method, resume.params.threadId], ['thread/resume', 'ctl-1']);
+  await tick();
+  assert.equal(reported, false, 'the reconnect does not report its restore while the held resume is unanswered');
+  second.serverSend({ id: resume.id, result: SUB });
+  await restoreSettled;
+  assert.equal(reported, true);
+  await rig.client.close();
+});
 
 test('a control thread is resumed after a redial, and a request naming it leaves only after that resume is answered', async () => {
   const rig = await opened();

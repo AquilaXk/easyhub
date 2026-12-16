@@ -482,10 +482,10 @@ abstract class EngineBase {
     appRestored: boolean;
   }> {
     // Started in the same turn as the status change to ready, so a request waiting for readiness finds the restore registered.
-    for (const [threadId, window] of [...this.held]) this.restoreHeld(threadId, window);
+    const held = [...this.held].map(([threadId, window]) => this.restoreHeld(threadId, window));
     const threads = [...this.subs].map(([threadId, window]) => this.restoreThread(threadId, window));
     const app = this.appSubscribed ? this.restoreApp() : Promise.resolve(false);
-    return Promise.all([Promise.all(threads), app]).then(([done, appRestored]) => ({
+    return Promise.all([Promise.all(threads), app, Promise.all(held)]).then(([done, appRestored]) => ({
       threadsRestored: done.filter((o) => o === 'restored').length,
       threadsLost: done.filter((o) => o === 'lost').length,
       threadsFailed: done.filter((o) => o === 'failed').length,
