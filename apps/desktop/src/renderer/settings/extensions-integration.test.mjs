@@ -331,6 +331,25 @@ test('built-in details show their engines and supplied model metadata instead of
   }
 });
 
+test('a failed Auto reasoning model install shows its error in the built-in details', async (t) => {
+  const context = panelContext();
+  context.data.toolModules.autoEffort = {
+    supported: true,
+    enabled: true,
+    installed: false,
+    installing: false,
+    ready: false,
+    lastError: 'model install failed: effort judge model.onnx HTTP 404 (terminal)',
+    info: {},
+  };
+  const rendered = await renderPanel('plugins', context);
+  t.after(() => rendered.cleanup());
+  await act(async () => document.querySelector('[data-built-in-feature="autoEffort"]').click());
+  const dialog = document.querySelector('[data-feature-id="autoEffort"]');
+  assert.ok(dialog);
+  assert.match(dialog.textContent, /Install failed: model install failed: effort judge model\.onnx HTTP 404/);
+});
+
 test('built-in skills are not shown in the built-in feature details', async () => {
   const context = panelContext();
   context.data.skills.skills = [

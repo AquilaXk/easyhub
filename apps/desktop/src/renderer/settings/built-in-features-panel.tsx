@@ -335,6 +335,9 @@ function FeatureDetailDialog({
       {ready && feature.id === 'autoEffort' && !state.supported ? (
         <ExtensionNote>{t('Auto effort is not supported on Intel Macs.')}</ExtensionNote>
       ) : null}
+      {ready && feature.id === 'autoEffort' && !installed && state.info.lastError ? (
+        <ErrorNotice summary={t('Install failed: {{message}}', { message: state.info.lastError })} />
+      ) : null}
       {ready && feature.id === 'git' && state.info.localGitAvailable === false
         ? (() => {
             const message = localGitUnavailableMessage(
@@ -819,7 +822,9 @@ export function BuiltInFeaturesPanel({
               }
             : feature.id === 'memory'
               ? { ...record(module.info), supported: module.semanticSearchSupported ?? record(module.info).supported }
-              : record(feature.id === 'voice' ? voice.info : module.info),
+              : feature.id === 'autoEffort'
+                ? { ...record(module.info), lastError: module.lastError }
+                : record(feature.id === 'voice' ? voice.info : module.info),
       readinessBlocking: feature.id === 'computer' && computerReadinessBlocking(computerReadiness.rows),
       enginesMissing:
         feature.id === 'tidy' &&

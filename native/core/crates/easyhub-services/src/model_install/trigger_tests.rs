@@ -146,6 +146,27 @@ async fn the_first_judged_step_refreshes_a_model_that_is_not_the_current_release
     assert_eq!(server.hits("/model.onnx"), 1);
 }
 #[tokio::test(flavor = "multi_thread")]
+async fn a_failed_install_is_reported_in_the_status_until_it_succeeds() {
+    let tick = StateTick::default();
+    let dir = tempfile::tempdir().expect("dir");
+    let missing = Server::start(Vec::new()).await;
+    let files = Files::new();
+    let release = files.manifest(&missing, "r1");
+    let model = judge(dir.path(), &release, &tick, false);
+
+    assert!(matches!(model.install(&release, None, &CancellationToken::new()).await, Err(InstallError::Download(_))));
+    let status = model.status(&easyhub_fsio::Unlaned);
+    assert!(!status.available && !status.installing);
+    assert!(status.last_error.contains("HTTP 404"), "{}", status.last_error);
+
+    let server = files.serve().await;
+    let ok = files.manifest(&server, "r1");
+    model.install(&ok, None, &CancellationToken::new()).await.expect("installs");
+    let status = model.status(&easyhub_fsio::Unlaned);
+    assert!(status.available);
+    assert_eq!(status.last_error, "");
+}
+#[tokio::test(flavor = "multi_thread")]
 async fn no_refresh_for_an_explicit_dir_or_an_install_that_is_already_current() {
     let files = Files::new();
     let server = files.serve().await;

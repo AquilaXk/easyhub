@@ -34,7 +34,7 @@ use crate::effort_judge::install::{self, Manifest};
 use crate::effort_judge::ladder::StepLadder;
 use crate::effort_judge::model::{JudgeModel, ModelConfig, available, available_on, steps_in};
 use crate::effort_judge::worker::{Alarm, JudgeWorker, Seat, Stopper, TickerAlarm, deadline};
-use crate::model_install::{InstallError, ProgressSink};
+use crate::model_install::{DownloadError, InstallError, ProgressSink};
 use crate::tool_state::{JudgeStatus, StateTick};
 
 /// The loaded model as the judge's thread runs it: the ONNX model; tests load a scripted stand-in.
@@ -488,6 +488,14 @@ impl EffortJudgeModel {
         self.tick.bump();
     }
 
+    /// Records a failed install or repair for the status without starting the
+    /// load back-off: an installed older release still loads on the next turn.
+    fn set_install_error(&self, error: &InstallError) {
+        *self.failed_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self.last_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = format!("model install failed: {error}");
+        self.tick.bump();
+    }
+
     /// `effortJudgeInfo()`: what the settings card shows. The installed model
     /// names its backbone in `calibration.json`; older packs predate the field.
     pub fn info<P: ReadProof>(&self, lane: &P) -> Value {
@@ -878,20 +886,19 @@ impl EffortJudgeModel {
             }
             #[cfg(test)]
             let held = this.held(HoldAt::Refresh).await;
-            let installed = this
+            let outcome = this
                 .replacing_files(
                     Some(decided),
                     &this.cancel,
                     install::ensure_installed(&this.config, &this.manifest, this.lanes.maintenance, this.progress.as_ref(), &this.cancel),
                 )
                 .await;
-            if let Err(error) = &installed {
-                tracing::warn!(%error, "effort judge: model update failed");
-            }
             #[cfg(test)]
             if let Some(ended) = held {
-                drop(ended.send(installed));
+                drop(ended.send(outcome));
             }
+            #[cfg(not(test))]
+            let _ = outcome;
         });
     }
 
@@ -951,9 +958,16 @@ impl EffortJudgeModel {
         }
         self.tick.bump();
         let outcome = work.await;
-        if outcome.is_ok() {
-            // The files were replaced: an earlier load failure no longer describes them.
-            self.last_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        match &outcome {
+            Ok(_) => {
+                // The files were replaced: an earlier load failure no longer describes them.
+                self.last_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+            }
+            Err(InstallError::Cancelled | InstallError::Busy | InstallError::Download(DownloadError::Cancelled)) => {}
+            Err(error) => {
+                self.set_install_error(error);
+                easyhub_rt::node_stderr!("[effort-judge] model install failed: {error}");
+            }
         }
         drop(claim);
         #[cfg(test)]
