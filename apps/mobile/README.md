@@ -86,6 +86,7 @@ npm run typecheck      # the whole source, the end to end tests and their relay 
 npm run sync:android   # build web, cap sync android
 npm run apk:debug      # needs the Android SDK
 npm run sync:ios       # build web, cap sync ios (+ pod install, macOS)
+xcodebuild build -workspace ios/App/App.xcworkspace -scheme App -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$TMPDIR/easyhub-ios-derived" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""   # unsigned App target compile check (after sync:ios)
 ```
 
 ## CI
@@ -189,7 +190,9 @@ with it (a revoked signature fails processing with ITMS-90035).
   additional (idempotent) user script; WebKit cannot remove scripts, so a
   forgotten host keeps a stale script until relaunch — it is still refused
   navigation and every native call.
-- Xcode and the Android SDK were not available when this was written: the
-  native projects are statically checked (`npm run verify:native`) and the Java
-  decryptor was verified on a JVM against the shared vector, but neither
-  platform was built or run on a device.
+- The iOS App target compiles unsigned on macOS (Xcode 27.3, 2026-12-16, see
+  the command above); the signed archive, TestFlight upload and a device run are
+  still unverified. The Android SDK was not available when this was written:
+  the native projects are statically checked (`npm run verify:native`) and the
+  Java decryptor was verified on a JVM against the shared vector, but the
+  Android app has not been built and neither platform has been run on a device.

@@ -5,7 +5,8 @@ import WebKit
 /// Saves a WebKit download to a private temp folder and presents the share
 /// sheet (which offers "Save to Files"). The page's own blob downloads go
 /// through the `fileSave*` bridge instead; this catches what skips it.
-/// UNBUILT / UNVERIFIED: written on a PC that cannot build the iOS app.
+/// Built in the App target on macOS: unsigned generic iOS device build with
+/// Xcode 27.3, 2026-12-16.
 @available(iOS 14.5, *)
 final class EasyHubDownloadHandler: NSObject, WKDownloadDelegate {
     static let shared = EasyHubDownloadHandler()

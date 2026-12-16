@@ -23,5 +23,13 @@ target 'App' do
 end
 
 post_install do |installer|
+  # Pod specs still declare older floors; the app targets iOS 15.5 and current
+  # Xcode SDKs reject pod targets below their supported minimum.
+  installer.pods_project.targets.each do |target|
+    target.build_configurations.each do |config|
+      current = config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'].to_f
+      config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.5' if current < 15.5
+    end
+  end
   assertDeploymentTarget(installer)
 end
