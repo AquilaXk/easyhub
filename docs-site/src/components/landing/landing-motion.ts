@@ -6,9 +6,9 @@ const damp = (current: number, goal: number, factor: number): number =>
 	current + (goal - current) * factor;
 
 class FrameScheduler {
-	private active = new Set<StepTask>();
+	private readonly active = new Set<StepTask>();
 	private handle = 0;
-	private tearDowns: (() => void)[] = [];
+	private readonly tearDowns: (() => void)[] = [];
 
 	constructor(
 		private readonly docEl: HTMLElement,
@@ -251,7 +251,7 @@ function setupHeadlineRoll(reducedQuery: MediaQueryList): void {
 		track.style.width = `${words[activeIdx].getBoundingClientRect().width}px`;
 	};
 	fitWidth();
-	document.fonts?.ready.then(fitWidth);
+	document.fonts?.ready.then(fitWidth, () => undefined);
 	addEventListener('resize', fitWidth, { passive: true });
 
 	const INTERVAL_MS = 2600;

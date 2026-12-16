@@ -28,6 +28,14 @@ function responseByteLength(response, maximum, label) {
   return advertised;
 }
 
+async function cancelUnreadBody(response) {
+  try {
+    await response.body?.cancel?.();
+  } catch {
+    // Cleanup of an unread body must never replace the download outcome.
+  }
+}
+
 class DownloadHttpError extends Error {
   constructor(status, label, url) {
     const terminal = status >= 400 && status < 500;
@@ -143,9 +151,7 @@ export async function downloadToFileWithRetry(
         if (!response.bodyUsed) {
           // This attempt owns the response. Dispose an unread body before any
           // retry, without letting cleanup delay or replace the download outcome.
-          try {
-            void Promise.resolve(response.body?.cancel?.()).catch(() => {});
-          } catch {}
+          void cancelUnreadBody(response);
         }
       }
     } catch (error) {

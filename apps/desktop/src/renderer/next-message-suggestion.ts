@@ -147,21 +147,25 @@ export function createSuggestionController(
     }, requestPolicy.timeoutMs);
     (entry.timer as { unref?: () => void }).unref?.();
 
-    let invocation: Promise<unknown>;
-    try {
-      invocation = Promise.resolve(invoke({ capability: 'askSide', sessionId, args: [NEXT_MESSAGE_PROMPT, true] }));
-    } catch (error) {
-      if (inFlight === entry) {
-        if (entry.timer !== null) {
-          cancelTimer(entry.timer);
-          entry.timer = null;
-        }
-        inFlight = null;
+    const releaseEntry = () => {
+      if (inFlight !== entry) return;
+      if (entry.timer !== null) {
+        cancelTimer(entry.timer);
+        entry.timer = null;
       }
-      invocation = Promise.reject(error);
-    }
+      inFlight = null;
+    };
 
-    return invocation
+    const ask = async (): Promise<unknown> => {
+      try {
+        return await invoke({ capability: 'askSide', sessionId, args: [NEXT_MESSAGE_PROMPT, true] });
+      } catch (error) {
+        releaseEntry();
+        throw error;
+      }
+    };
+
+    return ask()
       .then(
         (result) => {
           if (mine === ticket && !controller.signal.aborted) {
@@ -171,15 +175,7 @@ export function createSuggestionController(
         // A refused or failed guess shows nothing.
         () => undefined
       )
-      .finally(() => {
-        if (inFlight === entry) {
-          if (entry.timer !== null) {
-            cancelTimer(entry.timer);
-            entry.timer = null;
-          }
-          inFlight = null;
-        }
-      });
+      .finally(releaseEntry);
   };
 
   return {

@@ -7,6 +7,8 @@
 /** One Dark — full key set; signature accent is blue (#61afef). */
 export const basePalette = {
   background: 'transparent', // bg0 #282c34
+  // WHY: opt-in surface background; the TUI stays transparent unless a theme flips this to true.
+  paintSurfaceBackground: false,
   claude: 'rgb(97,175,239)', // blue accent
   logo: 'rgb(120,195,255)', // welcome banner — brighter than the accent
   claudeShimmer: 'rgb(140,200,245)', // lighter blue
