@@ -48,7 +48,7 @@ jobs:
           - { os: darwin, arch: arm64, runner: macos-15,     container: '' }
           - { os: win32,  arch: x64,   runner: windows-2022, container: '' }
           - { os: linux,  arch: arm64, runner: ubuntu-22.04-arm, container: 'ubuntu:20.04' }
-          - { os: darwin, arch: x64,   runner: macos-15-intel, container: '' }
+          - { os: darwin, arch: x64,   runner: macos-26-intel, container: '' }
 
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5

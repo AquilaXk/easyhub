@@ -5,6 +5,12 @@ FFMPEG_VERSION="${FFMPEG_VERSION:-6.1.1}"
 TARGET_OS="${TARGET_OS:?TARGET_OS is required}"
 TARGET_ARCH="${TARGET_ARCH:?TARGET_ARCH is required}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# The hosted x64 runner is macOS 26 now; without a target clang stamps its own
+# macOS as the minimum. Keep the macOS 15 floor the previous Intel runner gave.
+if [[ "$TARGET_OS" == "darwin" && "$TARGET_ARCH" == "x64" ]]; then
+	export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
+fi
 BUILD_DIR="$ROOT_DIR/build/ffmpeg-runtime-${TARGET_OS}-${TARGET_ARCH}"
 SOURCE_DIR="$BUILD_DIR/ffmpeg-${FFMPEG_VERSION}"
 DIST_DIR="$ROOT_DIR/dist"

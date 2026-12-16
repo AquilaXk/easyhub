@@ -803,11 +803,11 @@ jobs:
     with:
       phase: prepare
       ref: ${{ inputs.ref }}
-      runner: macos-15-intel
+      runner: macos-26-intel
       platform: darwin
       arch: x64
 
-  # Wait on coverage-gate so the macos-15-intel packager does not consume one of the 5 account macOS slots during coverage-gate.
+  # Wait on coverage-gate so the macos-26-intel packager does not consume one of the 5 account macOS slots during coverage-gate.
   desktop-darwin-x64:
     needs: [prepare-github-release, desktop-build, server-cores, desktop-darwin-x64-prepare, coverage-gate]
     uses: ./.github/workflows/desktop-package.yml
@@ -819,7 +819,7 @@ jobs:
       ref: ${{ inputs.ref }}
       tag: ${{ needs.prepare-github-release.outputs.tag }}
       release_id: ${{ needs.prepare-github-release.outputs.release_id }}
-      runner: macos-15-intel
+      runner: macos-26-intel
       platform: darwin
       arch: x64
       artifact_arch: x64

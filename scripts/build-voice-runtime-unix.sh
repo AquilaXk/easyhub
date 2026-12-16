@@ -25,6 +25,12 @@ case "${TARGET_ARCH}:${HOST_ARCH}" in
     ;;
 esac
 
+# The hosted x64 runner is macOS 26 now; without a target CMake stamps its own
+# macOS as the minimum. Keep the macOS 15 floor the previous Intel runner gave.
+if [[ "${TARGET_OS}" == "darwin" && "${TARGET_ARCH}" == "x64" ]]; then
+  export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"
+fi
+
 WORK_BASE="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
 WORK_ROOT="${WORK_BASE}/easyhub-whisper-${WHISPER_COMMIT}-${TARGET_OS}-${TARGET_ARCH}-${BACKEND}"
 SOURCE_ROOT="${WORK_ROOT}/whisper.cpp-${WHISPER_COMMIT}"

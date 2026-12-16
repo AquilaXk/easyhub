@@ -2221,8 +2221,8 @@ test('release lanes that sign or package on macOS use hosted runners, the x64 la
   const lanes = {
     'desktop-darwin-arm64-prepare': 'macos-15',
     'desktop-darwin-arm64': 'macos-15',
-    'desktop-darwin-x64-prepare': 'macos-15-intel',
-    'desktop-darwin-x64': 'macos-15-intel',
+    'desktop-darwin-x64-prepare': 'macos-26-intel',
+    'desktop-darwin-x64': 'macos-26-intel',
   };
   for (const [name, runner] of Object.entries(lanes)) assert.equal(release.jobs[name].with.runner, runner, name);
   assert.equal(release.jobs['publish-mobile-ios']['runs-on'], 'macos-15');

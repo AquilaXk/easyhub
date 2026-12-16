@@ -45,7 +45,7 @@
       "os": "darwin",
       "arch": "x64",
       "backend": "cpu",
-      "runner": "macos-15-intel",
+      "runner": "macos-26-intel",
       "asset": "whisper-server-darwin-x64-cpu.zip",
       "executable": "whisper-server"
     }
