@@ -16,6 +16,7 @@ ink_color='#0B1224'
 # titanium logo is the ribbon alone on dark surfaces. Both are real SVGs again:
 # the SVG masters are the source, so no raster embedding is needed.
 cp "$here/easyhub.svg" "$repo/apps/desktop/src/renderer/public/easyhub.svg"
+cp "$here/easyhub.svg" "$repo/docs-site/public/favicon.svg"
 cp "$here/easyhub-ribbon.svg" "$repo/apps/desktop/src/renderer/public/easyhub-logo-titanium.svg"
 
 # Mobile source art (capacitor-assets inputs). The icon is a full-bleed square: the OS rounds it.

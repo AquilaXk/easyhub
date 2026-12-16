@@ -1,1 +1,171 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" fill="none" role="img" aria-label="EasyHub"><title>EasyHub</title><rect width="32" height="32" rx="7" fill="#0A0A0A"/><path fill="#FFFFFF" d="M10.840677966101694 26.325423728813558C12.01325719801046 26.325423728813558 13.074928050930216 26.097665372945496 14.0 25.679346323821505V26.0H18.0V18.040677966101697C18.0 15.816949152542373 19.152542372881356 14.827118644067797 20.806779661016947 14.827118644067797C22.47457627118644 14.827118644067797 23.43728813559322 15.84406779661017 23.43728813559322 17.76949152542373V26.0H27.423728813559322V17.037288135593222C27.423728813559322 13.416949152542374 25.457627118644066 11.383050847457628 22.406779661016948 11.383050847457628C20.3864406779661 11.383050847457628 18.962711864406778 12.264406779661018 18.0 13.837288135593221V5.796610169491526H14.0V11.999271716101696C13.100844923116393 11.582706567796611 12.081752971067266 11.35593220338983 10.976271186440677 11.35593220338983C6.759322033898305 11.35593220338983 3.925423728813559 14.40677966101695 3.925423728813559 18.772881355932203V19.84406779661017H14.0V20.748472259004238C13.652350370762711 22.341415767346398 12.503224175663316 23.328813559322032 10.718644067796609 23.328813559322032C9.159322033898304 23.328813559322032 8.088135593220338 22.610169491525426 7.722033898305084 21.498305084745763H4.074576271186441C4.603389830508474 24.345762711864406 7.3694915254237285 26.325423728813558 10.840677966101694 26.325423728813558ZM14.0 17.29491525423729H7.694915254237287C7.898305084745762 15.505084745762712 9.091525423728813 14.39322033898305 10.894915254237286 14.39322033898305C12.524211605524611 14.39322033898305 13.647884873212393 15.314578091896188 14.0 16.82998791710805V17.29491525423729Z"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none" role="img" aria-label="EasyHub">
+  <title>EasyHub</title>
+  <defs>
+    <!-- Midnight obsidian squircle background -->
+    <linearGradient id="bg-grad" x1="64" y1="24" x2="448" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#141E36"/>
+      <stop offset="48%" stop-color="#0B1224"/>
+      <stop offset="100%" stop-color="#050A16"/>
+    </linearGradient>
+
+    <!-- Subtle top inner rim highlight -->
+    <linearGradient id="rim-grad" x1="256" y1="0" x2="256" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.28"/>
+      <stop offset="18%" stop-color="#94A3B8" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.35"/>
+    </linearGradient>
+
+    <!-- Main unified EH ribbon gradient (indigo -> cyan -> amber gold -> coral orange) -->
+    <linearGradient id="main-grad" x1="74" y1="256" x2="438" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4F46E5"/>
+      <stop offset="28%" stop-color="#1E7CF5"/>
+      <stop offset="50%" stop-color="#06C8F4"/>
+      <stop offset="68%" stop-color="#76D0A0"/>
+      <stop offset="80%" stop-color="#F6B21D"/>
+      <stop offset="100%" stop-color="#F95715"/>
+    </linearGradient>
+
+    <!-- Left middle arrow stream gradient -->
+    <linearGradient id="mid-grad" x1="74" y1="256" x2="270" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4F46E5"/>
+      <stop offset="45%" stop-color="#1B7FF5"/>
+      <stop offset="100%" stop-color="#06D6FA"/>
+    </linearGradient>
+
+    <!-- Seamless horizontal fade-in dimensional fold shading: zero seam at x=168 -->
+    <linearGradient id="left-fold-top" x1="176" y1="160" x2="262" y2="160" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E3A9A" stop-opacity="0.0"/>
+      <stop offset="55%" stop-color="#1E3A9A" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#0C236B" stop-opacity="0.62"/>
+    </linearGradient>
+
+    <linearGradient id="left-fold-bot" x1="176" y1="352" x2="262" y2="352" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E3A9A" stop-opacity="0.0"/>
+      <stop offset="55%" stop-color="#1E3A9A" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#0C236B" stop-opacity="0.62"/>
+    </linearGradient>
+
+    <!-- Smooth dimensional fold shading: right H pillar top & bottom -->
+    <linearGradient id="right-fold-top" x1="340" y1="230" x2="438" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#B91C1C" stop-opacity="0.42"/>
+      <stop offset="60%" stop-color="#EA580C" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FB923C" stop-opacity="0.0"/>
+    </linearGradient>
+
+    <linearGradient id="right-fold-bot" x1="340" y1="282" x2="438" y2="392" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#B91C1C" stop-opacity="0.42"/>
+      <stop offset="60%" stop-color="#EA580C" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FB923C" stop-opacity="0.0"/>
+    </linearGradient>
+
+    <!-- Subtle highlight stroke along ribbon inflection curves -->
+    <linearGradient id="edge-hi" x1="185" y1="110" x2="355" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.0"/>
+      <stop offset="48%" stop-color="#FFFFFF" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.0"/>
+    </linearGradient>
+
+    <clipPath id="squircle-clip">
+      <rect x="0" y="0" width="512" height="512" rx="115" ry="115"/>
+    </clipPath>
+  </defs>
+
+  <!-- Base Squircle -->
+  <g clip-path="url(#squircle-clip)">
+    <rect x="0" y="0" width="512" height="512" rx="115" ry="115" fill="url(#bg-grad)"/>
+    <!-- Crisp inner rim -->
+    <rect x="1.5" y="1.5" width="509" height="509" rx="113.5" ry="113.5" stroke="url(#rim-grad)" stroke-width="3"/>
+
+    <!-- Middle horizontal agent stream terminating in crisp '>' chevron tip -->
+    <path
+      d="M 99 231
+         L 234 231
+         C 240 231 244 228 247 224
+         L 273 256
+         L 247 288
+         C 244 284 240 281 234 281
+         L 99 281
+         A 25 25 0 0 1 99 231 Z"
+      fill="url(#mid-grad)"
+    />
+
+    <!-- Main unified converging outer ribbon + central bridge + right H pillar -->
+    <path
+      d="M 74 110
+         L 202 110
+         C 264 110 294 148 298 198
+         C 301 223 314 231 340 231
+         C 374 231 388 214 388 180
+         L 388 164
+         C 388 130 409 110 438 110
+         L 438 402
+         C 409 402 388 382 388 348
+         L 388 332
+         C 388 298 374 281 340 281
+         C 314 281 301 289 298 314
+         C 294 364 264 402 202 402
+         L 74 402
+         C 74 374 96 352 124 352
+         L 202 352
+         C 234 352 252 334 256 304
+         L 304 256
+         L 256 208
+         C 252 178 234 160 202 160
+         L 124 160
+         C 96 160 74 138 74 110 Z"
+      fill="url(#main-grad)"
+    />
+
+    <!-- Seamless top-left & bottom-left inner ribbon folds (zero seam) -->
+    <path
+      d="M 168 110
+         C 226 112 258 144 262 196
+         L 256 208
+         C 252 178 234 160 202 160
+         L 168 160 Z"
+      fill="url(#left-fold-top)"
+    />
+    <path
+      d="M 168 402
+         C 226 400 258 368 262 316
+         L 256 304
+         C 252 334 234 352 202 352
+         L 168 352 Z"
+      fill="url(#left-fold-bot)"
+    />
+
+    <!-- Right-top & right-bottom H-junction dimensional folds -->
+    <path
+      d="M 340 231
+         C 374 231 388 214 388 180
+         L 388 164
+         C 388 130 409 110 438 110
+         L 438 156
+         C 424 198 394 228 340 231 Z"
+      fill="url(#right-fold-top)"
+    />
+    <path
+      d="M 340 281
+         C 374 281 388 298 388 332
+         L 388 348
+         C 388 382 409 402 438 402
+         L 438 356
+         C 424 314 394 284 340 281 Z"
+      fill="url(#right-fold-bot)"
+    />
+
+    <!-- Subtle optical highlight strokes along ribbon inflection curves -->
+    <path
+      d="M 184 110 C 234 112 260 154 274 202 C 284 226 306 231 340 231"
+      stroke="url(#edge-hi)"
+      stroke-width="2"
+      stroke-linecap="round"
+    />
+    <path
+      d="M 184 402 C 234 400 260 358 274 310 C 284 286 306 281 340 281"
+      stroke="url(#edge-hi)"
+      stroke-width="2"
+      stroke-linecap="round"
+    />
+  </g>
+</svg>
