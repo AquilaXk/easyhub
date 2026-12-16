@@ -217,6 +217,17 @@ mod tests {
         assert!(tool_default_asks(Some("gmail"), "send_email"));
         assert!(!tool_default_asks(Some("gmail"), "read_email"));
     }
+
+    #[test]
+    fn google_client_uses_both_environment_values_or_the_embedded_pair_but_never_half_of_each() {
+        let embedded = Some(("built-id", "built-sec"));
+        assert_eq!(google_client_from(" env-id ", " env-sec ", embedded), Some(("env-id".into(), "env-sec".into())));
+        assert_eq!(google_client_from("env-id", "  ", embedded), Some(("built-id".into(), "built-sec".into())));
+        assert_eq!(google_client_from("", "env-sec", embedded), Some(("built-id".into(), "built-sec".into())));
+        assert_eq!(google_client_from("env-id", "   ", None), None);
+        assert_eq!(google_client_from("", "env-sec", None), None);
+        assert_eq!(google_client_from("", "", None), None);
+    }
 }
 
 /// The Google client embedded at build time (see `build.rs`).
@@ -224,14 +235,20 @@ const EMBEDDED_GOOGLE: Option<(&str, &str)> = include!(concat!(env!("OUT_DIR"), 
 fn trimmed_env(name: &str) -> String {
     js_trim(&std::env::var(name).unwrap_or_default()).to_owned()
 }
+fn google_client_from(id: &str, secret: &str, embedded: Option<(&str, &str)>) -> Option<(String, String)> {
+    let (id, secret) = (js_trim(id), js_trim(secret));
+    if !id.is_empty() && !secret.is_empty() {
+        return Some((id.to_owned(), secret.to_owned()));
+    }
+    embedded.map(|(id, secret)| (id.to_owned(), secret.to_owned()))
+}
 /// `(client id, client secret)` of EasyHub's Google client, or `None` when this build has none.
-/// The environment wins over the embedded one as a whole: the two are never mixed.
+/// The environment wins over the embedded one as a whole when both values are set; a half-set
+/// pair is ignored, so the two are never mixed.
 pub fn google_client() -> Option<(String, String)> {
     let id = trimmed_env("EASYHUB_GOOGLE_OAUTH_CLIENT_ID");
-    if !id.is_empty() {
-        return Some((id, trimmed_env("EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET")));
-    }
-    EMBEDDED_GOOGLE.map(|(id, secret)| (id.to_owned(), secret.to_owned()))
+    let secret = trimmed_env("EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET");
+    google_client_from(&id, &secret, EMBEDDED_GOOGLE)
 }
 /// How the server `name` at `url` signs in: the user's own client (`oauthClientId`), else the
 /// catalog connector's, else dynamic client registration.

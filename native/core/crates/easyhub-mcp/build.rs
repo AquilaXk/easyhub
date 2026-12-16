@@ -1,9 +1,8 @@
-//! Embeds EasyHub's Google OAuth "Desktop app" client, as Node does at release packaging
-//! (`scripts/embed-google-oauth-client.mjs`): the values come from EASYHUB_GOOGLE_OAUTH_CLIENT_ID /
-//! EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET (the repository secrets) — both must be set — or, failing
-//! that, from the gitignored `src/runtime/shared/google-oauth-client.generated.json` that same
-//! script writes. A build with neither has no built-in Google sign-in (the user's own client
-//! still works). The values are never printed.
+//! Embeds EasyHub's Google OAuth "Desktop app" client: the values come from EASYHUB_GOOGLE_OAUTH_CLIENT_ID /
+//! EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET (the repository secrets, or a developer's environment) — both
+//! must be set — or, failing that, from the gitignored
+//! `src/runtime/shared/google-oauth-client.generated.json`. A build with neither has no built-in
+//! Google sign-in (the user's own client still works). The values are never printed.
 
 #![allow(clippy::disallowed_methods, reason = "a build script runs before any runtime exists")]
 
@@ -47,14 +46,17 @@ fn main() {
     println!("cargo:rerun-if-changed={}", watched.display());
 
     let (id, secret) = (text(std::env::var(ID_VAR).ok()), text(std::env::var(SECRET_VAR).ok()));
-    let client = if !id.is_empty() && !secret.is_empty() {
+    if id.is_empty() != secret.is_empty() {
+        panic!("{ID_VAR} and {SECRET_VAR} must be set together or not at all");
+    }
+    let client = if !id.is_empty() {
         Some((id, secret))
     } else {
         std::fs::read_to_string(&generated).ok().and_then(|source| {
             let value: serde_json::Value = serde_json::from_str(&source).ok()?;
             let field = |key: &str| value.get(key).and_then(|v| v.as_str()).unwrap_or_default().trim().to_owned();
-            let id = field("clientId");
-            (!id.is_empty()).then(|| (id, field("clientSecret")))
+            let (id, secret) = (field("clientId"), field("clientSecret"));
+            (!id.is_empty() && !secret.is_empty()).then_some((id, secret))
         })
     };
     let source = match client {

@@ -468,6 +468,18 @@ test('release.yml publishes npm and deploys the relay only with their secrets, a
   assert.match(google.run, /::notice title=No embedded Google client/, 'neither secret set builds without the client, with a notice');
   assert.match(google.run, /::error::[^\n]*together or not at all/, 'one without the other fails up front');
 
+  const build = read('easyhubd-build.yml');
+  for (const name of ['EASYHUB_GOOGLE_OAUTH_CLIENT_ID', 'EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET']) {
+    const secret = '${{ secrets.' + name + ' }}';
+    assert.equal(build.on.workflow_call.secrets[name].required, false, `${name} is optional in easyhubd-build.yml`);
+    assert.equal(release.jobs.easyhubd.secrets[name], secret, `release.yml passes ${name} to easyhubd-build.yml`);
+    assert.equal(deploy.jobs.release.secrets[name], secret, `deploy.yml passes ${name} to release.yml`);
+    assert.equal(build.jobs.build.env[name], secret, `easyhubd-build.yml gives ${name} to the build job`);
+  }
+  const embed = build.jobs.build.steps.find((step) => step.name === 'The core embeds the Google OAuth client');
+  assert.equal(embed.if, "${{ env.EASYHUB_GOOGLE_OAUTH_CLIENT_ID != '' && env.EASYHUB_GOOGLE_OAUTH_CLIENT_SECRET != '' }}");
+  assert.equal(embed.run, 'grep -qaF -- "$EASYHUB_GOOGLE_OAUTH_CLIENT_ID" out/easyhubd${{ matrix.exe }}');
+
   const targets = release.jobs.identity.steps.find((step) => step.id === 'targets');
   assert.equal(targets.if, '${{ !inputs.rehearsal }}');
   assert.equal(release.jobs.identity.outputs.npm, '${{ steps.targets.outputs.npm }}');
