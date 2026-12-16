@@ -38,7 +38,10 @@ const SENDERS = {
     ['apps/desktop/src/shared/core-lanes/service-route.ts', null],
     ['apps/desktop/src/shared/core-lanes/capability-route.ts', null],
   ],
-  'protocol-client': [['packages/protocol-client/src/client.ts', null]],
+  'protocol-client': [
+    ['packages/protocol-client/src/client.ts', null],
+    ['packages/protocol-client/src/client', /\.ts$/],
+  ],
   desktop: [
     ['apps/desktop/src/main', /\.(ts|tsx)$/],
     ['apps/desktop/src/renderer', /\.(ts|tsx)$/],

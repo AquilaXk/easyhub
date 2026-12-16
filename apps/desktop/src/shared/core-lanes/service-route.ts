@@ -3,7 +3,18 @@
 // arguments become the named params of the Rust op, in the declared order of `client_methods.json`; a thread-addressed
 // op gets `threadId` from the session argument. The client library adds `opId` to every mutation (`call`), so none is
 // set here. A method with no request op is refused before anything is sent (`unknownMethod`): there is no fallback.
-import { roomIdOfSession } from '../core-src/runtime/agent/orchestrator/session/agent-room.mjs';
+import { roomIdOfSession } from '../desktop-runtime/runtime/agent/orchestrator/session/agent-room.mjs';
+import type {
+  DesktopAbortOptions,
+  DesktopAgentMemoryEntry,
+  DesktopModelCatalogOptions,
+  DesktopModelSelection,
+  DesktopNewTaskDraft,
+  DesktopPromptContent,
+  DesktopSubmitOptions,
+  DesktopTurnTakeover,
+} from '../contract';
+import type { ProjectTextEncoding } from '../project-text-encoding';
 import { blankSnapshot, remoteSessionIdOf, START_CALLS, startFolder } from '../blank-snapshot';
 import type { StartCall } from '../blank-snapshot';
 import type { SessionSnapshot } from '../contract';
@@ -24,7 +35,7 @@ interface Route {
   requests: ServiceRequest[];
   result: ServiceResult;
   /** The method's own answer made from the core's reply, where the contract's is not the reply itself. */
-  shape?(reply: any): unknown;
+  shape?(reply: unknown): unknown;
 }
 
 /** `project/list` as the contract's project rows (the core's rows also carry `hidden` and `lastUsedAt`). */
@@ -38,7 +49,7 @@ export const projectSummaries = (reply: unknown): Array<{ name: string; path: st
   );
 
 /** The folder a project method answers: the core answers `{ path }`, the contract a string. */
-const pathOf = (reply: { path: string }): string => reply.path;
+const pathOf = (reply: unknown): string => (reply as { path: string }).path;
 
 export const unknownService = (method: string): Error =>
   Object.assign(new Error(`${method} has no protocol method.`), { code: 'unknownMethod' });
@@ -47,7 +58,7 @@ const one = (method: string, params: Record<string, unknown>, result: ServiceRes
   requests: [{ method, params }],
   result,
 });
-const shaped = (method: string, params: Record<string, unknown>, shape: (reply: any) => unknown): Route => ({
+const shaped = (method: string, params: Record<string, unknown>, shape: (reply: unknown) => unknown): Route => ({
   ...one(method, params),
   shape,
 });
@@ -69,7 +80,7 @@ const SUBMIT_OPTION_KEYS = [
   'kickoff',
 ] as const;
 
-function turnInput(prompt: unknown, options: Record<string, unknown> | undefined): Record<string, unknown> {
+function turnInput(prompt: unknown, options: DesktopSubmitOptions | undefined): Record<string, unknown> {
   const sent: Record<string, unknown> = {};
   for (const key of SUBMIT_OPTION_KEYS) if (options?.[key] !== undefined) sent[key] = options[key];
   if (options?.id !== undefined) sent.clientSubmissionId = options.id;
@@ -85,66 +96,96 @@ const tail = (items: unknown): { lastItems: number } => ({
   lastItems: typeof items === 'number' ? items : DESKTOP_TRANSCRIPT_TAIL_ITEMS,
 });
 
-type Single = (args: readonly any[]) => Route;
+type Single = (args: readonly unknown[]) => Route;
 
-const SINGLE: Readonly<Record<string, Single>> = {
-  submitNewTask: ([prompt, options, draft]) =>
+const SINGLE = {
+  submitNewTask: ([prompt, options, draft]: readonly [
+    DesktopPromptContent,
+    DesktopSubmitOptions | undefined,
+    DesktopNewTaskDraft | undefined,
+  ]) =>
     one(
       'thread/start',
       given({ kind: 'task', projectPath: draft?.projectPath, draft, initialInput: turnInput(prompt, options) })
     ),
   listProjects: () => shaped('project/list', {}, projectSummaries),
-  addProject: ([path]) => one('project/create', { path }),
-  projectDirectory: ([path]) => shaped('project/directory', { path }, pathOf),
-  projectRecoveryDirectory: ([path]) => shaped('project/recoveryDirectory', { path }, pathOf),
-  renameProject: ([path, alias]) => one('project/update', { path, alias }),
-  removeProject: ([path]) => one('project/delete', { path }),
+  addProject: ([path]: readonly [string]) => one('project/create', { path }),
+  projectDirectory: ([path]: readonly [string]) => shaped('project/directory', { path }, pathOf),
+  projectRecoveryDirectory: ([path]: readonly [string]) => shaped('project/recoveryDirectory', { path }, pathOf),
+  renameProject: ([path, alias]: readonly [string, string]) => one('project/update', { path, alias }),
+  removeProject: ([path]: readonly [string]) => one('project/delete', { path }),
   getTaskWorkspace: () => shaped('project/taskWorkspace', {}, pathOf),
-  codeGraphQuery: ([path, mode, query]) => one('project/codeGraph', { path, mode, query }),
-  listProjectDir: ([root, rel]) => one('projectFs/listDir', { root, rel }),
-  readProjectTextFile: ([root, rel]) => one('projectFs/readText', { root, rel }),
-  writeProjectTextFile: ([root, rel, content, expectedContent, encoding]) =>
-    one('projectFs/writeText', given({ root, rel, content, expectedContent, encoding })),
-  statProjectFile: ([root, rel]) => one('projectFs/stat', { root, rel }),
-  createProjectEntry: ([root, relDir, name, directory]) => one('projectFs/create', { root, relDir, name, directory }),
-  renameProjectEntry: ([root, rel, newName]) => one('projectFs/rename', { root, rel, newName }),
-  moveProjectEntry: ([root, rel, targetDirRel]) => one('projectFs/move', { root, rel, targetDirRel }),
-  copyProjectEntry: ([root, rel, targetDirRel]) => one('projectFs/copy', { root, rel, targetDirRel }),
-  projectEntryPath: ([root, rel]) => shaped('projectFs/entryPath', { root, rel }, pathOf),
-  markSessionRead: ([threadId, messageCount, consumedUnread]) =>
+  codeGraphQuery: ([path, mode, query]: readonly [string, 'find_symbol' | 'references' | 'symbols', string]) =>
+    one('project/codeGraph', { path, mode, query }),
+  listProjectDir: ([root, rel]: readonly [string, string]) => one('projectFs/listDir', { root, rel }),
+  readProjectTextFile: ([root, rel]: readonly [string, string]) => one('projectFs/readText', { root, rel }),
+  writeProjectTextFile: ([root, rel, content, expectedContent, encoding]: readonly [
+    string,
+    string,
+    string,
+    string,
+    ProjectTextEncoding | undefined,
+  ]) => one('projectFs/writeText', given({ root, rel, content, expectedContent, encoding })),
+  statProjectFile: ([root, rel]: readonly [string, string]) => one('projectFs/stat', { root, rel }),
+  createProjectEntry: ([root, relDir, name, directory]: readonly [string, string, string, boolean]) =>
+    one('projectFs/create', { root, relDir, name, directory }),
+  renameProjectEntry: ([root, rel, newName]: readonly [string, string, string]) =>
+    one('projectFs/rename', { root, rel, newName }),
+  moveProjectEntry: ([root, rel, targetDirRel]: readonly [string, string, string]) =>
+    one('projectFs/move', { root, rel, targetDirRel }),
+  copyProjectEntry: ([root, rel, targetDirRel]: readonly [string, string, string]) =>
+    one('projectFs/copy', { root, rel, targetDirRel }),
+  projectEntryPath: ([root, rel]: readonly [string, string]) => shaped('projectFs/entryPath', { root, rel }, pathOf),
+  markSessionRead: ([threadId, messageCount, consumedUnread]: readonly [string, number, boolean | undefined]) =>
     one('thread/readState/update', { threadId, messageCount, consumedUnread }),
-  searchSessionContent: ([query]) => one('thread/search', { query }),
+  searchSessionContent: ([query]: readonly [string]) => one('thread/search', { query }),
   listAgentPool: () => one('agent/pool/list', {}),
-  renameSession: ([threadId, title]) => one('thread/name/set', { threadId, title }),
-  continueSessionInModel: ([threadId, route]) => one('thread/continueInModel', { threadId, route }),
-  scheduleQuotaResume: ([threadId]) => one('thread/quotaResume/schedule', { threadId }),
-  cancelQuotaResume: ([threadId]) => one('thread/quotaResume/cancel', { threadId }),
-  stopShellJob: ([threadId, taskId]) => one('thread/backgroundTerminals/terminate', { threadId, taskId }),
-  releaseShellJob: ([threadId, taskId]) => one('thread/backgroundTerminals/release', { threadId, taskId }),
+  renameSession: ([threadId, title]: readonly [string, string]) => one('thread/name/set', { threadId, title }),
+  continueSessionInModel: ([threadId, route]: readonly [string, DesktopModelSelection]) =>
+    one('thread/continueInModel', { threadId, route }),
+  scheduleQuotaResume: ([threadId]: readonly [string]) => one('thread/quotaResume/schedule', { threadId }),
+  cancelQuotaResume: ([threadId]: readonly [string]) => one('thread/quotaResume/cancel', { threadId }),
+  stopShellJob: ([threadId, taskId]: readonly [string, string]) =>
+    one('thread/backgroundTerminals/terminate', { threadId, taskId }),
+  releaseShellJob: ([threadId, taskId]: readonly [string, string]) =>
+    one('thread/backgroundTerminals/release', { threadId, taskId }),
   // `quotaAutoResume` is the config key the core reads; Node's `quotaResume.autoResume` is moved to it by the 1.4.5 migration.
-  setQuotaAutoResume: ([enabled]) => one('config/value/write', { path: 'quotaAutoResume', value: enabled }),
-  readSessionFinalAnswer: ([threadId, startedAt]) => one('thread/finalAnswer/read', { threadId, startedAt }),
+  setQuotaAutoResume: ([enabled]: readonly [boolean]) =>
+    one('config/value/write', { path: 'quotaAutoResume', value: enabled }),
+  readSessionFinalAnswer: ([threadId, startedAt]: readonly [string, number]) =>
+    one('thread/finalAnswer/read', { threadId, startedAt }),
   // The window a read of the session's transcript asks for (the phone's adapter resumes the thread with it). The session
   // lane answers the desktop's own `prefetchSession`, the catalog, the transcript reads and the history pages.
-  prefetchSession: ([threadId, items]) => one('thread/read', { threadId, window: tail(items) }),
-  setSessionFavorite: ([threadId, favorite]) => one('thread/metadata/update', { threadId, favorite }),
-  setSessionProject: ([threadId, projectPath]) => one('thread/metadata/update', { threadId, projectPath }),
-  setSessionArchived: ([threadId, archived]) => one(archived ? 'thread/archive' : 'thread/unarchive', { threadId }),
-  deleteSession: ([threadId]) => one('thread/delete', { threadId }),
-  openAgentHome: ([agentId]) => one('agent/home/open', { agentId }),
-  resetAgentHome: ([agentId]) => one('agent/home/reset', { agentId }),
-  listAgentMemory: ([agentId]) => one('agent/memory/list', { agentId }),
-  deleteAgentMemory: ([agentId, entry]) =>
+  prefetchSession: ([threadId, items]: readonly [string, unknown]) =>
+    one('thread/read', { threadId, window: tail(items) }),
+  setSessionFavorite: ([threadId, favorite]: readonly [string, boolean]) =>
+    one('thread/metadata/update', { threadId, favorite }),
+  setSessionProject: ([threadId, projectPath]: readonly [string, string]) =>
+    one('thread/metadata/update', { threadId, projectPath }),
+  setSessionArchived: ([threadId, archived]: readonly [string, boolean]) =>
+    one(archived ? 'thread/archive' : 'thread/unarchive', { threadId }),
+  deleteSession: ([threadId]: readonly [string]) => one('thread/delete', { threadId }),
+  openAgentHome: ([agentId]: readonly [string]) => one('agent/home/open', { agentId }),
+  resetAgentHome: ([agentId]: readonly [string]) => one('agent/home/reset', { agentId }),
+  listAgentMemory: ([agentId]: readonly [string]) => one('agent/memory/list', { agentId }),
+  deleteAgentMemory: ([agentId, entry]: readonly [string, Pick<DesktopAgentMemoryEntry, 'id' | 'indexRevision'>]) =>
     one('agent/memory/delete', { agentId, entryId: entry.id, indexRevision: entry.indexRevision }),
-  inheritSession: ([threadId, route, options]) =>
-    one('thread/fork', given({ threadId, route, compact: options?.compact }), 'reply'),
+  inheritSession: ([threadId, route, options]: readonly [
+    string,
+    DesktopModelSelection | null | undefined,
+    { compact: boolean } | null | undefined,
+  ]) => one('thread/fork', given({ threadId, route, compact: options?.compact }), 'reply'),
   // A room log runs no turn: a message into it is the room's (`session-host.ts:1089-1091` → `agentRooms.send`), `room/send`
   // with the same input, whose reply is `true`.
-  submitToSession: ([threadId, prompt, options]) =>
+  submitToSession: ([threadId, prompt, options]: readonly [
+    string,
+    DesktopPromptContent,
+    DesktopSubmitOptions | undefined,
+  ]) =>
     roomIdOfSession(threadId)
       ? one('room/send', { input: { threadId, ...turnInput(prompt, options) } })
       : one('turn/start', { threadId, input: turnInput(prompt, options) }, 'accepted'),
-  abortSession: ([threadId, options]) =>
+  abortSession: ([threadId, options]: readonly [string, DesktopAbortOptions | undefined]) =>
     one(
       'turn/interrupt',
       given({ threadId, restorePrompt: options?.restorePrompt, submissionId: options?.submissionId }),
@@ -152,14 +193,14 @@ const SINGLE: Readonly<Record<string, Single>> = {
     ),
   // "Send now": one request. The core decides it against the turn that runs and the queue as they are then, and answers a
   // receipt (`TurnTakeoverResponse`). `opId` is the caller's, the same for every send of one press.
-  takeOverTurn: ([threadId, takeover]) =>
+  takeOverTurn: ([threadId, takeover]: readonly [string, DesktopTurnTakeover]) =>
     one('turn/takeover', {
       threadId,
       opId: takeover?.opId,
       turnId: takeover?.turnId,
       queuedId: takeover?.queuedId,
     }),
-  listProviderModels: ([options]) =>
+  listProviderModels: ([options]: readonly [DesktopModelCatalogOptions | undefined]) =>
     one(
       'model/list',
       given({
@@ -173,7 +214,15 @@ const SINGLE: Readonly<Record<string, Single>> = {
 
 // `agentRoomAction(action, args)`: Node's `AgentRooms` methods take positional arguments, the core's `input` is one
 // object (`roomId` plus the patch).
-const ROOM_ACTIONS: Readonly<Record<string, (args: readonly any[]) => ServiceRequest>> = {
+type RoomActionArgs = {
+  create: readonly [config: Record<string, unknown>];
+  update: readonly [roomId: string, patch: Record<string, unknown>];
+  continue: readonly [roomId: string];
+  leave: readonly [roomId: string];
+  remove: readonly [roomId: string];
+  reset: readonly [roomId: string];
+};
+const ROOM_ACTIONS: { readonly [K in keyof RoomActionArgs]: (args: RoomActionArgs[K]) => ServiceRequest } = {
   create: ([config]) => ({ method: 'room/create', params: { input: config } }),
   update: ([roomId, patch]) => ({ method: 'room/update', params: { input: { roomId, ...patch } } }),
   continue: ([roomId]) => ({ method: 'room/continue', params: { input: { roomId } } }),
@@ -201,11 +250,13 @@ export const SERVICE_NOT_ROUTED = [
 export function routeService(method: string, args: readonly unknown[]): Route {
   if (method === 'agentRoomAction') {
     const [action, roomArgs] = args as [string, unknown[]];
-    const room = Object.hasOwn(ROOM_ACTIONS, action) ? ROOM_ACTIONS[action] : undefined;
+    const actions = ROOM_ACTIONS as unknown as Readonly<Record<string, (args: readonly unknown[]) => ServiceRequest>>;
+    const room = Object.hasOwn(actions, action) ? actions[action] : undefined;
     if (!room) throw unknownService(`agentRoomAction(${action})`);
     return { requests: [room(roomArgs ?? [])], result: 'reply' };
   }
-  const route = Object.hasOwn(SINGLE, method) ? SINGLE[method] : undefined;
+  const routes = SINGLE as unknown as Readonly<Record<string, Single>>;
+  const route = Object.hasOwn(routes, method) ? routes[method] : undefined;
   if (!route) throw unknownService(method);
   return route(args);
 }
