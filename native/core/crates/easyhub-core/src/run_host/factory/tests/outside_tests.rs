@@ -75,11 +75,54 @@ struct Agent {
     round1_gate: Option<Arc<tokio::sync::Notify>>,
     /// Optional signal notified once round 1 has reached `round1_gate`.
     round1_ready: Option<Arc<tokio::sync::Notify>>,
-    /// When set, runs `compact_mid_turn` inside `tokio::select!` on `turn.cancel` (matching `runs.rs`) and notifies on cancel.
+    /// When set, runs `compact_mid_turn` inside `tokio::select!` on `turn.cancel` (matching `runs.rs`) and notifies when
+    /// the compaction future drops, so a test observes the drop before releasing a held commit.
     mid_turn_compact_cancelled: Option<Arc<tokio::sync::Notify>>,
+    /// When set, lets a test wait until the compaction future has parked at a pending poll before cancelling the turn.
+    mid_turn_compact_parked: Option<Arc<CompactParked>>,
     /// Active RAII standby reservations held by in-flight turns (`RunHostFactory::start`), plus each reserved `(thread, provider)`.
     reserved_active: Arc<std::sync::atomic::AtomicUsize>,
     reserved_log: Mutex<Vec<(ThreadId, String)>>,
+}
+
+/// Notifies the waiter once dropped: lets a test observe that the guarded future itself is gone.
+struct NotifyOnDrop(Arc<tokio::sync::Notify>);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+/// Whether the `compact_mid_turn` future a test polls is currently parked at a pending poll: `true` once a poll returns
+/// `Pending`, `false` while a poll runs, and `changed` wakes a waiter on every `true`. Waiting for it before cancelling
+/// keeps the future's own cancellation result from racing the select's cancel branch.
+#[derive(Default)]
+struct CompactParked {
+    parked: std::sync::atomic::AtomicBool,
+    changed: tokio::sync::Notify,
+}
+
+impl CompactParked {
+    fn set(&self, parked: bool) {
+        self.parked.store(parked, std::sync::atomic::Ordering::SeqCst);
+        if parked {
+            self.changed.notify_waiters();
+        }
+    }
+
+    /// Resolves once the future is parked, registering the waiter before the check so a wake in between is not missed.
+    async fn wait(&self) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.parked.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            changed.await;
+        }
+    }
 }
 
 /// The header key the stand-in agent's own session is kept under.
@@ -194,13 +237,29 @@ impl OutsideAgents for Agent {
         if let Some(window) = self.mid_turn_compact_window {
             lock(&self.seen_auto_triggers).push(turn.history.auto_compaction_trigger(window));
             if let Some(cancelled) = &self.mid_turn_compact_cancelled {
+                let parked = self.mid_turn_compact_parked.clone();
                 let made = tokio::select! {
                     biased;
-                    () = turn.cancel.cancelled() => {
-                        cancelled.notify_one();
-                        return RunOutcome::Interrupted;
-                    }
-                    made = turn.history.compact_mid_turn(Some(window)) => made,
+                    () = turn.cancel.cancelled() => return RunOutcome::Interrupted,
+                    made = async {
+                        use std::future::Future as _;
+                        // COUPLING: declared before `compact` so the test hears of the drop only after the future is gone.
+                        let _dropped = NotifyOnDrop(cancelled.clone());
+                        let mut compact = Box::pin(turn.history.compact_mid_turn(Some(window)));
+                        std::future::poll_fn(|cx| {
+                            if let Some(parked) = &parked {
+                                parked.set(false);
+                            }
+                            let poll = compact.as_mut().poll(cx);
+                            if poll.is_pending()
+                                && let Some(parked) = &parked
+                            {
+                                parked.set(true);
+                            }
+                            poll
+                        })
+                        .await
+                    } => made,
                 };
                 lock(&self.mid_turn_compacted).push(made);
             } else {
@@ -2214,7 +2273,13 @@ async fn outside_turn_failed_compaction_keeps_agent_session_and_suppresses_same_
 async fn outside_turn_cancel_right_after_compaction_commit_leaves_session_unset_atomically() {
     const HELD: &str = easyhub_core_session::session::turn_ops::AGENT_SESSION;
     let compact_cancelled = Arc::new(tokio::sync::Notify::new());
-    let agent = Arc::new(Agent { mid_turn_compact_window: Some(256_000), mid_turn_compact_cancelled: Some(compact_cancelled.clone()), ..Agent::default() });
+    let compact_parked = Arc::new(CompactParked::default());
+    let agent = Arc::new(Agent {
+        mid_turn_compact_window: Some(256_000),
+        mid_turn_compact_cancelled: Some(compact_cancelled.clone()),
+        mid_turn_compact_parked: Some(compact_parked.clone()),
+        ..Agent::default()
+    });
     let header = json!({
         "provider": "outside",
         "model": "default",
@@ -2248,7 +2313,12 @@ async fn outside_turn_cancel_right_after_compaction_commit_leaves_session_unset_
     let (arrived, go) = world.rig.store.hold_record(|record| matches!(record, Record::Compacted(_)));
     start_turn(&id, &handle, "cancel during compaction").await;
 
-    tokio::time::timeout(Duration::from_secs(10), arrived.notified()).await.expect("Record::Compacted batch reached store");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        arrived.notified().await;
+        compact_parked.wait().await;
+    })
+    .await
+    .expect("Record::Compacted batch reached store and compact_mid_turn future parked on the held commit");
     // Cancel the turn and prove `compact_mid_turn`'s future is dropped before the paused commit is released.
     let cancel = lock(&agent.seen_cancel).clone().expect("turn cancel token captured");
     cancel.cancel();
