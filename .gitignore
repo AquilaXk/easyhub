@@ -20,6 +20,10 @@ apps/desktop/.runtime/
 apps/desktop/.cache/
 apps/desktop/dist/
 apps/desktop/out/
+# Output of the functional tests (Playwright reports, traces, failure screenshots, the driver's step cache).
+apps/desktop/test-results/
+# Staging payload the dev core install reads from the checkout root; the e2e launch needs it, it is regenerated.
+/data/pptxgenjs/
 apps/desktop/artifacts/
 apps/relay/renderer/
 apps/relay/.cache/

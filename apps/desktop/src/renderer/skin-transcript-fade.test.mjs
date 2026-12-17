@@ -29,7 +29,9 @@ async function gaps(page) {
     return { bottom: shell.bottom, inside: plate.left + plate.width / 2 + 80, outside: Math.max(2, plate.left / 2) };
   });
   const png = PNG.sync.read(
-    await page.screenshot({ type: 'png', clip: { x: 0, y: geometry.bottom - 60, width: 800, height: 60 } })
+    Buffer.from(
+      await page.screenshot({ type: 'png', clip: { x: 0, y: geometry.bottom - 60, width: 800, height: 60 } })
+    )
   );
   const at = (x, up) => {
     const i = (png.width * (60 - up) + Math.round(x)) * 4;

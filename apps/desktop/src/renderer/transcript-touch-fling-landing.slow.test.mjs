@@ -76,7 +76,8 @@ async function fling(cdp, distance) {
   await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }], timestamp: time });
   for (let step = 0; step < 10; step += 1) {
     y += distance / 10;
-    time += 0.016;
+    // 8ms samples (125Hz, the range of Android touch panels): at 16ms a loaded host cut the post-write momentum short.
+    time += 0.008;
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y }], timestamp: time });
   }
   await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [], timestamp: time + 0.008 });

@@ -71,7 +71,9 @@ test('the markdown table card keeps its bottom hairline inside a transcript row'
     });
     const pixelAt = async (x, y) =>
       pixelOf(
-        await page.screenshot({ clip: { x: Math.floor(x), y: Math.floor(y), width: 1, height: 1 }, type: 'png' })
+        Buffer.from(
+          await page.screenshot({ clip: { x: Math.floor(x), y: Math.floor(y), width: 1, height: 1 }, type: 'png' })
+        )
       );
     const midX = (geometry.left + geometry.right) / 2;
     const sideRing = await pixelAt(geometry.left - 1, (geometry.top + geometry.bottom) / 2);

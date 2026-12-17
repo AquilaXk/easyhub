@@ -56,7 +56,9 @@ async function scrollTo(page, top) {
 }
 
 async function pixel(page, { x, y }) {
-  const png = PNG.sync.read(await page.screenshot({ type: 'png', clip: { x, y, width: 1, height: 1 } }));
+  const png = PNG.sync.read(
+    Buffer.from(await page.screenshot({ type: 'png', clip: { x, y, width: 1, height: 1 } }))
+  );
   return [png.data[0], png.data[1], png.data[2]];
 }
 
@@ -121,10 +123,12 @@ test('code block header: scrolls away with its block, and nothing covers the cod
       );
       // Past the top fade's 32px, through the 44px a pinned band would cover, and a line's height beyond.
       const strip = PNG.sync.read(
-        await page.screenshot({
-          type: 'png',
-          clip: { x: rest.probe.x, y: Math.round(scrolled.scrollerTop + 34), width: 1, height: 40 },
-        })
+        Buffer.from(
+          await page.screenshot({
+            type: 'png',
+            clip: { x: rest.probe.x, y: Math.round(scrolled.scrollerTop + 34), width: 1, height: 40 },
+          })
+        )
       );
       const inked = Array.from({ length: strip.height }, (_, row) => [
         ...strip.data.subarray(row * 4, row * 4 + 3),
