@@ -82,30 +82,21 @@ export function initThemeSwitcher(): void {
 		const generation = ++activeVtGeneration;
 		docEl.dataset.themeVt = '';
 		docEl.style.setProperty('--theme-vt-duration', `${REVEAL_MS}ms`);
+		docEl.style.setProperty('--theme-vt-x', `${cx}px`);
+		docEl.style.setProperty('--theme-vt-y', `${cy}px`);
+		docEl.style.setProperty('--theme-vt-radius', `${maxRadius}px`);
 		const vt = document.startViewTransition(commit);
+		vt.ready.catch(() => {});
 		vt.finished
 			.catch(() => {})
 			.finally(() => {
 				if (generation !== activeVtGeneration) return;
 				delete docEl.dataset.themeVt;
 				docEl.style.removeProperty('--theme-vt-duration');
+				docEl.style.removeProperty('--theme-vt-x');
+				docEl.style.removeProperty('--theme-vt-y');
+				docEl.style.removeProperty('--theme-vt-radius');
 			});
-		vt.ready
-			.then(() => {
-				if (generation !== activeVtGeneration) return;
-				docEl.animate(
-					{
-						clipPath: [`circle(0px at ${cx}px ${cy}px)`, `circle(${maxRadius}px at ${cx}px ${cy}px)`],
-					},
-					{
-						duration: REVEAL_MS,
-						easing: 'ease-in-out',
-						fill: 'forwards',
-						pseudoElement: '::view-transition-new(root)',
-					},
-				);
-			})
-			.catch(() => {});
 	};
 
 	applyChoice(readStoredChoice());

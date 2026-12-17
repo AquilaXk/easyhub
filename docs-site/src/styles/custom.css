@@ -142,8 +142,21 @@ body {
   mix-blend-mode: normal;
 }
 
+@keyframes eh-theme-reveal {
+  from {
+    clip-path: circle(0px at var(--theme-vt-x, 50%) var(--theme-vt-y, 50%));
+  }
+  to {
+    clip-path: circle(var(--theme-vt-radius, 150vmax) at var(--theme-vt-x, 50%) var(--theme-vt-y, 50%));
+  }
+}
+
 html[data-theme-vt]::view-transition-group(root) {
   animation-duration: var(--theme-vt-duration, 520ms);
+}
+
+html[data-theme-vt]::view-transition-new(root) {
+  animation: eh-theme-reveal var(--theme-vt-duration, 520ms) ease-in-out both;
 }
 
 html[data-theme-vt] *,

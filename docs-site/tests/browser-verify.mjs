@@ -14,6 +14,8 @@ const SHOT_DIR = process.env.SHOT_DIR ?? "";
 const CDP_PORT = Number(process.env.CDP_PORT ?? "9229");
 const STARTUP_TIMEOUT_MS = 20_000;
 const CDP_TIMEOUT_MS = 20_000;
+const DIAGNOSTIC_TIMEOUT_MS = 1_500;
+const FONT_POLL_INTERVAL_MS = 50;
 const SHUTDOWN_GRACE_MS = 3_000;
 const CHROME_STDERR_LIMIT = 8_192;
 const PROFILE_DIR = mkdtempSync(join(tmpdir(), "easyhub-docs-chrome-"));
@@ -24,6 +26,7 @@ const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let chromeExit;
 let chromeStderr = "";
+const pendingRequests = new Map();
 
 function chromeExitText() {
   if (chromeExit?.error) return `Chrome failed to launch: ${chromeExit.error.message}`;
@@ -43,6 +46,7 @@ class CdpClient {
     this.pending = new Map();
     this.listeners = new Map();
     this.closed = false;
+    this.crashed = null;
     this.ready = new Promise((resolve, reject) => {
       const timer = setTimeout(
         () => reject(new Error(`CDP WebSocket did not open within ${CDP_TIMEOUT_MS}ms`)),
@@ -68,12 +72,7 @@ class CdpClient {
     this.ready.catch(() => {});
     this.ws.addEventListener("close", () => {
       this.closed = true;
-      const error = new Error("CDP WebSocket closed");
-      for (const entry of this.pending.values()) {
-        clearTimeout(entry.timer);
-        entry.reject(error);
-      }
-      this.pending.clear();
+      this.rejectPending(new Error("CDP WebSocket closed"));
     });
     this.ws.addEventListener("message", (event) => {
       const msg = JSON.parse(String(event.data));
@@ -83,10 +82,24 @@ class CdpClient {
         this.pending.delete(msg.id);
         if (msg.error) reject(new Error(`${msg.error.code}: ${msg.error.message}`));
         else resolve(msg.result);
-      } else if (msg.method && this.listeners.has(msg.method)) {
-        for (const fn of this.listeners.get(msg.method)) fn(msg.params);
+      } else if (msg.method) {
+        if (msg.method === "Inspector.targetCrashed") {
+          this.crashed = new Error("CDP target crashed");
+          this.rejectPending(this.crashed);
+        }
+        if (this.listeners.has(msg.method)) {
+          for (const fn of this.listeners.get(msg.method)) fn(msg.params);
+        }
       }
     });
+  }
+
+  rejectPending(error) {
+    for (const entry of this.pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(error);
+    }
+    this.pending.clear();
   }
 
   on(method, fn) {
@@ -98,6 +111,7 @@ class CdpClient {
   async send(method, params = {}, timeoutMs = CDP_TIMEOUT_MS) {
     await this.ready;
     if (this.closed) throw new Error(`CDP socket closed before ${method}`);
+    if (this.crashed) throw this.crashed;
     const id = ++this.seq;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -115,12 +129,48 @@ class CdpClient {
     });
   }
 
-  async evaluate(expression) {
-    const res = await this.send("Runtime.evaluate", {
-      expression,
-      awaitPromise: true,
-      returnByValue: true,
-    });
+  async describePage() {
+    const details = [];
+    if (this.crashed) details.push("target crashed");
+    if (pendingRequests.size > 0) {
+      const urls = [...pendingRequests.values()].slice(0, 5);
+      details.push(`pending requests: ${urls.join(", ")}${pendingRequests.size > urls.length ? " ..." : ""}`);
+    }
+    try {
+      const state = await this.send(
+        "Runtime.evaluate",
+        {
+          expression: `JSON.stringify({ readyState: document.readyState, fonts: document.fonts ? document.fonts.status : "unsupported" })`,
+          returnByValue: true,
+        },
+        DIAGNOSTIC_TIMEOUT_MS,
+      );
+      details.push(`page state: ${state.result?.value ?? "unknown"}`);
+    } catch (error) {
+      details.push(`page state unavailable: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    const stderr = chromeStderr.trim();
+    if (stderr) details.push(`chrome stderr: ${stderr.slice(-1000)}`);
+    return details.join("; ");
+  }
+
+  async evaluate(expression, timeoutMs = CDP_TIMEOUT_MS) {
+    let res;
+    try {
+      res = await this.send(
+        "Runtime.evaluate",
+        {
+          expression,
+          awaitPromise: true,
+          returnByValue: true,
+        },
+        timeoutMs,
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const details = await this.describePage().catch(() => "");
+      throw new Error(`${message}${details ? ` (${details})` : ""}`);
+    }
     if (res.exceptionDetails) {
       throw new Error(
         `Page exception: ${res.exceptionDetails.text} ${JSON.stringify(res.exceptionDetails.exception)}`,
@@ -230,11 +280,21 @@ try {
   await client.send("Page.enable");
   await client.send("Runtime.enable");
   await client.send("Network.enable");
+  await client.send("Inspector.enable");
   await client.send("Emulation.setFocusEmulationEnabled", { enabled: true });
 
   const exceptions = [];
   client.on("Runtime.exceptionThrown", (params) => {
     exceptions.push(params.exceptionDetails?.text ?? JSON.stringify(params));
+  });
+  client.on("Network.requestWillBeSent", (params) => {
+    pendingRequests.set(params.requestId, `${params.type ?? "Other"} ${params.request.url}`);
+  });
+  client.on("Network.loadingFinished", (params) => {
+    pendingRequests.delete(params.requestId);
+  });
+  client.on("Network.loadingFailed", (params) => {
+    pendingRequests.delete(params.requestId);
   });
 
   const setViewport = async (width, height, mobile = false) => {
@@ -255,19 +315,55 @@ try {
     });
   };
 
+  const waitForFontsSettled = async () => {
+    const deadline = Date.now() + CDP_TIMEOUT_MS;
+    for (;;) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error(`document fonts did not settle within ${CDP_TIMEOUT_MS}ms`);
+      }
+      const raw = await client.evaluate(
+        `JSON.stringify({ readyState: document.readyState, fonts: document.fonts ? document.fonts.status : "unsupported" })`,
+        Math.max(1, remaining),
+      );
+      const state = JSON.parse(raw);
+      if (state.readyState === "complete" && (state.fonts === "loaded" || state.fonts === "unsupported")) {
+        return;
+      }
+      await pause(Math.min(FONT_POLL_INTERVAL_MS, Math.max(0, deadline - Date.now())));
+    }
+  };
+
   const goto = async (url, waitMs = 1100) => {
+    let cancelLoadWait = () => {};
     try {
-      await client.send("Page.navigate", { url });
-      await pause(300);
-      await client.evaluate(`
-        new Promise((resolve) => {
-          const done = () => document.fonts.ready.then(() => resolve(true));
-          if (document.readyState === 'complete') done();
-          else window.addEventListener('load', done, { once: true });
-        })
-      `);
+      const loaded = new Promise((resolve, reject) => {
+        const offLoad = client.on("Page.loadEventFired", () => {
+          cancelLoadWait();
+          resolve();
+        });
+        const offCrash = client.on("Inspector.targetCrashed", () => {
+          cancelLoadWait();
+          reject(new Error("CDP target crashed during navigation"));
+        });
+        const timer = setTimeout(() => {
+          cancelLoadWait();
+          reject(new Error(`Page.loadEventFired did not fire within ${CDP_TIMEOUT_MS}ms`));
+        }, CDP_TIMEOUT_MS);
+        cancelLoadWait = () => {
+          clearTimeout(timer);
+          offLoad();
+          offCrash();
+        };
+      });
+      loaded.catch(() => {});
+      const nav = await client.send("Page.navigate", { url });
+      if (nav?.errorText) throw new Error(nav.errorText);
+      await loaded;
+      await waitForFontsSettled();
       await pause(waitMs);
     } catch (error) {
+      cancelLoadWait();
       throw new Error(`navigate ${url}: ${error instanceof Error ? error.message : String(error)}`);
     }
   };
@@ -553,14 +649,26 @@ try {
   })()`);
   assert.deepEqual(cycleStates, ["auto:light", "light:light", "dark:dark", "auto:light"]);
 
-  // Rapid theme toggle (light -> dark -> auto within 40ms) must not leak data-theme-vt or throw AbortError
+  // Rapid theme toggle (light -> dark -> auto during an active transition) must not leak data-theme-vt
   const rapidToggle = await client.evaluate(`(async () => {
     const btn = document.querySelector('.right-group .theme-cycle');
+    const waitFor = async (predicate, timeoutMs) => {
+      const deadline = performance.now() + timeoutMs;
+      while (!predicate() && performance.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 16));
+      }
+      return predicate();
+    };
     btn.click(); // auto(light) -> light (no VT)
     btn.click(); // light -> dark (VT 1)
-    await new Promise((r) => setTimeout(r, 40));
+    await waitFor(() => btn.dataset.themeValue === 'dark' && document.documentElement.dataset.theme === 'dark', 1000);
     btn.click(); // dark -> auto(light) (aborts VT 1, starts VT 2)
-    await new Promise((r) => setTimeout(r, 700));
+    await waitFor(
+      () => btn.dataset.themeValue === 'auto'
+        && document.documentElement.dataset.theme === 'light'
+        && !document.documentElement.hasAttribute('data-theme-vt'),
+      5000,
+    );
     return {
       btnVal: btn.dataset.themeValue,
       theme: document.documentElement.dataset.theme,
