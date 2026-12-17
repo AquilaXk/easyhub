@@ -96,9 +96,8 @@ async function trackedDigest(repo, pathspecs) {
   return hashFileList(repo, stdout.split('\0').filter(Boolean));
 }
 
-function runLogged({ file, args, shell = false, cwd, env, redact, sink }) {
+function pipeLogged(child, { redact, sink }) {
   return new Promise((resolveRun) => {
-    const child = spawn(file, args, { cwd, env, shell, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     const forward = (chunk) => {
       const text = redact(chunk.toString('utf8'));
       process.stdout.write(text);
@@ -112,6 +111,17 @@ function runLogged({ file, args, shell = false, cwd, env, redact, sink }) {
     });
     child.on('close', (code) => resolveRun({ ok: code === 0, code: code ?? 1 }));
   });
+}
+
+function runLogged({ file, args, shell = false, cwd, env, redact, sink }) {
+  const options = { cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] };
+  if (shell) {
+    // Only the Windows .cmd/.bat fallback reaches here, and resolveInvocation has already rejected every argument
+    // that is not whitelisted before it can return shell: true.
+    // nosemgrep: javascript.lang.security.audit.spawn-shell-true.spawn-shell-true Windows .cmd/.bat requires cmd.exe, and resolveInvocation rejects shell metacharacters first
+    return pipeLogged(spawn(file, args, { ...options, shell: true }), { redact, sink });
+  }
+  return pipeLogged(spawn(file, args, { ...options, shell: false }), { redact, sink });
 }
 
 export async function main(argv, env = process.env) {
