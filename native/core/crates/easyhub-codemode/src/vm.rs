@@ -224,8 +224,9 @@ pub fn execute_script(request: &RunRequest, bridge: &mut dyn HostBridge) -> Resu
         })));
     }
 
-    let context =
-        Context::custom::<SandboxedIntrinsics>(&runtime).map_err(|e| WorkerError::new(WorkerErrorCode::ScriptError, format!("failed to init context: {e}")))?;
+    let context = Context::custom::<SandboxedIntrinsics>(&runtime)
+        .map_err(|e| WorkerError::new(WorkerErrorCode::ScriptError, format!("failed to init context: {e}")))
+        .map_err(|err| classify_setup_error(err, &request.limits, &timed_out_flag, &cancelled_flag))?;
 
     let state = Rc::new(RefCell::new(VmState::new(request.limits, request.initial_store.clone(), Arc::clone(&interrupt_flag))));
     let _clear_pending_guard = ClearPendingOnDrop(Rc::clone(&state));
@@ -265,7 +266,7 @@ pub fn execute_script(request: &RunRequest, bridge: &mut dyn HostBridge) -> Resu
             if state.borrow().exit_requested {
                 return build_outcome(&state, 0);
             }
-            return Err(err);
+            return Err(classify_setup_error(err, &request.limits, &timed_out_flag, &cancelled_flag));
         }
     };
 
@@ -1002,12 +1003,23 @@ fn format_js_error<'js>(ctx: &Ctx<'js>, val: JsValue<'js>) -> String {
     ctx.json_stringify(val).ok().flatten().and_then(|s| s.to_string().ok()).unwrap_or_else(|| "script error".to_owned())
 }
 
-fn classify_eval_error<'js>(ctx: &Ctx<'js>, err: rquickjs::Error, state: &VmState, timed_out: &AtomicBool, cancelled: &AtomicBool) -> WorkerError {
+fn classify_interrupt_flags(limits: &ExecutionLimits, timed_out: &AtomicBool, cancelled: &AtomicBool) -> Option<WorkerError> {
     if timed_out.load(Ordering::Relaxed) {
-        return WorkerError::new(WorkerErrorCode::TimedOut, format!("script execution exceeded timeout of {} ms", state.limits.timeout_ms));
+        return Some(WorkerError::new(WorkerErrorCode::TimedOut, format!("script execution exceeded timeout of {} ms", limits.timeout_ms)));
     }
     if cancelled.load(Ordering::Relaxed) {
-        return WorkerError::new(WorkerErrorCode::Cancelled, "execution cancelled");
+        return Some(WorkerError::new(WorkerErrorCode::Cancelled, "execution cancelled"));
+    }
+    None
+}
+
+fn classify_setup_error(err: WorkerError, limits: &ExecutionLimits, timed_out: &AtomicBool, cancelled: &AtomicBool) -> WorkerError {
+    classify_interrupt_flags(limits, timed_out, cancelled).unwrap_or(err)
+}
+
+fn classify_eval_error<'js>(ctx: &Ctx<'js>, err: rquickjs::Error, state: &VmState, timed_out: &AtomicBool, cancelled: &AtomicBool) -> WorkerError {
+    if let Some(err) = classify_interrupt_flags(&state.limits, timed_out, cancelled) {
+        return err;
     }
     let caught = CaughtError::from_error(ctx, err);
     let msg = match caught {
@@ -1255,6 +1267,37 @@ mod tests {
         }
     }
 
+    /// Lets the pre-start cancellation check pass once, then reports cancelled on every later poll
+    /// (including QuickJS's interrupt checks during runtime setup).
+    struct SetupCancelBridge {
+        checks: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl SetupCancelBridge {
+        fn new() -> Self {
+            Self { checks: Arc::new(std::sync::atomic::AtomicUsize::new(0)) }
+        }
+    }
+
+    impl HostBridge for SetupCancelBridge {
+        fn send_tool_call(&mut self, _id: u32, _request: HostCallRequest) -> Result<(), WorkerError> {
+            Ok(())
+        }
+
+        fn recv_signal(&mut self, _deadline: Instant) -> Result<HostSignal, WorkerError> {
+            Ok(HostSignal::Cancel)
+        }
+
+        fn is_cancelled(&self) -> bool {
+            self.checks.fetch_add(1, Ordering::SeqCst) > 0
+        }
+
+        fn cancel_checker(&self) -> Option<Box<dyn Fn() -> bool + Send>> {
+            let checks = Arc::clone(&self.checks);
+            Some(Box::new(move || checks.fetch_add(1, Ordering::SeqCst) > 0))
+        }
+    }
+
     fn sample_tools() -> Vec<ToolDescriptor> {
         vec![
             ToolDescriptor {
@@ -1343,6 +1386,13 @@ mod tests {
         let mut bridge = ScriptedBridge::new(|_, _| HostCallResponse::ok(json!(null)));
         let err = execute_script(&req, &mut bridge).unwrap_err();
         assert_eq!(err.code, WorkerErrorCode::TimedOut, "got {err:?}");
+    }
+
+    #[test]
+    fn cancel_during_runtime_setup_is_reported_as_cancelled() {
+        let mut bridge = SetupCancelBridge::new();
+        let err = execute_script(&base_req("return 1;"), &mut bridge).unwrap_err();
+        assert_eq!(err.code, WorkerErrorCode::Cancelled, "got {err:?}");
     }
 
     #[test]
