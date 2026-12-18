@@ -4,7 +4,8 @@
 
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { realpath } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { realpath, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -114,6 +115,18 @@ export interface LaunchedApp {
   failed: boolean;
 }
 
+interface GroupLaunch extends LaunchedApp {
+  dispose: () => Promise<void>;
+  /** Quit the running app through the bridge, wait for its process to exit, and launch again on the same profile env. */
+  relaunch: () => Promise<LaunchedApp>;
+}
+
+interface LaunchRecipe {
+  spec: ReturnType<typeof launchSpec>;
+  env: Record<string, string>;
+  fakeProviderBaseURL: string;
+}
+
 export interface Workspace {
   root: string;
   helloPath: string;
@@ -121,7 +134,13 @@ export interface Workspace {
   statusLines: () => string[];
 }
 
+interface EvidenceControl {
+  suspend(): Promise<void>;
+  resume(app: ElectronApplication): Promise<void>;
+}
+
 const LAUNCH_TIMEOUT_MS = 120_000;
+const APP_QUIT_TIMEOUT_MS = 30_000;
 const WINDOW_SIZE = { width: 1124, height: 739 };
 
 function readMode(): E2eMode {
@@ -134,42 +153,85 @@ function stringEnv(env: Record<string, string | undefined>): Record<string, stri
   return Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
 }
 
-async function launchApp(
-  mode: E2eMode,
-  extraEnv: Record<string, string> = {}
-): Promise<LaunchedApp & { dispose: () => Promise<void> }> {
+async function launchElectron(
+  recipe: LaunchRecipe,
+  seedPreferences: boolean
+): Promise<{ app: ElectronApplication; page: Page }> {
+  const { spec, env, fakeProviderBaseURL } = recipe;
+  // No recordVideo: Playwright 1.66 video recording leaves the first window at about:blank and
+  // domcontentloaded never fires (verified by bisection on macOS: recordVideo on/off flips it).
+  // Tracing (screenshots + snapshots) and the failure screenshot are the evidence instead.
+  const app = await electron.launch({
+    executablePath: spec.executablePath,
+    args: spec.args,
+    cwd: spec.cwd,
+    env,
+    timeout: LAUNCH_TIMEOUT_MS,
+  });
+  try {
+    await app.context().tracing.start({ screenshots: true, snapshots: true });
+    const page = await app.firstWindow();
+    await app.evaluate(({ BrowserWindow }, size) => BrowserWindow.getAllWindows()[0]?.setContentSize(size.width, size.height), WINDOW_SIZE);
+    await page.waitForLoadState('domcontentloaded');
+    if (seedPreferences) {
+      // English and dark make every text assertion independent of the machine's locale and theme.
+      await page.evaluate(() => {
+        localStorage.setItem('easyhub.desktop.ui-language.v1', 'en');
+        localStorage.setItem('easyhub.desktop-theme-preference', 'dark');
+      });
+      await page.reload();
+    }
+    await waitForShell(page);
+    await registerFakeProvider(page, fakeProviderBaseURL);
+    await page.reload();
+    await waitForShell(page);
+    return { app, page };
+  } catch (error) {
+    await app.close().catch(() => undefined);
+    throw error;
+  }
+}
+
+function waitForAppExit(app: ElectronApplication): Promise<number | null> {
+  const child = app.process();
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(child.exitCode);
+  return new Promise<number | null>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`app did not exit within ${APP_QUIT_TIMEOUT_MS}ms after quit`));
+    }, APP_QUIT_TIMEOUT_MS);
+    const cleanup = () => {
+      clearTimeout(timer);
+      child.off('exit', onExit);
+      child.off('error', onError);
+    };
+    const onExit = (code: number | null) => {
+      cleanup();
+      resolve(code);
+    };
+    const onError = (error: Error) => {
+      cleanup();
+      reject(error);
+    };
+    child.once('exit', onExit);
+    child.once('error', onError);
+  });
+}
+
+async function launchGroup(mode: E2eMode, extraEnv: Record<string, string> = {}): Promise<GroupLaunch> {
   const fakeProvider = await startFakeProvider();
   let disposeProfile: (() => Promise<void>) | null = null;
   try {
     const core = mode === 'unpackaged' ? resolveCore() : '';
     const profile = await createE2eProfile({ mode, core });
     disposeProfile = profile.dispose;
-    const spec = launchSpec({ mode, executable: process.env[E2E_ENV.executable] });
-    // No recordVideo: Playwright 1.66 video recording leaves the first window at about:blank and
-    // domcontentloaded never fires (verified by bisection on macOS: recordVideo on/off flips it).
-    // Tracing (screenshots + snapshots) and the failure screenshot are the evidence instead.
-    const app = await electron.launch({
-      executablePath: spec.executablePath,
-      args: spec.args,
-      cwd: spec.cwd,
+    const recipe: LaunchRecipe = {
+      spec: launchSpec({ mode, executable: process.env[E2E_ENV.executable] }),
       env: stringEnv({ ...profile.env, ...extraEnv }),
-      timeout: LAUNCH_TIMEOUT_MS,
-    });
-    await app.context().tracing.start({ screenshots: true, snapshots: true });
-    const page = await app.firstWindow();
-    await app.evaluate(({ BrowserWindow }, size) => BrowserWindow.getAllWindows()[0]?.setContentSize(size.width, size.height), WINDOW_SIZE);
-    // English and dark make every text assertion independent of the machine's locale and theme.
-    await page.waitForLoadState('domcontentloaded');
-    await page.evaluate(() => {
-      localStorage.setItem('easyhub.desktop.ui-language.v1', 'en');
-      localStorage.setItem('easyhub.desktop-theme-preference', 'dark');
-    });
-    await page.reload();
-    await waitForShell(page);
-    await registerFakeProvider(page, fakeProvider.baseURL);
-    await page.reload();
-    await waitForShell(page);
-    return {
+      fakeProviderBaseURL: fakeProvider.baseURL,
+    };
+    const { app, page } = await launchElectron(recipe, true);
+    const launch: GroupLaunch = {
       app,
       page,
       mode,
@@ -179,7 +241,31 @@ async function launchApp(
         await fakeProvider.stop();
         await profile.dispose();
       },
+      relaunch: async () => {
+        const exit = waitForAppExit(launch.app);
+        let quitError: unknown = null;
+        try {
+          await launch.page.evaluate(() => {
+            const bridge = (window as unknown as { easyhubDesktop: { quit(): Promise<void> } }).easyhubDesktop;
+            return bridge.quit();
+          });
+        } catch (error) {
+          quitError = error;
+        }
+        let code: number | null;
+        try {
+          code = await exit;
+        } catch (error) {
+          throw quitError ?? error;
+        }
+        if (code !== 0) throw new Error(`app exited with code ${String(code)} after quit`);
+        const next = await launchElectron(recipe, false);
+        launch.app = next.app;
+        launch.page = next.page;
+        return launch;
+      },
     };
+    return launch;
   } catch (error) {
     await fakeProvider.stop();
     await disposeProfile?.();
@@ -189,7 +275,7 @@ async function launchApp(
 
 interface ActiveGroup {
   file: string;
-  launch: LaunchedApp & { dispose: () => Promise<void> };
+  launch: GroupLaunch;
   workspace?: Promise<Workspace>;
 }
 
@@ -200,7 +286,10 @@ interface LaunchState {
 
 async function closeGroup(group: ActiveGroup | null): Promise<void> {
   if (!group) return;
-  await group.launch.app.close().catch(() => undefined);
+  const child = group.launch.app.process();
+  if (child.exitCode === null && child.signalCode === null) {
+    await group.launch.app.close().catch(() => undefined);
+  }
   await group.launch.dispose();
 }
 
@@ -209,8 +298,9 @@ interface TestFixtures {
   app: ElectronApplication;
   page: Page;
   launched: LaunchedApp;
+  relaunch: () => Promise<LaunchedApp>;
   workspace: Workspace;
-  evidence: void;
+  evidence: EvidenceControl;
 }
 
 interface WorkerFixtures {
@@ -237,8 +327,7 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
           if (state.current?.file === file) return state.current;
           await closeGroup(state.current);
           state.current = null;
-          const { dispose, ...launched } = await launchApp(readMode(), extraEnv);
-          state.current = { file, launch: { ...launched, dispose } };
+          state.current = { file, launch: await launchGroup(readMode(), extraEnv) };
           return state.current;
         },
       };
@@ -272,22 +361,64 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
     await use(group.launch.page);
   },
 
+  relaunch: async ({ group, evidence }, use) => {
+    await use(async () => {
+      await evidence.suspend();
+      const relaunched = await group.launch.relaunch();
+      await evidence.resume(relaunched.app);
+      return relaunched;
+    });
+  },
+
   evidence: [
     async ({ group }, use, testInfo) => {
-      const { app, page } = group.launch;
-      await app.context().tracing.startChunk({ title: testInfo.title });
-      await use();
+      const chunk: { app: ElectronApplication | null } = { app: null };
+      const archived: Array<{ name: string; path: string }> = [];
+      const takeChunk = (): ElectronApplication | null => {
+        const app = chunk.app;
+        chunk.app = null;
+        return app;
+      };
+      const startChunk = async (app: ElectronApplication) => {
+        await app.context().tracing.startChunk({ title: testInfo.title });
+        chunk.app = app;
+      };
+      await startChunk(group.launch.app);
+      const control: EvidenceControl = {
+        // A relaunch closes the app the chunk was recording, so stop it while the app is still alive and keep the file
+        // for a failure report. The next chunk is started on the relaunched app by resume().
+        async suspend() {
+          const app = takeChunk();
+          if (!app) return;
+          const name = archived.length === 0 ? 'trace-before-relaunch' : `trace-before-relaunch-${archived.length + 1}`;
+          const path = testInfo.outputPath(`${name}.zip`);
+          await app.context().tracing.stopChunk({ path }).catch(() => undefined);
+          if (existsSync(path)) archived.push({ name, path });
+        },
+        async resume(app) {
+          await startChunk(app);
+        },
+      };
+      await use(control);
       if (testInfo.status === testInfo.expectedStatus) {
-        await app.context().tracing.stopChunk();
+        const active = takeChunk();
+        if (active) await active.context().tracing.stopChunk().catch(() => undefined);
+        for (const item of archived) await rm(item.path, { force: true }).catch(() => undefined);
         return;
       }
       group.launch.failed = true;
       const screenshot = testInfo.outputPath('failure.png');
-      await page.screenshot({ path: screenshot }).catch(() => undefined);
+      await group.launch.page.screenshot({ path: screenshot }).catch(() => undefined);
       await testInfo.attach('failure', { path: screenshot, contentType: 'image/png' }).catch(() => undefined);
-      const trace = testInfo.outputPath('trace.zip');
-      await app.context().tracing.stopChunk({ path: trace });
-      await testInfo.attach('trace', { path: trace, contentType: 'application/zip' });
+      const active = takeChunk();
+      if (active) {
+        const trace = testInfo.outputPath('trace.zip');
+        await active.context().tracing.stopChunk({ path: trace }).catch(() => undefined);
+        if (existsSync(trace)) await testInfo.attach('trace', { path: trace, contentType: 'application/zip' });
+      }
+      for (const item of archived) {
+        await testInfo.attach(item.name, { path: item.path, contentType: 'application/zip' });
+      }
     },
     { auto: true },
   ],

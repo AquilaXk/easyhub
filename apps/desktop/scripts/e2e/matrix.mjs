@@ -300,9 +300,10 @@ export const MATRIX = [
     id: 'P1',
     title: 'State survives quit and relaunch',
     group: 'persistence',
-    state: 'scaffold',
+    state: 'migrated',
     tags: [],
-    pattern: 'set theme, language and auto-archive; quit; relaunch on the same user-data directory; assert them again',
+    pattern:
+      'set localStorage theme and language and setSessionRetention sessionAutoArchiveDays 14; quit via the bridge; relaunch on the same user-data directory and env; assert them again',
     stubs: [],
     fixtures: [],
   },
