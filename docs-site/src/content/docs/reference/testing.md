@@ -241,7 +241,7 @@ path. The handoff downloads the worker's manifest by artifact ID and stages the 
   exactly the one reviewed `if`, or none) or a reviewed non-sink in `nonSinks` with a reason, and a job in neither is an error.
   A caller's `gate` and `joins` inputs must be literals (`release`, `true`), never expressions. No job tolerates its own failure,
   every job with legs uploads evidence after its last test step and unconditionally, or (a leg of several test steps, such as
-  `core-tests-macos`) after any of them ran, whatever its tests ended. The verdict jobs (`inventory`, `complete`,
+  `core-pg-macos`) after any of them ran, whatever its tests ended. The verdict jobs (`inventory`, `complete`,
   `prepared-runtime-join`) are pinned whole: their `if`, the exact commands of their deciding steps, no condition,
   `continue-on-error` or other shell on those steps, and a digest of the job in `plan.json` `wiring.verdictJobs`, so an
   inserted, removed, reordered or edited step is a reviewed change. Every sink checks out the SHA its gate verified, and is verified
@@ -366,7 +366,7 @@ fingerprint that calls it fresh is kept per build: a build whose fingerprint sur
 file since. Run 46204864593 (1.5.0) archived the `easyhub` its machine had built for 1.5.1 the day before (run 46198890570) beside
 its own `easyhubd`. The collision is MSVC's: on Linux and macOS cargo names every program by its build's hash.
 
-Still, the jobs that keep a folder outside a Linux-only build (`release-gate.yml` `core-build-linux`, `core-tests-macos`, `core-tests-windows`, `easyhubd-linux` and `easyhubd-windows`,
+Still, the jobs that keep a folder outside a Linux-only build (`release-gate.yml` `core-build-linux`, `core-build-macos`, `core-tests-windows`, `easyhubd-linux` and `easyhubd-windows`,
 `easyhubd-build.yml`'s Windows and macOS legs) run `scripts/ci/forget-kept-programs.mjs` after the folder's stamp and before they build: it removes the
 workspace's programs (the bin and example targets of the members, the MSVC executables and the copies cargo places) from every
 profile folder of the manifest's target folder, and each is built again by that build; the libraries, the test binaries and the
@@ -450,14 +450,18 @@ consumes it (the test runs the selection over a table of paths).
 - **Rust core.** `core-build-linux` compiles the Linux x64 tests once with
   `cargo nextest archive --timings`, uploads the archive and the build's timeline (`core-timings-*`), and uses every core of the
   runner; it first checks the checkout is clean (no Cargo test target git does not track), so no untracked test file is in
-  the archive. The archive is one archive of the whole selection, never one per leg. macOS arm64 and Windows x64 each build,
-  list and test in one job (`core-tests-macos`, `core-tests-windows`), on the project's own machine while it is on or a hosted
-  runner otherwise: each builds once (`cargo nextest list --list-type binaries-only`, which writes the listing of the binaries
-  it made, beside `cargo metadata`), and every later nextest command of the job is given those two files (`--binaries-metadata`,
+  the archive. The archive is one archive of the whole selection, never one per leg. macOS arm64 builds its archive once the
+  same way (`core-build-macos`, on the project's own M4 while it is on or a hosted `macos-15` runner otherwise) and runs three
+  parallel test legs from it (`core-tests-macos`, `--partition slice:k/N`; N is one leg per 4,000 tests, at most three, so the
+  22,425-test full gate is about 7,475 tests a leg and each extra hosted acquisition and 1.6 GB archive download buys no more
+  than a few minutes). On the M4 every macOS test runs in one leg (`macos/core-tests/1of1`) reading the archive in place;
+  `core-pg-macos` runs the listings, both Postgres profiles and the hand-off from the same archive. Windows x64 still builds,
+  lists and tests in one job (`core-tests-windows`), on the project's own PC while it is on or a hosted runner otherwise: it
+  builds once (`cargo nextest list --list-type binaries-only`, which writes the listing of the binaries it made, beside
+  `cargo metadata`), and every later nextest command of the job is given those two files (`--binaries-metadata`,
   `--cargo-metadata`) and runs the programs where the build left them. No archive is packed, uploaded or unpacked there (saving
-  12+10 minutes on Windows in run 46677447914 and eliminating 4 extra hosted `macos-15` runner acquisitions that starved after a
-  43-minute build in run 47899130122), and the job holds the runner from its build to its last test, so another run's build
-  cannot replace the programs between.
+  12+10 minutes on Windows in run 46677447914), and the job holds the runner from its build to its last test, so another run's
+  build cannot replace the programs between.
   Each system's archive is one build on one runner; the workspace crates compile with the parallel front end
   (`-Zthreads=4` through `scripts/ci/rustc-threads.rs`, the test archive only), and `core-lint` compiles the same selection on
   plain stable. A build of part of the workspace unifies the features of fewer crates, so on its own it would compile some
@@ -496,21 +500,22 @@ consumes it (the test runs the selection over a table of paths).
   formats on a pull request and run in every full run, stopping the gate early on a format failure). The source inventory runs on
   every run; the reconciliation against it only in the full gate. A pull request selects against its base, both sides of a
   rename. Core-real builds the shipping profile in every full run.
-  The legs of `core-tests-linux` need the Linux archive alone: they
-  download it and run `--profile ci --partition slice:k/N` (N from `scripts/ci/core-select.mjs`: on Linux one leg per 3,000
-  tests, at most six); `core-tests-macos` runs every test of its build in one leg (`macos/core-tests/1of1`, slots `ci`,
-  `services-pg`, `pg`, `handoff`) in Wave 3 after `runtime-macos`, `core-lint-macos` and `core-real`, and `core-tests-windows`
-  runs every test of its build in one leg (`windows/core-tests/1of1`, slots `ci`, `handoff`). The listings of each build (the unfiltered list and one per profile that runs ignored tests, with their binding,
-  and on Linux the lane-filter check) are produced by `core-list-linux` on Linux, `core-tests-windows` on Windows and
-  `core-tests-macos` on macOS (list legs `<os>/core-list/1of1` in `plan.json` `listLegs`), beside the legs rather than on the first of
-  them. The
+  The legs of `core-tests-linux` and `core-tests-macos` need their system's archive alone: they
+  download it (in place on the project's own machine) and run `--profile ci --partition slice:k/N` (N from
+  `scripts/ci/core-select.mjs`: on Linux one leg per 3,000 tests, at most six; on macOS one per 4,000, at most three, all on
+  one leg on the M4); `core-pg-macos` runs the macOS listings, both Postgres profiles (`services-pg`, `pg`) and `handoff` as
+  slots of leg `macos/core-pg/1of1` in Wave 4 after `core-build-macos`, and `core-tests-windows` runs every test of its
+  build in one leg (`windows/core-tests/1of1`, slots `ci`, `handoff`). The listings of each build (the unfiltered list and one
+  per profile that runs ignored tests, with their binding, and on Linux the lane-filter check) are produced by
+  `core-list-linux` on Linux, `core-tests-windows` on Windows and `core-pg-macos` on macOS (list legs `<os>/core-list/1of1`
+  in `plan.json` `listLegs`), beside the legs rather than on the first of them. The
   ignored interactive scenarios of `easyhub-entry` (`tests/node_free.rs`) drive the dev daemon (built with
   `--features dev-controls`, so its provider requests take the stand-in's pin), so `core-entry` (leg
   `linux/core-entry/1of1`, the Linux variant's `entry` profile) runs them from the Linux archive against the Linux daemon. Its
   hand-off scenarios (`tests/handoff.rs`, and the `exec_` scenarios of `tests/node_free.rs`, which a terminal program hands to
   the `easyhubd` beside it) need a built `easyhubd` beside `easyhub` and are every variant's `handoff` profile:
   `core-entry` runs them against the same daemon (slot `handoff`), `core-tests-windows` (slot `handoff` of
-  `windows/core-tests/1of1`) and `core-tests-macos` (slot `handoff` of `macos/core-tests/1of1`) against the `easyhubd` of the full
+  `windows/core-tests/1of1`) and `core-pg-macos` (slot `handoff` of `macos/core-pg/1of1`) against the `easyhubd` of the full
   gate's own build. Every scenario's
   proxy variables name a loopback fence that closes what it takes, so a `easyhubd` that ignores the pin fails the scenario
   instead of reaching a provider, the ACP agents are off (`EASYHUB_FEATURE_ACP_AGENTS=0`), so a daemon runs no agent CLI
@@ -527,7 +532,8 @@ consumes it (the test runs the selection over a table of paths).
   the fixture macros and the `CARGO_MANIFEST_DIR` climbs, a name in a comment or a string not being one) and built only when the store has no entry for the key; main writes the entries, a pull request reads
   them. The key leaves out the runner image: a program built by an older image's linker for the same inputs is taken. `core-pg` runs
   `services-pg` and `pg` from the Linux archive with the provisioned runtime, a leg per profile, when the archive holds the
-  crate; `core-tests-macos` lists the macOS build and runs `ci`, both Postgres profiles (`services-pg`, `pg`), and `handoff` as slots of leg `macos/core-tests/1of1` in the full gate. `core-lint` and `core-lint-macos`
+  crate; in the full gate `core-tests-macos` runs the three `ci` partitions of the macOS archive and `core-pg-macos` lists the
+  build and runs both Postgres profiles (`services-pg`, `pg`) and `handoff` as slots of leg `macos/core-pg/1of1`. `core-lint` and `core-lint-macos`
   checks the archive's selection once on plain stable: when the selection holds the daemon (`core_daemon`; every full run),
   `scripts/ci/clippy-dispatch.rs` (with `scripts/ci/clippy-graph.mjs`) dispatches the daemon (all targets) and its workspace
   dependency libraries/build scripts to plain-stable `clippy-driver` and every other target to plain `rustc`, without
@@ -611,8 +617,9 @@ third only points.
   Set `EASYHUB_PACKAGED_OUTPUT` to the exact Electron Builder output directory
   name under `apps/desktop/dist` (for example, `win-unpacked` on Windows x64).
   The smoke rejects a missing handoff or an output created before that build.
-- `npm run typecheck:packages` type-checks `packages/protocol-client` and
-  `packages/protocol` (it needs `npm ci --prefix packages/protocol-client`).
+- `npm run typecheck:packages` type-checks `packages/protocol-client`,
+  `packages/protocol`, and `packages/workflows` (it needs root and
+  `packages/protocol-client` dependencies installed, e.g. `npm run setup`).
 - `npm run test:bench-tools` runs the two terminal-bench harness suites for
   the Rust core (`benchmarks/terminal-bench-2.1/harness/anthropic_oauth_preflight_rust.test.mjs`
   and `prebake-rust.test.mjs`); the release gate core-real job runs the same two.

@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // Prints, as `name=value` lines (GitHub's output file format): core, core_scope (all | packages | none), core_packages,
-// core_archive_args, core_filter, core_features, core_pg, core_pg_matrix, core_pg_macos_profiles, core_entry,
+// core_archive_args, core_filter, core_features, core_pg, core_pg_matrix, core_pg_macos, core_pg_macos_profiles, core_entry,
 // core_tests, core_build, easyhubd_linux, easyhubd_windows, easyhubd_matrix_linux, easyhubd_matrix_windows, test_matrix_linux,
-// core_systems, core_macos, core_windows, windows_build, build_matrix_linux, core_real_matrix,
-// lint_matrix, core_doctests, core_daemon, store_key_<program>.
+// test_matrix_macos, core_systems, core_macos, core_windows, windows_build, build_matrix_linux, build_matrix_macos,
+// core_real_matrix, lint_matrix, core_doctests, core_daemon, store_key_<program>.
 //
 // --all is the full gate (every crate, three systems); without it a push or a pull request (the crates the change can affect,
 // Linux). --shipped is a release commit whose base passed the full gate: core-real on the three systems and no crate. Also store_key_<program>: the content key of each program a job keeps in its store (STORES).
@@ -23,12 +23,15 @@ import { buildScriptReads, isCoreInput, reachesOf, REVIEWED } from './core-input
 // names a smaller share of its own (`testsPerLeg`).
 export const TESTS_PER_LEG = 4000;
 
-// The systems the product ships on, one build job and its test legs each (Linux), or one combined build-and-test job
-// (macOS and Windows). `nextest` is the name get.nexte.st serves the prebuilt binary under. Linux arm64 and macOS x64
-// are built by easyhubd-build.yml and not tested natively: the code that depends on the architecture is seven files
-// (cfg(target_arch)), none of it a behaviour the x64/arm64 pair of these three systems does not run.
+// The systems the product ships on, one build job and its test legs each (Linux and macOS), or one combined
+// build-and-test job (Windows). `nextest` is the name get.nexte.st serves the prebuilt binary under. Linux arm64 and
+// macOS x64 are built by easyhubd-build.yml and not tested natively: the code that depends on the architecture is seven
+// files (cfg(target_arch)), none of it a behaviour the x64/arm64 pair of these three systems does not run.
 // Linux takes 3,000 a leg and up to six: its legs end a push's run, each pays about a minute of setup, and four legs of 19,085
 // tests ran partitions of 116-199 s (run 45068609184), so six bring the slowest near two minutes of tests beside that minute.
+// macOS takes 4,000 a leg and up to three: a hosted macos-15 runner is scarce (see below), so every extra leg is another
+// acquisition and another 1.6 GB archive download; three legs of the 22,425-test full gate take about 7,475 tests each and
+// bring the test tail below the archive build.
 export const SYSTEMS = [
   // The Linux archive is built in the project's own PC's Ubuntu 22.04 (WSL: the hosted runner's release, so its glibc, and its
   // checkout path /home/runner/work/easyhub/easyhub). This is the archive of every push and pull request of the repository.
@@ -43,17 +46,19 @@ export const SYSTEMS = [
     maxLegs: 6,
     testsPerLeg: 3000,
   },
-  // macOS builds and tests in one job (release-gate.yml core-tests-macos), which has no archive legs here (no `maxLegs`):
-  // on the project's own M4 (`easyhub-m4-build` via `macos_gate`) while it is on, or on hosted `macos-15` otherwise.
-  // Hosted `macos-15` runners face global ARM64 capacity constraints with a ~15-minute unacquired cancellation timeout;
-  // consolidating build, listing, tests, pg profiles and hand-off into one runner eliminates 4 runner re-acquisitions and
-  // 1.6 GB archive round-trips (which failed run 47899130122 after a 43-minute build).
+  // macOS builds its archive once (release-gate.yml core-build-macos) and runs three parallel test legs from it
+  // (core-tests-macos), plus core-pg-macos for the listing, Postgres profiles and hand-off. The build, the Postgres job
+  // and the single test leg of the project's own M4 run on `easyhub-m4-build` while it is on, or on hosted `macos-15`
+  // otherwise; hosted `macos-15` runners face global ARM64 capacity constraints with a ~15-minute unacquired cancellation
+  // timeout, so the legs are capped at three rather than Linux's six.
   {
     os: 'macos',
     runner: 'macos-15',
     buildRunner: 'easyhub-m4-build',
+    testRunner: 'easyhub-m4-build',
     nextest: 'mac',
     exe: '',
+    maxLegs: 3,
   },
   // Windows builds and tests in one job (release-gate.yml core-tests-windows), which has no legs here (no `maxLegs`): on the
   // project's own PC (`easyhub-pc`; `easyhub-pc2` stays free for easyhubd-build), with the PC off on the hosted runner. The
@@ -299,7 +304,7 @@ function affectedPackages({ crates, byName, direct, propagate }) {
 
 // The #[ignore]d tests that need a Postgres runtime run from the core test build; a profile whose package is not in the build
 // has nothing to run, and `--no-tests=fail` would fail it. Linux always, one leg per profile; macOS in the full gate (`all`),
-// both profiles inside Wave-3 `core-tests-macos` directly from its in-place build.
+// both profiles inside `core-pg-macos` from the archive `core-build-macos` made.
 function pgProfilesOf(selected) {
   return PG_PROFILES.filter((profile) => selected.some((crate) => crate.name === profile.package)).map(
     (profile) => profile.name
@@ -311,9 +316,10 @@ const DOCTEST_DIRS = JSON.parse(
   readFileSync(new URL('./coverage/plan.json', import.meta.url), 'utf8')
 ).rust.doctests.map((entry) => entry.manifestDir);
 
-// Where the macOS jobs run while the project's own Mac is on (otherwise hosted `macos-15`): `macos_gate` runs the single
-// build-and-test job (`core-tests-macos`), and `macos_side` runs Wave-1 `runtime-macos` and Wave-2 `core-lint-macos`.
-// Signing and packaging run on hosted runners only (release.yml, server-cores-build.yml, mobile-ios.yml).
+// Where the macOS jobs run while the project's own Mac is on (otherwise hosted `macos-15`): `macos_gate` runs the jobs
+// that read or build the archive (`core-build-macos`, `core-pg-macos`, and the single M4 leg of `core-tests-macos`), and
+// `macos_side` runs Wave-1 `runtime-macos` and Wave-2 `core-lint-macos`. Signing and packaging run on hosted runners only
+// (release.yml, server-cores-build.yml, mobile-ios.yml).
 const OWN_MACS = { macos_gate: 'easyhub-m4-build', macos_side: 'easyhub-m4-build2' };
 
 // core-real's systems, with the target of the shipped easyhubd the release's call boots (release.yml `easyhubd`).
@@ -594,6 +600,7 @@ export function selectCore({
     core_macos: scope !== 'none' && systems.includes('macos'),
     core_windows: scope !== 'none' && systems.includes('windows'),
     build_matrix_linux: JSON.stringify({ include: build.linux }),
+    build_matrix_macos: JSON.stringify({ include: build.macos }),
     core_real_matrix: JSON.stringify({ include: real }),
     lint_matrix: JSON.stringify({ include: lint }),
     core_doctests: JSON.stringify(doctests),
@@ -606,6 +613,7 @@ export function selectCore({
     core_features: features,
     core_pg: pgMatrix.length > 0,
     core_pg_matrix: JSON.stringify({ include: pgMatrix }),
+    core_pg_macos: pgMacos.length > 0,
     core_pg_macos_profiles: JSON.stringify(pgMacos),
     core_entry: entry,
     core_tests: tests,
@@ -615,6 +623,7 @@ export function selectCore({
     easyhubd_matrix_linux: JSON.stringify({ include: easyhubdLinuxMatrix }),
     easyhubd_matrix_windows: JSON.stringify({ include: easyhubdWindowsMatrix }),
     test_matrix_linux: JSON.stringify({ include: test.linux }),
+    test_matrix_macos: JSON.stringify({ include: test.macos }),
     ...Object.fromEntries(
       Object.entries(OWN_MACS).map(([output, runner]) => [output, ownMachines.includes(runner) ? runner : 'macos-15'])
     ),

@@ -488,7 +488,7 @@
       ]
     },
     {
-      "id": "macos/core-tests/1of1",
+      "id": "macos/core-tests/1of3",
       "os": "macos",
       "workflow": "release-gate.yml",
       "job": "core-tests-macos",
@@ -496,7 +496,39 @@
         {
           "id": "ci",
           "producer": "nextest"
-        },
+        }
+      ]
+    },
+    {
+      "id": "macos/core-tests/2of3",
+      "os": "macos",
+      "workflow": "release-gate.yml",
+      "job": "core-tests-macos",
+      "slots": [
+        {
+          "id": "ci",
+          "producer": "nextest"
+        }
+      ]
+    },
+    {
+      "id": "macos/core-tests/3of3",
+      "os": "macos",
+      "workflow": "release-gate.yml",
+      "job": "core-tests-macos",
+      "slots": [
+        {
+          "id": "ci",
+          "producer": "nextest"
+        }
+      ]
+    },
+    {
+      "id": "macos/core-pg/1of1",
+      "os": "macos",
+      "workflow": "release-gate.yml",
+      "job": "core-pg-macos",
+      "slots": [
         {
           "id": "services-pg",
           "producer": "nextest"
@@ -595,7 +627,7 @@
       "id": "macos/core-list/1of1",
       "os": "macos",
       "workflow": "release-gate.yml",
-      "job": "core-tests-macos"
+      "job": "core-pg-macos"
     },
     {
       "id": "windows/core-list/1of1",
@@ -1394,11 +1426,15 @@
         "name": "macos",
         "os": "macos",
         "listLeg": "macos/core-list/1of1",
-        "testLegs": ["macos/core-tests/1of1#ci"],
+        "testLegs": [
+          "macos/core-tests/1of3#ci",
+          "macos/core-tests/2of3#ci",
+          "macos/core-tests/3of3#ci"
+        ],
         "profileLegs": {
-          "pg": ["macos/core-tests/1of1#pg"],
-          "services-pg": ["macos/core-tests/1of1#services-pg"],
-          "handoff": ["macos/core-tests/1of1#handoff"]
+          "pg": ["macos/core-pg/1of1#pg"],
+          "services-pg": ["macos/core-pg/1of1#services-pg"],
+          "handoff": ["macos/core-pg/1of1#handoff"]
         }
       },
       {
@@ -1520,8 +1556,10 @@
   "dynamicMatrixJobs": [
     "runtime",
     "core-tests-linux",
+    "core-tests-macos",
     "core-pg",
     "core-build-linux",
+    "core-build-macos",
     "easyhubd-linux",
     "easyhubd-windows",
     "core-lint",
@@ -1711,7 +1749,7 @@
         "commands": [
           "node scripts/ci/coverage/cli.mjs reconcile --root . --manifest coverage/manifest.json --evidence evidence --rust-lists rust-lists --sha \"$EXPECTED_SHA\" --run-id \"$GITHUB_RUN_ID\" --attempt \"$GITHUB_RUN_ATTEMPT\" --repository \"$GITHUB_REPOSITORY\" --workflow \"$GITHUB_WORKFLOW_REF\""
         ],
-        "digest": "d81556def81500d4c225a54d205605082891be8fe560cc8d29f30d0c5e58b11e"
+        "digest": "4b40d148e2365820723d2ad4064bd53203c7084a66b32e00796f44058c0de180"
       },
       "release.yml#prepared-runtime-join": {
         "if": "",
