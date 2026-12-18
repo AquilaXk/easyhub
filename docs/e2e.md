@@ -79,7 +79,7 @@ migration needs.
 | -------------- | ----------------------------------- | -------------------------------------------------------------------------------------- |
 | `shell`        | B1, W1, A1, W2, W3, W4, SET1        | all migrated                                                                           |
 | `sessions`     | S1, S2, S3, C1, GS1                 | all migrated; each uses the loopback fake provider                                     |
-| `bots`         | SW1, SW2, SW3, SCH1                 | scaffolded; later rows reuse the bots of earlier ones                                  |
+| `bots`         | SW1, SW2, SW3, SCH1                 | all migrated; later rows reuse the bots of earlier ones                                |
 | `workspace`    | E1, T1, G1, GH1, O1                 | E1, T1, G1, GH1, O1 migrated; all use the git workspace fixture                        |
 | `integrations` | WH1, R1, BR1, CT1, IMG1             | scaffolded; CT1 is tagged `os-surface`                                                 |
 | `persistence`  | P1                                  | scaffolded; quits and relaunches on the same profile                                   |
@@ -150,8 +150,8 @@ node scripts/e2e/driver.mjs
 ```
 
 Expected: the dry run ends with `dry run: ok`; the run lists `B1`, `A1`, `S1`, `S2`, `S3`, `W1`, `W2`, `W3`, `W4`,
-`C1`, `E1`, `T1`, `G1`, `GH1`, `GS1`, `O1` and `SET1` as `pass`, the other 10 rows as `skipped`, prints
-`pass=17 fail=0 skipped=10 total=27`, and exits 0.
+`C1`, `SW1`, `SW2`, `SW3`, `E1`, `T1`, `G1`, `GH1`, `GS1`, `SCH1`, `O1` and `SET1` as `pass`, the other 6 rows as
+`skipped`, prints `pass=21 fail=0 skipped=6 total=27`, and exits 0.
 
 Evidence to bring back, all under `C:\temp\easyhub-e2e\apps\desktop\test-results\`:
 
@@ -164,7 +164,7 @@ are the documented local routes of the build scripts, but they have not been run
 
 ## Not covered yet
 
-- 10 of the 27 rows are scaffolds. Each is a `test.fixme` that names its pattern, stubs and fixtures.
+- 6 of the 27 rows are scaffolds. Each is a `test.fixme` that names its pattern, stubs and fixtures.
 - The launch fixture starts `scripts/fake-openai-compat-server.mjs` on a free loopback port and registers it as a keyless
-  custom provider; the `sessions` group uses it, and the other `model`-tagged rows still need their own stubs.
+  custom provider; the `sessions` and `bots` groups use it, and the other `model`-tagged rows still need their own stubs.
 - `os-surface` rows (CT1, the Office viewer half of O1) assert the renderer side only.
