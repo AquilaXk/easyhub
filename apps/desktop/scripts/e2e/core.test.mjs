@@ -237,21 +237,21 @@ test('testStatus maps Playwright records to pass, fail or skipped, and a flaky t
 });
 
 test('summarizeReport counts rows by their [ID] title and ignores specs without one', () => {
-  const report = reportOf([['B1', 'pass'], ['W1', 'pass'], ['S1', 'skipped'], ['S2', 'fail']]);
+  const report = reportOf([['B1', 'pass'], ['W1', 'pass'], ['P1', 'skipped'], ['IMG1', 'fail']]);
   report.suites[0].specs.push({ title: 'no row id here', tests: [{ status: 'expected', results: [{ status: 'passed' }] }] });
   assert.deepEqual(summarizeReport(report), {
     counts: { pass: 2, fail: 1, skipped: 1, total: 4 },
-    rows: { B1: 'pass', W1: 'pass', S1: 'skipped', S2: 'fail' },
+    rows: { B1: 'pass', W1: 'pass', P1: 'skipped', IMG1: 'fail' },
   });
 });
 
 test('runVerdict passes a run whose selected migrated rows passed and whose scaffolded rows are skipped', () => {
-  const summary = summarizeReport(reportOf([['B1', 'pass'], ['W1', 'pass'], ['E1', 'pass'], ['S1', 'skipped']]));
-  assert.deepEqual(runVerdict(summary, ['B1', 'W1', 'E1', 'S1']), { ok: true, reasons: [] });
+  const summary = summarizeReport(reportOf([['B1', 'pass'], ['W1', 'pass'], ['E1', 'pass'], ['P1', 'skipped']]));
+  assert.deepEqual(runVerdict(summary, ['B1', 'W1', 'E1', 'P1']), { ok: true, reasons: [] });
 });
 
 test('runVerdict fails on zero passes, on a failed row, on a skipped migrated row and on a row missing from the report', () => {
-  assert.match(runVerdict(summarizeReport(reportOf([['S1', 'skipped']])), ['S1']).reasons.join('; '), /no row passed/);
+  assert.match(runVerdict(summarizeReport(reportOf([['P1', 'skipped']])), ['P1']).reasons.join('; '), /no row passed/);
   assert.match(runVerdict(summarizeReport(reportOf([['B1', 'pass'], ['W1', 'fail']])), ['B1', 'W1']).reasons.join('; '), /1 row\(s\) failed: W1/);
   assert.match(runVerdict(summarizeReport(reportOf([['B1', 'pass'], ['E1', 'skipped']])), ['B1', 'E1']).reasons.join('; '), /migrated row E1 was skipped/);
   assert.match(runVerdict(summarizeReport(reportOf([['B1', 'pass']])), ['B1', 'W1']).reasons.join('; '), /row W1 is not in the report/);

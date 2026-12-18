@@ -2079,7 +2079,16 @@ impl SessionDirectory {
 
     /// The first prompt of a started thread, as `turn/start`; the turn's answer. A first prompt the session refuses leaves no
     /// thread behind.
-    pub(super) async fn first_turn(&self, handle: &Arc<SessionHandle>, req: &CoreRequest, input: TurnInput) -> Result<Option<Value>, CoreError> {
+    pub(super) async fn first_turn(&self, handle: &Arc<SessionHandle>, req: &CoreRequest, mut input: TurnInput) -> Result<Option<Value>, CoreError> {
+        // A new task that starts as a Goal: the goal command creates the Goal and its continuation drives the
+        // first turn, so the bootstrap prompt never reaches the transcript.
+        if let Some(command) = input.options.as_mut().and_then(|options| options.goal_command.take()) {
+            if let Err(error) = self.inner.deps.goals.goal_control(&handle.id, Value::String(command)).await {
+                let _ = super::delete::delete_session(&self.inner, handle.id.as_str(), None).await;
+                return Err(easyhub_core_base::support::failed("session", error.to_string()));
+            }
+            return Ok(None);
+        }
         let started = handle
             .request(CoreRequest {
                 method: Method("turn/start"),

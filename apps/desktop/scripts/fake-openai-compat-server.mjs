@@ -115,5 +115,7 @@ const server = createServer(async (request, response) => {
   response.end(JSON.stringify({ error: { message: `no route ${request.method} ${url.pathname}` } }));
 });
 server.listen(port, '127.0.0.1', () => {
-  console.log(`fake-openai-compat listening on http://127.0.0.1:${port}/v1 model=${MODEL}`);
+  const address = server.address();
+  const bound = typeof address === 'object' && address ? address.port : port;
+  console.log(`fake-openai-compat listening on http://127.0.0.1:${bound}/v1 model=${MODEL}`);
 });

@@ -13,7 +13,7 @@ lane never opens a window. The driver's own unit tests (`apps/desktop/scripts/e2
 | --------------------------------- | -------------------------------------------------------------------------------------------------- |
 | `playwright.config.ts`            | Test directory, timeouts, one worker, output in `test-results/pw`                                  |
 | `tests/e2e/*.e2e.ts`              | One spec file per group; one test per matrix row, titled `[ID] ...`                                |
-| `tests/e2e/fixtures/app.ts`       | Launch fixture: profile, core, window, ready signal, trace chunk and screenshot of a failed test   |
+| `tests/e2e/fixtures/app.ts`       | Launch fixture: profile, core, loopback fake provider, window, ready signal, trace chunk and failure screenshot |
 | `tests/e2e/helpers/`              | Page helpers (`openRailView`, `waitForShell`) and the native dialog stub                           |
 | `scripts/e2e/matrix.mjs`          | The 27 rows: group, state, tags, pattern, stubs, fixtures. The only list of what exists            |
 | `scripts/e2e/fixtures.mjs`        | Git workspace, canned PDF/docx/png, loopback webhook receiver and page server                      |
@@ -78,7 +78,7 @@ migration needs.
 | Group          | Rows                                | State                                                                                  |
 | -------------- | ----------------------------------- | -------------------------------------------------------------------------------------- |
 | `shell`        | B1, W1, A1, W2, W3, W4, SET1        | all migrated                                                                           |
-| `sessions`     | S1, S2, S3, C1, GS1                 | scaffolded; each needs a model provider, a local fake provider server stands in        |
+| `sessions`     | S1, S2, S3, C1, GS1                 | all migrated; each uses the loopback fake provider                                     |
 | `bots`         | SW1, SW2, SW3, SCH1                 | scaffolded; later rows reuse the bots of earlier ones                                  |
 | `workspace`    | E1, T1, G1, GH1, O1                 | E1 migrated; T1, G1, GH1, O1 scaffolded; all use the git workspace fixture             |
 | `integrations` | WH1, R1, BR1, CT1, IMG1             | scaffolded; CT1 is tagged `os-surface`                                                 |
@@ -149,8 +149,9 @@ node scripts/e2e/driver.mjs --dry-run
 node scripts/e2e/driver.mjs
 ```
 
-Expected: the dry run ends with `dry run: ok`; the run lists `B1`, `A1`, `W1`, `W2`, `W3`, `W4`, `SET1` and `E1` as
-`pass`, the other 19 rows as `skipped`, prints `pass=8 fail=0 skipped=19 total=27`, and exits 0.
+Expected: the dry run ends with `dry run: ok`; the run lists `B1`, `A1`, `S1`, `S2`, `S3`, `W1`, `W2`, `W3`, `W4`,
+`C1`, `E1`, `GS1` and `SET1` as `pass`, the other 14 rows as `skipped`, prints
+`pass=13 fail=0 skipped=14 total=27`, and exits 0.
 
 Evidence to bring back, all under `C:\temp\easyhub-e2e\apps\desktop\test-results\`:
 
@@ -163,7 +164,7 @@ are the documented local routes of the build scripts, but they have not been run
 
 ## Not covered yet
 
-- 19 of the 27 rows are scaffolds. Each is a `test.fixme` that names its pattern, stubs and fixtures.
-- The fake model provider (`scripts/fake-openai-compat-server.mjs`) is not yet wired into a launch: the `sessions` group and
-  the `model`-tagged rows need it.
+- 14 of the 27 rows are scaffolds. Each is a `test.fixme` that names its pattern, stubs and fixtures.
+- The launch fixture starts `scripts/fake-openai-compat-server.mjs` on a free loopback port and registers it as a keyless
+  custom provider; the `sessions` group uses it, and the other `model`-tagged rows still need their own stubs.
 - `os-surface` rows (CT1, the Office viewer half of O1) assert the renderer side only.
