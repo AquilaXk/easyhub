@@ -126,10 +126,19 @@ fn gh_candidates() -> Vec<PathBuf> {
 pub type GhProgramResolver = Arc<dyn Fn(&InLane<MaintenanceIo>) -> String + Send + Sync>;
 
 pub fn resolve_gh_program<P: ReadProof>(proof: &P) -> String {
-    gh_candidates()
-        .into_iter()
-        .find(|path| easyhub_fsio::exists(proof, path).unwrap_or(false))
+    gh_in_path(proof)
+        .or_else(|| gh_candidates().into_iter().find(|path| easyhub_fsio::exists(proof, path).unwrap_or(false)))
         .map_or_else(|| "gh".to_owned(), |path| path.to_string_lossy().into_owned())
+}
+
+/// `gh` on PATH first: a caller that puts another `gh` ahead of the system installs gets that one.
+fn gh_in_path<P: ReadProof>(proof: &P) -> Option<PathBuf> {
+    let name = if cfg!(windows) { "gh.exe" } else { "gh" };
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(name))
+        .find(|candidate| easyhub_fsio::exists(proof, candidate).unwrap_or(false))
 }
 
 pub struct ProcessGh {

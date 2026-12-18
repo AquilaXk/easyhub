@@ -190,6 +190,10 @@ fn reads_login_shell(platform: &str, started_from_terminal: bool) -> bool {
 fn adopt_login_shell_environment(started_from_terminal: bool) {
     use easyhub_core_domains::domains::desktop_residual::host_platform;
     use easyhub_core_domains::domains::desktop_residual_b as residual;
+    // An isolated test profile supplies its own environment; reading the user's login shell would replace PATH.
+    if matches!(std::env::var("EASYHUB_DISABLE_LOGIN_SHELL_ENV").as_deref(), Ok("1")) {
+        return;
+    }
     let platform = host_platform();
     if !reads_login_shell(platform, started_from_terminal) {
         return;

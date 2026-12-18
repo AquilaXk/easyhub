@@ -35,6 +35,8 @@ export async function createE2eProfile({ mode, core, parent = process.env, paren
   await seedReadyConfig(env.EASYHUB_DATA_DIR, { skipOnboarding: true });
   await writeFile(env.EASYHUB_PROJECTS_FILE, '{}\n');
   env.EASYHUB_RELAY_URL = relay;
+  // Keep the fixture-built launch environment: the user's login shell PATH and exported secrets must not enter a test.
+  env.EASYHUB_DISABLE_LOGIN_SHELL_ENV = '1';
   if (mode === 'unpackaged') {
     const { stagedExe } = await stageInstanceCore({ sourceExe: core, instanceDir: profile });
     env.EASYHUBD_BIN = stagedExe;

@@ -135,6 +135,9 @@ export function initializePostLockBootstrap(executableSuffix: string): PostLockB
 export function adoptLoginShellEnvironment(
   writeBootDiagnostic: (event: string, data: Record<string, unknown>) => void
 ): Promise<void> {
+  // An isolated test profile supplies its own environment; reading the user's login shell would replace PATH and
+  // import shell-exported secrets into the launch.
+  if (process.env.EASYHUB_DISABLE_LOGIN_SHELL_ENV === '1') return Promise.resolve();
   const startedAt = Date.now();
   return readLoginShellEnvironment().then(({ environment, failures }) => {
     const overrides = environment ? loginShellOverrides(process.env, environment) : {};

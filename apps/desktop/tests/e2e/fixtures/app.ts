@@ -134,7 +134,10 @@ function stringEnv(env: Record<string, string | undefined>): Record<string, stri
   return Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
 }
 
-async function launchApp(mode: E2eMode): Promise<LaunchedApp & { dispose: () => Promise<void> }> {
+async function launchApp(
+  mode: E2eMode,
+  extraEnv: Record<string, string> = {}
+): Promise<LaunchedApp & { dispose: () => Promise<void> }> {
   const fakeProvider = await startFakeProvider();
   let disposeProfile: (() => Promise<void>) | null = null;
   try {
@@ -149,7 +152,7 @@ async function launchApp(mode: E2eMode): Promise<LaunchedApp & { dispose: () => 
       executablePath: spec.executablePath,
       args: spec.args,
       cwd: spec.cwd,
-      env: stringEnv(profile.env),
+      env: stringEnv({ ...profile.env, ...extraEnv }),
       timeout: LAUNCH_TIMEOUT_MS,
     });
     await app.context().tracing.start({ screenshots: true, snapshots: true });
@@ -192,7 +195,7 @@ interface ActiveGroup {
 
 interface LaunchState {
   current: ActiveGroup | null;
-  ensure(file: string): Promise<ActiveGroup>;
+  ensure(file: string, extraEnv: Record<string, string>): Promise<ActiveGroup>;
 }
 
 async function closeGroup(group: ActiveGroup | null): Promise<void> {
@@ -212,20 +215,29 @@ interface TestFixtures {
 
 interface WorkerFixtures {
   launchState: LaunchState;
+  /** Extra environment variables merged over the isolated profile's launch environment. */
+  launchEnv: Record<string, string>;
 }
 
 export const test = base.extend<TestFixtures, WorkerFixtures>({
+  launchEnv: [
+    async ({}, use) => {
+      await use({});
+    },
+    { scope: 'worker' },
+  ],
+
   // One app launch per group file. A worker process can carry several files, so each file change retires the
   // previous launch (app, profile and fake provider) before starting the next group's.
   launchState: [
     async ({}, use) => {
       const state: LaunchState = {
         current: null,
-        async ensure(file: string) {
+        async ensure(file: string, extraEnv: Record<string, string>) {
           if (state.current?.file === file) return state.current;
           await closeGroup(state.current);
           state.current = null;
-          const { dispose, ...launched } = await launchApp(readMode());
+          const { dispose, ...launched } = await launchApp(readMode(), extraEnv);
           state.current = { file, launch: { ...launched, dispose } };
           return state.current;
         },
@@ -237,8 +249,8 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
     { scope: 'worker', timeout: LAUNCH_TIMEOUT_MS + 60_000 },
   ],
 
-  group: async ({ launchState }, use, testInfo) => {
-    await use(await launchState.ensure(testInfo.file));
+  group: async ({ launchState, launchEnv }, use, testInfo) => {
+    await use(await launchState.ensure(testInfo.file, launchEnv));
   },
 
   launched: async ({ group }, use) => {
