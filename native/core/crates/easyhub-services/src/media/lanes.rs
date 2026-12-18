@@ -398,6 +398,9 @@ impl MediaLanes {
             if kind_name != "image" {
                 return Err(media_error(format!("{} does not support {kind_name}", custom.id), "MEDIA_KIND_UNSUPPORTED", 400));
             }
+            if let Some(reason) = custom.config_error.as_deref() {
+                return Err(media_error(reason, super::custom_media::CUSTOM_CONFIG_INVALID, 400));
+            }
             if !custom.authenticated {
                 return Err(media_error(super::custom_media::CUSTOM_UNAVAILABLE_REASON, "MEDIA_LANE_UNAUTHENTICATED", 400));
             }

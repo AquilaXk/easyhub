@@ -7259,6 +7259,7 @@
   "Download update": "업데이트 다운로드",
   "Unsigned macOS builds update from the releases page.": "서명되지 않은 macOS 빌드는 릴리스 페이지에서 업데이트합니다.",
   "Media URLs must use HTTP or HTTPS.": "미디어 URL은 HTTP 또는 HTTPS를 사용해야 합니다.",
+  "Media URLs must use HTTPS for public addresses. Use HTTPS, or a loopback or local network address for a local server.": "공개 주소의 미디어 URL은 HTTPS를 사용해야 합니다. HTTPS를 사용하거나 로컬 서버에는 루프백 또는 로컬 네트워크 주소를 사용하세요.",
   "Plain HTTP sends prompts, reference images, and the API key without encryption. Use HTTPS for remote endpoints.": "암호화되지 않은 HTTP는 프롬프트, 참조 이미지, API 키를 암호화하지 않고 전송합니다. 원격 엔드포인트에는 HTTPS를 사용하세요.",
   "It is set as the default generator for {{kinds}}. Deleting it clears that default to Auto.": "{{kinds}}의 기본 생성기로 설정되어 있습니다. 삭제하면 해당 기본값이 자동으로 초기화됩니다.",
   "Default generator for {{kinds}} cleared to Auto.": "{{kinds}}의 기본 생성기를 자동으로 초기화했습니다.",

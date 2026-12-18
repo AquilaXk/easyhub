@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use easyhub_ai::providers::custom::config::PUBLIC_MEDIA_HTTPS_MESSAGE;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -552,6 +553,28 @@ async fn a_custom_media_lane_lists_resolves_and_generates_with_its_own_key_and_h
         assert_eq!(url, "https://images.example.test/v1/images/edits");
         assert!(body["images"][0]["image_url"].as_str().unwrap_or_default().starts_with("data:image/png;base64,"));
     }
+}
+
+#[tokio::test]
+async fn a_stored_custom_media_lane_with_public_plain_http_fails_closed_with_the_clear_error() {
+    let id = "custom-11111111-2222-4333-8444-555555555560";
+    let provider = image_provider(id, "none", "https://images.example.test/v1", json!({ "imageGenerationBaseURL": "http://images.example.test/v1" }));
+    let (generator, http, _data) = custom_rig(provider);
+
+    let lanes = generator.lanes().await;
+    let lane = lanes.as_array().unwrap().iter().find(|lane| lane["id"] == json!(id)).expect("stored lane stays listed as unavailable");
+    assert_eq!(lane["authenticated"], json!(false));
+    assert_eq!(lane["unavailableReason"], json!(PUBLIC_MEDIA_HTTPS_MESSAGE));
+    assert_eq!(lane["image"], Value::Null);
+
+    let failure = generator.resolve(id, "image", "").await.unwrap_err();
+    assert_eq!((failure.message.as_str(), failure.code.as_deref()), (PUBLIC_MEDIA_HTTPS_MESSAGE, Some("MEDIA_CONFIG_INVALID")));
+
+    let mut req = request(id, "image", "img-1", "");
+    req.references.clear();
+    let failure = generator.generate(req).await.unwrap_err();
+    assert_eq!((failure.message.as_str(), failure.code.as_deref()), (PUBLIC_MEDIA_HTTPS_MESSAGE, Some("MEDIA_CONFIG_INVALID")));
+    assert!(http.calls.lock().unwrap().is_empty(), "nothing is sent for a blocked stored media endpoint");
 }
 
 #[tokio::test]

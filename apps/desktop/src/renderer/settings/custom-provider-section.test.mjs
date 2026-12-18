@@ -1417,6 +1417,72 @@ test('media settings accept a non-loopback HTTP URL and warn about it', async (t
   assert.deepEqual(lastSave(calls).media, { imageGenerationBaseURL: 'http://192.168.1.20:7860/v1' });
 });
 
+test('media settings block a public HTTP URL with a localized error and allow HTTPS', async (t) => {
+  const calls = [];
+  const { render } = mount(t, {
+    calls,
+    handlers: { saveCustomProvider: (input) => input },
+  });
+  await render();
+  await click(button('Edit'));
+  await act(async () => document.querySelector('input[aria-label="Use for image generation"]').click());
+  const input = field('Image generation base URL');
+  await type(input, 'http://images.example.com/v1');
+  assert.equal(input.getAttribute('aria-invalid'), 'true');
+  assert.match(customForm().textContent, /Media URLs must use HTTPS for public addresses\./);
+  await submit();
+  assert.equal(
+    calls.some((call) => call.capability === 'saveCustomProvider'),
+    false
+  );
+  assert.match(customForm().textContent, /Media URLs must use HTTPS for public addresses\./);
+  await type(input, 'https://images.example.com/v1');
+  assert.equal(input.getAttribute('aria-invalid'), null);
+  assert.doesNotMatch(customForm().textContent, /Media URLs must use HTTPS/);
+  await submit();
+  assert.deepEqual(lastSave(calls).media, { imageGenerationBaseURL: 'https://images.example.com/v1' });
+});
+
+test('media settings block a public HTTP edit URL', async (t) => {
+  const calls = [];
+  const { render } = mount(t, {
+    calls,
+    handlers: { saveCustomProvider: (input) => input },
+  });
+  await render();
+  await click(button('Edit'));
+  await act(async () => document.querySelector('input[aria-label="Use for image generation"]').click());
+  const input = field('Image edit base URL');
+  await type(input, 'http://8.8.8.8/edits');
+  assert.equal(input.getAttribute('aria-invalid'), 'true');
+  assert.match(customForm().textContent, /Media URLs must use HTTPS for public addresses\./);
+  await submit();
+  assert.equal(
+    calls.some((call) => call.capability === 'saveCustomProvider'),
+    false
+  );
+});
+
+test('media settings block public IP HTTP URLs outside private ranges', async (t) => {
+  const calls = [];
+  const { render } = mount(t, {
+    calls,
+    handlers: { saveCustomProvider: (input) => input },
+  });
+  await render();
+  await click(button('Edit'));
+  await act(async () => document.querySelector('input[aria-label="Use for image generation"]').click());
+  const input = field('Image generation base URL');
+  await type(input, 'http://172.32.0.1/v1');
+  assert.equal(input.getAttribute('aria-invalid'), 'true');
+  assert.match(customForm().textContent, /Media URLs must use HTTPS for public addresses\./);
+  await submit();
+  assert.equal(
+    calls.some((call) => call.capability === 'saveCustomProvider'),
+    false
+  );
+});
+
 test('media settings refuse a non-HTTP media URL', async (t) => {
   const calls = [];
   const { render } = mount(t, {

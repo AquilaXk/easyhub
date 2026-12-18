@@ -7480,6 +7480,7 @@
   "Download update": "Скачать обновление",
   "Unsigned macOS builds update from the releases page.": "Неподписанные сборки macOS обновляются со страницы релизов.",
   "Media URLs must use HTTP or HTTPS.": "URL медиа должны использовать HTTP или HTTPS.",
+  "Media URLs must use HTTPS for public addresses. Use HTTPS, or a loopback or local network address for a local server.": "URL медиа для публичных адресов должны использовать HTTPS. Используйте HTTPS или адрес loopback либо локальной сети для локального сервера.",
   "Plain HTTP sends prompts, reference images, and the API key without encryption. Use HTTPS for remote endpoints.": "Незашифрованный HTTP передаёт запросы, референсные изображения и API-ключ без шифрования. Используйте HTTPS для удалённых эндпоинтов.",
   "It is set as the default generator for {{kinds}}. Deleting it clears that default to Auto.": "Он выбран генератором по умолчанию для {{kinds}}. При удалении этот параметр вернётся к Авто.",
   "Default generator for {{kinds}} cleared to Auto.": "Генератор по умолчанию для {{kinds}} сброшен на Авто.",

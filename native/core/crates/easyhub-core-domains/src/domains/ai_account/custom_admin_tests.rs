@@ -535,6 +535,49 @@ async fn media_and_image_generation_override_survive_edits_and_clear_explicitly(
     assert!(row["modelOverrides"]["img-1"].get("supportsImageGeneration").is_none());
 }
 
+#[tokio::test]
+async fn public_plain_http_media_endpoints_are_refused_on_save() {
+    let w = world(HashMap::new()).await;
+    let failure = w
+        .admin
+        .save(
+            json!({
+                "schemaVersion": 2,
+                "name": "Images",
+                "protocol": "openai-chat",
+                "baseURL": "http://localhost:1/v1",
+                "auth": "none",
+                "media": { "imageGenerationBaseURL": "http://images.example.com/v1" },
+                "modelOverrides": { "img-1": { "supportsImageGeneration": true } }
+            }),
+            0,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        failure.message(),
+        "[custom-provider] media.imageGenerationBaseURL must use HTTPS for public addresses; use HTTPS, or a loopback or local network address for a local server"
+    );
+
+    let saved = w
+        .admin
+        .save(
+            json!({
+                "schemaVersion": 2,
+                "name": "Lan Images",
+                "protocol": "openai-chat",
+                "baseURL": "http://localhost:1/v1",
+                "auth": "none",
+                "media": { "imageGenerationBaseURL": "http://192.168.1.20:7860/v1" },
+                "modelOverrides": { "img-1": { "supportsImageGeneration": true } }
+            }),
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved["media"], json!({ "imageGenerationBaseURL": "http://192.168.1.20:7860/v1" }));
+}
+
 struct IdleKeychain;
 
 #[async_trait]

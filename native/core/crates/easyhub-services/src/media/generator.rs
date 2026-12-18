@@ -372,6 +372,9 @@ impl MediaGenerator for StudioGenerator {
                 let Some(lane) = parts.accounts.custom_media_lanes().await.into_iter().find(|lane| lane.id == other) else {
                     return Err(MediaFailure::new(format!("lane \"{other}\" has no adapter"), "MEDIA_LANE_UNKNOWN"));
                 };
+                if let Some(reason) = lane.config_error.clone() {
+                    return Err(MediaFailure::new(reason, custom_media::CUSTOM_CONFIG_INVALID));
+                }
                 let token = if lane.keyless {
                     None
                 } else {

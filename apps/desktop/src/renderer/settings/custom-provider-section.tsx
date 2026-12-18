@@ -141,6 +141,95 @@ function nameError(value: string): string {
 
 const API_KEY_ENV_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
+function ipv4Octets(hostname: string): number[] | null {
+  const parts = hostname.split('.');
+  if (parts.length !== 4) return null;
+  const octets = parts.map((part) => (/^\d{1,3}$/.test(part) ? Number(part) : NaN));
+  return octets.every((value) => value >= 0 && value <= 255) ? octets : null;
+}
+
+function ipv6Groups(hostname: string): number[] | null {
+  let host = hostname.toLowerCase();
+  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+  if (!host.includes(':')) return null;
+  const embedded = /(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (embedded) {
+    const octets = embedded.slice(1).map(Number);
+    if (octets.some((value) => value > 255)) return null;
+    const high = ((octets[0] << 8) | octets[1]).toString(16);
+    const low = ((octets[2] << 8) | octets[3]).toString(16);
+    host = `${host.slice(0, embedded.index)}${high}:${low}`;
+  }
+  const halves = host.split('::');
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - head.length - tail.length;
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
+  const words = [...head, ...Array.from({ length: Math.max(0, missing) }, () => '0'), ...tail];
+  if (words.length !== 8) return null;
+  const groups = words.map((word) => (/^[0-9a-f]{1,4}$/.test(word) ? Number.parseInt(word, 16) : NaN));
+  return groups.every(Number.isFinite) ? groups : null;
+}
+
+function mappedIpv4(groups: number[]): number[] | null {
+  if (!groups.slice(0, 5).every((group) => group === 0) || groups[5] !== 0xffff) return null;
+  return [groups[6] >> 8, groups[6] & 0xff, groups[7] >> 8, groups[7] & 0xff];
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, '');
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  const v4 = ipv4Octets(host);
+  if (v4) return v4[0] === 127;
+  const groups = ipv6Groups(host);
+  if (!groups) return false;
+  if (groups.slice(0, 7).every((group) => group === 0) && groups[7] === 1) return true;
+  const mapped = mappedIpv4(groups);
+  return mapped !== null && mapped[0] === 127;
+}
+
+function isPrivateIpv4(octets: number[]): boolean {
+  const [a, b, c, d] = octets;
+  return (
+    a === 10 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 100 && b >= 64 && b <= 127 && !(a === 100 && b === 100 && c === 100 && d === 200))
+  );
+}
+
+function isLanHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, '');
+  const v4 = ipv4Octets(host);
+  if (v4) return isPrivateIpv4(v4);
+  const groups = ipv6Groups(host);
+  if (!groups) return false;
+  const mapped = mappedIpv4(groups);
+  if (mapped) return isPrivateIpv4(mapped);
+  return (groups[0] & 0xfe00) === 0xfc00;
+}
+
+function mediaURLProblem(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  let parsed: URL | null = null;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    // Reported below.
+  }
+  if (!parsed || (parsed.protocol !== 'https:' && parsed.protocol !== 'http:')) {
+    return t('Media URLs must use HTTP or HTTPS.');
+  }
+  if (parsed.protocol === 'http:' && !isLoopbackHostname(parsed.hostname) && !isLanHostname(parsed.hostname)) {
+    return t(
+      'Media URLs must use HTTPS for public addresses. Use HTTPS, or a loopback or local network address for a local server.'
+    );
+  }
+  return '';
+}
+
 /** The form as the runtime's custom provider input; throws the message to
  *  show for a Base URL that is not HTTPS (or loopback HTTP) or an invalid
  *  environment variable name. */
@@ -195,20 +284,6 @@ function customProviderInput({
   if (!url || (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback))) {
     throw new Error(t('Base URL must use HTTPS (HTTP is allowed only for localhost).'));
   }
-  const mediaURLProblem = (value: string) => {
-    const trimmed = value.trim();
-    if (!trimmed) return '';
-    let parsed: URL | null = null;
-    try {
-      parsed = new URL(trimmed);
-    } catch {
-      // Reported below.
-    }
-    if (!parsed || (parsed.protocol !== 'https:' && parsed.protocol !== 'http:')) {
-      return t('Media URLs must use HTTP or HTTPS.');
-    }
-    return '';
-  };
   if (mediaEnabled) {
     const problem = mediaURLProblem(mediaGenerationURL) || mediaURLProblem(mediaEditURL);
     if (problem) throw new Error(problem);
@@ -649,6 +724,7 @@ function CustomProviderForm({
     });
   };
 
+  const mediaProblem = mediaEnabled ? mediaURLProblem(mediaGenerationURL) || mediaURLProblem(mediaEditURL) : '';
   const remoteHttpMedia =
     mediaEnabled &&
     [baseURL, mediaGenerationURL, mediaEditURL].some((value) => {
@@ -656,7 +732,7 @@ function CustomProviderForm({
       if (!trimmed) return false;
       try {
         const parsed = new URL(trimmed);
-        return parsed.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname);
+        return parsed.protocol === 'http:' && !isLoopbackHostname(parsed.hostname) && isLanHostname(parsed.hostname);
       } catch {
         // Invalid URLs are reported by validation.
         return false;
@@ -668,6 +744,7 @@ function CustomProviderForm({
   const formId = `${uid}-form`;
   const mediaGenerationId = `${uid}-media-generation`;
   const mediaEditId = `${uid}-media-edit`;
+  const mediaErrorId = `${uid}-media-error`;
   return (
     // Scrim click-to-dismiss; keyboard dismissal is the dialog's close button and Escape.
     <div className="settings-oauth-layer" {...scrimDismiss(close)}>
@@ -817,6 +894,8 @@ function CustomProviderForm({
                 disabled={disabled}
                 autoComplete="off"
                 placeholder={t('Use provider Base URL')}
+                aria-invalid={mediaProblem ? true : undefined}
+                aria-describedby={mediaProblem ? mediaErrorId : undefined}
                 onChange={(event) => {
                   setMediaGenerationURL(event.target.value);
                   changed();
@@ -830,11 +909,18 @@ function CustomProviderForm({
                 disabled={disabled}
                 autoComplete="off"
                 placeholder={t('Use image generation base URL')}
+                aria-invalid={mediaProblem ? true : undefined}
+                aria-describedby={mediaProblem ? mediaErrorId : undefined}
                 onChange={(event) => {
                   setMediaEditURL(event.target.value);
                   changed();
                 }}
               />
+              {mediaProblem && saveError !== mediaProblem && (
+                <p id={mediaErrorId} className="settings-error" role="alert">
+                  {mediaProblem}
+                </p>
+              )}
               {remoteHttpMedia && (
                 <p className="settings-custom-provider-hint" role="status">
                   {t(

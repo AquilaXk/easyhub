@@ -7321,6 +7321,7 @@
   "Download update": "Tải bản cập nhật",
   "Unsigned macOS builds update from the releases page.": "Các bản dựng macOS chưa ký được cập nhật từ trang phát hành.",
   "Media URLs must use HTTP or HTTPS.": "URL phương tiện phải dùng HTTP hoặc HTTPS.",
+  "Media URLs must use HTTPS for public addresses. Use HTTPS, or a loopback or local network address for a local server.": "URL phương tiện cho địa chỉ công khai phải dùng HTTPS. Hãy dùng HTTPS hoặc địa chỉ loopback hay mạng cục bộ cho máy chủ cục bộ.",
   "Plain HTTP sends prompts, reference images, and the API key without encryption. Use HTTPS for remote endpoints.": "HTTP không mã hóa gửi lời nhắc, ảnh tham chiếu và khóa API mà không mã hóa. Hãy dùng HTTPS cho các điểm cuối từ xa.",
   "It is set as the default generator for {{kinds}}. Deleting it clears that default to Auto.": "Nó được đặt làm trình tạo mặc định cho {{kinds}}. Khi xóa, giá trị mặc định đó sẽ chuyển về Tự động.",
   "Default generator for {{kinds}} cleared to Auto.": "Trình tạo mặc định cho {{kinds}} đã chuyển về Tự động.",

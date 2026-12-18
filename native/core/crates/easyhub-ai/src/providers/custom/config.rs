@@ -208,6 +208,17 @@ pub struct MediaEndpoints {
     pub image_edit: String,
 }
 
+/// A public plain-HTTP media endpoint is refused at save and on every media read. The text is
+/// the UI's localized error source string, so a stored config fails closed with the same wording.
+pub const PUBLIC_MEDIA_HTTPS_MESSAGE: &str =
+    "Media URLs must use HTTPS for public addresses. Use HTTPS, or a loopback or local network address for a local server.";
+const PUBLIC_MEDIA_HTTPS_REASON: &str = "must use HTTPS for public addresses";
+
+/// Whether a normalized-config refusal came from the public plain-HTTP media rule.
+pub fn is_public_media_https_error(error: &str) -> bool {
+    error.contains(PUBLIC_MEDIA_HTTPS_REASON)
+}
+
 fn is_metadata_host(url: &url::Url) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_link_local() || ip == std::net::Ipv4Addr::new(100, 100, 100, 200),
@@ -224,10 +235,48 @@ fn is_metadata_host(url: &url::Url) -> bool {
     }
 }
 
+fn is_private_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    matches!(octets[0], 10)
+        || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+        || (octets[0] == 192 && octets[1] == 168)
+        || (octets[0] == 100 && (64..=127).contains(&octets[1]) && ip != std::net::Ipv4Addr::new(100, 100, 100, 200))
+}
+
+fn is_private_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_private_ipv4(v4);
+    }
+    (ip.segments()[0] & 0xfe00) == 0xfc00
+}
+
+fn is_loopback_host(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+        Some(url::Host::Domain(domain)) => {
+            let host = domain.trim_end_matches('.').to_ascii_lowercase();
+            host == "localhost" || host.ends_with(".localhost")
+        }
+        None => false,
+    }
+}
+
+fn is_private_network_host(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => is_private_ipv4(ip),
+        Some(url::Host::Ipv6(ip)) => is_private_ipv6(ip),
+        Some(url::Host::Domain(_)) | None => false,
+    }
+}
+
 fn assert_media_endpoint_allowed(raw: &str, label: &str) -> Checked<()> {
     let Ok(url) = url::Url::parse(raw) else { return fail(format!("invalid {label}: {raw}")) };
     if is_metadata_host(&url) {
         return fail(format!("{label} must not target a link-local or metadata address"));
+    }
+    if url.scheme() == "http" && !is_loopback_host(&url) && !is_private_network_host(&url) {
+        return fail(format!("{label} {PUBLIC_MEDIA_HTTPS_REASON}; use HTTPS, or a loopback or local network address for a local server"));
     }
     Ok(())
 }
@@ -906,7 +955,7 @@ mod tests {
     }
 
     #[test]
-    fn media_urls_accept_http_and_block_metadata_hosts() {
+    fn media_url_scheme_policy_covers_loopback_lan_public_and_metadata() {
         let with = |media: Value| {
             let mut entry = v2();
             entry["media"] = media;
@@ -918,10 +967,57 @@ mod tests {
             entry["media"] = json!({"imageGenerationBaseURL": url});
             normalize(&entry)
         };
-        assert!(keyless("http://gateway.example/images").is_ok());
-        assert!(keyless("http://127.0.0.1:8080/v1").is_ok());
-        assert!(keyless("http://localhost:8080/v1").is_ok());
-        assert!(keyless("http://[::1]:8080/v1").is_ok());
+        for allowed in [
+            "http://127.0.0.1:8080/v1",
+            "http://127.1.2.3:8080/v1",
+            "http://localhost:8080/v1",
+            "http://app.localhost:8080/v1",
+            "http://[::1]:8080/v1",
+            "http://[::ffff:127.0.0.1]:8080/v1",
+            "https://127.0.0.1:8080/v1",
+            "https://localhost:8080/v1",
+            "https://[::1]:8080/v1",
+            "http://10.0.0.5:8080/v1",
+            "http://172.16.0.5:8080/v1",
+            "http://172.31.255.254:8080/v1",
+            "http://192.168.1.20:7860/v1",
+            "http://100.64.0.1:8080/v1",
+            "http://100.127.255.254:8080/v1",
+            "http://[fc00::1]:8080/v1",
+            "http://[fd12:3456::1]:8080/v1",
+            "http://[::ffff:192.168.1.20]:8080/v1",
+            "https://10.0.0.5:8080/v1",
+            "https://[fd12:3456::1]:8080/v1",
+        ] {
+            assert!(keyless(allowed).is_ok(), "expected allowed: {allowed}");
+        }
+        for blocked in [
+            "http://gateway.example/images",
+            "http://sub.gateway.example/v1",
+            "http://8.8.8.8/v1",
+            "http://172.15.255.255/v1",
+            "http://172.32.0.1/v1",
+            "http://192.169.0.1/v1",
+            "http://100.63.255.255/v1",
+            "http://100.128.0.1/v1",
+            "http://[2001:4860:4860::8888]/v1",
+            "http://[::ffff:8.8.8.8]/v1",
+        ] {
+            assert_eq!(
+                keyless(blocked).unwrap_err(),
+                "[custom-provider] media.imageGenerationBaseURL must use HTTPS for public addresses; use HTTPS, or a loopback or local network address for a local server",
+                "{blocked}"
+            );
+        }
+        for allowed in [
+            "https://gateway.example/images",
+            "https://8.8.8.8/v1",
+            "https://172.15.255.255/v1",
+            "https://100.63.255.255/v1",
+            "https://[2001:4860:4860::8888]/v1",
+        ] {
+            assert!(keyless(allowed).is_ok(), "expected allowed: {allowed}");
+        }
         assert_eq!(
             with(json!({"imageGenerationBaseURL": "ftp://gateway.example/images"})).unwrap_err(),
             "[custom-provider] media.imageGenerationBaseURL must use http or https"
@@ -938,13 +1034,31 @@ mod tests {
             "http://169.254.169.254/latest",
             "https://169.254.169.254/latest",
             "http://100.100.100.200/latest",
+            "https://100.100.100.200/latest",
             "http://metadata.google.internal/v1",
+            "https://metadata.google.internal/v1",
+            "http://metadata.goog/v1",
             "https://metadata.goog/v1",
             "http://[fe80::1]/v1",
+            "https://[fe80::1]/v1",
             "http://[fd00:ec2::254]/v1",
+            "https://[fd00:ec2::254]/v1",
+            "http://[::ffff:169.254.169.254]/v1",
+            "http://[::ffff:100.100.100.200]/v1",
         ] {
-            assert_eq!(keyless(blocked).unwrap_err(), "[custom-provider] media.imageGenerationBaseURL must not target a link-local or metadata address");
+            assert_eq!(
+                keyless(blocked).unwrap_err(),
+                "[custom-provider] media.imageGenerationBaseURL must not target a link-local or metadata address",
+                "{blocked}"
+            );
         }
+        let mut public_edit = v2();
+        public_edit["auth"] = json!("none");
+        public_edit["media"] = json!({"imageEditBaseURL": "http://gateway.example/edits"});
+        assert_eq!(
+            normalize(&public_edit).unwrap_err(),
+            "[custom-provider] media.imageEditBaseURL must use HTTPS for public addresses; use HTTPS, or a loopback or local network address for a local server"
+        );
         let mut metadata_edit = v2();
         metadata_edit["auth"] = json!("none");
         metadata_edit["media"] = json!({"imageEditBaseURL": "https://metadata.google.internal/v1"});

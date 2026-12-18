@@ -7258,6 +7258,7 @@
   "Download update": "下载更新",
   "Unsigned macOS builds update from the releases page.": "未签名的 macOS 构建需从发布页面更新。",
   "Media URLs must use HTTP or HTTPS.": "媒体 URL 必须使用 HTTP 或 HTTPS。",
+  "Media URLs must use HTTPS for public addresses. Use HTTPS, or a loopback or local network address for a local server.": "面向公共地址的媒体 URL 必须使用 HTTPS。请使用 HTTPS，或为本地服务器使用回环地址或局域网地址。",
   "Plain HTTP sends prompts, reference images, and the API key without encryption. Use HTTPS for remote endpoints.": "明文 HTTP 会以未加密方式发送提示词、参考图像和 API 密钥。远程端点请使用 HTTPS。",
   "It is set as the default generator for {{kinds}}. Deleting it clears that default to Auto.": "它被设为{{kinds}}的默认生成器。删除后，该默认设置将恢复为自动。",
   "Default generator for {{kinds}} cleared to Auto.": "{{kinds}}的默认生成器已恢复为自动。",

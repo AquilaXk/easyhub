@@ -356,6 +356,11 @@ impl AccountProbe for AccountedProbe {
         let mut lanes = Vec::new();
         for id in ids {
             let Some(mut lane) = parse_custom_media(id, &providers[id]) else { continue };
+            if lane.config_error.is_some() {
+                lane.authenticated = false;
+                lanes.push(lane);
+                continue;
+            }
             lane.authenticated = lane.keyless || (!probe.remote_client() && probe.has_provider_key(id, &providers[id]).await);
             lanes.push(lane);
         }
