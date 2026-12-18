@@ -1741,7 +1741,7 @@
         "commands": [
           "node scripts/ci/coverage/cli.mjs inventory --root . --sha \"$EXPECTED_SHA\" --out \"$RUNNER_TEMP/coverage/manifest.json\" --report \"$RUNNER_TEMP/coverage/errors.json\""
         ],
-        "digest": "c4da237615c2710953674afab59dbee32a01f22022dad6e8161e06a97c8f0cbb"
+        "digest": "f995fbb0385eb5b1d39be3ee8cc9fbe9672a0f82e4a4358d48205dc77d04fdd8"
       },
       "release-gate.yml#complete": {
         "if": "always()",
@@ -1749,7 +1749,7 @@
         "commands": [
           "node scripts/ci/coverage/cli.mjs reconcile --root . --manifest coverage/manifest.json --evidence evidence --rust-lists rust-lists --sha \"$EXPECTED_SHA\" --run-id \"$GITHUB_RUN_ID\" --attempt \"$GITHUB_RUN_ATTEMPT\" --repository \"$GITHUB_REPOSITORY\" --workflow \"$GITHUB_WORKFLOW_REF\""
         ],
-        "digest": "4b40d148e2365820723d2ad4064bd53203c7084a66b32e00796f44058c0de180"
+        "digest": "c926da5d3f83812e849212db013f7176a71e34c81283e30d429a4ad2043c3f31"
       },
       "release.yml#prepared-runtime-join": {
         "if": "",

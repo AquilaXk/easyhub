@@ -232,6 +232,9 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Archive (Release = production APNs)
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+          APP_BUILD: ${{ steps.version.outputs.build }}
         run: |
           set -euo pipefail
           # Release signing is manual (Apple Distribution + the CI profiles).
@@ -242,18 +245,20 @@ jobs:
             -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/DerivedData" \
             -archivePath "$RUNNER_TEMP/EasyHub.xcarchive" \
-            MARKETING_VERSION="${{ steps.version.outputs.version }}" \
-            CURRENT_PROJECT_VERSION="${{ steps.version.outputs.build }}" \
+            MARKETING_VERSION="$APP_VERSION" \
+            CURRENT_PROJECT_VERSION="$APP_BUILD" \
             CODE_SIGN_IDENTITY="$SIGNING_IDENTITY" \
             OTHER_CODE_SIGN_FLAGS="--keychain $SIGNING_KEYCHAIN"
 
       - name: Pack archive for TestFlight upload
+        env:
+          APP_BUILD: ${{ steps.version.outputs.build }}
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/ios-archive"
           mkdir -p "$out"
           COPYFILE_DISABLE=1 tar -czf "$out/EasyHub.xcarchive.tar.gz" -C "$RUNNER_TEMP" EasyHub.xcarchive
-          printf '%s\n' "${{ steps.version.outputs.build }}" > "$out/build.txt"
+          printf '%s\n' "$APP_BUILD" > "$out/build.txt"
 
       # Read by name by release.yml `publish-mobile-ios`, also on a re-run of failed jobs after this job succeeded.
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

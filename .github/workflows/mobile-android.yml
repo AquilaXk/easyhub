@@ -133,21 +133,25 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          APP_VERSION: ${{ steps.version.outputs.version }}
+          APP_VERSION_CODE: ${{ steps.version.outputs.code }}
         run: |
           set -euo pipefail
           npm run sync:android
           cd android
           chmod +x gradlew
           ./gradlew --no-daemon assembleRelease \
-            -PmobileVersionName="${{ steps.version.outputs.version }}" \
-            -PmobileVersionCode="${{ steps.version.outputs.code }}"
-          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/EasyHub-${{ steps.version.outputs.version }}.apk"
+            -PmobileVersionName="$APP_VERSION" \
+            -PmobileVersionCode="$APP_VERSION_CODE"
+          cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/EasyHub-$APP_VERSION.apk"
 
       - name: Verify the APK is signed
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
           apksigner="$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)"
-          "$apksigner" verify --verbose "$RUNNER_TEMP/EasyHub-${{ steps.version.outputs.version }}.apk"
+          "$apksigner" verify --verbose "$RUNNER_TEMP/EasyHub-$APP_VERSION.apk"
 
       # Read by name by release.yml `publish-mobile-android`, also on a re-run of failed jobs after this job succeeded: the name is
       # the run's alone, and `overwrite` keeps a full re-run from colliding with the earlier attempt's artifact.

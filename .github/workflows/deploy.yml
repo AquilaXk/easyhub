@@ -363,6 +363,7 @@ jobs:
         run: echo "sha=$BASE" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        # zizmor: ignore[artipacked] this job pushes the candidate ref with the checkout credential and uploads no artifacts
         if: ${{ needs.plan.outputs.graph_bump == 'true' }}
         with:
           ref: ${{ needs.plan.outputs.sha }}
@@ -504,6 +505,7 @@ jobs:
       sha: ${{ steps.release.outputs.sha }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        # zizmor: ignore[artipacked] this job pushes the candidate ref with the checkout credential and uploads no artifacts
         with:
           ref: ${{ needs.native-commit.outputs.sha }}
           fetch-depth: 0

@@ -47,6 +47,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
       - uses: ./.github/actions/assert-sha
         with:
@@ -92,9 +93,12 @@ jobs:
           echo "tools=${missing[*]}" >> "$GITHUB_OUTPUT"
       - name: Build the missing tools concurrently (glibc 2.28)
         if: steps.missing.outputs.tools != ''
+        env:
+          TOOLS: ${{ steps.missing.outputs.tools }}
+          IMAGE: ${{ matrix.image }}
         run: |
           mkdir -p native-out
-          docker run --rm -e EASYHUB_NATIVE_TOOLS="${{ steps.missing.outputs.tools }}" -v "$PWD:/w" ${{ matrix.image }} bash /w/apps/desktop/scripts/linux-build-native-old-glibc.sh 2>&1 | tee native-out/build.log
+          docker run --rm -e EASYHUB_NATIVE_TOOLS="$TOOLS" -v "$PWD:/w" "$IMAGE" bash /w/apps/desktop/scripts/linux-build-native-old-glibc.sh 2>&1 | tee native-out/build.log
           test "${PIPESTATUS[0]}" -eq 0
       - name: Require both tools and the main-process module
         run: |

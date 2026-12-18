@@ -162,9 +162,11 @@ jobs:
           key: graph-cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.cargo-lock.outputs.key }}
       - name: Verify source, toolchain, and protocol
         shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.gate.outputs.source_sha }}
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "${{ needs.gate.outputs.source_sha }}"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           rustc --version | grep -q "^rustc ${RUST_VERSION} "
           cargo test --locked --manifest-path native/easyhub-graph/Cargo.toml
 
@@ -231,31 +233,38 @@ jobs:
           key: graph-cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.cargo-lock.outputs.key }}
       - name: Verify source and toolchain
         shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.gate.outputs.source_sha }}
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "${{ needs.gate.outputs.source_sha }}"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           rustc --version | grep -q "^rustc ${RUST_VERSION} "
           echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)" >> "$GITHUB_ENV"
 
       - name: Build primary reproducible binary
         shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.gate.outputs.source_sha }}
+          TARGET: ${{ matrix.target }}
+          EXT: ${{ matrix.ext }}
+          PKEY: ${{ matrix.pkey }}
         run: |
           set -euo pipefail
-          BIN="native/easyhub-graph/target/${{ matrix.target }}/release/easyhub-graph${{ matrix.ext }}"
-          ASSET="easyhub-graph-${{ matrix.pkey }}${{ matrix.ext }}"
+          BIN="native/easyhub-graph/target/$TARGET/release/easyhub-graph$EXT"
+          ASSET="easyhub-graph-$PKEY$EXT"
           sha256() {
             node -e "const {createHash}=require('node:crypto');const {readFileSync}=require('node:fs');process.stdout.write(createHash('sha256').update(readFileSync(process.argv[1])).digest('hex'))" "$1"
           }
           cargo clean --manifest-path native/easyhub-graph/Cargo.toml
-          cargo build --locked --release --target "${{ matrix.target }}" --manifest-path native/easyhub-graph/Cargo.toml
+          cargo build --locked --release --target "$TARGET" --manifest-path native/easyhub-graph/Cargo.toml
           mkdir _asset
           cp "$BIN" "_asset/$ASSET"
           ASSET_DIGEST=$(sha256 "_asset/$ASSET")
           ASSET_DIGEST=$ASSET_DIGEST \
           ASSET_NAME=$ASSET \
-          GRAPH_SOURCE_SHA=${{ needs.gate.outputs.source_sha }} \
-          GRAPH_TARGET=${{ matrix.target }} \
-          GRAPH_PLATFORM=${{ matrix.pkey }} \
+          GRAPH_SOURCE_SHA="$SOURCE_SHA" \
+          GRAPH_TARGET="$TARGET" \
+          GRAPH_PLATFORM="$PKEY" \
           GRAPH_RUSTC="$(rustc --version)" \
           node <<'NODE'
           const { writeFileSync } = require('node:fs');
@@ -340,15 +349,20 @@ jobs:
           key: graph-cargo-${{ runner.os }}-${{ runner.arch }}-${{ steps.cargo-lock.outputs.key }}
       - name: Build comparison reproducible binary
         shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.gate.outputs.source_sha }}
+          TARGET: ${{ matrix.target }}
+          EXT: ${{ matrix.ext }}
+          PKEY: ${{ matrix.pkey }}
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "${{ needs.gate.outputs.source_sha }}"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           rustc --version | grep -q "^rustc ${RUST_VERSION} "
           export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
-          BIN="native/easyhub-graph/target/${{ matrix.target }}/release/easyhub-graph${{ matrix.ext }}"
-          ASSET="easyhub-graph-${{ matrix.pkey }}${{ matrix.ext }}"
+          BIN="native/easyhub-graph/target/$TARGET/release/easyhub-graph$EXT"
+          ASSET="easyhub-graph-$PKEY$EXT"
           cargo clean --manifest-path native/easyhub-graph/Cargo.toml
-          cargo build --locked --release --target "${{ matrix.target }}" --manifest-path native/easyhub-graph/Cargo.toml
+          cargo build --locked --release --target "$TARGET" --manifest-path native/easyhub-graph/Cargo.toml
           mkdir _repro
           cp "$BIN" "_repro/$ASSET"
 

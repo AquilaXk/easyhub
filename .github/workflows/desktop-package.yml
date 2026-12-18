@@ -529,9 +529,11 @@ jobs:
           path: treerun-in
       - name: Name the process-tree helper
         shell: bash
+        env:
+          HELPER_EXE: ${{ steps.helper.outputs.exe }}
         run: |
-          chmod +x treerun-in/treerun${{ steps.helper.outputs.exe }}
-          helper="$PWD/treerun-in/treerun${{ steps.helper.outputs.exe }}"
+          chmod +x treerun-in/treerun$HELPER_EXE
+          helper="$PWD/treerun-in/treerun$HELPER_EXE"
           # Git Bash's /d/a/... form is not a path node can open.
           if command -v cygpath > /dev/null; then helper=$(cygpath -m "$helper"); fi
           echo "EASYHUB_TREE_HELPER=$helper" >> "$GITHUB_ENV"

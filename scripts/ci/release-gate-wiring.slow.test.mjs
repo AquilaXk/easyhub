@@ -431,7 +431,9 @@ test('release-gate.yml: the Node lanes install and build nothing a root test doe
     );
   }
   // Only the Linux default lane is sharded, by the count scripts/ci/node-shards.mjs sizes from the files it discovers.
-  assert.match(JSON.stringify(gate.jobs.runtime), /--test-shard=\$\{\{ matrix\.shard \}\}\/\$\{\{ matrix\.of \}\}/);
+  const shardLane = stepsOf(gate.jobs.runtime).find((step) => step.env?.TEST_SHARD);
+  assert.equal(shardLane?.env.TEST_SHARD, '${{ matrix.shard }}/${{ matrix.of }}');
+  assert.match(shardLane?.run ?? '', /--test-shard="\$TEST_SHARD"/);
   assert.match(gate.jobs.runtime.strategy.matrix, /needs\.changes\.outputs\.runtime_matrix/);
   assert.doesNotMatch(JSON.stringify(gate.jobs['runtime-macos']), /test-shard/);
   assert.doesNotMatch(JSON.stringify(gate.jobs['runtime-slow']), /test-shard/);
@@ -923,7 +925,8 @@ test('release-gate.yml: the Postgres-backed tests run from the core-build archiv
     .join('\n');
   assert.doesNotMatch(run, /cargo (build|test|nextest archive)/, 'the job compiles nothing');
   assert.match(run, /--archive-file core-tests\.tar\.zst --workspace-remap native\/core/);
-  assert.match(run, /--profile "\$\{\{ matrix\.profile \}\}"/);
+  assert.equal(stepsOf(job).find((step) => step.env?.PROFILE)?.env.PROFILE, '${{ matrix.profile }}');
+  assert.match(run, /--profile "\$PROFILE"/);
   assert.match(run, /--run-ignored only/);
   assert.match(run, /--no-tests=fail/);
   assert.match(run, /node scripts\/ci\/provision-pg-runtime\.mjs "\$RUNNER_TEMP\/pg-runtime" \| tee -a "\$GITHUB_ENV"/);

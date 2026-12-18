@@ -6,6 +6,7 @@ name: Rerun Unacquired Jobs
 # The retry reruns every failed job, including any independent real failure, which stays failed on attempt 2.
 
 on:
+  # zizmor: ignore[dangerous-triggers] reruns only the trusted Release Gate workflow after a failed run and runs no untrusted code
   workflow_run:
     workflows: ["Release Gate"]
     types: [completed]

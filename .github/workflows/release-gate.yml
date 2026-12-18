@@ -173,6 +173,7 @@ jobs:
       # base commit itself and no ancestry; it is fetched by SHA in the step.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
 
       # A release's call: is the release commit a commit the full gate passed, with the release stamp alone? An answer of no,
@@ -480,6 +481,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
       - uses: ./.github/actions/setup-node-ci
         with:
@@ -540,6 +542,7 @@ jobs:
       # the download to commits and trees; `git show` fetches the few blobs.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0
           filter: blob:none
@@ -605,8 +608,9 @@ jobs:
           EASYHUB_RECEIPT: ${{ runner.temp }}/receipts/runtime.json
           # When packages is skipped on a PR, this lane still owns these tests.
           EXCLUDED_PATH: ${{ needs.changes.outputs.runtime_excluded_path }}
+          TEST_SHARD: ${{ matrix.shard }}/${{ matrix.of }}
         run: |
-          args=(--test-shard=${{ matrix.shard }}/${{ matrix.of }})
+          args=(--test-shard="$TEST_SHARD")
           if [[ -n "$EXCLUDED_PATH" ]]; then
             args+=(--exclude-path "$EXCLUDED_PATH")
           fi
@@ -654,6 +658,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
       - uses: ./.github/actions/setup-node-ci
         with:
@@ -707,6 +712,7 @@ jobs:
       # Full history, as in the Linux runtime job.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0
           filter: blob:none
@@ -880,6 +886,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
@@ -997,6 +1004,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
       - uses: ./.github/actions/setup-node-ci
         with:
@@ -1161,6 +1169,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
       - uses: ./.github/actions/setup-node-ci
         with:
@@ -1292,6 +1301,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
       - uses: ./.github/actions/setup-node-ci
         with:
@@ -1475,6 +1485,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
       - uses: ./.github/actions/setup-node-ci
         with:
@@ -1607,6 +1618,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
       - uses: ./.github/actions/setup-node-ci
         with:
@@ -1670,6 +1682,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
       - uses: ./.github/actions/setup-node-ci
         with:
@@ -1825,6 +1838,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
       - name: Read the repository Rust toolchain
         id: rust-pin
@@ -1867,6 +1881,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
       - uses: ./.github/actions/setup-node-ci
         with:
@@ -1932,6 +1947,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
       - name: Read the repository Rust toolchain
         id: rust-pin
@@ -1989,6 +2005,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
       - name: Read the repository Rust toolchain
         id: rust-pin
@@ -2046,6 +2063,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
       - name: Read the repository Rust toolchain
         id: rust-pin
@@ -2106,6 +2124,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
       - name: Read the repository Rust toolchain
         id: rust-pin
@@ -2166,6 +2185,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
       # The harness imports tomllib (Python 3.11+); the image's own python3 is 3.10.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -2239,6 +2259,7 @@ jobs:
       # check below still refuses a test target git does not track.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
           clean: ${{ runner.environment == 'github-hosted' }}
       # The archive below is what every test leg and the Postgres job run, so it must be built from a clean checkout: no
@@ -2400,6 +2421,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         if: steps.store.outputs.cache-hit != 'true'
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
           clean: ${{ runner.environment == 'github-hosted' }}
       # The daemon the replays and the entry scenarios drive is built from a clean checkout, as the archive is (core-build).
@@ -2461,10 +2483,12 @@ jobs:
       # programs got it only while easyhub depended on easyhub-cli, and the easyhubd of run 46145354382 was built without it.
       - name: Build the easyhubd the desktop replays drive, and the programs the npm package check starts
         if: steps.store.outputs.cache-hit != 'true'
+        env:
+          EXE: ${{ matrix.exe }}
         run: |
           cd native/core && cargo build --locked --manifest-path Cargo.toml -p easyhub-cli --bin easyhubd -p easyhub-entry --bin easyhub -p easyhub-askpass --bin easyhub-askpass --features dev-controls
           rm -rf ../../easyhubd-store && mkdir -p ../../easyhubd-store
-          cp target/debug/easyhubd${{ matrix.exe }} target/debug/easyhub${{ matrix.exe }} target/debug/easyhub-askpass${{ matrix.exe }} ../../easyhubd-store/
+          cp target/debug/easyhubd$EXE target/debug/easyhub$EXE target/debug/easyhub-askpass$EXE ../../easyhubd-store/
       - name: Keep the programs in the store
         if: steps.store.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2525,6 +2549,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         if: steps.store.outputs.cache-hit != 'true'
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
           clean: ${{ runner.environment == 'github-hosted' }}
       # The daemon the replays and the entry scenarios drive is built from a clean checkout, as the archive is (core-build).
@@ -2594,10 +2619,12 @@ jobs:
       # programs got it only while easyhub depended on easyhub-cli, and the easyhubd of run 46145354382 was built without it.
       - name: Build the easyhubd the desktop replays drive, and the programs the npm package check starts
         if: steps.store.outputs.cache-hit != 'true'
+        env:
+          EXE: ${{ matrix.exe }}
         run: |
           cd native/core && cargo build --locked --manifest-path Cargo.toml -p easyhub-cli --bin easyhubd -p easyhub-entry --bin easyhub -p easyhub-askpass --bin easyhub-askpass --features dev-controls
           rm -rf ../../easyhubd-store && mkdir -p ../../easyhubd-store
-          cp target/debug/easyhubd${{ matrix.exe }} target/debug/easyhub${{ matrix.exe }} target/debug/easyhub-askpass${{ matrix.exe }} ../../easyhubd-store/
+          cp target/debug/easyhubd$EXE target/debug/easyhub$EXE target/debug/easyhub-askpass$EXE ../../easyhubd-store/
       - name: Keep the programs in the store
         if: steps.store.outputs.cache-hit != 'true' && github.event_name != 'pull_request'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2666,6 +2693,7 @@ jobs:
       # remove the build folder.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
           clean: ${{ runner.environment == 'github-hosted' }}
       # The tracked tests that run `node` need the binary on the search path (the daemon's discovery tests, the Office
@@ -2807,6 +2835,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
           # The machine that built the archive keeps it in its checkout (core-build's first step).
           clean: ${{ runner.environment == 'github-hosted' }}
@@ -2956,6 +2985,7 @@ jobs:
       # remove the build folder.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
           clean: ${{ runner.environment == 'github-hosted' }}
       # The tracked tests that run `node` need the binary on the search path (the daemon's discovery tests, the Office
@@ -3070,6 +3100,7 @@ jobs:
       # The PC keeps the build folder in its checkout (an ignored path, which a clean would remove).
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
           clean: ${{ runner.environment == 'github-hosted' }}
       # No Cargo test target git does not track: cargo would build an untracked `tests/*.rs` it finds.
@@ -3295,6 +3326,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
@@ -3385,6 +3417,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
@@ -3454,6 +3487,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
@@ -3535,6 +3569,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
       # The composed core starts `node` for the JS runtime when a test reaches it; no package is read (rust-core-unix.yml ran
       # this profile with the binary only).
@@ -3560,10 +3595,11 @@ jobs:
       - name: Run the ${{ matrix.profile }} profile
         env:
           EASYHUB_RECEIPT: ${{ runner.temp }}/receipts/profile.json
+          PROFILE: ${{ matrix.profile }}
         run: |
-          node scripts/ci/run-nextest.mjs --junit "native/core/target/nextest/${{ matrix.profile }}/junit.xml" -- \
+          node scripts/ci/run-nextest.mjs --junit "native/core/target/nextest/$PROFILE/junit.xml" -- \
             --archive-file core-tests.tar.zst --workspace-remap native/core \
-            --config-file native/core/.config/nextest.toml --profile "${{ matrix.profile }}" \
+            --config-file native/core/.config/nextest.toml --profile "$PROFILE" \
             -- --run-ignored only \
             --no-tests=fail --status-level slow --final-status-level slow --failure-output immediate-final --success-output never
       - name: Upload the evidence of this leg
@@ -3594,6 +3630,7 @@ jobs:
     steps: &core-lint-steps
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
       - name: Check that the build is a clean checkout
         run: node scripts/ci/check-clean-checkout.mjs --build
@@ -3610,8 +3647,10 @@ jobs:
       # run a clean checkout that would delete native/core/target.
       - name: Keep the check build folder outside the checkout (the project's own machine)
         if: runner.environment == 'self-hosted'
+        env:
+          OS: ${{ matrix.os }}
         run: |
-          kept="$HOME/easyhub-lint-build/target-${{ matrix.os }}"
+          kept="$HOME/easyhub-lint-build/target-$OS"
           if [ "$RUNNER_OS" = Windows ]; then kept=$(cygpath -m "$kept"); fi
           echo "CARGO_TARGET_DIR=$kept" >> "$GITHUB_ENV"
       # Empty the kept build folder only when the compiler changed: cargo already rebuilds whatever Cargo.lock changed.
@@ -3779,6 +3818,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
       - uses: ./.github/actions/setup-node-ci
         with:
@@ -3846,7 +3886,8 @@ jobs:
         timeout-minutes: 105
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash .github/scripts/wait-for-artifact.sh easyhubd-${{ matrix.target }} easyhubd-${{ matrix.target }} 100
+          TARGET: ${{ matrix.target }}
+        run: bash .github/scripts/wait-for-artifact.sh "easyhubd-$TARGET" "easyhubd-$TARGET" 100
       - name: Take the shipped easyhubd of this release
         if: matrix.unix && env.SHIPPED_BUILD == 'true'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -3920,8 +3961,9 @@ jobs:
         env:
           EASYHUB_RECEIPT: ${{ runner.temp }}/receipts/process-tree.json
           EASYHUB_SLOT: process-tree
+          IS_UNIX: ${{ matrix.unix }}
         run: |
-          if [[ "${{ matrix.unix }}" == true ]]; then
+          if [[ "$IS_UNIX" == true ]]; then
             node scripts/ci/node-runner.mjs scripts/rust-core/process-tree.test.mjs scripts/rust-core/tree-helper.test.mjs scripts/rust-core/k1-lanes.test.mjs benchmarks/token-lang/measure-exec.test.mjs
           else
             node scripts/ci/node-runner.mjs scripts/rust-core/process-tree.test.mjs scripts/rust-core/tree-helper.test.mjs scripts/rust-core/k1-lanes.test.mjs
@@ -4000,6 +4042,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
       - uses: ./.github/actions/setup-node-ci
         with:
@@ -4175,6 +4218,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         if: needs.changes.outputs.full == 'true'
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref || github.sha }}
       - uses: ./.github/actions/setup-node-ci
         if: needs.changes.outputs.full == 'true'
