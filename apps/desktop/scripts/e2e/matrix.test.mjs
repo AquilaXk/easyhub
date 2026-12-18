@@ -58,10 +58,10 @@ test('a migrated row is a real test and a scaffolded row is a test.fixme, never 
   }
 });
 
-test('the migrated rows are exactly B1, W1 and E1', () => {
+test('the migrated rows are exactly B1, A1, W1, W2, W3, W4, E1 and SET1', () => {
   assert.deepEqual(
     MATRIX.filter((row) => row.state === 'migrated').map((row) => row.id),
-    ['B1', 'W1', 'E1']
+    ['B1', 'A1', 'W1', 'W2', 'W3', 'W4', 'E1', 'SET1']
   );
 });
 

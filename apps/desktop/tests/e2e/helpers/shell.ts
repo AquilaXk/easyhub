@@ -49,13 +49,19 @@ export async function waitForShell(page: Page): Promise<void> {
   await expect(page.locator('.desktop-boot-gate[data-brand-handoff]')).toHaveCount(0, { timeout: SHELL_TIMEOUT_MS });
 }
 
-/** Opens a view from the activity rail, through the More menu when the rail has no button for it at this width. */
+/** Opens a view from the activity rail, through the More menu when the rail has no button for it at this width.
+ *  Clicking the view that is already showing would fold the drawer, so an open view is left alone. */
 export async function openRailView(page: Page, view: RailView): Promise<void> {
   const direct = page.locator(`.activity-rail [data-side-view="${view}"]:visible`).first();
   if ((await direct.count()) > 0) {
-    await direct.click();
+    if ((await direct.getAttribute('aria-current')) !== 'page') await direct.click();
     return;
   }
   await page.locator('.activity-rail [data-activity-more]:visible').first().click();
-  await page.getByRole('menuitem', { name: MORE_MENU_LABEL[view], exact: true }).click();
+  const item = page.getByRole('menuitem', { name: MORE_MENU_LABEL[view], exact: true });
+  if ((await item.getAttribute('aria-current')) === 'page') {
+    await page.keyboard.press('Escape');
+    return;
+  }
+  await item.click();
 }
