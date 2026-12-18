@@ -75,7 +75,6 @@ tokio-util = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
-walkdir = { workspace = true }
 easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
 
 [target.'cfg(unix)'.dependencies]

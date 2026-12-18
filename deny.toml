@@ -1,0 +1,111 @@
+# cargo-deny policy for every Cargo workspace and standalone package in this repository.
+# Run from the repository root:
+#   cargo deny --manifest-path <dir>/Cargo.toml --config deny.toml check
+#
+# The same policy applies to every lockfile in the tree; a workspace only checks the
+# crates it actually depends on.
+
+[output]
+feature-depth = 1
+
+[advisories]
+# Unmaintained, unsound and vulnerable advisories fail the check; yanked versions warn
+# because a replaced release is not always available yet (cargo-deny's default).
+unmaintained = "workspace"
+unsound = "workspace"
+yanked = "warn"
+# The ignore list below is shared by several lockfiles; entries that do not apply to a
+# particular workspace are not errors. native/core exercises all of them.
+unused-ignored-advisory = "allow"
+ignore = [
+    {
+        id = "RUSTSEC-2026-0192",
+        reason = "ttf-parser 0.25.1 is unmaintained (no fixed release). Replacing it with skrifa means rewriting the font face and shaping code in easyhub-fonts and easyhub-raster; tracked separately.",
+        expiry = "2027-06-30",
+    },
+    {
+        id = "RUSTSEC-2026-0206",
+        reason = "rustybuzz 0.20.1 is unmaintained (no fixed release). It is used directly by easyhub-fonts and transitively by usvg; migrating to harfrust needs a shaping-engine change.",
+        expiry = "2027-06-30",
+    },
+    {
+        id = "RUSTSEC-2026-0543",
+        reason = "chrono 0.4.45 is unmaintained (no fixed release). It is used across the core and by chrono-tz; migrating to time or jiff is a separate change.",
+        expiry = "2027-06-30",
+    },
+    {
+        id = "RUSTSEC-2026-0555",
+        reason = "chrono-tz 0.10.4 is unmaintained (no fixed release). It is used by several core crates for IANA time-zone data; migrating to jiff-tzdb is a separate change.",
+        expiry = "2027-06-30",
+    },
+]
+
+[licenses]
+# Permissive and public-domain licences used by dependencies in this tree.
+# Copyleft licences (GPL, LGPL, AGPL, MPL) are deliberately absent and therefore denied;
+# the only exceptions are the unmodified MPL-2.0 crates below.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "NCSA",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.8
+# Shared policy file: individual lockfiles use a subset of the entries.
+unused-allowed-license = "allow"
+unused-license-exception = "allow"
+exceptions = [
+    # MPL-2.0 is weak, file-level copyleft. These seven crates are used unmodified from
+    # their registry releases, in their own files, beside Apache-2.0 code; NOTICE.md
+    # already documents them and the rationale. They are pinned to exact versions and are
+    # not added to the global allow list, so any other MPL-2.0 crate still fails.
+    # avif-parse: AVIF/HEIF container parsing in easyhub-imaging.
+    { crate = "avif-parse@2.1.0", allow = ["MPL-2.0"] },
+    # cssparser, cssparser-macros, dtoa-short, selectors: HTML/CSS selector parsing behind
+    # dom_query and dom_smoothie in easyhub-tools.
+    { crate = "cssparser@0.38.0", allow = ["MPL-2.0"] },
+    { crate = "cssparser-macros@0.7.1", allow = ["MPL-2.0"] },
+    { crate = "dtoa-short@0.3.5", allow = ["MPL-2.0"] },
+    { crate = "selectors@0.41.0", allow = ["MPL-2.0"] },
+    # nucleo-matcher: fuzzy path matching in easyhub-tools (and the standalone graph tool).
+    { crate = "nucleo-matcher@0.3.1", allow = ["MPL-2.0"] },
+    # option-ext: Option helper used by dirs-sys, reached through dirs in easyhub-tools.
+    { crate = "option-ext@0.2.0", allow = ["MPL-2.0"] },
+]
+[licenses.private]
+# The repository's own crates are unpublished (publish = false) and covered by the
+# repository LICENSE (Apache-2.0); they do not declare a per-package license field.
+ignore = true
+
+[bans]
+# Duplicate versions are common transitively (for example through build and platform
+# crates); warn so upgrades stay visible without blocking unrelated changes. New
+# wildcard version requirements are rejected.
+multiple-versions = "warn"
+wildcards = "deny"
+# Workspace members are unpublished and reference each other through path
+# dependencies without version requirements; only registry wildcards are rejected.
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+
+[sources]
+# Only crates.io registry releases (and local path packages) are allowed; there are no
+# git dependencies in the tree.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

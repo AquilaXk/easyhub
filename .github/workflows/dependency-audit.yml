@@ -12,7 +12,10 @@ name: dependency-audit
 # copy of a registry crate in the tree (those in native/core/vendor, patched in
 # by the core and by the standalone workspaces) has no registry source in its
 # lock entry and cargo audit passes over it, so the releases those copies were
-# made from are audited from native/core/vendor/audit-bases.lock.
+# made from are audited from native/core/vendor/audit-bases.lock. The policy
+# job runs cargo-deny (advisories, licenses, bans, sources from the shared
+# deny.toml) and cargo-machete (unused dependencies) over every workspace and
+# standalone package that has a Cargo.lock.
 on:
   pull_request:
     paths:
@@ -31,6 +34,7 @@ on:
       - "**/package-lock.json"
       - "**/Cargo.lock"
       - "**/Cargo.toml"
+      - deny.toml
       - native/core/vendor/audit-bases.lock
       - .github/workflows/dependency-audit.yml
   push:
@@ -51,6 +55,7 @@ on:
       - "**/package-lock.json"
       - "**/Cargo.lock"
       - "**/Cargo.toml"
+      - deny.toml
       - native/core/vendor/audit-bases.lock
       - .github/workflows/dependency-audit.yml
   schedule:
@@ -253,4 +258,76 @@ jobs:
           sys.exit(1 if failed else 0)
           PY
           cargo audit --file vendor/audit-bases.lock || status=1
+          exit "$status"
+
+  # Every tracked Cargo.lock's workspace or package, so a new one is covered
+  # without touching this file. Both tools are installed once and restored
+  # from the cache by their version.
+  policy:
+    name: policy-cargo
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_DENY_VERSION: "0.22.3"
+      CARGO_MACHETE_VERSION: "0.10.1"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Restore cargo-deny
+        id: deny-tool
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-deny
+          key: cargo-deny-${{ runner.os }}-${{ env.CARGO_DENY_VERSION }}
+      - name: Install cargo-deny
+        if: steps.deny-tool.outputs.cache-hit != 'true'
+        run: cargo install cargo-deny --version "$CARGO_DENY_VERSION" --locked
+      - name: Save cargo-deny
+        if: steps.deny-tool.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-deny
+          key: ${{ steps.deny-tool.outputs.cache-primary-key }}
+      - name: Restore cargo-machete
+        id: machete-tool
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-machete
+          key: cargo-machete-${{ runner.os }}-${{ env.CARGO_MACHETE_VERSION }}
+      - name: Install cargo-machete
+        if: steps.machete-tool.outputs.cache-hit != 'true'
+        run: cargo install cargo-machete --version "$CARGO_MACHETE_VERSION" --locked
+      - name: Save cargo-machete
+        if: steps.machete-tool.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-machete
+          key: ${{ steps.machete-tool.outputs.cache-primary-key }}
+      - name: cargo deny (every Cargo.lock)
+        run: |
+          status=0
+          while IFS= read -r lock; do
+            manifest="${lock%Cargo.lock}Cargo.toml"
+            echo "::group::cargo deny $manifest"
+            cargo deny --manifest-path "$manifest" --config deny.toml check \
+              || { echo "::error::cargo deny failed for $manifest"; status=1; }
+            echo "::endgroup::"
+          done < <(git ls-files '*Cargo.lock')
+          exit "$status"
+      - name: cargo machete (every Cargo.lock)
+        if: ${{ !cancelled() }}
+        run: |
+          status=0
+          while IFS= read -r lock; do
+            directory="$(dirname "$lock")"
+            echo "::group::cargo machete $directory"
+            skip=()
+            if [ "$directory" = native/core ]; then
+              skip=(--skip native/core/crates/easyhub-workspace-hack --skip native/core/vendor/icu_collator)
+            fi
+            cargo machete "${skip[@]}" "$directory" \
+              || { echo "::error::cargo machete found unused dependencies in $directory"; status=1; }
+            echo "::endgroup::"
+          done < <(git ls-files '*Cargo.lock')
           exit "$status"

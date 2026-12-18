@@ -2261,7 +2261,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
- "tracing",
 ]
 
 [[package]]
@@ -2742,7 +2741,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
- "tracing",
 ]
 
 [[package]]
@@ -3626,7 +3624,6 @@ dependencies = [
  "easyhub-pdf",
  "easyhub-raster",
  "easyhub-rt",
- "easyhub-statefile",
  "easyhub-workspace-hack",
  "easyhub-xlsx-formula",
  "indexmap",
@@ -3923,7 +3920,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tiny-skia",
- "ttf-parser",
 ]
 
 [[package]]
@@ -4293,7 +4289,6 @@ dependencies = [
  "tracing",
  "unicode-normalization",
  "uuid",
- "walkdir",
  "windows-sys 0.61.2",
  "zip",
  "zstd",
@@ -4424,7 +4419,6 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
- "tracing",
  "windows-sys 0.61.2",
 ]
 
@@ -4552,12 +4546,10 @@ dependencies = [
  "nucleo-matcher",
  "rayon",
  "regex",
- "regress",
  "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "shlex 1.3.0",
  "tempfile",
  "tokio",
  "tokio-tungstenite",
@@ -4646,7 +4638,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "tracing",
  "unicode-segmentation",
  "vte",
 ]
@@ -4672,7 +4663,6 @@ dependencies = [
  "easyhub-termtext",
  "easyhub-tui-style",
  "easyhub-view-model",
- "serde",
  "serde_json",
 ]
 
@@ -4686,7 +4676,6 @@ dependencies = [
  "easyhub-testkit",
  "easyhub-tui-style",
  "easyhub-workspace-hack",
- "serde",
  "serde_json",
 ]
 
@@ -9318,9 +9307,9 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.5"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "891efababe418670775f199f0d233d84843c227a0949a883ce15b37c78d6629d"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags 2.13.2",
  "errno",

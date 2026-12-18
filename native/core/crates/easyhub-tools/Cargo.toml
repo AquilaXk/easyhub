@@ -7,6 +7,7 @@ publish.workspace = true
 [lints]
 workspace = true
 
+
 [features]
 # Development only: `ToolPolicy::with_observer`, told the gate's verdict of every call the pipeline judges, which it may replace.
 policy-observer = []
@@ -43,7 +44,6 @@ uuid = { workspace = true, features = ["v4"] }
 reqwest = { workspace = true, features = ["gzip", "brotli", "deflate"] }
 url = { workspace = true }
 regex = { workspace = true }
-regress = { workspace = true }
 unicode-normalization = { workspace = true }
 encoding_rs = { workspace = true }
 dom_query = { workspace = true }
@@ -64,7 +64,6 @@ hashbrown = { workspace = true }
 # under [dev-dependencies] only: named here it reached the shipped binary.
 easyhub-spawn = { workspace = true, features = ["core"] }
 rayon = { workspace = true }
-shlex = { workspace = true }
 # fs tools (WP-TOOLS-FS)
 globset = { workspace = true }
 nucleo-matcher = { workspace = true }

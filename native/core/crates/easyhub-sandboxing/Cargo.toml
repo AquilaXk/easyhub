@@ -8,7 +8,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-easyhub-protocol = { workspace = true }
 easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
 
 [dev-dependencies]

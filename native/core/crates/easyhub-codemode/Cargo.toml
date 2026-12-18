@@ -26,7 +26,6 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "rt", "macros", "time"] }
 tokio-util = { workspace = true }
-tracing = { workspace = true }
 easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
 
 [target.'cfg(unix)'.dependencies]

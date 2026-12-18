@@ -2,6 +2,7 @@
 name = "easyhub-graph"
 version = "0.1.2"
 edition = "2024"
+publish = false
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

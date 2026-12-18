@@ -3,6 +3,7 @@ name = "easyhub-computer"
 version = "0.1.0"
 edition = "2024"
 description = "Computer Use desktop backend for Windows, macOS and Linux"
+publish = false
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

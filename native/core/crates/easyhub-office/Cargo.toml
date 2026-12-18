@@ -32,7 +32,6 @@ serde_json = { workspace = true }
 easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
 easyhub-office-design = { workspace = true }
 easyhub-rt = { workspace = true }
-easyhub-statefile = { workspace = true }
 easyhub-xlsx-formula = { workspace = true }
 
 [dev-dependencies]
