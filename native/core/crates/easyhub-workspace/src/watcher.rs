@@ -358,6 +358,9 @@ struct State {
     sink: Arc<dyn ChangeSink>,
     /// Private canary directory watched directly on `watcher` (not tracked in `os` so `open_watches()` stays exact).
     canary_watch_path: Option<PathBuf>,
+    /// Completed degraded-poll snapshot seeds, so a test can wait for the baseline to exist before editing.
+    #[cfg(test)]
+    degraded_seeds: AtomicUsize,
 }
 
 /// The roots no watcher of this process may hold a handle under, one entry per live [`RootHold`].
@@ -702,6 +705,12 @@ impl FolderWatcher {
         let _ = self.stop.send(Message::CanaryObserved(seq));
     }
 
+    /// How many degraded-poll snapshot seeds the worker has completed (test-only synchronization).
+    #[cfg(test)]
+    fn degraded_seed_count(&self) -> usize {
+        self.lock().degraded_seeds.load(Ordering::SeqCst)
+    }
+
     /// Returns the private canary directory path when canary probing is enabled (test-only leak verification).
     #[cfg(test)]
     fn canary_dir_path(&self) -> Option<PathBuf> {
@@ -757,6 +766,8 @@ impl FolderWatcher {
             registry: crate::watch::WatchRegistry::default(),
             sink: sink.clone(),
             canary_watch_path,
+            #[cfg(test)]
+            degraded_seeds: AtomicUsize::new(0),
         }));
         WATCHERS.lock().unwrap_or_else(PoisonError::into_inner).push(Arc::downgrade(&state));
         let worker_state = state.clone();
@@ -1412,6 +1423,8 @@ fn apply_liveness_tick(
             guard.subs.iter().map(|(id, sub)| (id.clone(), sub.clone())).collect()
         };
         poll_state.seed_subs(&subs);
+        #[cfg(test)]
+        state.lock().expect("watcher state").degraded_seeds.fetch_add(1, Ordering::SeqCst);
     }
     if tick.recovered {
         poll_state.clear();
@@ -2099,10 +2112,11 @@ mod tests {
 
         watcher.watch_windowed("w", &root, true, 20).unwrap();
 
-        // Wait for automatic transition to DegradedPolling (no OS events arrive on Recorded backend).
+        // Wait for automatic transition to DegradedPolling and its poll snapshot (no OS events arrive on Recorded backend).
+        // Health flips before the worker scans and seeds the baseline, so editing before the seed would be absorbed as initial state.
         let deadline = Instant::now() + Duration::from_secs(3);
-        while watcher.health() != WatcherHealth::DegradedPolling {
-            assert!(Instant::now() < deadline, "watcher failed to degrade; health={:?}", watcher.health());
+        while watcher.health() != WatcherHealth::DegradedPolling || watcher.degraded_seed_count() == 0 {
+            assert!(Instant::now() < deadline, "watcher failed to degrade and seed polling; health={:?}", watcher.health());
             easyhub_fsio::sleep(&Unlaned, Duration::from_millis(15));
         }
         assert!(watcher.coverage("w").is_none(), "coverage must be revoked while degraded");
