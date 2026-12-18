@@ -491,6 +491,50 @@ async fn a_model_patch_merges_its_reasoning_prunes_stale_wire_values_and_a_null_
     assert_eq!(w.admin.update_model(&id, " ", None).await.unwrap_err().message(), "model id is required");
 }
 
+#[tokio::test]
+async fn media_and_image_generation_override_survive_edits_and_clear_explicitly() {
+    let w = world(HashMap::new()).await;
+    let base = "http://localhost:1/v1";
+    let saved = w
+        .admin
+        .save(
+            json!({
+                "schemaVersion": 2,
+                "name": "Images",
+                "protocol": "openai-chat",
+                "baseURL": base,
+                "apiKey": "sk-a",
+                "media": {},
+                "modelOverrides": { "img-1": { "supportsImageGeneration": true } }
+            }),
+            0,
+        )
+        .await
+        .unwrap();
+    let id = saved["id"].as_str().unwrap().to_owned();
+    assert_eq!(saved["media"], json!({}));
+    assert_eq!(saved["modelOverrides"]["img-1"]["supportsImageGeneration"], json!(true));
+
+    // An edit that omits media keeps the stored setting.
+    let edited = w.admin.save(json!({ "id": id, "schemaVersion": 2, "name": "Renamed", "protocol": "openai-chat", "baseURL": base }), 0).await.unwrap();
+    assert_eq!(edited["name"], json!("Renamed"));
+    assert_eq!(edited["media"], json!({}));
+    assert_eq!(edited["modelOverrides"]["img-1"]["supportsImageGeneration"], json!(true));
+
+    // An explicit null clears it.
+    let cleared =
+        w.admin.save(json!({ "id": id, "schemaVersion": 2, "name": "Renamed", "protocol": "openai-chat", "baseURL": base, "media": null }), 0).await.unwrap();
+    assert!(cleared.get("media").is_none());
+
+    // The model override switch is patched tri-state, and media survives the model edit.
+    let row = w.admin.update_model(&id, "img-1", Some(json!({ "supportsImageGeneration": true }))).await.unwrap();
+    assert_eq!(row["modelOverrides"]["img-1"]["supportsImageGeneration"], json!(true));
+    let row = w.admin.update_model(&id, "img-1", Some(json!({ "supportsImageGeneration": false }))).await.unwrap();
+    assert_eq!(row["modelOverrides"]["img-1"]["supportsImageGeneration"], json!(false));
+    let row = w.admin.update_model(&id, "img-1", Some(json!({ "supportsImageGeneration": null }))).await.unwrap();
+    assert!(row["modelOverrides"]["img-1"].get("supportsImageGeneration").is_none());
+}
+
 struct IdleKeychain;
 
 #[async_trait]

@@ -7,6 +7,7 @@ const CUSTOM_PROVIDER_KEYS = new Set([
   'name',
   'protocol',
   'baseURL',
+  'media',
   'apiKey',
   'apiKeyEnv',
   'extraApiKeys',
@@ -26,6 +27,7 @@ const CUSTOM_PROVIDER_KEYS = new Set([
 const CUSTOM_WIRES = new Set(['chat', 'responses', 'messages']);
 const CUSTOM_MODEL_KEYS = new Set(['id', 'name', 'contextWindow', 'maxOutputTokens']);
 const CUSTOM_PROTOCOLS = new Set(['openai-chat', 'openai-responses', 'anthropic']);
+const CUSTOM_MEDIA_KEYS = new Set(['imageGenerationBaseURL', 'imageEditBaseURL']);
 const CUSTOM_DISCOVERY_KEYS = new Set(['newModelsHidden']);
 const CUSTOM_OVERRIDE_KEYS = new Set([
   'manual',
@@ -34,6 +36,7 @@ const CUSTOM_OVERRIDE_KEYS = new Set([
   'contextWindow',
   'maxOutputTokens',
   'supportsVision',
+  'supportsImageGeneration',
   'reasoning',
   'requestBody',
   'requestHeaders',
@@ -140,7 +143,8 @@ export function requiredCustomProviderInput(value: unknown, modelsOptional = fal
     throw new TypeError('custom provider type is invalid.');
   }
   if (
-    (input.discovery !== undefined ||
+    (input.media !== undefined ||
+      input.discovery !== undefined ||
       input.modelOverrides !== undefined ||
       input.wires !== undefined ||
       input.modelWires !== undefined ||
@@ -149,6 +153,15 @@ export function requiredCustomProviderInput(value: unknown, modelsOptional = fal
     input.schemaVersion !== 2
   ) {
     throw new TypeError('custom provider schemaVersion is invalid.');
+  }
+  if (input.media !== undefined && input.media !== null) {
+    const media = plainRecord(input.media, 'custom provider media');
+    requireAllowedKeys(media, CUSTOM_MEDIA_KEYS, 'custom provider media');
+    for (const key of CUSTOM_MEDIA_KEYS) {
+      if (media[key] !== undefined && media[key] !== null) {
+        boundedCustomText(media[key], `custom provider media ${key}`, 2048);
+      }
+    }
   }
   if (input.requestBody !== undefined) plainRecord(input.requestBody, 'custom provider requestBody');
   if (input.headers !== undefined) requiredCustomHeaders(input.headers);
@@ -245,7 +258,7 @@ function validateCustomModelOverride(value: unknown, patch: boolean, protocol?: 
   const row = plainRecord(value, 'custom provider model override');
   requireAllowedKeys(row, CUSTOM_OVERRIDE_KEYS, 'custom provider model override');
   const nullable = (v: unknown) => patch && v === null;
-  for (const key of ['manual', 'hidden', 'supportsVision']) {
+  for (const key of ['manual', 'hidden', 'supportsVision', 'supportsImageGeneration']) {
     if (row[key] !== undefined && !nullable(row[key]) && typeof row[key] !== 'boolean') {
       throw new TypeError(`custom provider model ${key} is invalid.`);
     }

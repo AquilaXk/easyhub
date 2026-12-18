@@ -1,7 +1,8 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { Plus } from 'lucide-react';
 
-import { t } from '../i18n';
+import { t, uiFormatLocale } from '../i18n';
+import { MEDIA_KINDS, mediaKindLabel, type MediaKind } from '../studio-support';
 import { scrimDismiss } from '../scrim-dismiss';
 import { OpenSelect } from '../OpenSelect';
 import { ActionButton, CompactSwitch, ListEmpty, ResourceRow } from './capability-controls';
@@ -160,12 +161,18 @@ function customProviderInput({
   apiKey,
   savedEnv,
   extraKeys,
+  mediaEnabled,
+  mediaGenerationURL,
+  mediaEditURL,
 }: {
   provider?: RecordValue;
   name: string;
   protocol: Protocol;
   baseURL: string;
   keyless: boolean;
+  mediaEnabled: boolean;
+  mediaGenerationURL: string;
+  mediaEditURL: string;
   overrides: RecordValue;
   models: CustomModel[];
   modelDraft: string;
@@ -188,6 +195,24 @@ function customProviderInput({
   if (!url || (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback))) {
     throw new Error(t('Base URL must use HTTPS (HTTP is allowed only for localhost).'));
   }
+  const mediaURLProblem = (value: string) => {
+    const trimmed = value.trim();
+    if (!trimmed) return '';
+    let parsed: URL | null = null;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      // Reported below.
+    }
+    if (!parsed || (parsed.protocol !== 'https:' && parsed.protocol !== 'http:')) {
+      return t('Media URLs must use HTTP or HTTPS.');
+    }
+    return '';
+  };
+  if (mediaEnabled) {
+    const problem = mediaURLProblem(mediaGenerationURL) || mediaURLProblem(mediaEditURL);
+    if (problem) throw new Error(problem);
+  }
   const blockedHeader = blockedAuthHeader(headers);
   if (blockedHeader) throw new Error(blockedHeaderMessage(blockedHeader));
   const headerValues = pairRecord(headers, t('HTTP headers'));
@@ -204,6 +229,14 @@ function customProviderInput({
     modelOverrides: overridesWithManual(overrides, withDraft),
   };
   if (provider) input.id = provider.id;
+  if (mediaEnabled) {
+    const media: RecordValue = {};
+    if (mediaGenerationURL.trim()) media.imageGenerationBaseURL = mediaGenerationURL.trim();
+    if (mediaEditURL.trim()) media.imageEditBaseURL = mediaEditURL.trim();
+    input.media = media;
+  } else if (provider?.media != null) {
+    input.media = null;
+  }
   // Headers are sent when set, and as {} when the provider had some: that clears them.
   if (Object.keys(headerValues).length || Object.keys(record(provider?.headers)).length) {
     input.headers = headerValues;
@@ -525,6 +558,14 @@ function CustomProviderForm({
       : 'openai-chat'
   );
   const [baseURL, setBaseURL] = useState(provider ? String(provider.baseURL || '') : '');
+  const storedMedia = record(provider?.media);
+  const [mediaEnabled, setMediaEnabled] = useState(provider?.media != null);
+  const [mediaGenerationURL, setMediaGenerationURL] = useState(
+    typeof storedMedia.imageGenerationBaseURL === 'string' ? storedMedia.imageGenerationBaseURL : ''
+  );
+  const [mediaEditURL, setMediaEditURL] = useState(
+    typeof storedMedia.imageEditBaseURL === 'string' ? storedMedia.imageEditBaseURL : ''
+  );
   const [apiKey, setApiKey] = useState('');
   const savedEnv = typeof provider?.apiKeyEnv === 'string' ? provider.apiKeyEnv : '';
   const [envMode, setEnvMode] = useState(savedEnv !== '');
@@ -561,6 +602,9 @@ function CustomProviderForm({
       apiKey,
       savedEnv,
       extraKeys,
+      mediaEnabled,
+      mediaGenerationURL,
+      mediaEditURL,
     });
   const connection = useCustomProviderConnection({
     run,
@@ -605,10 +649,25 @@ function CustomProviderForm({
     });
   };
 
+  const remoteHttpMedia =
+    mediaEnabled &&
+    [baseURL, mediaGenerationURL, mediaEditURL].some((value) => {
+      const trimmed = value.trim();
+      if (!trimmed) return false;
+      try {
+        const parsed = new URL(trimmed);
+        return parsed.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname);
+      } catch {
+        // Invalid URLs are reported by validation.
+        return false;
+      }
+    });
   const nameId = `${uid}-name`;
   const urlId = `${uid}-url`;
   const keyId = `${uid}-key`;
   const formId = `${uid}-form`;
+  const mediaGenerationId = `${uid}-media-generation`;
+  const mediaEditId = `${uid}-media-edit`;
   return (
     // Scrim click-to-dismiss; keyboard dismissal is the dialog's close button and Escape.
     <div className="settings-oauth-layer" {...scrimDismiss(close)}>
@@ -730,6 +789,61 @@ function CustomProviderForm({
             />
             <span>{t('No authentication (local server)')}</span>
           </div>
+          <div className="settings-model-check">
+            <CompactSwitch
+              label={t('Use for image generation')}
+              checked={mediaEnabled}
+              disabled={disabled}
+              optimistic={false}
+              onChange={(next) => {
+                setMediaEnabled(next);
+                changed();
+              }}
+            />
+            <span>{t('Use for image generation')}</span>
+          </div>
+          {mediaEnabled && (
+            <>
+              <p className="settings-custom-provider-hint">
+                {t(
+                  'Leave blank to use the chat Base URL. Prompts, reference images, and the API key are sent to this endpoint.'
+                )}
+              </p>
+              <label htmlFor={mediaGenerationId}>{t('Image generation base URL')}</label>
+              <input
+                id={mediaGenerationId}
+                type="url"
+                value={mediaGenerationURL}
+                disabled={disabled}
+                autoComplete="off"
+                placeholder={t('Use provider Base URL')}
+                onChange={(event) => {
+                  setMediaGenerationURL(event.target.value);
+                  changed();
+                }}
+              />
+              <label htmlFor={mediaEditId}>{t('Image edit base URL')}</label>
+              <input
+                id={mediaEditId}
+                type="url"
+                value={mediaEditURL}
+                disabled={disabled}
+                autoComplete="off"
+                placeholder={t('Use image generation base URL')}
+                onChange={(event) => {
+                  setMediaEditURL(event.target.value);
+                  changed();
+                }}
+              />
+              {remoteHttpMedia && (
+                <p className="settings-custom-provider-hint" role="status">
+                  {t(
+                    'Plain HTTP sends prompts, reference images, and the API key without encryption. Use HTTPS for remote endpoints.'
+                  )}
+                </p>
+              )}
+            </>
+          )}
           <CustomProviderModelsList
             open={manualOpen}
             editable={Boolean(provider)}
@@ -823,17 +937,28 @@ function CustomProviderForm({
   );
 }
 
+function mediaKindsPinnedTo(pins: unknown, laneId: string): MediaKind[] {
+  const rows = record(pins);
+  return MEDIA_KINDS.filter((kind) => record(rows[kind]).lane === laneId);
+}
+
+function mediaKindsLabel(kinds: readonly MediaKind[]): string {
+  return new Intl.ListFormat(uiFormatLocale(), { type: 'conjunction' }).format(kinds.map(mediaKindLabel));
+}
+
 export function CustomProvidersSection({
   providers,
   loading,
   run,
   confirm,
+  notice,
   busy,
 }: {
   providers: RecordValue[];
   loading: boolean;
   run: Run;
   confirm: PanelContext['confirm'];
+  notice: PanelContext['notice'];
   busy: boolean;
 }) {
   const [editing, setEditing] = useState<string | 'new' | null>(null);
@@ -894,20 +1019,40 @@ export function CustomProvidersSection({
                   <ActionButton
                     danger
                     disabled={busy}
-                    onClick={() =>
-                      confirm({
-                        title: t('Delete custom provider?'),
-                        description: t(
+                    onClick={() => {
+                      void (async () => {
+                        const pinned = mediaKindsPinnedTo(
+                          await run('getMediaPins', [], 'getMediaPins', false, true),
+                          id
+                        );
+                        const kindsLabel = pinned.length ? mediaKindsLabel(pinned) : '';
+                        const description = t(
                           'Remove {{name}} and its saved API key. Its models will no longer be available.',
-                          {
-                            name: providerLabel(provider),
-                          }
-                        ),
-                        confirmLabel: t('Delete'),
-                        danger: true,
-                        onConfirm: () => void run('removeCustomProvider', [provider.id]),
-                      })
-                    }
+                          { name: providerLabel(provider) }
+                        );
+                        confirm({
+                          title: t('Delete custom provider?'),
+                          description: pinned.length
+                            ? `${description} ${t('It is set as the default generator for {{kinds}}. Deleting it clears that default to Auto.', { kinds: kindsLabel })}`
+                            : description,
+                          confirmLabel: t('Delete'),
+                          danger: true,
+                          onConfirm: async () => {
+                            const removed = await run('removeCustomProvider', [provider.id]);
+                            if (!removed) return;
+                            for (const kind of pinned) {
+                              await run('setMediaPin', [{ kind, lane: '', model: '', account: '' }]);
+                            }
+                            if (pinned.length) {
+                              notice(
+                                t('Default generator for {{kinds}} cleared to Auto.', { kinds: kindsLabel }),
+                                'info'
+                              );
+                            }
+                          },
+                        });
+                      })();
+                    }}
                   >
                     {t('Delete')}
                   </ActionButton>

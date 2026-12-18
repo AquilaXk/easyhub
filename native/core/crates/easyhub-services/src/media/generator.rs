@@ -15,7 +15,8 @@ use super::accounts::{ACCOUNT_PROVIDERS, AccountProbe, AccountScope, ScopedLaneS
 use super::acp_image::{ACP_ANTIGRAVITY_LANE, AcpImageBackend, AcpImageReference, AcpImageRequest};
 use super::adapter_http::JsonPost;
 use super::catalog_fetch::{Auth, FetchError};
-use super::codex_image::{self, CodexSession};
+use super::codex_image::{self, CodexSession, CustomImagesRequest};
+use super::custom_media;
 use super::download::{AdapterError, PublicFetch};
 use super::dreamina::{self, DREAMINA_LANE, Dreamina, DreaminaRequest};
 use super::gateway_video;
@@ -367,7 +368,43 @@ impl MediaGenerator for StudioGenerator {
                     }
                 }
             }
-            other => Err(MediaFailure::new(format!("lane \"{other}\" has no adapter"), "MEDIA_LANE_UNKNOWN")),
+            other => {
+                let Some(lane) = parts.accounts.custom_media_lanes().await.into_iter().find(|lane| lane.id == other) else {
+                    return Err(MediaFailure::new(format!("lane \"{other}\" has no adapter"), "MEDIA_LANE_UNKNOWN"));
+                };
+                let token = if lane.keyless {
+                    None
+                } else {
+                    let token = parts.accounts.custom_media_token(&lane.id).await.filter(|token| !token.is_empty());
+                    Some(token.ok_or_else(|| MediaFailure::new(custom_media::CUSTOM_UNAVAILABLE_REASON, "MEDIA_LANE_UNAUTHENTICATED"))?)
+                };
+                let route = if refs.is_empty() { lane.endpoints.image_generation.as_str() } else { lane.endpoints.image_edit.as_str() };
+                let headers = custom_media::headers_for_target(&lane, route);
+                let mut secrets: Vec<String> = token.iter().cloned().collect();
+                secrets.extend(headers.iter().map(|(_, value)| value.clone()));
+                if !lane.raw_api_key.is_empty() {
+                    secrets.push(lane.raw_api_key.clone());
+                }
+                let out = codex_image::generate_custom_image(
+                    http,
+                    CustomImagesRequest {
+                        base_url: route.trim_end_matches('/'),
+                        token: token.as_deref(),
+                        headers: &headers,
+                        model,
+                        prompt: &prompt,
+                        options: &options,
+                        references: &refs,
+                        account: &lane.id,
+                        label: &lane.label,
+                        secrets: &secrets,
+                    },
+                    &cancel,
+                )
+                .await
+                .map_err(adapter_failure)?;
+                Ok(engine_result(out))
+            }
         }
     }
 

@@ -7478,5 +7478,16 @@
   "Open releases page": "Открыть страницу релизов",
   "Download v{{version}}": "Скачать v{{version}}",
   "Download update": "Скачать обновление",
-  "Unsigned macOS builds update from the releases page.": "Неподписанные сборки macOS обновляются со страницы релизов."
+  "Unsigned macOS builds update from the releases page.": "Неподписанные сборки macOS обновляются со страницы релизов.",
+  "Media URLs must use HTTP or HTTPS.": "URL медиа должны использовать HTTP или HTTPS.",
+  "Plain HTTP sends prompts, reference images, and the API key without encryption. Use HTTPS for remote endpoints.": "Незашифрованный HTTP передаёт запросы, референсные изображения и API-ключ без шифрования. Используйте HTTPS для удалённых эндпоинтов.",
+  "It is set as the default generator for {{kinds}}. Deleting it clears that default to Auto.": "Он выбран генератором по умолчанию для {{kinds}}. При удалении этот параметр вернётся к Авто.",
+  "Default generator for {{kinds}} cleared to Auto.": "Генератор по умолчанию для {{kinds}} сброшен на Авто.",
+  "Generate images": "Генерировать изображения",
+  "Use for image generation": "Использовать для генерации изображений",
+  "Leave blank to use the chat Base URL. Prompts, reference images, and the API key are sent to this endpoint.": "Оставьте пустым, чтобы использовать базовый URL чата. Запросы, изображения-референсы и API-ключ отправляются на эту конечную точку.",
+  "Image generation base URL": "Базовый URL генерации изображений",
+  "Use provider Base URL": "Использовать базовый URL провайдера",
+  "Image edit base URL": "Базовый URL редактирования изображений",
+  "Use image generation base URL": "Использовать базовый URL генерации изображений"
 }

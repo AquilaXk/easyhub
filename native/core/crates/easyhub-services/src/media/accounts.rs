@@ -6,6 +6,7 @@ use easyhub_js::js_trim;
 use serde_json::Value;
 
 use super::catalog::CatalogFailure;
+use super::custom_media::CustomMediaLane;
 use super::lanes::{CatalogRows, LaneSources, MediaLanes, lane_auth_provider};
 use super::tool::PinnedAccounts;
 
@@ -133,6 +134,14 @@ pub trait AccountProbe: Send + Sync {
         None
     }
     async fn models(&self, lane_id: &str, account: Option<&Path>) -> Result<CatalogRows, CatalogFailure>;
+    /// The image-capable custom providers, in provider id order.
+    async fn custom_media_lanes(&self) -> Vec<CustomMediaLane> {
+        Vec::new()
+    }
+    /// The API key a keyed custom media lane presents right now.
+    async fn custom_media_token(&self, _lane_id: &str) -> Option<String> {
+        None
+    }
 }
 
 /// [`LaneSources`] for one scope: every lane's credentials come from the account the scope binds
@@ -168,6 +177,10 @@ impl LaneSources for ScopedLaneSources {
     async fn models(&self, lane: &str) -> Result<CatalogRows, CatalogFailure> {
         let account = self.account_of(lane).await;
         self.probe.models(lane, account.as_deref()).await
+    }
+
+    async fn custom_lanes(&self) -> Vec<CustomMediaLane> {
+        self.probe.custom_media_lanes().await
     }
 }
 

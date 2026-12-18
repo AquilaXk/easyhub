@@ -222,11 +222,11 @@ test('[T1] Open a terminal and run a command', async ({ page }) => {
     .poll(
       async () => {
         const data = await page.evaluate(() => (window as unknown as { __e2eTermData?: string }).__e2eTermData ?? '');
-        return data.split(marker).length - 1;
+        return data.split('\n').some((line) => line.trim() === marker);
       },
       { timeout: 20_000 }
     )
-    .toBeGreaterThanOrEqual(2);
+    .toBe(true);
 
   await page.evaluate(() => {
     const host = window as unknown as { __e2eTermOff?: () => void; __e2eTermData?: string };

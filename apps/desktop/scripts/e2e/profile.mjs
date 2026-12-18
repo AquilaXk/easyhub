@@ -51,10 +51,13 @@ export async function createE2eProfile({ mode, core, parent = process.env, paren
 /** What `electron.launch` gets. The unpackaged mode runs the checkout's built app with the Electron of node_modules;
  *  the packaged mode runs the named executable alone. */
 export function launchSpec({ mode, executable, cwd = desktopDir }) {
-  if (mode === 'unpackaged') return { executablePath: electronBinary(), args: ['.'], cwd };
+  // The mock keychain keeps safeStorage in memory: a test launch must neither pop a macOS keychain dialog nor write
+  // the dev key into the machine's login keychain.
+  const isolatedKeychain = ['--use-mock-keychain'];
+  if (mode === 'unpackaged') return { executablePath: electronBinary(), args: [...isolatedKeychain, '.'], cwd };
   if (mode === 'packaged') {
     if (!executable) throw new Error(`packaged mode needs ${E2E_ENV.executable}`);
-    return { executablePath: executable, args: [], cwd };
+    return { executablePath: executable, args: isolatedKeychain, cwd };
   }
   throw new Error(`unknown E2E_MODE: ${mode}`);
 }

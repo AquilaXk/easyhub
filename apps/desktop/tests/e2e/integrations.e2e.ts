@@ -1,8 +1,7 @@
 // Group `integrations`: webhooks, remote access, browser, computer use and media generation. Rows are independent of
 // each other; they only share the launch.
 //
-// Migrated and verified: WH1, R1, BR1, CT1.
-// Scaffolded: IMG1 (media lanes use fixed public provider URLs; no app-supported loopback base-URL route).
+// Migrated and verified: WH1, R1, BR1, CT1, IMG1.
 // CT1 is tagged os-surface: the readiness API is checked here, the real OS permission prompts are a manual checklist.
 
 import { createHmac } from 'node:crypto';
@@ -11,7 +10,7 @@ import type { Locator, Page } from '@playwright/test';
 
 import { startLoopbackPage } from '../../scripts/e2e/fixtures.mjs';
 import { createRepresentativeBot } from './helpers/bots';
-import { expect, FAKE_PROVIDER_NAME, test } from './fixtures/app';
+import { expect, FAKE_PROVIDER_MODEL, FAKE_PROVIDER_NAME, test } from './fixtures/app';
 import { openRailView, waitForShell } from './helpers/shell';
 
 test.describe.configure({ mode: 'serial' });
@@ -212,6 +211,26 @@ test('[R1] Remote access settings toggle', async ({ page }) => {
   await expect(settings).toHaveCount(0);
 });
 
+test('[IMG1] Generate an image in Studio', async ({ page }) => {
+  // The launch fixture registers the loopback fake provider as a keyless custom media provider
+  // flagged for image generation; its Images routes return canned-png.
+  await openRailView(page, 'studio');
+  const composer = page.locator('.studio-composer');
+  await expect(composer).toBeVisible();
+
+  // The generation model label names the custom provider's flagged model.
+  const modelTrigger = page.getByRole('button', { name: 'Generation model', exact: true });
+  await expect(modelTrigger).toContainText(FAKE_PROVIDER_MODEL);
+
+  await composer.getByRole('textbox', { name: 'Generation prompt', exact: true }).fill('A small red circle');
+  const generate = page.locator('button[aria-label="Generate"]:visible').first();
+  await expect(generate).toBeEnabled({ timeout: 30_000 });
+  await generate.click();
+
+  // One result tile appears once the fake provider's canned image is stored.
+  await expect(page.locator('.studio-results .studio-tile').first()).toBeVisible({ timeout: 30_000 });
+});
+
 test('[BR1] Browser Use opens a local page', async ({ app, page }) => {
   const loopback = await startLoopbackPage();
   try {
@@ -310,12 +329,4 @@ test('[CT1] Computer Use installs and reports readiness', async ({ page }) => {
   // No agent-driven desktop action and no OS permission prompt clicks: those stay on the manual os-surface checklist.
   await dialog.getByRole('button', { name: 'Close', exact: true }).click();
   await expect(dialog).toHaveCount(0);
-});
-
-test.fixme('[IMG1] Generate an image in Studio', async () => {
-  // pattern: More -> Studio; read the generation model label; prompt 'A small red circle'; one Generate click;
-  //   expect a result tile, or on provider refusal the exact provider text in the failed tile. No retry.
-  // stubs: route the media provider to a local fixture server that returns canned-png. fixtures: canned-png.
-  // Blocked: every media lane's auth resolves a fixed public base URL (OpenAI, xAI, Gemini, OpenRouter, NanoGPT,
-  //   Dreamina, ACP) and custom providers only register chat protocols; no app-supported setting points a lane at loopback.
 });

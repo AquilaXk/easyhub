@@ -52,6 +52,7 @@ export interface StudioModelLane {
 export function authTypeLabel(authType: unknown): string {
   if (authType === 'oauth') return t('Account');
   if (authType === 'acp') return t('Agent');
+  if (authType === 'custom') return t('Custom provider');
   return authType === 'api-key' ? t('API key') : '';
 }
 

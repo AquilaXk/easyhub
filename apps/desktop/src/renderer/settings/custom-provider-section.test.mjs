@@ -41,6 +41,7 @@ function mount(t, { calls, handlers = {}, api = [BUILTIN, CUSTOM] } = {}) {
     await act(async () => root.unmount());
   });
   const confirms = [];
+  const notices = [];
   const run = async (capability, args) => {
     calls.push({ capability, args });
     const handler = handlers[capability];
@@ -55,10 +56,11 @@ function mount(t, { calls, handlers = {}, api = [BUILTIN, CUSTOM] } = {}) {
           pending: '',
           run,
           confirm: (options) => confirms.push(options),
+          notice: (message, tone) => notices.push({ message, tone }),
         })
       )
     );
-  return { render, confirms };
+  return { render, confirms, notices };
 }
 
 const button = (label) =>
@@ -819,6 +821,30 @@ test('model editor image input is a tri-state: Auto sends nothing, On/Off send b
   assert.deepEqual(args()[2], { supportsVision: null });
 });
 
+test('model editor image generation is a tri-state: Auto sends nothing, On/Off send booleans, Reset sends null', async (t) => {
+  const calls = [];
+  const { render } = mount(t, {
+    calls,
+    api: [withRows({ modelOverrides: { 'acme-1': { supportsImageGeneration: true } } })],
+    handlers: { updateCustomProviderModel: () => ({}) },
+  });
+  await render();
+  await click(button('Edit'));
+  const args = () => calls.filter((c) => c.capability === 'updateCustomProviderModel').at(-1).args;
+  const group = () => document.querySelector('.settings-model-editor [role=group][aria-label="Generate images"]');
+  const choose = (label) => click([...group().querySelectorAll('button')].find((o) => o.textContent === label));
+  await click(button('Edit model acme-1'));
+  assert.equal(group().querySelector('[aria-pressed=true]').textContent, 'On');
+  await choose('Off');
+  await click(editorBtn('Save'));
+  assert.deepEqual(args()[2], { supportsImageGeneration: false });
+
+  await click(button('Edit model acme-1'));
+  await click(button('Reset Generate images to inherited'));
+  await click(editorBtn('Save'));
+  assert.deepEqual(args()[2], { supportsImageGeneration: null });
+});
+
 test('changing levels sends wire values pruned to the new levels (null when none remain)', async (t) => {
   const calls = [];
   const rows = [{ ...ROWS[0], customReasoning: { wireValues: { low: 'L', high: 'H' } } }, ROWS[1]];
@@ -1339,4 +1365,137 @@ test('model editor placeholders show the true inherited value after Reset, not t
   assert.equal(input('maxOutputTokens').placeholder, 'Inherited');
   await click(editorBtn('Save'));
   assert.deepEqual(calls.at(-1).args[2], { name: null, contextWindow: null });
+});
+
+test('media settings save an enabled media object with optional URLs', async (t) => {
+  const calls = [];
+  const { render } = mount(t, {
+    calls,
+    handlers: { saveCustomProvider: (input) => input },
+  });
+  await render();
+  await click(button('Edit'));
+  const mediaSwitch = () => document.querySelector('input[aria-label="Use for image generation"]');
+  assert.equal(mediaSwitch().checked, false);
+  await act(async () => mediaSwitch().click());
+  await type(field('Image generation base URL'), 'https://acme.test/media');
+  await submit();
+  assert.deepEqual(lastSave(calls).media, { imageGenerationBaseURL: 'https://acme.test/media' });
+});
+
+test('media settings show stored URLs and clear with null', async (t) => {
+  const calls = [];
+  const { render } = mount(t, {
+    calls,
+    api: [{ ...CUSTOM, media: { imageGenerationBaseURL: 'https://acme.test/media' } }],
+    handlers: { saveCustomProvider: (input) => input },
+  });
+  await render();
+  await click(button('Edit'));
+  const mediaSwitch = () => document.querySelector('input[aria-label="Use for image generation"]');
+  assert.equal(mediaSwitch().checked, true);
+  assert.equal(field('Image generation base URL').value, 'https://acme.test/media');
+  assert.equal(field('Image edit base URL').value, '');
+  await act(async () => mediaSwitch().click());
+  await submit();
+  assert.equal('media' in lastSave(calls), true);
+  assert.equal(lastSave(calls).media, null);
+});
+
+test('media settings accept a non-loopback HTTP URL and warn about it', async (t) => {
+  const calls = [];
+  const { render } = mount(t, {
+    calls,
+    handlers: { saveCustomProvider: (input) => input },
+  });
+  await render();
+  await click(button('Edit'));
+  await act(async () => document.querySelector('input[aria-label="Use for image generation"]').click());
+  await type(field('Image generation base URL'), 'http://192.168.1.20:7860/v1');
+  assert.match(customForm().textContent, /Plain HTTP sends prompts, reference images, and the API key/);
+  await submit();
+  assert.deepEqual(lastSave(calls).media, { imageGenerationBaseURL: 'http://192.168.1.20:7860/v1' });
+});
+
+test('media settings refuse a non-HTTP media URL', async (t) => {
+  const calls = [];
+  const { render } = mount(t, {
+    calls,
+    handlers: { saveCustomProvider: (input) => input },
+  });
+  await render();
+  await click(button('Edit'));
+  await act(async () => document.querySelector('input[aria-label="Use for image generation"]').click());
+  await type(field('Image generation base URL'), 'ftp://example.com/images');
+  await submit();
+  assert.equal(
+    calls.some((call) => call.capability === 'saveCustomProvider'),
+    false
+  );
+  assert.match(customForm().textContent, /Media URLs must use HTTP or HTTPS\./);
+});
+
+test('media settings do not warn about loopback HTTP', async (t) => {
+  const { render } = mount(t, {
+    calls: [],
+    api: [{ ...CUSTOM, baseURL: 'http://localhost:8080/v1', media: {} }],
+    handlers: { saveCustomProvider: (input) => input },
+  });
+  await render();
+  await click(button('Edit'));
+  assert.doesNotMatch(customForm().textContent, /Plain HTTP sends prompts/);
+});
+
+test('deleting a provider pinned as a media default lists the references, clears them to Auto and notices', async (t) => {
+  const calls = [];
+  const { render, confirms, notices } = mount(t, {
+    calls,
+    handlers: {
+      getMediaPins: () => ({
+        image: { lane: 'custom:acme', model: 'acme-1', account: '' },
+        video: null,
+        audio: null,
+      }),
+      removeCustomProvider: () => ({ provider: 'custom:acme', removed: true }),
+      setMediaPin: (input) => input,
+    },
+  });
+  await render();
+  await click(button('Delete'));
+  await act(async () => {});
+  assert.equal(confirms.length, 1);
+  assert.match(
+    confirms[0].description,
+    /It is set as the default generator for Image\. Deleting it clears that default to Auto\./
+  );
+  await confirms[0].onConfirm();
+  await act(async () => {});
+  assert.deepEqual(calls.filter((call) => call.capability === 'setMediaPin').at(-1), {
+    capability: 'setMediaPin',
+    args: [{ kind: 'image', lane: '', model: '', account: '' }],
+  });
+  assert.deepEqual(notices.at(-1), { message: 'Default generator for Image cleared to Auto.', tone: 'info' });
+});
+
+test('deleting a provider with no media default shows the plain confirmation and no notice', async (t) => {
+  const calls = [];
+  const { render, confirms, notices } = mount(t, {
+    calls,
+    handlers: {
+      getMediaPins: () => ({ image: null, video: null, audio: null }),
+      removeCustomProvider: () => ({ provider: 'custom:acme', removed: true }),
+    },
+  });
+  await render();
+  await click(button('Delete'));
+  await act(async () => {});
+  assert.equal(confirms.length, 1);
+  assert.doesNotMatch(confirms[0].description, /default generator/);
+  await confirms[0].onConfirm();
+  await act(async () => {});
+  assert.equal(
+    calls.some((call) => call.capability === 'setMediaPin'),
+    false
+  );
+  assert.equal(notices.length, 0);
 });

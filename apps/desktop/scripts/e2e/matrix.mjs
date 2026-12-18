@@ -23,10 +23,22 @@
 /** @type {Record<string, { spec: string, summary: string }>} */
 export const GROUPS = {
   shell: { spec: 'shell.e2e.ts', summary: 'launch, empty state, workflow panel and settings; no model, no workspace' },
-  sessions: { spec: 'sessions.e2e.ts', summary: 'session create, switch, delete, chat turn and goal; needs a model provider' },
-  bots: { spec: 'bots.e2e.ts', summary: 'bots, group room and schedules; later rows reuse the bots made by earlier ones' },
-  workspace: { spec: 'workspace.e2e.ts', summary: 'editor, terminal, git, GitHub status and Office/PDF in one project folder' },
-  integrations: { spec: 'integrations.e2e.ts', summary: 'webhooks, remote access, browser, computer use and media generation' },
+  sessions: {
+    spec: 'sessions.e2e.ts',
+    summary: 'session create, switch, delete, chat turn and goal; needs a model provider',
+  },
+  bots: {
+    spec: 'bots.e2e.ts',
+    summary: 'bots, group room and schedules; later rows reuse the bots made by earlier ones',
+  },
+  workspace: {
+    spec: 'workspace.e2e.ts',
+    summary: 'editor, terminal, git, GitHub status and Office/PDF in one project folder',
+  },
+  integrations: {
+    spec: 'integrations.e2e.ts',
+    summary: 'webhooks, remote access, browser, computer use and media generation',
+  },
   persistence: { spec: 'persistence.e2e.ts', summary: 'quit and relaunch on the same profile' },
 };
 
@@ -148,7 +160,8 @@ export const MATRIX = [
     group: 'bots',
     state: 'migrated',
     tags: [],
-    pattern: 'Create representative bot on the fake model, then + / New bot on the fake model; assert both rows in the Bots view',
+    pattern:
+      'Create representative bot on the fake model, then + / New bot on the fake model; assert both rows in the Bots view',
     stubs: [],
     fixtures: [],
   },
@@ -158,7 +171,8 @@ export const MATRIX = [
     group: 'bots',
     state: 'migrated',
     tags: [],
-    pattern: 'click the Tester Bot row from SW2; assert the profile and conversation render with the bot name and no error',
+    pattern:
+      'click the Tester Bot row from SW2; assert the profile and conversation render with the bot name and no error',
     stubs: [],
     fixtures: [],
   },
@@ -168,7 +182,8 @@ export const MATRIX = [
     group: 'workspace',
     state: 'migrated',
     tags: [],
-    pattern: 'stubbed folder picker adds the project; palette opens the file; Monaco typing; palette Save; read the file from disk',
+    pattern:
+      'stubbed folder picker adds the project; palette opens the file; Monaco typing; palette Save; read the file from disk',
     stubs: ['dialog.showOpenDialog returns the workspace folder'],
     fixtures: ['workspace-git'],
   },
@@ -218,7 +233,8 @@ export const MATRIX = [
     group: 'bots',
     state: 'migrated',
     tags: [],
-    pattern: 'Schedules, New schedule with the SW2 representative bot and instructions, Save; assert the row and the closed dialog',
+    pattern:
+      'Schedules, New schedule with the SW2 representative bot and instructions, Save; assert the row and the closed dialog',
     stubs: [],
     fixtures: [],
   },
@@ -280,11 +296,12 @@ export const MATRIX = [
     id: 'IMG1',
     title: 'Generate an image in Studio',
     group: 'integrations',
-    state: 'scaffold',
+    state: 'migrated',
     tags: ['model'],
-    pattern: 'More, Studio; one Generate click; assert a tile or the provider text; no retry',
-    stubs: ['media provider route pointed at a local fixture server'],
-    fixtures: ['canned-png'],
+    pattern:
+      'More, Studio; read the generation model label; prompt A small red circle; one Generate click; assert a result tile',
+    stubs: ['custom provider with media pointed at the fake server, whose Images routes return a canned PNG'],
+    fixtures: ['fake-provider', 'canned-png'],
   },
   {
     id: 'SET1',

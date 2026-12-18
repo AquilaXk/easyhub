@@ -20,6 +20,7 @@ use super::accounts::AccountProbe;
 use super::acp_image::{ACP_ANTIGRAVITY_LANE, AcpImageBackend};
 use super::catalog::{CatalogFailure, image_api_lane};
 use super::catalog_fetch::{Auth, CatalogHttp, FetchError, FileCatalogCache, fetch_media_model_rows};
+use super::custom_media::{CustomMediaLane, parse_custom_media};
 use super::dreamina::{DREAMINA_LANE, Dreamina};
 use super::lanes::{CatalogRows, lane_auth};
 use super::loader::{CatalogSource, ModelLoader, Target};
@@ -345,6 +346,30 @@ impl AccountProbe for AccountedProbe {
             return Some("Connect Dreamina in Extensions → Connectors.".to_owned());
         }
         None
+    }
+
+    async fn custom_media_lanes(&self) -> Vec<CustomMediaLane> {
+        let probe = &self.0;
+        let Some(providers) = probe.parts.settings.providers().as_object().cloned() else { return Vec::new() };
+        let mut ids: Vec<&String> = providers.keys().collect();
+        ids.sort();
+        let mut lanes = Vec::new();
+        for id in ids {
+            let Some(mut lane) = parse_custom_media(id, &providers[id]) else { continue };
+            lane.authenticated = lane.keyless || (!probe.remote_client() && probe.has_provider_key(id, &providers[id]).await);
+            lanes.push(lane);
+        }
+        lanes
+    }
+
+    async fn custom_media_token(&self, lane_id: &str) -> Option<String> {
+        let probe = &self.0;
+        if probe.remote_client() {
+            return None;
+        }
+        let entry = probe.parts.settings.providers().get(lane_id)?.clone();
+        let token = probe.provider_key(lane_id, &entry).await;
+        (!token.is_empty()).then_some(token)
     }
 
     async fn models(&self, lane_id: &str, account: Option<&Path>) -> Result<CatalogRows, CatalogFailure> {

@@ -79,7 +79,9 @@ function accountRows(pool: unknown): AccountRow[] {
 /** Names of the providers that can generate right now, e.g. "ChatGPT · Grok". */
 export function mediaGeneratorNames(lanes: MediaLane[] | null): string {
   const names = (lanes ?? []).filter((lane) => lane.authenticated && lane.kinds.length > 0);
-  return [...new Set(names.map((lane) => providerDisplayName(lane.authProvider)))].join(' · ');
+  return [
+    ...new Set(names.map((lane) => (lane.authType === 'custom' ? lane.label : providerDisplayName(lane.authProvider)))),
+  ].join(' · ');
 }
 
 /** Reads the catalog, the saved defaults and the accounts of the signed-in
@@ -218,7 +220,11 @@ export function useMediaGeneration(api: StudioApi | undefined, active: boolean):
 function modelEntries(lanes: MediaLane[], kind: MediaKind): StudioModelEntry[] {
   const ordered = [...lanes].sort((a, b) => Number(b.id === 'openai-oauth') - Number(a.id === 'openai-oauth'));
   return ordered.flatMap<StudioModelEntry>((lane) => {
-    const base = { lane: lane.id, laneLabel: providerDisplayName(lane.authProvider), authType: lane.authType };
+    const base = {
+      lane: lane.id,
+      laneLabel: lane.authType === 'custom' ? lane.label : providerDisplayName(lane.authProvider),
+      authType: lane.authType,
+    };
     if (!lane.authenticated) {
       return lane.supportedKinds?.includes(kind)
         ? [{ ...base, model: '', label: lane.label, unavailable: lane.unavailableReason || t('Sign-in required') }]
@@ -325,7 +331,9 @@ export function MediaGenerationSettings({ data }: { data: MediaGenerationData })
           ))}
         </ExtensionItemList>
       ) : (
-        <ExtensionNote>{t('Sign in to a provider that generates images, videos, or audio to choose a default.')}</ExtensionNote>
+        <ExtensionNote>
+          {t('Sign in to a provider that generates images, videos, or audio to choose a default.')}
+        </ExtensionNote>
       )}
       {catalogErrors.map((message) => (
         <ExtensionNote key={message} tone="danger">

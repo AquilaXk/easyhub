@@ -531,6 +531,15 @@ fn default_model_entry(lanes: &[Value], rows: &[&Value], kind: &str, pin: Option
     if let Some(pin) = pin.filter(|p| truthy(p.get("lane"))) {
         let lane_id = text(pin, "lane");
         let pinned_model = text(pin, "model");
+        if lane_id.starts_with("custom-") && !rows.iter().any(|lane| text(lane, "id") == lane_id) {
+            // A removed custom provider leaves its pin behind: fall back to Auto and say so.
+            let mut entry = default_model_entry(lanes, rows, kind, None, remembered, voices)?;
+            if let Value::Object(fields) = &mut entry {
+                fields.insert("stalePin".into(), json!({"lane": lane_id, "model": pinned_model}));
+                fields.insert("notice".into(), json!("The pinned default lane is no longer available; using Auto."));
+            }
+            return Some(entry);
+        }
         let mut entry = Map::new();
         entry.insert("lane".into(), json!(lane_id));
         entry.insert("laneSource".into(), json!("pinned"));
@@ -1733,8 +1742,16 @@ impl MediaToolService {
                 }
             }
         } else {
-            // Bare generate: a pinned default never falls back to another lane.
-            let pin = self.graph.pin(&kind).await;
+            // Bare generate: a pinned default never falls back to another lane (a removed custom
+            // provider's stale pin falls back to Auto).
+            let mut pin = self.graph.pin(&kind).await;
+            let pin_lane = pin.as_ref().map(|p| text(p, "lane")).unwrap_or_default();
+            if pin_lane.starts_with("custom-") {
+                let lanes = self.graph.lanes(None).await.map_err(ToolFailure::new)?;
+                if !lanes.iter().any(|lane| text(lane, "id") == pin_lane) {
+                    pin = None;
+                }
+            }
             let remembered = if pin.is_some() { None } else { self.graph.remembered(&kind).await };
             let pin_account = pin.as_ref().map(|p| text(p, "account")).filter(|a| !a.is_empty());
             let pin_lane = pin.as_ref().map(|p| text(p, "lane")).unwrap_or_default();

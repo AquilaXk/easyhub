@@ -7319,5 +7319,16 @@
   "Open releases page": "Mở trang phát hành",
   "Download v{{version}}": "Tải v{{version}}",
   "Download update": "Tải bản cập nhật",
-  "Unsigned macOS builds update from the releases page.": "Các bản dựng macOS chưa ký được cập nhật từ trang phát hành."
+  "Unsigned macOS builds update from the releases page.": "Các bản dựng macOS chưa ký được cập nhật từ trang phát hành.",
+  "Media URLs must use HTTP or HTTPS.": "URL phương tiện phải dùng HTTP hoặc HTTPS.",
+  "Plain HTTP sends prompts, reference images, and the API key without encryption. Use HTTPS for remote endpoints.": "HTTP không mã hóa gửi lời nhắc, ảnh tham chiếu và khóa API mà không mã hóa. Hãy dùng HTTPS cho các điểm cuối từ xa.",
+  "It is set as the default generator for {{kinds}}. Deleting it clears that default to Auto.": "Nó được đặt làm trình tạo mặc định cho {{kinds}}. Khi xóa, giá trị mặc định đó sẽ chuyển về Tự động.",
+  "Default generator for {{kinds}} cleared to Auto.": "Trình tạo mặc định cho {{kinds}} đã chuyển về Tự động.",
+  "Generate images": "Tạo ảnh",
+  "Use for image generation": "Dùng để tạo ảnh",
+  "Leave blank to use the chat Base URL. Prompts, reference images, and the API key are sent to this endpoint.": "Để trống để dùng URL gốc của trò chuyện. Lời nhắc, ảnh tham chiếu và khóa API được gửi đến điểm cuối này.",
+  "Image generation base URL": "URL gốc tạo ảnh",
+  "Use provider Base URL": "Dùng URL gốc của nhà cung cấp",
+  "Image edit base URL": "URL gốc chỉnh sửa ảnh",
+  "Use image generation base URL": "Dùng URL gốc tạo ảnh"
 }

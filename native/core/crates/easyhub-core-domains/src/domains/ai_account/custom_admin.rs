@@ -73,8 +73,8 @@ const API_KEY_MAX: usize = 65_536;
 /// What a test send asks (`Reply with OK.`, `maxTokens: 16`).
 const TEST_PROMPT: &str = "Reply with OK.";
 const TEST_MAX_TOKENS: u32 = 16;
-const MODEL_PATCH_KEYS: [&str; 9] =
-    ["manual", "hidden", "name", "contextWindow", "maxOutputTokens", "supportsVision", "reasoning", "requestBody", "requestHeaders"];
+const MODEL_PATCH_KEYS: [&str; 10] =
+    ["manual", "hidden", "name", "contextWindow", "maxOutputTokens", "supportsVision", "supportsImageGeneration", "reasoning", "requestBody", "requestHeaders"];
 const REASONING_PATCH_KEYS: [&str; 4] = ["levels", "wireFormat", "wireValues", "replay"];
 
 /// `^<8>-<4>-<4>-<4>-<12>$` of lowercase hex.
@@ -187,7 +187,7 @@ fn with_stored_settings(input: &Obj, entry: &Value) -> Obj {
         out.insert("apiKeyEnv".into(), env.clone());
     }
     if out.get("schemaVersion") == stored.get("schemaVersion") {
-        for key in ["discovery", "modelOverrides", "headers", "requestBody"] {
+        for key in ["discovery", "modelOverrides", "headers", "requestBody", "media"] {
             if !out.contains_key(key)
                 && let Some(value) = stored.get(key)
             {
@@ -536,7 +536,7 @@ pub fn custom_provider_row<F: CustomFacts + ?Sized>(facts: &F, id: &str, entry: 
     row.insert("auth".into(), json!(if keyless { "none" } else { "key" }));
     row.insert("discovery".into(), from("discovery").cloned().unwrap_or_else(|| json!({ "newModelsHidden": false })));
     row.insert("modelOverrides".into(), from("modelOverrides").cloned().unwrap_or_else(|| json!({})));
-    for key in ["headers", "requestBody", "wires", "modelWires"] {
+    for key in ["headers", "requestBody", "wires", "modelWires", "media"] {
         if let Some(value) = config.as_ref().and_then(|c| c.get(key)) {
             row.insert(key.into(), value.clone());
         }

@@ -7256,5 +7256,16 @@
   "Open releases page": "リリースページを開く",
   "Download v{{version}}": "v{{version}} をダウンロード",
   "Download update": "アップデートをダウンロード",
-  "Unsigned macOS builds update from the releases page.": "未署名の macOS ビルドはリリースページから更新します。"
+  "Unsigned macOS builds update from the releases page.": "未署名の macOS ビルドはリリースページから更新します。",
+  "Media URLs must use HTTP or HTTPS.": "メディア URL は HTTP または HTTPS を使用する必要があります。",
+  "Plain HTTP sends prompts, reference images, and the API key without encryption. Use HTTPS for remote endpoints.": "暗号化されていない HTTP はプロンプト、参照画像、API キーを暗号化せずに送信します。リモートのエンドポイントには HTTPS を使用してください。",
+  "It is set as the default generator for {{kinds}}. Deleting it clears that default to Auto.": "{{kinds}}のデフォルト生成器に設定されています。削除すると、そのデフォルトは自動に戻ります。",
+  "Default generator for {{kinds}} cleared to Auto.": "{{kinds}}のデフォルト生成器を自動に戻しました。",
+  "Generate images": "画像を生成",
+  "Use for image generation": "画像生成に使用",
+  "Leave blank to use the chat Base URL. Prompts, reference images, and the API key are sent to this endpoint.": "空欄のままにするとチャットのベース URL を使用します。プロンプト、参照画像、API キーはこのエンドポイントに送信されます。",
+  "Image generation base URL": "画像生成ベース URL",
+  "Use provider Base URL": "プロバイダーのベース URL を使用",
+  "Image edit base URL": "画像編集ベース URL",
+  "Use image generation base URL": "画像生成ベース URL を使用"
 }

@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 
 const port = Number(process.argv.find((a) => a.startsWith('--port='))?.slice(7) || 9377);
 const MODEL = 'deepseek-v4-pro';
+const CANNED_PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
 const REASONING = 'The user wants a short reply. I should answer with a heading, a paragraph and a code block. '.repeat(
@@ -107,10 +108,18 @@ async function handleChat(request, response) {
   else sendCompletion(response, id, usage);
 }
 
+async function sendImage(request, response) {
+  await readBody(request).catch(() => '');
+  response.writeHead(200, { 'content-type': 'application/json' });
+  response.end(JSON.stringify({ created: Math.floor(Date.now() / 1000), data: [{ b64_json: CANNED_PNG }] }));
+}
+
 const server = createServer(async (request, response) => {
   const url = new URL(request.url || '/', `http://127.0.0.1:${port}`);
   if (request.method === 'GET' && /\/models$/.test(url.pathname)) return sendModels(response);
   if (request.method === 'POST' && /\/chat\/completions$/.test(url.pathname)) return handleChat(request, response);
+  if (request.method === 'POST' && /\/images\/(generations|edits)$/.test(url.pathname))
+    return sendImage(request, response);
   response.writeHead(404, { 'content-type': 'application/json' });
   response.end(JSON.stringify({ error: { message: `no route ${request.method} ${url.pathname}` } }));
 });

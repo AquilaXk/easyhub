@@ -206,6 +206,16 @@ export function CustomModelEditor({
     { value: 'on', label: t('On') },
     { value: 'off', label: t('Off') },
   ];
+  // Tri-state image generation: the provider's media switch decides whether the lane is offered.
+  const imageGenValue = has(patch, 'supportsImageGeneration')
+    ? patch.supportsImageGeneration
+    : ov.supportsImageGeneration;
+  const imageGenChoice = imageGenValue === true ? 'on' : imageGenValue === false ? 'off' : 'auto';
+  const imageGenOptions = [
+    { value: 'auto', label: t('Auto') },
+    { value: 'on', label: t('On') },
+    { value: 'off', label: t('Off') },
+  ];
 
   // A field's reset action exists only while the model overrides that field.
   const reset = (apply: () => void, isOverride: boolean, label: string) =>
@@ -359,6 +369,18 @@ export function CustomModelEditor({
             reset(() => set('supportsVision', null), overrides(patch, ov, 'supportsVision'), t('Image input')),
             segmented(t('Image input'), visionOptions, visionChoice, (value) =>
               set('supportsVision', value === 'on' ? true : value === 'off' ? false : null)
+            )
+          )}
+          {head(
+            t('Generate images'),
+            null,
+            reset(
+              () => set('supportsImageGeneration', null),
+              overrides(patch, ov, 'supportsImageGeneration'),
+              t('Generate images')
+            ),
+            segmented(t('Generate images'), imageGenOptions, imageGenChoice, (value) =>
+              set('supportsImageGeneration', value === 'on' ? true : value === 'off' ? false : null)
             )
           )}
           {head(

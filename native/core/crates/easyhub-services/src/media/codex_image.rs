@@ -215,7 +215,7 @@ fn images_body(engine: &str, prompt: &str, options: &Value, (count, output): (u6
 }
 
 /// Every image an Images answer carries, in its order.
-fn images_answer(body: &str, engine: &str, output: &Output, label: &'static str) -> Result<CodexImage, AdapterError> {
+fn images_answer(body: &str, engine: &str, output: &Output, label: &str) -> Result<CodexImage, AdapterError> {
     let json: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let usage = images_usage(json.get("usage").unwrap_or(&Value::Null));
     let encoded: Vec<&str> = json
@@ -451,6 +451,65 @@ pub async fn generate_api_image(
 
 fn unsupported(message: &str) -> AdapterError {
     LaneError { message: message.to_owned(), code: "MEDIA_OPTION_UNSUPPORTED", status: 400 }.into()
+}
+
+/// Whether two URLs share scheme, host and port.
+pub(crate) fn same_origin(a: &str, b: &str) -> bool {
+    match (Url::parse(a), Url::parse(b)) {
+        (Ok(a), Ok(b)) => a.origin() == b.origin(),
+        _ => false,
+    }
+}
+
+fn redact_custom(text: &str, secrets: &[String]) -> String {
+    let refs: Vec<&str> = secrets.iter().map(String::as_str).filter(|secret| !secret.is_empty()).collect();
+    easyhub_ai::oauth::scrub::scrub_oauth_secrets(text, &refs)
+}
+
+fn redact_custom_failure(mut error: AdapterError, secrets: &[String]) -> AdapterError {
+    error.message = redact_custom(&error.message, secrets);
+    error
+}
+
+/// The custom provider's Images request: the same JSON wire as the `openai` lane, at the
+/// provider's own base URL, with its headers (already filtered to the provider's origin), its
+/// key when keyed, and an error body redacted of the key and header values.
+pub struct CustomImagesRequest<'a> {
+    pub base_url: &'a str,
+    pub token: Option<&'a str>,
+    pub headers: &'a [(String, String)],
+    pub model: &'a str,
+    pub prompt: &'a str,
+    pub options: &'a Value,
+    pub references: &'a References,
+    pub account: &'a str,
+    pub label: &'a str,
+    pub secrets: &'a [String],
+}
+
+pub async fn generate_custom_image(http: &dyn JsonPost, request: CustomImagesRequest<'_>, cancel: &CancellationToken) -> Result<CodexImage, AdapterError> {
+    let CustomImagesRequest { base_url, token, headers, model, prompt, options, references, account, label, secrets } = request;
+    let (count, output) = requested(options, label)?;
+    let route = if references.is_empty() { "images/generations" } else { "images/edits" };
+    let url = format!("{}/{}", base_url.trim_end_matches('/'), route);
+    let prepared = references.prepare(&Target { endpoint: &url, account, model, operation: "images-endpoint" }).await?;
+    let body = images_body(model, prompt, options, (count, &output), &prepared);
+    let mut sent = vec![("Content-Type".to_owned(), "application/json".to_owned()), ("Accept".to_owned(), "application/json".to_owned())];
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("content-type") || name.eq_ignore_ascii_case("accept") || name.eq_ignore_ascii_case("authorization") {
+            continue;
+        }
+        sent.push((name.clone(), value.clone()));
+    }
+    if let Some(token) = token.filter(|token| !token.is_empty()) {
+        sent.push(("Authorization".to_owned(), format!("Bearer {token}")));
+    }
+    let reply = http.post(&url, &sent, &body, REQUEST_TIMEOUT, cancel).await.map_err(|failure| redact_custom_failure(plain(failure), secrets))?;
+    if !(200..300).contains(&reply.status) {
+        let body = redact_custom(&reply.body, secrets);
+        return Err(redact_custom_failure(upstream_error(label, reply.status, &body).into(), secrets));
+    }
+    images_answer(&reply.body, model, &output, label).map_err(|error| redact_custom_failure(error, secrets))
 }
 
 /// How many images and what output a request asks of the engines `who` runs; a setting they cannot

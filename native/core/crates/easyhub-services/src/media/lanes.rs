@@ -14,6 +14,7 @@ use super::catalog::CatalogFailure;
 use super::catalog::Model;
 use super::catalog::catalog_diagnostic;
 use super::catalog::project_media_models;
+use super::custom_media::CustomMediaLane;
 
 /// `MEDIA_KINDS`.
 pub const MEDIA_KINDS: [&str; 3] = ["image", "video", "audio"];
@@ -51,6 +52,10 @@ pub trait LaneSources: Send + Sync + 'static {
     /// `loadMediaModels(lane)`: single-flight per credential, so a listing that gave up waiting
     /// can be joined by the next one.
     async fn models(&self, lane: &str) -> Result<CatalogRows, CatalogFailure>;
+    /// Enabled custom providers that offer image generation (and only those).
+    async fn custom_lanes(&self) -> Vec<CustomMediaLane> {
+        Vec::new()
+    }
 }
 
 struct LaneDef {
@@ -375,7 +380,11 @@ impl MediaLanes {
     /// media tool. `budget` bounds the wait per lane.
     pub async fn list(&self, budget: Option<Duration>) -> Vec<Value> {
         let defs = lanes();
-        futures::future::join_all(defs.iter().map(|lane| self.lane_view(lane, budget))).await.into_iter().flatten().collect()
+        let mut views: Vec<Value> = futures::future::join_all(defs.iter().map(|lane| self.lane_view(lane, budget))).await.into_iter().flatten().collect();
+        for lane in self.sources.custom_lanes().await {
+            views.push(lane.lane_view(lane.authenticated));
+        }
+        views
     }
 
     /// `resolveMediaRequest({ lane, kind, model })`.
@@ -385,6 +394,22 @@ impl MediaLanes {
             return Err(media_error(format!("unsupported media kind \"{kind_name}\""), "MEDIA_KIND_UNSUPPORTED", 400));
         }
         let lane_id = js_trim(lane);
+        if let Some(custom) = self.sources.custom_lanes().await.into_iter().find(|lane| lane.id == lane_id) {
+            if kind_name != "image" {
+                return Err(media_error(format!("{} does not support {kind_name}", custom.id), "MEDIA_KIND_UNSUPPORTED", 400));
+            }
+            if !custom.authenticated {
+                return Err(media_error(super::custom_media::CUSTOM_UNAVAILABLE_REASON, "MEDIA_LANE_UNAUTHENTICATED", 400));
+            }
+            let view = custom.lane_view(true);
+            let spec = view["image"].clone();
+            let requested = if js_trim(model).is_empty() { spec["defaultModel"].as_str().unwrap_or_default().to_owned() } else { js_trim(model).to_owned() };
+            let offered = spec["models"].as_array().is_some_and(|models| models.iter().any(|entry| entry["id"].as_str() == Some(requested.as_str())));
+            if !offered {
+                return Err(media_error(format!("model \"{requested}\" is not available on {}/image", custom.id), "MEDIA_MODEL_UNSUPPORTED", 400));
+            }
+            return Ok(ResolvedRequest { lane: view, kind: kind_name.to_owned(), model: requested, spec });
+        }
         let defs = lanes();
         let Some(definition) = defs.iter().find(|d| d.id == lane_id) else {
             return Err(media_error(format!("unknown media lane \"{lane}\""), "MEDIA_LANE_UNKNOWN", 400));

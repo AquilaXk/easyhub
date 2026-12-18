@@ -10,6 +10,7 @@ pub mod catalog;
 pub mod catalog_fetch;
 pub mod catalog_http;
 pub mod codex_image;
+pub mod custom_media;
 pub mod download;
 pub mod dreamina;
 #[cfg(test)]

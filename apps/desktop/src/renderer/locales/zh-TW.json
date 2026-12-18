@@ -7256,5 +7256,16 @@
   "Open releases page": "開啟發佈頁面",
   "Download v{{version}}": "下載 v{{version}}",
   "Download update": "下載更新",
-  "Unsigned macOS builds update from the releases page.": "未簽署的 macOS 建置需從發佈頁面更新。"
+  "Unsigned macOS builds update from the releases page.": "未簽署的 macOS 建置需從發佈頁面更新。",
+  "Media URLs must use HTTP or HTTPS.": "媒體 URL 必須使用 HTTP 或 HTTPS。",
+  "Plain HTTP sends prompts, reference images, and the API key without encryption. Use HTTPS for remote endpoints.": "明文 HTTP 會以未加密方式傳送提示詞、參考圖像和 API 金鑰。遠端端點請使用 HTTPS。",
+  "It is set as the default generator for {{kinds}}. Deleting it clears that default to Auto.": "它被設為{{kinds}}的預設生成器。刪除後，該預設設定將重設為自動。",
+  "Default generator for {{kinds}} cleared to Auto.": "{{kinds}}的預設生成器已重設為自動。",
+  "Generate images": "產生圖像",
+  "Use for image generation": "用於圖像生成",
+  "Leave blank to use the chat Base URL. Prompts, reference images, and the API key are sent to this endpoint.": "留空以使用聊天基礎 URL。提示詞、參考圖像和 API 金鑰會傳送到此端點。",
+  "Image generation base URL": "圖像生成基礎 URL",
+  "Use provider Base URL": "使用供應商基礎 URL",
+  "Image edit base URL": "圖像編輯基礎 URL",
+  "Use image generation base URL": "使用圖像生成基礎 URL"
 }

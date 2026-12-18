@@ -33,7 +33,12 @@ test('every row names an existing group and carries a driving pattern', () => {
 
 test('every group file exists and every spec file in tests/e2e belongs to a group', () => {
   const files = readdirSync(specDir).filter((name) => name.endsWith('.e2e.ts'));
-  assert.deepEqual(files.sort(), Object.values(GROUPS).map((group) => group.spec).sort());
+  assert.deepEqual(
+    files.sort(),
+    Object.values(GROUPS)
+      .map((group) => group.spec)
+      .sort()
+  );
 });
 
 test('the spec files declare exactly the matrix rows of their group, with the same titles', () => {
@@ -53,12 +58,16 @@ test('a migrated row is a real test and a scaffolded row is a test.fixme, never 
   for (const [group, { spec }] of Object.entries(GROUPS)) {
     for (const declared of declaredRows(spec)) {
       const row = rowById(declared.id);
-      assert.equal(declared.fixme, row.state === 'scaffold', `${row.id} (${group}): state ${row.state} but fixme=${declared.fixme}`);
+      assert.equal(
+        declared.fixme,
+        row.state === 'scaffold',
+        `${row.id} (${group}): state ${row.state} but fixme=${declared.fixme}`
+      );
     }
   }
 });
 
-test('the migrated rows are exactly B1, A1, S1, S2, S3, W1, W2, W3, W4, C1, SW1, SW2, SW3, E1, T1, G1, GH1, GS1, SCH1, WH1, R1, BR1, CT1, O1, SET1 and P1', () => {
+test('the migrated rows are exactly B1, A1, S1, S2, S3, W1, W2, W3, W4, C1, SW1, SW2, SW3, E1, T1, G1, GH1, GS1, SCH1, WH1, R1, BR1, CT1, O1, IMG1, SET1 and P1', () => {
   assert.deepEqual(
     MATRIX.filter((row) => row.state === 'migrated').map((row) => row.id),
     [
@@ -86,6 +95,7 @@ test('the migrated rows are exactly B1, A1, S1, S2, S3, W1, W2, W3, W4, C1, SW1,
       'BR1',
       'CT1',
       'O1',
+      'IMG1',
       'SET1',
       'P1',
     ]

@@ -33,11 +33,11 @@ impl AgentKeys for Keys {
     }
 }
 
-struct Settings;
+struct Settings(Value);
 
 impl AgentSettings for Settings {
     fn providers(&self) -> Value {
-        json!({})
+        self.0.clone()
     }
 }
 
@@ -170,7 +170,7 @@ fn rig() -> Rig {
         now: Arc::new(|| 0),
         env: Arc::new(|_| None),
         keys: Arc::new(Keys),
-        settings: Arc::new(Settings),
+        settings: Arc::new(Settings(json!({}))),
         provider_auth: stores.clone(),
         http: Arc::new(NoCatalog),
         revision: Arc::new(String::new),
@@ -320,7 +320,7 @@ async fn acp_antigravity_lane_routes_generate_and_edit_through_acp_backend() {
         now: Arc::new(|| 0),
         env: Arc::new(|_| None),
         keys: Arc::new(Keys),
-        settings: Arc::new(Settings),
+        settings: Arc::new(Settings(json!({}))),
         provider_auth: stores.clone(),
         http: Arc::new(NoCatalog),
         revision: Arc::new(String::new),
@@ -387,7 +387,7 @@ async fn a_model_declaring_zero_references_resolves_to_zero_and_xai_speech_refus
         now: Arc::new(|| 0),
         env: Arc::new(|_| None),
         keys: Arc::new(Keys),
-        settings: Arc::new(Settings),
+        settings: Arc::new(Settings(json!({}))),
         provider_auth: stores.clone(),
         http: Arc::new(StaticCatalog(catalog)),
         revision: Arc::new(String::new),
@@ -414,4 +414,185 @@ async fn a_model_declaring_zero_references_resolves_to_zero_and_xai_speech_refus
     let failure = generator.generate(request("xai", "audio", "grok-tts", "")).await.unwrap_err();
     assert_eq!(failure.code.as_deref(), Some("MEDIA_TOO_MANY_REFERENCES"));
     assert!(wire.0.lock().unwrap().is_empty(), "no TTS request is sent when pictures are attached");
+}
+
+/// Answers image requests with one PNG and records what each call carried.
+#[derive(Default)]
+struct RecordingImages {
+    calls: Mutex<Vec<(String, Vec<(String, String)>, Value)>>,
+    status: Mutex<u16>,
+    body: Mutex<Option<String>>,
+}
+
+#[async_trait]
+impl JsonPost for RecordingImages {
+    async fn post(&self, url: &str, headers: &[(String, String)], body: &Value, _: Duration, _: &CancellationToken) -> Result<PostReply, HttpFailure> {
+        self.calls.lock().unwrap().push((url.to_owned(), headers.to_vec(), body.clone()));
+        let status = match *self.status.lock().unwrap() {
+            0 => 200,
+            status => status,
+        };
+        let body = self.body.lock().unwrap().clone().unwrap_or_else(|| json!({ "data": [{ "b64_json": PNG }] }).to_string());
+        Ok(PostReply { status, headers: Vec::new(), body })
+    }
+
+    async fn get(&self, _: &str, _: &[(String, String)], _: Duration, _: &CancellationToken) -> Result<PostReply, HttpFailure> {
+        unreachable!("no GET is expected")
+    }
+
+    async fn post_for_bytes(&self, _: &str, _: &[(String, String)], _: &Value, _: Duration, _: &CancellationToken) -> Result<BytesReply, HttpFailure> {
+        unreachable!("no bytes POST is expected")
+    }
+}
+
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+fn custom_rig(providers: Value) -> (StudioGenerator, Arc<RecordingImages>, tempfile::TempDir) {
+    let data = tempfile::tempdir().unwrap();
+    let tokens = easyhub_rt::testing::tokens();
+    let stores = Arc::new(Stores::default());
+    let probe = Arc::new(FileAccountProbe::new(ProbeParts {
+        data_dir: data.path().to_owned(),
+        lane: tokens.durability_io,
+        now: Arc::new(|| 0),
+        env: Arc::new(|_| None),
+        keys: Arc::new(Keys),
+        settings: Arc::new(Settings(providers)),
+        provider_auth: stores.clone(),
+        http: Arc::new(NoCatalog),
+        revision: Arc::new(String::new),
+        acp_image: None,
+        dreamina: None,
+    }));
+    let http = Arc::new(RecordingImages::default());
+    let generator = StudioGenerator::new(GeneratorParts {
+        data_dir: data.path().to_owned(),
+        host: Vec::new(),
+        selected: Arc::new(NoneSelected),
+        accounts: Arc::new(AccountedProbe(probe.clone())),
+        http: http.clone(),
+        public: Arc::new(NoPublic),
+        pacer: Arc::new(NoWait),
+        probe,
+        provider_auth: stores,
+        codex: Arc::new(|_| Arc::new(Codex)),
+        acp_image: None,
+        dreamina: None,
+    });
+    (generator, http, data)
+}
+
+fn image_provider(id: &str, auth: &str, base: &str, media: Value) -> Value {
+    let mut entry = json!({
+        "type": "custom",
+        "name": "Local Images",
+        "schemaVersion": 2,
+        "enabled": true,
+        "baseURL": base,
+        "protocol": "openai-chat",
+        "auth": auth,
+        "headers": { "X-Provider": "header-secret" },
+        "modelOverrides": {
+            "img-hidden": { "supportsImageGeneration": true, "hidden": true },
+            "img-1": { "supportsImageGeneration": true, "name": "Image One" },
+            "chat-only": { "name": "Chat" }
+        }
+    });
+    if auth == "key" {
+        entry["apiKey"] = json!("sk-secret");
+    }
+    if !media.is_null() {
+        entry["media"] = media;
+    }
+    json!({ id: entry })
+}
+
+#[tokio::test]
+async fn a_custom_media_lane_lists_resolves_and_generates_with_its_own_key_and_headers() {
+    let id = "custom-11111111-2222-4333-8444-555555555555";
+    let (generator, http, _data) = custom_rig(image_provider(id, "key", "https://images.example.test/v1", json!({})));
+
+    let lanes = generator.lanes().await;
+    assert_eq!(lanes.as_array().unwrap().last().unwrap()["id"], json!(id), "custom lanes are appended after built-ins");
+    let lane = lanes.as_array().unwrap().iter().find(|lane| lane["id"] == json!(id)).unwrap();
+    assert_eq!(lane["authenticated"], json!(true));
+    assert_eq!(lane["supportedKinds"], json!(["image"]));
+    assert_eq!(lane["image"]["defaultModel"], json!("img-1"));
+    let models: Vec<&str> = lane["image"]["models"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+    assert_eq!(models, vec!["img-1"], "hidden and unflagged models are not offered");
+    assert_eq!(lane["image"]["models"][0]["label"], json!("Image One"));
+
+    let resolved = generator.resolve(id, "image", "").await.expect("resolve custom lane");
+    assert_eq!((resolved.lane.as_str(), resolved.model.as_str()), (id, "img-1"));
+
+    let mut req = request(id, "image", "img-1", "");
+    req.references.clear();
+    req.resolved.controls = lane["image"]["controls"].clone();
+    let made = generator.generate(req).await.expect("custom generation succeeds");
+    assert_eq!(made.outputs.len(), 1);
+    assert_eq!(made.outputs[0].mime, "image/png");
+    {
+        let calls = http.calls.lock().unwrap();
+        let (url, headers, body) = &calls[0];
+        assert_eq!(url, "https://images.example.test/v1/images/generations");
+        let header = |name: &str| headers.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.as_str());
+        assert_eq!(header("authorization"), Some("Bearer sk-secret"));
+        assert_eq!(header("x-provider"), Some("header-secret"));
+        assert_eq!(body["model"], json!("img-1"));
+        assert_eq!(body["prompt"], json!("a cat"));
+    }
+
+    let mut edit = request(id, "image", "img-1", "");
+    edit.references = vec![Reference::base64(PNG)];
+    edit.resolved.controls = lane["image"]["controls"].clone();
+    generator.generate(edit).await.expect("custom edit succeeds");
+    {
+        let calls = http.calls.lock().unwrap();
+        let (url, _, body) = &calls[1];
+        assert_eq!(url, "https://images.example.test/v1/images/edits");
+        assert!(body["images"][0]["image_url"].as_str().unwrap_or_default().starts_with("data:image/png;base64,"));
+    }
+}
+
+#[tokio::test]
+async fn a_custom_media_lane_without_media_or_visible_models_is_not_offered() {
+    let off = "custom-11111111-2222-4333-8444-555555555556";
+    let hidden = "custom-11111111-2222-4333-8444-555555555557";
+    let mut no_media = image_provider(off, "key", "https://images.example.test/v1", Value::Null);
+    no_media[off].as_object_mut().unwrap().remove("media");
+    let mut all_hidden = image_provider(hidden, "key", "https://images.example.test/v1", json!({}));
+    all_hidden[hidden]["modelOverrides"]["img-1"]["hidden"] = json!(true);
+    let (generator, _, _data) = custom_rig(json!({
+        off: no_media[off],
+        hidden: all_hidden[hidden],
+    }));
+    let lanes = generator.lanes().await;
+    assert!(lanes.as_array().unwrap().iter().all(|lane| lane["id"] != json!(off) && lane["id"] != json!(hidden)));
+}
+
+#[tokio::test]
+async fn a_keyless_custom_media_lane_keeps_headers_off_another_origin() {
+    let id = "custom-11111111-2222-4333-8444-555555555558";
+    let provider = image_provider(id, "none", "https://chat.example.test/v1", json!({ "imageGenerationBaseURL": "https://cdn.example.test/v1" }));
+    let (generator, http, _data) = custom_rig(provider);
+    let mut req = request(id, "image", "img-1", "");
+    req.references.clear();
+    generator.generate(req).await.expect("keyless custom generation succeeds");
+    let calls = http.calls.lock().unwrap();
+    let (url, headers, _) = &calls[0];
+    assert_eq!(url, "https://cdn.example.test/v1/images/generations");
+    assert!(headers.iter().all(|(key, _)| !key.eq_ignore_ascii_case("authorization") && !key.eq_ignore_ascii_case("x-provider")));
+}
+
+#[tokio::test]
+async fn a_custom_media_error_redacts_the_key_and_header_values() {
+    let id = "custom-11111111-2222-4333-8444-555555555559";
+    let (generator, http, _data) = custom_rig(image_provider(id, "key", "https://images.example.test/v1", json!({})));
+    *http.status.lock().unwrap() = 401;
+    *http.body.lock().unwrap() = Some("invalid key sk-secret with header-secret".to_owned());
+    let mut req = request(id, "image", "img-1", "");
+    req.references.clear();
+    let failure = generator.generate(req).await.unwrap_err();
+    assert!(!failure.message.contains("sk-secret"), "{}", failure.message);
+    assert!(!failure.message.contains("header-secret"), "{}", failure.message);
 }

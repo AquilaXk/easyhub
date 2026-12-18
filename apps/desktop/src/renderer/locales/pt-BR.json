@@ -7404,5 +7404,16 @@
   "Open releases page": "Abrir página de lançamentos",
   "Download v{{version}}": "Baixar v{{version}}",
   "Download update": "Baixar atualização",
-  "Unsigned macOS builds update from the releases page.": "Compilações não assinadas do macOS são atualizadas pela página de lançamentos."
+  "Unsigned macOS builds update from the releases page.": "Compilações não assinadas do macOS são atualizadas pela página de lançamentos.",
+  "Media URLs must use HTTP or HTTPS.": "URLs de mídia devem usar HTTP ou HTTPS.",
+  "Plain HTTP sends prompts, reference images, and the API key without encryption. Use HTTPS for remote endpoints.": "HTTP sem criptografia envia prompts, imagens de referência e a chave de API sem criptografia. Use HTTPS para endpoints remotos.",
+  "It is set as the default generator for {{kinds}}. Deleting it clears that default to Auto.": "Está definido como gerador padrão para {{kinds}}. Ao excluí-lo, esse padrão volta para Auto.",
+  "Default generator for {{kinds}} cleared to Auto.": "Gerador padrão para {{kinds}} redefinido para Auto.",
+  "Generate images": "Gerar imagens",
+  "Use for image generation": "Usar para geração de imagens",
+  "Leave blank to use the chat Base URL. Prompts, reference images, and the API key are sent to this endpoint.": "Deixe em branco para usar a URL base do chat. Prompts, imagens de referência e a chave de API são enviados para este endpoint.",
+  "Image generation base URL": "URL base de geração de imagens",
+  "Use provider Base URL": "Usar URL base do provedor",
+  "Image edit base URL": "URL base de edição de imagens",
+  "Use image generation base URL": "Usar URL base de geração de imagens"
 }

@@ -16,6 +16,7 @@ const PROVIDER_KEYS: &[&str] = &[
     "name",
     "protocol",
     "baseURL",
+    "media",
     "apiKey",
     "apiKeyEnv",
     "extraApiKeys",
@@ -31,12 +32,23 @@ const PROVIDER_KEYS: &[&str] = &[
     "requestBody",
     "type",
 ];
-const V2_ONLY_KEYS: &[&str] = &["discovery", "modelOverrides", "wires", "modelWires", "headers", "requestBody"];
+const V2_ONLY_KEYS: &[&str] = &["media", "discovery", "modelOverrides", "wires", "modelWires", "headers", "requestBody"];
+const MEDIA_KEYS: &[&str] = &["imageGenerationBaseURL", "imageEditBaseURL"];
 const WIRES: &[&str] = &["chat", "responses", "messages"];
 const MODEL_KEYS: &[&str] = &["id", "name", "contextWindow", "maxOutputTokens"];
 const PROTOCOLS: &[&str] = &["openai-chat", "openai-responses", "anthropic"];
-const OVERRIDE_KEYS: &[&str] =
-    &["manual", "hidden", "name", "contextWindow", "maxOutputTokens", "supportsVision", "reasoning", "requestBody", "requestHeaders"];
+const OVERRIDE_KEYS: &[&str] = &[
+    "manual",
+    "hidden",
+    "name",
+    "contextWindow",
+    "maxOutputTokens",
+    "supportsVision",
+    "supportsImageGeneration",
+    "reasoning",
+    "requestBody",
+    "requestHeaders",
+];
 const REASONING_KEYS: &[&str] = &["levels", "wireFormat", "wireValues", "replay"];
 const REASONING_LEVELS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const WIRE_FORMATS: &[&str] = &["standard", "deepseek"];
@@ -285,6 +297,16 @@ fn provider_input(params: &Map<String, Value>, models_optional: bool) -> Check {
     if !schema_v2 && V2_ONLY_KEYS.iter().copied().any(|key| field(key).is_some()) {
         return Err(fail(&at(path, "schemaVersion"), "custom provider schemaVersion is invalid."));
     }
+    if let Some(media) = field("media").filter(|v| !v.is_null()) {
+        let media_path = at(path, "media");
+        let record = plain_record(media, &media_path, "custom provider media")?;
+        allowed_keys(record, MEDIA_KEYS, &media_path, "custom provider media")?;
+        for key in MEDIA_KEYS {
+            if let Some(url) = record.get(*key).filter(|v| !v.is_null()) {
+                bounded_text(url, &at(&media_path, key), &format!("custom provider media {key}"), 2048)?;
+            }
+        }
+    }
     if let Some(body) = field("requestBody") {
         plain_record(body, &at(path, "requestBody"), "custom provider requestBody")?;
     }
@@ -375,7 +397,7 @@ fn model_override(value: &Value, path: &str, patch: bool, protocol: Option<&str>
     allowed_keys(row, OVERRIDE_KEYS, path, NAME)?;
     // A property that is present and not (null in a patch).
     let present = |key: &str| row.get(key).filter(|v| !(patch && v.is_null()));
-    for key in ["manual", "hidden", "supportsVision"] {
+    for key in ["manual", "hidden", "supportsVision", "supportsImageGeneration"] {
         if present(key).is_some_and(|v| !v.is_boolean()) {
             return Err(fail(&at(path, key), &format!("custom provider model {key} is invalid.")));
         }
@@ -566,6 +588,7 @@ mod tests {
             "name": "Team gateway",
             "protocol": "openai-chat",
             "baseURL": "https://gateway.example/v1",
+            "media": { "imageGenerationBaseURL": "https://gateway.example/images", "imageEditBaseURL": "https://gateway.example/images-edit" },
             "auth": "key",
             "apiKey": "sk-test",
             "extraApiKeys": [{ "id": "0190f3c2-7a31-7c00-8000-000000000002" }, { "apiKey": "sk-second" }],
@@ -582,6 +605,7 @@ mod tests {
                     "contextWindow": 200000,
                     "maxOutputTokens": 8192,
                     "supportsVision": true,
+                    "supportsImageGeneration": true,
                     "reasoning": { "levels": ["low", "high"], "wireFormat": "standard", "wireValues": { "high": "max" }, "replay": true },
                     "requestBody": { "temperature": 0 },
                     "requestHeaders": { "X-Model": "one" }

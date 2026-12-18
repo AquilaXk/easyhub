@@ -59,17 +59,19 @@ const RESERVED_BODY_KEYS: [&str; 17] = [
     "max_output_tokens",
     "max_completion_tokens",
 ];
-const OVERRIDE_KEYS: [&str; 9] =
-    ["manual", "hidden", "name", "contextWindow", "maxOutputTokens", "supportsVision", "reasoning", "requestBody", "requestHeaders"];
+const OVERRIDE_KEYS: [&str; 10] =
+    ["manual", "hidden", "name", "contextWindow", "maxOutputTokens", "supportsVision", "supportsImageGeneration", "reasoning", "requestBody", "requestHeaders"];
 const REASONING_KEYS: [&str; 4] = ["levels", "wireFormat", "wireValues", "replay"];
 const DISCOVERY_KEYS: [&str; 1] = ["newModelsHidden"];
+const MEDIA_KEYS: [&str; 2] = ["imageGenerationBaseURL", "imageEditBaseURL"];
 /// v2 config fields plus the transport fields callers pass alongside them.
-const V2_TOP_LEVEL_KEYS: [&str; 18] = [
+const V2_TOP_LEVEL_KEYS: [&str; 19] = [
     "type",
     "schemaVersion",
     "name",
     "protocol",
     "baseURL",
+    "media",
     "enabled",
     "auth",
     "discovery",
@@ -197,6 +199,114 @@ fn normalize_base_url(raw: Option<&Value>) -> Checked<String> {
     let stripped = value.trim_end_matches('/').to_owned();
     assert_safe_base_url(&stripped)?;
     Ok(stripped)
+}
+
+/// The effective Images endpoints of a media-enabled provider (`media` present and not null).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaEndpoints {
+    pub image_generation: String,
+    pub image_edit: String,
+}
+
+fn is_metadata_host(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_link_local() || ip == std::net::Ipv4Addr::new(100, 100, 100, 200),
+        Some(url::Host::Ipv6(ip)) => {
+            ip.is_unicast_link_local()
+                || ip == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254)
+                || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local() || v4 == std::net::Ipv4Addr::new(100, 100, 100, 200))
+        }
+        Some(url::Host::Domain(domain)) => {
+            let host = domain.trim_end_matches('.').to_ascii_lowercase();
+            matches!(host.as_str(), "metadata.google.internal" | "metadata.goog")
+        }
+        None => false,
+    }
+}
+
+fn assert_media_endpoint_allowed(raw: &str, label: &str) -> Checked<()> {
+    let Ok(url) = url::Url::parse(raw) else { return fail(format!("invalid {label}: {raw}")) };
+    if is_metadata_host(&url) {
+        return fail(format!("{label} must not target a link-local or metadata address"));
+    }
+    Ok(())
+}
+
+fn normalize_media_url(raw: Option<&Value>, label: &str) -> Checked<Option<String>> {
+    let Some(raw) = raw else { return Ok(None) };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let Some(text) = raw.as_str() else { return fail(format!("{label} must be a string")) };
+    let value = js_trim(text);
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if utf16_len(value) > MAX_BASE_URL {
+        return fail(format!("{label} must be at most {MAX_BASE_URL} characters"));
+    }
+    let Ok(url) = url::Url::parse(value) else { return fail(format!("invalid {label}: {value}")) };
+    if url.scheme() != "https" && url.scheme() != "http" {
+        return fail(format!("{label} must use http or https"));
+    }
+    if !url.username().is_empty() || url.password().is_some_and(|p| !p.is_empty()) {
+        return fail(format!("{label} must not embed credentials"));
+    }
+    if url.query().is_some() || url.fragment().is_some() || value.contains(['?', '#']) {
+        return fail(format!("{label} must not contain a query or hash"));
+    }
+    let stripped = value.trim_end_matches('/').to_owned();
+    assert_media_endpoint_allowed(&stripped, label)?;
+    Ok(Some(stripped))
+}
+
+fn media_origin(raw: &str, label: &str) -> Checked<url::Origin> {
+    let url = url::Url::parse(raw).map_err(|_| format!("[custom-provider] invalid {label}: {raw}"))?;
+    Ok(url.origin())
+}
+
+fn parse_media(raw: &Value, base_url: &str, auth: &str) -> Checked<(Obj, MediaEndpoints)> {
+    let Some(object) = raw.as_object() else { return fail("media must be an object") };
+    only_known_keys(object, &MEDIA_KEYS, "media")?;
+    let generation = normalize_media_url(object.get("imageGenerationBaseURL"), "media.imageGenerationBaseURL")?;
+    let edit = normalize_media_url(object.get("imageEditBaseURL"), "media.imageEditBaseURL")?;
+    let image_generation = generation.clone().unwrap_or_else(|| base_url.to_owned());
+    let image_edit = edit.clone().or(generation).unwrap_or_else(|| base_url.to_owned());
+    assert_media_endpoint_allowed(&image_generation, "media.imageGenerationBaseURL")?;
+    assert_media_endpoint_allowed(&image_edit, "media.imageEditBaseURL")?;
+    if auth == "key" {
+        let base_origin = media_origin(base_url, "baseURL")?;
+        if media_origin(&image_generation, "media.imageGenerationBaseURL")? != base_origin {
+            return fail("media.imageGenerationBaseURL must have the same origin as baseURL when API key authentication is used");
+        }
+        if media_origin(&image_edit, "media.imageEditBaseURL")? != base_origin {
+            return fail("media.imageEditBaseURL must have the same origin as baseURL when API key authentication is used");
+        }
+    }
+    let mut out = Obj::new();
+    if let Some(generation) = object.get("imageGenerationBaseURL").and_then(Value::as_str).map(js_trim).filter(|v| !v.is_empty()) {
+        out.insert("imageGenerationBaseURL".into(), json!(generation.trim_end_matches('/')));
+    }
+    if let Some(edit) = object.get("imageEditBaseURL").and_then(Value::as_str).map(js_trim).filter(|v| !v.is_empty()) {
+        out.insert("imageEditBaseURL".into(), json!(edit.trim_end_matches('/')));
+    }
+    Ok((out, MediaEndpoints { image_generation, image_edit }))
+}
+
+/// The effective image endpoints of a stored config whose `media` object is present, validated again
+/// against the base URL and auth mode: `None` for a chat-only provider.
+pub fn media_endpoints(cfg: &Value) -> Checked<Option<MediaEndpoints>> {
+    let Some(raw) = cfg.get("media") else { return Ok(None) };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let base_url = normalize_base_url(cfg.get("baseURL"))?;
+    let auth = match cfg.get("auth") {
+        None | Some(Value::Null) => "key",
+        Some(Value::String(auth)) if AUTH_MODES.contains(&auth.as_str()) => auth.as_str(),
+        Some(auth) => return fail(format!("invalid auth: {}", value_to_string(auth))),
+    };
+    Ok(Some(parse_media(raw, &base_url, auth)?.1))
 }
 
 fn model_id_key(raw: &str, label: &str) -> Checked<String> {
@@ -421,6 +531,9 @@ fn normalize_override(id: &str, raw: &Value, protocol: &str, legacy: bool) -> Ch
     if let Some(vision) = optional_boolean(object.get("supportsVision"), &format!("{label}.supportsVision"))? {
         out.insert("supportsVision".into(), json!(vision));
     }
+    if let Some(image_generation) = optional_boolean(object.get("supportsImageGeneration"), &format!("{label}.supportsImageGeneration"))? {
+        out.insert("supportsImageGeneration".into(), json!(image_generation));
+    }
     if let Some(raw_reasoning) = object.get("reasoning") {
         let reasoning = normalize_reasoning(raw_reasoning, &format!("{label}.reasoning"), protocol)?;
         if !reasoning.is_empty() {
@@ -571,6 +684,9 @@ fn versioned_source(input: &Obj) -> Checked<(Obj, bool)> {
             if input.contains_key("requestBody") {
                 return fail("requestBody requires schemaVersion 2");
             }
+            if input.contains_key("media") {
+                return fail("media requires schemaVersion 2");
+            }
             migrate_legacy(input)?
         }
         Some(version) => {
@@ -649,6 +765,10 @@ pub fn normalize_input(input: &Value, body_lone_units: usize) -> Checked<Value> 
     let headers = normalize_headers(source.get("headers"), "headers", &[])?;
     let request_body = normalize_request_body(source.get("requestBody"), "requestBody", body_lone_units)?;
     let base_url = normalize_base_url(source.get("baseURL"))?;
+    let media = match source.get("media") {
+        None | Some(Value::Null) => None,
+        Some(media) => Some(parse_media(media, &base_url, &auth)?.0),
+    };
     let overrides = normalize_overrides(source.get("modelOverrides"), &protocol, legacy)?;
     let mut out = Obj::new();
     out.insert("type".into(), json!("custom"));
@@ -656,6 +776,9 @@ pub fn normalize_input(input: &Value, body_lone_units: usize) -> Checked<Value> 
     out.insert("name".into(), json!(name));
     out.insert("protocol".into(), json!(protocol));
     out.insert("baseURL".into(), json!(base_url));
+    if let Some(media) = media {
+        out.insert("media".into(), Value::Object(media));
+    }
     out.insert("enabled".into(), json!(source.get("enabled") != Some(&Value::Bool(false))));
     out.insert("auth".into(), json!(auth));
     if !api_key_env.is_empty() && auth == "key" {
@@ -727,5 +850,127 @@ mod tests {
         let mut nameless = v2();
         nameless["name"] = json!("  ");
         assert_eq!(normalize(&nameless).unwrap_err(), "[custom-provider] name is required");
+        let mut with_media = legacy;
+        with_media.as_object_mut().unwrap().remove("headers");
+        with_media["media"] = json!({"imageGenerationBaseURL": "https://gateway.example/images"});
+        assert_eq!(normalize(&with_media).unwrap_err(), "[custom-provider] media requires schemaVersion 2");
+    }
+
+    #[test]
+    fn media_endpoints_fall_back_from_edit_to_generation_to_base_url() {
+        let mut base = v2();
+        base["media"] = json!({});
+        let endpoints = media_endpoints(&normalize(&base).unwrap()).unwrap().unwrap();
+        assert_eq!(endpoints.image_generation, "https://gateway.example/v1");
+        assert_eq!(endpoints.image_edit, "https://gateway.example/v1");
+        let mut generation = v2();
+        generation["media"] = json!({"imageGenerationBaseURL": "https://gateway.example/images/"});
+        let endpoints = media_endpoints(&normalize(&generation).unwrap()).unwrap().unwrap();
+        assert_eq!(endpoints.image_generation, "https://gateway.example/images");
+        assert_eq!(endpoints.image_edit, "https://gateway.example/images");
+        let mut both = v2();
+        both["media"] = json!({"imageGenerationBaseURL": "https://gateway.example/images", "imageEditBaseURL": "https://gateway.example/edit"});
+        let endpoints = media_endpoints(&normalize(&both).unwrap()).unwrap().unwrap();
+        assert_eq!(endpoints.image_generation, "https://gateway.example/images");
+        assert_eq!(endpoints.image_edit, "https://gateway.example/edit");
+        assert_eq!(media_endpoints(&normalize(&v2()).unwrap()).unwrap(), None);
+        assert_eq!(
+            media_endpoints(
+                &normalize(&json!({"schemaVersion": 2, "name": "G", "protocol": "openai-chat", "baseURL": "https://gateway.example", "media": null})).unwrap()
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn keyed_media_endpoints_must_share_the_chat_origin() {
+        let mut cross = v2();
+        cross["media"] = json!({"imageGenerationBaseURL": "https://images.example/generations"});
+        assert_eq!(
+            normalize(&cross).unwrap_err(),
+            "[custom-provider] media.imageGenerationBaseURL must have the same origin as baseURL when API key authentication is used"
+        );
+        let mut keyless = cross.clone();
+        keyless["auth"] = json!("none");
+        assert!(normalize(&keyless).is_ok());
+        let mut cross_edit = v2();
+        cross_edit["media"] = json!({"imageEditBaseURL": "https://images.example/edits"});
+        assert_eq!(
+            normalize(&cross_edit).unwrap_err(),
+            "[custom-provider] media.imageEditBaseURL must have the same origin as baseURL when API key authentication is used"
+        );
+        let mut wrong_port = v2();
+        wrong_port["media"] = json!({"imageGenerationBaseURL": "https://gateway.example:8443/images"});
+        assert!(normalize(&wrong_port).unwrap_err().contains("same origin as baseURL"));
+    }
+
+    #[test]
+    fn media_urls_accept_http_and_block_metadata_hosts() {
+        let with = |media: Value| {
+            let mut entry = v2();
+            entry["media"] = media;
+            normalize(&entry)
+        };
+        let keyless = |url: &str| {
+            let mut entry = v2();
+            entry["auth"] = json!("none");
+            entry["media"] = json!({"imageGenerationBaseURL": url});
+            normalize(&entry)
+        };
+        assert!(keyless("http://gateway.example/images").is_ok());
+        assert!(keyless("http://127.0.0.1:8080/v1").is_ok());
+        assert!(keyless("http://localhost:8080/v1").is_ok());
+        assert!(keyless("http://[::1]:8080/v1").is_ok());
+        assert_eq!(
+            with(json!({"imageGenerationBaseURL": "ftp://gateway.example/images"})).unwrap_err(),
+            "[custom-provider] media.imageGenerationBaseURL must use http or https"
+        );
+        assert_eq!(
+            with(json!({"imageGenerationBaseURL": "https://user:pw@gateway.example/images"})).unwrap_err(),
+            "[custom-provider] media.imageGenerationBaseURL must not embed credentials"
+        );
+        assert_eq!(
+            with(json!({"imageGenerationBaseURL": "https://gateway.example/images?key=x"})).unwrap_err(),
+            "[custom-provider] media.imageGenerationBaseURL must not contain a query or hash"
+        );
+        for blocked in [
+            "http://169.254.169.254/latest",
+            "https://169.254.169.254/latest",
+            "http://100.100.100.200/latest",
+            "http://metadata.google.internal/v1",
+            "https://metadata.goog/v1",
+            "http://[fe80::1]/v1",
+            "http://[fd00:ec2::254]/v1",
+        ] {
+            assert_eq!(keyless(blocked).unwrap_err(), "[custom-provider] media.imageGenerationBaseURL must not target a link-local or metadata address");
+        }
+        let mut metadata_edit = v2();
+        metadata_edit["auth"] = json!("none");
+        metadata_edit["media"] = json!({"imageEditBaseURL": "https://metadata.google.internal/v1"});
+        assert_eq!(normalize(&metadata_edit).unwrap_err(), "[custom-provider] media.imageEditBaseURL must not target a link-local or metadata address");
+        assert_eq!(
+            with(json!({"imageGenerationBaseURL": "https://gateway.example/images", "other": "x"})).unwrap_err(),
+            "[custom-provider] media has unsupported field: other"
+        );
+        assert_eq!(with(json!("nope")).unwrap_err(), "[custom-provider] media must be an object");
+        assert_eq!(with(json!({"imageGenerationBaseURL": 5})).unwrap_err(), "[custom-provider] media.imageGenerationBaseURL must be a string");
+    }
+
+    #[test]
+    fn image_generation_override_is_normalized_as_a_boolean() {
+        let mut enabled = v2();
+        enabled["modelOverrides"] = json!({"img": {"manual": true, "supportsImageGeneration": true}});
+        let out = normalize(&enabled).unwrap();
+        assert_eq!(out["modelOverrides"]["img"]["supportsImageGeneration"], true);
+        let mut disabled = v2();
+        disabled["modelOverrides"] = json!({"img": {"supportsImageGeneration": false}});
+        assert_eq!(normalize(&disabled).unwrap()["modelOverrides"]["img"]["supportsImageGeneration"], false);
+        let mut invalid = v2();
+        invalid["modelOverrides"] = json!({"img": {"supportsImageGeneration": "yes"}});
+        assert_eq!(normalize(&invalid).unwrap_err(), "[custom-provider] modelOverrides[img].supportsImageGeneration must be a boolean");
+        let mut nulled = v2();
+        nulled["modelOverrides"] = json!({"img": {"supportsImageGeneration": null}});
+        assert_eq!(normalize(&nulled).unwrap_err(), "[custom-provider] modelOverrides[img].supportsImageGeneration must be a boolean");
     }
 }

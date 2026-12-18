@@ -7257,5 +7257,16 @@
   "Open releases page": "릴리스 페이지 열기",
   "Download v{{version}}": "v{{version}} 다운로드",
   "Download update": "업데이트 다운로드",
-  "Unsigned macOS builds update from the releases page.": "서명되지 않은 macOS 빌드는 릴리스 페이지에서 업데이트합니다."
+  "Unsigned macOS builds update from the releases page.": "서명되지 않은 macOS 빌드는 릴리스 페이지에서 업데이트합니다.",
+  "Media URLs must use HTTP or HTTPS.": "미디어 URL은 HTTP 또는 HTTPS를 사용해야 합니다.",
+  "Plain HTTP sends prompts, reference images, and the API key without encryption. Use HTTPS for remote endpoints.": "암호화되지 않은 HTTP는 프롬프트, 참조 이미지, API 키를 암호화하지 않고 전송합니다. 원격 엔드포인트에는 HTTPS를 사용하세요.",
+  "It is set as the default generator for {{kinds}}. Deleting it clears that default to Auto.": "{{kinds}}의 기본 생성기로 설정되어 있습니다. 삭제하면 해당 기본값이 자동으로 초기화됩니다.",
+  "Default generator for {{kinds}} cleared to Auto.": "{{kinds}}의 기본 생성기를 자동으로 초기화했습니다.",
+  "Generate images": "이미지 생성",
+  "Use for image generation": "이미지 생성에 사용",
+  "Leave blank to use the chat Base URL. Prompts, reference images, and the API key are sent to this endpoint.": "비워 두면 채팅 기본 URL을 사용합니다. 프롬프트, 참조 이미지, API 키가 이 엔드포인트로 전송됩니다.",
+  "Image generation base URL": "이미지 생성 기본 URL",
+  "Use provider Base URL": "공급자 기본 URL 사용",
+  "Image edit base URL": "이미지 편집 기본 URL",
+  "Use image generation base URL": "이미지 생성 기본 URL 사용"
 }

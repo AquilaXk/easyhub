@@ -452,7 +452,7 @@ function OAuthProvidersCard({
   );
 }
 
-export function ProvidersPanel({ api, data, pending, run, confirm }: PanelContext) {
+export function ProvidersPanel({ api, data, pending, run, confirm, notice }: PanelContext) {
   const host = desktopBridge();
   const openKeyConsole = (url: string) => openExternalOn(host, url);
   const setup = record(data.providerSetup);
@@ -611,7 +611,14 @@ export function ProvidersPanel({ api, data, pending, run, confirm }: PanelContex
         {otherApiProviders.map(renderApiProvider)}
         {otherApiProviders.length === 0 && <ListEmpty text={t('No API-key providers available.')} />}
       </Group>
-      <CustomProvidersSection providers={customProviders} loading={loading} run={run} confirm={confirm} busy={busy} />
+      <CustomProvidersSection
+        providers={customProviders}
+        loading={loading}
+        run={run}
+        confirm={confirm}
+        notice={notice}
+        busy={busy}
+      />
       <QuotaAutoResumeToggle />
     </>
   );

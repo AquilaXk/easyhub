@@ -90,7 +90,8 @@ async function registerFakeProvider(page: Page, baseURL: string): Promise<void> 
             protocol: 'openai-chat',
             baseURL: url,
             auth: 'none',
-            modelOverrides: { [model]: { manual: true } },
+            media: {},
+            modelOverrides: { [model]: { manual: true, supportsImageGeneration: true } },
           },
         ],
       });

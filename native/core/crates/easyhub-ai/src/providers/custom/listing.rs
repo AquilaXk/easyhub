@@ -50,6 +50,7 @@ struct Override {
     context_window: Option<u64>,
     max_output_tokens: Option<u64>,
     supports_vision: Option<bool>,
+    supports_image_generation: Option<bool>,
     levels: Option<Vec<String>>,
     wire_format: Option<String>,
     wire_values: BTreeMap<String, String>,
@@ -86,6 +87,7 @@ impl Override {
             context_window: number("contextWindow"),
             max_output_tokens: number("maxOutputTokens"),
             supports_vision: raw.get("supportsVision").and_then(Value::as_bool),
+            supports_image_generation: raw.get("supportsImageGeneration").and_then(Value::as_bool),
             levels: reasoning.and_then(|r| r.get("levels")).and_then(Value::as_array).map(|a| ranked(a.iter().filter_map(|v| v.as_str().map(str::to_owned)))),
             wire_format: reasoning.and_then(|r| r.get("wireFormat")).and_then(Value::as_str).map(str::to_owned),
             wire_values: reasoning
@@ -129,6 +131,7 @@ fn effective_row(mut base: ModelRecord, over: Option<&Override>, discovered: boo
     if let Some(vision) = ov.supports_vision {
         base.supports_images = Some(vision);
     }
+    let image_generation = ov.supports_image_generation;
     base.supports_reasoning = Some(match &levels {
         Some(l) => l.iter().any(|l| l != "none"),
         None => base.supports_reasoning == Some(true),
@@ -144,7 +147,11 @@ fn effective_row(mut base: ModelRecord, over: Option<&Override>, discovered: boo
     // `leveled`: the row states its effort levels (Node's row then has the
     // `reasoningOptions` / `reasoningLevels` keys, even when empty).
     base.manual = ov.manual;
-    base.raw = Some(json!({ "inherited": inherited, "leveled": leveled, "createdStated": created_stated }));
+    let mut raw = json!({ "inherited": inherited, "leveled": leveled, "createdStated": created_stated });
+    if let (Some(raw), Some(allowed)) = (raw.as_object_mut(), image_generation) {
+        raw.insert("supportsImageGeneration".into(), json!(allowed));
+    }
+    base.raw = Some(raw);
     base
 }
 
@@ -186,6 +193,9 @@ pub fn public_rows(rows: &[ModelRecord]) -> Vec<Value> {
         }
         if let Some(vision) = item.supports_images {
             model.insert("supportsVision".into(), json!(vision));
+        }
+        if let Some(generation) = raw.and_then(|r| r.get("supportsImageGeneration")) {
+            model.insert("supportsImageGeneration".into(), generation.clone());
         }
         if let Some(reasoning) = item.supports_reasoning {
             model.insert("supportsReasoning".into(), json!(reasoning));
