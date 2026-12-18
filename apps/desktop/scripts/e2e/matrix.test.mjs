@@ -58,10 +58,36 @@ test('a migrated row is a real test and a scaffolded row is a test.fixme, never 
   }
 });
 
-test('the migrated rows are exactly B1, A1, S1, S2, S3, W1, W2, W3, W4, C1, SW1, SW2, SW3, E1, T1, G1, GH1, GS1, SCH1, O1 and SET1', () => {
+test('the migrated rows are exactly B1, A1, S1, S2, S3, W1, W2, W3, W4, C1, SW1, SW2, SW3, E1, T1, G1, GH1, GS1, SCH1, WH1, R1, BR1, CT1, O1 and SET1', () => {
   assert.deepEqual(
     MATRIX.filter((row) => row.state === 'migrated').map((row) => row.id),
-    ['B1', 'A1', 'S1', 'S2', 'S3', 'W1', 'W2', 'W3', 'W4', 'C1', 'SW1', 'SW2', 'SW3', 'E1', 'T1', 'G1', 'GH1', 'GS1', 'SCH1', 'O1', 'SET1']
+    [
+      'B1',
+      'A1',
+      'S1',
+      'S2',
+      'S3',
+      'W1',
+      'W2',
+      'W3',
+      'W4',
+      'C1',
+      'SW1',
+      'SW2',
+      'SW3',
+      'E1',
+      'T1',
+      'G1',
+      'GH1',
+      'GS1',
+      'SCH1',
+      'WH1',
+      'R1',
+      'BR1',
+      'CT1',
+      'O1',
+      'SET1',
+    ]
   );
 });
 
