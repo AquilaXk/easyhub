@@ -84,9 +84,12 @@ fn clean_run_passes_the_gate() {
     let executors = Executors::start(RtConfig::for_cores(2)).unwrap();
     executors.record_poll("fast", TaskClass::Control, Duration::from_millis(5));
     executors.record_poll("fast", TaskClass::Work, Duration::from_millis(50));
+    executors.record_poll("rt-test-within-bound", TaskClass::Work, Duration::from_millis(20));
     assert!(executors.check_poll_bounds().is_ok());
     executors.record_poll("slow", TaskClass::Control, Duration::from_millis(6));
-    assert_eq!(executors.check_poll_bounds().unwrap_err().total, 1);
+    let failure = executors.check_poll_bounds().unwrap_err();
+    assert_eq!(failure.total, 1);
+    assert!(!failure.violations.iter().any(|v| v.task == "rt-test-within-bound"));
 }
 
 #[cfg(windows)]
@@ -282,14 +285,11 @@ fn a_blocking_task_fails_the_gate_run() {
     let (executors, _) = rt();
     block_on(easyhub_rt::spawn("rt-test-blocks-control", TaskClass::Control, async { spin(Duration::from_millis(15)) })).unwrap();
     block_on(easyhub_rt::spawn("rt-test-blocks-work", TaskClass::Work, async { spin(Duration::from_millis(70)) })).unwrap();
-    // 20 ms is under the RT-W bound and must not be flagged.
-    block_on(easyhub_rt::spawn("rt-test-within-bound", TaskClass::Work, async { spin(Duration::from_millis(20)) })).unwrap();
 
     let failure = executors.check_poll_bounds().unwrap_err();
     let tasks: Vec<_> = failure.violations.iter().map(|v| v.task).collect();
     assert!(tasks.contains(&"rt-test-blocks-control"));
     assert!(tasks.contains(&"rt-test-blocks-work"));
-    assert!(!tasks.contains(&"rt-test-within-bound"));
     assert!(failure.to_string().contains("rt-test-blocks-control [RT-C]"));
 }
 #[test]
