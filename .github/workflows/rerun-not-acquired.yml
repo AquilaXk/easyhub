@@ -1,0 +1,57 @@
+name: Rerun Unacquired Jobs
+
+# When a Release Gate run on main fails because a hosted runner was never acquired, rerun its failed jobs once.
+# The decision lives in scripts/ci/rerun-not-acquired.mjs: attempt 1 only, same repository, push to main, and a
+# cancelled job whose annotation says its runner was not acquired. A rerun is never rerun automatically again.
+# The retry reruns every failed job, including any independent real failure, which stays failed on attempt 2.
+
+on:
+  workflow_run:
+    workflows: ["Release Gate"]
+    types: [completed]
+
+permissions:
+  contents: read # checkout the decision script
+  checks: read # read the cancelled job's annotations
+  actions: write # read the run and rerun its failed jobs
+
+concurrency:
+  group: rerun-unacquired-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  rerun:
+    name: rerun-unacquired
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt == 1 &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          sparse-checkout: scripts/ci
+          persist-credentials: false
+          submodules: false
+
+      - name: Decide whether the failed jobs were lost to an unacquired runner
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/rerun-not-acquired"
+          node scripts/ci/rerun-not-acquired.mjs collect "$RUN_ID" "$dir"
+          node scripts/ci/rerun-not-acquired.mjs decide "$dir/run.json" "$dir/jobs.json" "$dir/annotations.json"
+
+      - name: Rerun failed jobs once
+        if: steps.decide.outputs.rerun == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: gh run rerun "$RUN_ID" --failed
