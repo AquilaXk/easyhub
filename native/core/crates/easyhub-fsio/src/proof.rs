@@ -5,6 +5,7 @@ use easyhub_rt::InLane;
 use easyhub_rt::InteractiveIo;
 use easyhub_rt::LaneToken;
 use easyhub_rt::MaintenanceIo;
+use easyhub_rt::PtyIo;
 use easyhub_rt::SpawnIo;
 
 /// Lanes that may read files.
@@ -14,11 +15,14 @@ impl IoLane for SpawnIo {}
 impl IoLane for InteractiveIo {}
 impl IoLane for DurabilityIo {}
 impl IoLane for MaintenanceIo {}
+impl IoLane for PtyIo {}
 
 /// Lanes that may write files and take their locks.
 pub trait WriteLane: IoLane {}
 impl WriteLane for DurabilityIo {}
 impl WriteLane for MaintenanceIo {}
+impl WriteLane for SpawnIo {}
+impl WriteLane for PtyIo {}
 
 mod sealed {
     pub trait Sealed {}

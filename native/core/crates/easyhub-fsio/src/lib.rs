@@ -2,8 +2,9 @@
 //!
 //! Every function mirrors its `std::fs` / `Path` namesake and takes the proof that the caller
 //! runs inside a lane job: reads need a [`ReadProof`] (`&InLane<L>` for the interactive,
-//! durability and maintenance I/O lanes), writes need a [`WriteProof`] (durability and
-//! maintenance only). The workspace `clippy.toml` bans the `std` originals everywhere else, so
+//! durability, maintenance, spawn and pty I/O lanes), writes need a [`WriteProof`] (durability,
+//! maintenance, spawn and pty; the interactive lane only reads). The workspace `clippy.toml` bans
+//! the `std` originals everywhere else, so
 //! a file call that is not routed through here, or through `easyhub-testkit` in tests, fails
 //! the lint instead of carrying a per-site `#[allow]`.
 //!

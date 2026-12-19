@@ -36,6 +36,7 @@ use easyhub_store::blobs::digest_of;
 use easyhub_store::blobs::digest_of_reference;
 use easyhub_store::blobs::hex;
 
+use easyhub_store::fsio::create_dir_durable;
 use easyhub_store::fsio::publish_file_with;
 
 const DIR: &str = "image-vault";
@@ -224,9 +225,7 @@ impl ImageVault {
             Err(_) => return Err(ImportError::Transient(AdmitError::Busy)),
         };
         let manifest = Manifest { validator_version: VALIDATOR_VERSION, original: original.to_owned(), name: name.to_owned(), encoded_len, outcome };
-        // `finish` runs on interactive lanes too, which have no write proof; the directory is created as the original did.
-        #[allow(clippy::disallowed_methods, reason = "runs on a lane job, interactive or durability; the interactive lane has no write proof")]
-        std::fs::create_dir_all(&self.dir).map_err(|e| storage("image-vault dir", e))?;
+        create_dir_durable(&self.dir).map_err(|e| storage("image-vault dir", e))?;
         publish_file_with(&self.manifest_path(original, VALIDATOR_VERSION), manifest.encode().as_bytes(), Access::Inherit)
             .map_err(|e| storage("manifest", e))?;
         Ok(manifest)

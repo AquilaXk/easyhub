@@ -11,6 +11,7 @@ use std::sync::atomic::Ordering;
 use easyhub_fsio::IoLane;
 use easyhub_fsio::ReadProof;
 use easyhub_fsio::WriteLane;
+use easyhub_fsio::WriteProof;
 use easyhub_rt::InteractiveIo;
 use easyhub_rt::LaneToken;
 use easyhub_rt::PtyIo;
@@ -44,11 +45,10 @@ fn record_body(shared: &Shared) -> Vec<u8> {
 }
 
 /// Writes the ownership record again as it stands, once its logs' creation has written it.
-#[allow(clippy::disallowed_methods, reason = "the log record is written on the io-pty lane, which carries no write proof")]
-fn rewrite_record(shared: &Shared, owner: &Path) -> std::io::Result<()> {
+fn rewrite_record<P: WriteProof>(proof: &P, shared: &Shared, owner: &Path) -> std::io::Result<()> {
     let _record = lock(&shared.record);
-    if std::fs::exists(owner)? {
-        std::fs::write(owner, record_body(shared))?;
+    if easyhub_fsio::exists(proof, owner)? {
+        easyhub_fsio::write(proof, owner, record_body(shared))?;
     }
     Ok(())
 }
@@ -268,7 +268,7 @@ mod tests {
         let threads: Vec<_> = (0..2)
             .map(|_| {
                 let plan = plan.clone();
-                std::thread::spawn(move || super::write_launchers(&plan))
+                std::thread::spawn(move || super::write_launchers(&easyhub_fsio::Unlaned, &plan))
             })
             .collect();
         let results: Vec<_> = threads.into_iter().map(|thread| thread.join().unwrap()).collect();
@@ -283,7 +283,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         easyhub_testkit::create_dir_all(dir.path().join("run").join("held"));
         let plan = super::LauncherPlan { dir: dir.path().to_owned(), files: vec![("run".into(), "echo hi".into())] };
-        assert!(super::write_launchers(&plan).is_err());
+        assert!(super::write_launchers(&easyhub_fsio::Unlaned, &plan).is_err());
         assert_eq!(easyhub_testkit::entry_names(dir.path()), vec![std::ffi::OsString::from("run")]);
     }
 
@@ -343,22 +343,21 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Creates (truncating) both logs of a job and their directory, after their ownership record. Best effort: a log that cannot be
 /// created fails its first append, which stops it.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "job logs are created on the io-pty lane, which carries no write proof")]
-fn create_logs(shared: &Shared) {
+fn create_logs<P: WriteProof>(proof: &P, shared: &Shared) {
     let logs = &shared.logs;
     #[cfg(test)]
     write_gate::pass(&logs[0]);
     if let Some(dir) = logs[0].parent() {
-        let _ = std::fs::create_dir_all(dir);
+        let _ = easyhub_fsio::create_dir_all(proof, dir);
     }
     // The ownership record comes before its logs, so no sweep finds a log without it. A creation held up past the
     // job's end records the job as ended: nothing would mark a record written as running after the end's mark.
     if let Some(owner) = owner_path(&logs[0]) {
         let _record = lock(&shared.record);
-        let _ = std::fs::write(owner, record_body(shared));
+        let _ = easyhub_fsio::write(proof, owner, record_body(shared));
     }
     for log in logs {
-        let _ = std::fs::File::create(log);
+        let _ = easyhub_fsio::File::create(proof, log);
     }
 }
 
@@ -560,7 +559,7 @@ impl LogWriter {
     async fn start_drain(&self) {
         let exit = DrainExit { shared: Some(self.shared.clone()) };
         let shared = self.shared.clone();
-        let admission = self.lane.submit_wait(&self.shared.stop, move |_| drain(&shared, exit));
+        let admission = self.lane.submit_wait(&self.shared.stop, move |lane| drain(lane, &shared, exit));
         // A saturated lane is not reported wedged, so its admission has its own deadline; the
         // dropped wait leaves the lane's queue and takes the drain's exit with it.
         if easyhub_rt::time::timeout(LOG_STALL, admission).await.is_err() {
@@ -597,7 +596,7 @@ impl LogWriter {
         lock(&self.shared.fields).extend(fields);
         let Some(owner) = owner_path(&self.shared.logs[0]) else { return };
         let shared = self.shared.clone();
-        let _ = self.lane.submit(&CancellationToken::new(), move |_| rewrite_record(&shared, &owner));
+        let _ = self.lane.submit(&CancellationToken::new(), move |lane| rewrite_record(lane, &shared, &owner));
     }
 
     /// Records in the logs' ownership record that the job has ended, with `end` (how it ended, `completeShellJobRecord`):
@@ -610,7 +609,7 @@ impl LogWriter {
         lock(&self.shared.fields).extend(end);
         self.shared.ended.store(true, Ordering::Release);
         let shared = self.shared.clone();
-        let Ok(marked) = self.lane.submit(&CancellationToken::new(), move |_| rewrite_record(&shared, &owner)) else {
+        let Ok(marked) = self.lane.submit(&CancellationToken::new(), move |lane| rewrite_record(lane, &shared, &owner)) else {
             return;
         };
         let _ = easyhub_rt::time::timeout(deadline, marked).await;
@@ -639,9 +638,9 @@ impl LogWriter {
 
 /// Writes the queued chunks in batches, each log's run of a batch in one append, until nothing is
 /// queued.
-fn drain(shared: &Shared, exit: DrainExit) {
+fn drain<P: WriteProof>(proof: &P, shared: &Shared, exit: DrainExit) {
     if !lock(&shared.state).created {
-        create_logs(shared);
+        create_logs(proof, shared);
         lock(&shared.state).created = true;
     }
     loop {
@@ -670,7 +669,7 @@ fn drain(shared: &Shared, exit: DrainExit) {
         let mut appended = [None; 2];
         for (stream, run) in runs.iter().enumerate() {
             if !run.is_empty() && !stopped[stream] {
-                appended[stream] = Some(append(&shared.logs[stream], run).is_ok().then_some(run.len() as u64));
+                appended[stream] = Some(append(proof, &shared.logs[stream], run).is_ok().then_some(run.len() as u64));
             }
         }
         {
@@ -693,9 +692,8 @@ fn drain(shared: &Shared, exit: DrainExit) {
 }
 
 /// Appends, recreating a log that a sweep of another process removed under the running job.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "job logs are appended on the io-pty lane, which carries no write proof")]
-fn append(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut file| file.write_all(bytes))
+fn append<P: WriteProof>(proof: &P, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    easyhub_fsio::OpenOptions::new().create(true).append(true).open(proof, path).and_then(|mut file| file.write_all(bytes))
 }
 
 /// Holds the drains of the logs under a directory before each batch, until the test opens it.
@@ -786,13 +784,14 @@ pub fn fresh_token() -> String {
 /// Writes a hoisted script to a new file in the temp directory (the exclusive flag refuses a
 /// name that exists). A PowerShell script gets a BOM: Windows PowerShell 5.1 reads UTF-8 without
 /// one as the active ANSI code page.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "a hoisted script is created on the io-spawn lane, which carries no write proof")]
 pub async fn write_hoist_file(lane: SpawnIo, cancel: &CancellationToken, extension: &'static str, body: &str) -> Option<PathBuf> {
     let path = std::env::temp_dir().join(hoist_file_name(extension));
     let content = if extension == ".ps1" { format!("\u{feff}{body}") } else { body.to_owned() };
     let target = path.clone();
     let job = lane
-        .submit(cancel, move |_| std::fs::OpenOptions::new().write(true).create_new(true).open(&target).and_then(|mut file| file.write_all(content.as_bytes())))
+        .submit(cancel, move |lane| {
+            easyhub_fsio::OpenOptions::new().write(true).create_new(true).open(lane, &target).and_then(|mut file| file.write_all(content.as_bytes()))
+        })
         .ok()?;
     matches!(job.await, Ok(Ok(()))).then_some(path)
 }
@@ -842,38 +841,36 @@ struct LauncherPlan {
 }
 
 /// Writes (atomically) every launcher file whose content differs.
-#[allow(clippy::disallowed_methods, reason = "launcher files are written on the io-spawn lane, which carries no write proof")]
-fn write_launchers(plan: &LauncherPlan) -> std::io::Result<()> {
-    std::fs::create_dir_all(&plan.dir)?;
+fn write_launchers<P: WriteProof>(proof: &P, plan: &LauncherPlan) -> std::io::Result<()> {
+    easyhub_fsio::create_dir_all(proof, &plan.dir)?;
     for (name, content) in &plan.files {
         let file = plan.dir.join(name);
-        if std::fs::read_to_string(&file).is_ok_and(|current| current == *content) {
+        if easyhub_fsio::read_to_string(proof, &file).is_ok_and(|current| current == *content) {
             continue;
         }
         static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let temp = plan.dir.join(format!("{name}.tmp-{}-{}", std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed)));
         let published = (|| {
-            std::fs::write(&temp, content.as_bytes())?;
+            easyhub_fsio::write(proof, &temp, content.as_bytes())?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o700))?;
+                easyhub_fsio::set_permissions(proof, &temp, std::fs::Permissions::from_mode(0o700))?;
             }
-            publish_launcher(&temp, &file)
+            publish_launcher(proof, &temp, &file)
         })();
         if published.is_err() {
-            let _ = std::fs::remove_file(&temp);
+            let _ = easyhub_fsio::remove_file(proof, &temp);
         }
         published?;
     }
     Ok(())
 }
 
-#[allow(clippy::disallowed_methods, reason = "launcher files are published on the io-spawn lane, which carries no write proof")]
-fn publish_launcher(temp: &Path, file: &Path) -> std::io::Result<()> {
+fn publish_launcher<P: WriteProof>(proof: &P, temp: &Path, file: &Path) -> std::io::Result<()> {
     #[cfg(test)]
     launcher_gate::pass(file);
-    std::fs::rename(temp, file)
+    easyhub_fsio::rename(proof, temp, file)
 }
 
 /// Holds each launcher writer of one directory before its rename until a test has all of them
@@ -906,7 +903,7 @@ pub async fn ensure_launchers(lane: SpawnIo, cancel: &CancellationToken, kept: &
         .get_or_init(|| Arc::new(LauncherPlan { dir: PathBuf::from(skill_launcher_dir(rt, &data_dir.to_string_lossy())), files: skill_launcher_files(rt) }))
         .clone();
     let checked = plan.clone();
-    if let Ok(job) = lane.submit(cancel, move |_| write_launchers(&checked)) {
+    if let Ok(job) = lane.submit(cancel, move |lane| write_launchers(lane, &checked)) {
         let _ = job.await;
     }
     plan.dir.clone()
@@ -927,10 +924,9 @@ pub async fn remove_file(lane: impl WriteLane, path: &Path) -> bool {
 }
 
 /// Creates a directory (and parents) for a session scratch folder. Best effort.
-#[allow(clippy::disallowed_methods, reason = "a session scratch folder is created on the io-spawn lane, which carries no write proof")]
 pub async fn create_dir(lane: SpawnIo, cancel: &CancellationToken, dir: &Path) {
     let dir = dir.to_owned();
-    if let Ok(handle) = lane.submit(cancel, move |_| std::fs::create_dir_all(&dir)) {
+    if let Ok(handle) = lane.submit(cancel, move |lane| easyhub_fsio::create_dir_all(lane, &dir)) {
         let _ = handle.await;
     }
 }
