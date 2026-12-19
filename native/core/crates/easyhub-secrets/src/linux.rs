@@ -310,10 +310,10 @@ mod tests {
     }
 }
 
-#[allow(clippy::disallowed_methods, reason = "a bounded stat of the user's runtime bus socket")]
 fn session_bus_missing() -> bool {
     let var = |name: &str| std::env::var(name).ok();
-    let runtime_bus = std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| std::path::Path::new(&dir).join("bus").exists());
+    let runtime_bus = std::env::var_os("XDG_RUNTIME_DIR")
+        .is_some_and(|dir| easyhub_fsio::exists(&easyhub_fsio::Unlaned, std::path::Path::new(&dir).join("bus")).unwrap_or(false));
     no_session_bus(var("DBUS_SESSION_BUS_ADDRESS").as_deref(), var("DISPLAY").as_deref(), runtime_bus)
 }
 /// `op` bounded by the keychain timeout, which a locked keyring waiting on its unlock prompt hits.
