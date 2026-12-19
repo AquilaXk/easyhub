@@ -9,6 +9,7 @@
 //! binary alone and the library is empty.
 #![cfg(feature = "core")]
 
+pub mod command;
 #[cfg(windows)]
 mod console_hosts;
 mod contain;
