@@ -64,6 +64,15 @@ the committed frames.
    npm run brand:ribbon --prefix apps/desktop
    ```
 
+   The loopback sign-in callback logo
+   (`native/core/crates/easyhub-core-api/assets/login-logo.svg`) is the ribbon
+   master byte for byte, synced by `generate-login-logo.mjs`;
+   `login-logo.test.mjs` fails when it drifts.
+
+   ```sh
+   npm run brand:login --prefix apps/desktop
+   ```
+
 2. The remaining rasters and copies (mobile source art, splash screens, the
    public SVGs, the docs-site mark copies; needs `rsvg-convert` and ImageMagick
    7 `magick`):

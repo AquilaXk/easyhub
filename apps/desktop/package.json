@@ -66,6 +66,7 @@
     "prepare:fast-runtime-code": "node scripts/prepare-fast-runtime-code.mjs",
     "brand:win": "node scripts/generate-brand-icons.mjs",
     "brand:ribbon": "node scripts/generate-ribbon-ts.mjs",
+    "brand:login": "node scripts/generate-login-logo.mjs",
     "build:win": "npm run build && npm run prepare:runtime -- --platform=win32 --arch=x64 && node scripts/stage-core.mjs --platform=win32 --arch=x64 && npm run brand:win && electron-builder --win --x64 --publish never && npm run verify:update-metadata",
     "build:win:arm64": "npm run build && npm run prepare:runtime -- --platform=win32 --arch=arm64 && node scripts/stage-core.mjs --platform=win32 --arch=arm64 && npm run brand:win && electron-builder --win --arm64 --publish never && npm run verify:update-metadata",
     "build:mac": "npm run build && npm run prepare:runtime && node scripts/stage-core.mjs && electron-builder --mac",
