@@ -135,7 +135,7 @@ test('playwrightTestArgs selects checks by their [ID] title prefix and keeps the
 // ---------------------------------------------------------------------------
 
 const desktopDir = join('/repo', 'apps', 'desktop');
-const planEnv = { desktopDir, platform: 'linux', nodeExe: '/usr/bin/node' };
+const planEnv = { desktopDir, platform: 'linux', nodeExe: '/usr/bin/node', cargoTargetDir: undefined };
 
 function optionsOf(argv, env = noEnv) {
   return parseDriverArgs(argv, env);
@@ -156,23 +156,40 @@ test('planRun of an unpackaged run with the built app and a core is ok and ends 
   assert.deepEqual(plan.env, { E2E_MODE: 'unpackaged', E2E_CORE_BIN: '/cores/easyhubd' });
 });
 
-test('planRun reports a missing built app, renderer and core instead of starting anything', async () => {
+test('planRun reports a missing built app, renderer, native module and core instead of starting anything', async () => {
   const plan = await planRun(optionsOf([]), { ...planEnv, exists: () => false, readFuse: async () => null });
   assert.equal(plan.ok, false);
-  assert.equal(plan.problems.length, 3);
+  assert.equal(plan.problems.length, 4);
   assert.match(plan.problems.join('\n'), /built app missing/);
   assert.match(plan.problems.join('\n'), /built renderer missing/);
+  assert.match(plan.problems.join('\n'), /native module missing/);
   assert.match(plan.problems.join('\n'), /core binary missing/);
 });
 
-test('planRun with --build adds the desktop and core build steps, and skips the core build when a core is named', async () => {
+test('planRun reports only the missing native module when everything else is built', async () => {
+  const nativeModule = join('/repo', 'native', 'easyhub-main-native', 'target', 'release', 'libeasyhub_main_native.so');
+  const plan = await planRun(optionsOf(['--core', '/cores/easyhubd']), {
+    ...planEnv,
+    exists: (path) => path !== nativeModule,
+    readFuse: async () => null,
+  });
+  assert.equal(plan.ok, false);
+  assert.equal(plan.problems.length, 1);
+  assert.match(plan.problems[0], /native module missing: .*libeasyhub_main_native\.so/);
+  assert.match(plan.problems[0], /build-test-native\.mjs/);
+});
+
+test('planRun with --build adds the desktop, native and core build steps, and skips the core build when a core is named', async () => {
   const exists = () => false;
   const built = await planRun(optionsOf(['--build']), { ...planEnv, exists, readFuse: async () => null });
   assert.equal(built.ok, true);
   assert.deepEqual(
     built.steps.map((step) => step.id),
-    ['desktop-build', 'core-build', 'playwright']
+    ['desktop-build', 'native-build', 'core-build', 'playwright']
   );
+  const nativeStep = built.steps.find((step) => step.id === 'native-build');
+  assert.equal(nativeStep.file, 'node');
+  assert.deepEqual(nativeStep.args, [join(desktopDir, 'scripts', 'build-test-native.mjs')]);
   const named = await planRun(optionsOf(['--build', '--core', '/cores/easyhubd']), {
     ...planEnv,
     exists,
@@ -180,7 +197,7 @@ test('planRun with --build adds the desktop and core build steps, and skips the 
   });
   assert.deepEqual(
     named.steps.map((step) => step.id),
-    ['desktop-build', 'playwright']
+    ['desktop-build', 'native-build', 'playwright']
   );
 });
 

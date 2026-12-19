@@ -144,7 +144,14 @@ export function inspectFuseProblem(inspectEnabled, executable) {
  */
 export async function planRun(
   options,
-  { desktopDir, platform = process.platform, exists, readFuse, nodeExe = process.execPath }
+  {
+    desktopDir,
+    platform = process.platform,
+    exists,
+    readFuse,
+    nodeExe = process.execPath,
+    cargoTargetDir = process.env.CARGO_TARGET_DIR,
+  }
 ) {
   const problems = [];
   const steps = [];
@@ -153,9 +160,29 @@ export async function planRun(
   const core = options.core || join(repo, 'native', 'core', 'target', 'debug', exeName);
   const entry = join(desktopDir, 'out', 'main', 'index.js');
   const rendererEntry = join(desktopDir, 'out', 'renderer', 'index.html');
+  const nativeLibrary =
+    platform === 'win32'
+      ? 'easyhub_main_native.dll'
+      : platform === 'darwin'
+        ? 'libeasyhub_main_native.dylib'
+        : 'libeasyhub_main_native.so';
+  const nativeModule = join(
+    cargoTargetDir ?? join(repo, 'native', 'easyhub-main-native', 'target'),
+    'release',
+    nativeLibrary
+  );
 
   if (options.build) {
     steps.push({ id: 'desktop-build', cwd: desktopDir, file: 'npm', args: ['run', 'build:fast'], checkpointed: true });
+    if (options.mode === 'unpackaged') {
+      steps.push({
+        id: 'native-build',
+        cwd: desktopDir,
+        file: 'node',
+        args: [join(desktopDir, 'scripts', 'build-test-native.mjs')],
+        checkpointed: false,
+      });
+    }
     if (!options.core) {
       steps.push({
         id: 'core-build',
@@ -182,6 +209,10 @@ export async function planRun(
     if (!options.build && !exists(entry))
       problems.push(`built app missing: ${entry} (run with --build or: npm run build:fast)`);
     if (!options.build && !exists(rendererEntry)) problems.push(`built renderer missing: ${rendererEntry}`);
+    if (!options.build && !exists(nativeModule))
+      problems.push(
+        `native module missing: ${nativeModule} (build it with --build, or: node apps/desktop/scripts/build-test-native.mjs)`
+      );
   } else {
     if (!options.executable)
       problems.push('packaged mode needs --executable (or E2E_EXECUTABLE) naming the packaged EasyHub executable');

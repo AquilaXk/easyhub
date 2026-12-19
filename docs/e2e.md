@@ -25,12 +25,15 @@ title, or a `test.fixme` on a row marked `migrated` (and the reverse).
 
 ## Running
 
-Prerequisites: Node `^22.19.0 || >=24`, `npm ci` at the root and in `apps/desktop`, a built app and a core binary. Playwright
-drives the Electron of `node_modules`; `playwright install` is not needed.
+Prerequisites: Node `^22.19.0 || >=24`, `npm ci` at the root and in `apps/desktop`, a built app, the main-process native
+module (`native/easyhub-main-native`) and a core binary. Playwright drives the Electron of `node_modules`;
+`playwright install` is not needed. Browser rows such as BR1 load the native module for URL policy and redaction, so a
+checkout without it fails before Playwright starts (the driver's `--dry-run` names the missing file).
 
 ```bash
 # once, and after source changes
 npm run build:fast --prefix apps/desktop
+node apps/desktop/scripts/build-test-native.mjs
 cargo build --locked --manifest-path native/core/Cargo.toml -p easyhub-cli --bin easyhubd --features dev-controls
 
 cd apps/desktop
@@ -40,7 +43,7 @@ npx playwright test --grep "\[E1\]"             # one row
 node scripts/e2e/driver.mjs --list              # id, group, state, tags, title
 node scripts/e2e/driver.mjs --dry-run           # resolve and validate, print the commands, start nothing
 node scripts/e2e/driver.mjs --check B1 --check E1
-node scripts/e2e/driver.mjs --build             # build app and core first, skipping a step whose inputs are unchanged
+node scripts/e2e/driver.mjs --build             # build app, native module and core first, skipping unchanged desktop/core steps
 node scripts/e2e/driver.mjs --shard 1/3         # whole groups only
 ```
 
