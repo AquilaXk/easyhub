@@ -16,6 +16,7 @@ pub(crate) fn git(cwd: &Path, args: &[&str]) -> String {
         .args(["-c", "core.autocrlf=false", "-c", "commit.gpgsign=false"])
         .args(args)
         .current_dir(cwd)
+        .env("LC_ALL", "C")
         .env("GIT_AUTHOR_NAME", "Fixture")
         .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
         .env("GIT_COMMITTER_NAME", "Fixture")

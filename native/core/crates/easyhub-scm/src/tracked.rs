@@ -164,12 +164,12 @@ mod tests {
     use super::*;
 
     fn git(cwd: &Path, args: &[&str]) {
-        let out = Command::new("git").args(args).current_dir(cwd).output().unwrap();
+        let out = Command::new("git").env("LC_ALL", "C").args(args).current_dir(cwd).output().unwrap();
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 
     fn listed(cwd: &Path, args: &[&str]) -> Vec<String> {
-        let out = Command::new("git").args(args).current_dir(cwd).output().unwrap();
+        let out = Command::new("git").env("LC_ALL", "C").args(args).current_dir(cwd).output().unwrap();
         let mut names: Vec<String> = out.stdout.split(|b| *b == 0).filter(|r| !r.is_empty()).map(|r| String::from_utf8_lossy(r).into_owned()).collect();
         names.sort();
         names

@@ -195,8 +195,12 @@ impl Git {
         let mut spec = ExecSpec::new("git", cwd);
         spec.args = args.iter().map(|arg| (*arg).to_owned()).collect();
         if !options.bare_env {
-            spec.env_set =
-                vec![("GIT_TERMINAL_PROMPT".into(), "0".into()), ("GIT_EDITOR".into(), "true".into()), ("GIT_SEQUENCE_EDITOR".into(), "true".into())];
+            spec.env_set = vec![
+                ("LC_ALL".into(), "C".into()),
+                ("GIT_TERMINAL_PROMPT".into(), "0".into()),
+                ("GIT_EDITOR".into(), "true".into()),
+                ("GIT_SEQUENCE_EDITOR".into(), "true".into()),
+            ];
             match &options.index_file {
                 Some(index) => spec.env_set.push(("GIT_INDEX_FILE".into(), index.to_string_lossy().into_owned())),
                 None => spec.env_remove.push("GIT_INDEX_FILE".into()),
