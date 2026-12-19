@@ -50,7 +50,6 @@ export function watchBrowserPageEvents(
     guestBook,
     refreshCredentialSuggestions,
     setAddress,
-    setAddressHasFocus,
     setAgentViewport,
     setCanGoBack,
     setCanGoForward,
@@ -67,7 +66,6 @@ export function watchBrowserPageEvents(
     guestBook: BrowserGuestBook;
     refreshCredentialSuggestions(): void;
     setAddress(value: string): void;
-    setAddressHasFocus(value: boolean): void;
     setAgentViewport(value: { width: number; height: number } | null): void;
     setCanGoBack(value: boolean): void;
     setCanGoForward(value: boolean): void;
@@ -153,8 +151,6 @@ export function watchBrowserPageEvents(
     forgetClosedTabGuests(guestBook, tabs);
   };
   const onAttach = () => {
-    addressFocused.current = false;
-    setAddressHasFocus(false);
     setAgentViewport(agentViewports.current.get(view.getWebContentsId()) ?? null);
     setPageFailure(null);
     setHistorySuggestions([]);
@@ -246,7 +242,6 @@ export function useBrowserPageEvents(
   const {
     addressFocused,
     setAddress,
-    setAddressHasFocus,
     setCanGoBack,
     setCanGoForward,
     setCurrentUrl,
@@ -263,7 +258,6 @@ export function useBrowserPageEvents(
       guestBook,
       refreshCredentialSuggestions,
       setAddress,
-      setAddressHasFocus,
       setAgentViewport,
       setCanGoBack,
       setCanGoForward,
@@ -282,7 +276,6 @@ export function useBrowserPageEvents(
     guestBook,
     refreshCredentialSuggestions,
     setAddress,
-    setAddressHasFocus,
     setAgentViewport,
     setCanGoBack,
     setCanGoForward,

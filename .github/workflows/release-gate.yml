@@ -448,6 +448,11 @@ jobs:
       - name: Check the tracked files for developer-machine paths
         run: node scripts/check-machine-paths.mjs
 
+      # The client-input corpus every Rust validator and the desktop parity test replay: every method a client sends
+      # today must still have a row in the fixture. Reads the tracked sender files, so it needs no install.
+      - name: Check the client-input corpus matches the senders
+        run: node scripts/collect-client-inputs.mjs --check
+
       # The gate runs on this clean checkout. A tracked file that .gitignore also covers is not in a clean checkout of the change,
       # so a tracked Node test that reads one passes in the working tree that has it and fails here, or, when it skips a missing
       # file, passes without testing: this names it before any lane runs. Every event.

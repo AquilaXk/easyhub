@@ -113,7 +113,8 @@ export class CheckpointStore {
   async read(stepId) {
     try {
       const record = JSON.parse(await readFile(this.marker(stepId), 'utf8'));
-      if (record?.format !== CHECKPOINT_FORMAT || record.stepId !== stepId || !Array.isArray(record.outputs)) return null;
+      if (record?.format !== CHECKPOINT_FORMAT || record.stepId !== stepId || !Array.isArray(record.outputs))
+        return null;
       return record;
     } catch {
       return null;
@@ -158,7 +159,9 @@ export async function runCheckpointed({ store, stepId, descriptor, outputs, resu
   const inputHash = sha256Text(canonicalJson({ format: CHECKPOINT_FORMAT, stepId, ...descriptor }));
   const decision = await evaluateCheckpoint({ store, stepId, inputHash, resume });
   if (decision.action === 'skip') {
-    log(`[skip] ${stepId}: input hash and ${decision.record.outputs.length} output(s) match the marker from ${decision.record.completedAt}`);
+    log(
+      `[skip] ${stepId}: input hash and ${decision.record.outputs.length} output(s) match the marker from ${decision.record.completedAt}`
+    );
     return { skipped: true, inputHash };
   }
   log(`[run] ${stepId}: ${decision.reason}`);

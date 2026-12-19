@@ -179,6 +179,54 @@ test('a same-address reload that clears the fault between two samples clears the
   client.dispose();
 });
 
+test('an address being typed survives the first attach and its about:blank navigation', async () => {
+  const facts = {
+    ...frame(),
+    url: 'about:blank',
+    title: 'about:blank',
+    tabs: [{ id: 'p1', webContentsId: 1, active: true, title: 'about:blank', url: 'about:blank' }],
+  };
+  const client = createBrowserPageClient({
+    sessionId: 's',
+    update() {},
+    failure: (error) => assert.fail(error),
+    api: { browserPageMetadata: async () => facts },
+  });
+  const node = new EventTarget();
+  client.bind(node, () => {});
+  const addressFocused = { current: true };
+  const addresses = [];
+  let focused = true;
+  const stop = watchBrowserPageEvents(node, {
+    addressFocused,
+    agentViewports: { current: new Map() },
+    guestBook: { agentViewports: new Map(), appliedViewportPreset: new Map() },
+    refreshCredentialSuggestions() {},
+    setAddress(value) {
+      addresses.push(value);
+    },
+    setAddressHasFocus(value) {
+      focused = value;
+    },
+    setAgentViewport() {},
+    setCanGoBack() {},
+    setCanGoForward() {},
+    setCredentialMenuOpen() {},
+    setCredentialStatus() {},
+    setCurrentUrl() {},
+    setHistorySuggestions() {},
+    setLoading() {},
+    setPageFailure() {},
+    setTabs() {},
+  });
+  await client.pollMetadata();
+  assert.equal(addressFocused.current, true);
+  assert.equal(focused, true);
+  assert.deepEqual(addresses, []);
+  stop();
+  client.dispose();
+});
+
 test('a pixel read without a native metadata read attaches the page', async () => {
   const client = createBrowserPageClient({
     sessionId: 's',

@@ -4,7 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { canonicalJson, CheckpointStore, describeOutput, hashFileList, hashTree, runCheckpointed } from './checkpoint.mjs';
+import {
+  canonicalJson,
+  CheckpointStore,
+  describeOutput,
+  hashFileList,
+  hashTree,
+  runCheckpointed,
+} from './checkpoint.mjs';
 
 async function withTemp(run) {
   const dir = await mkdtemp(join(tmpdir(), 'easyhub-e2e-checkpoint-'));
@@ -97,7 +104,14 @@ test('a failed step leaves no marker, so the next run executes it again', async 
     const output = join(dir, 'out.bin');
     const store = new CheckpointStore(join(dir, 'cache'));
     let attempts = 0;
-    const base = { store, stepId: 'build', descriptor: {}, outputs: [{ kind: 'file', path: output }], resume: true, log: () => {} };
+    const base = {
+      store,
+      stepId: 'build',
+      descriptor: {},
+      outputs: [{ kind: 'file', path: output }],
+      resume: true,
+      log: () => {},
+    };
     const failed = await runCheckpointed({
       ...base,
       execute: async () => {

@@ -66,7 +66,8 @@ export function parseShard(text) {
   if (!match) throw new Error(`--shard expects INDEX/TOTAL, got: ${text}`);
   const index = Number.parseInt(match[1], 10);
   const total = Number.parseInt(match[2], 10);
-  if (index < 1 || total < 1 || index > total) throw new Error(`--shard index must be within 1..${total}, got: ${text}`);
+  if (index < 1 || total < 1 || index > total)
+    throw new Error(`--shard index must be within 1..${total}, got: ${text}`);
   return { index, total, text };
 }
 
@@ -76,7 +77,9 @@ export function parseShard(text) {
 
 /** One line per row: id, group, state, tags, title. The order of the matrix. */
 export function formatList(matrix = MATRIX) {
-  return matrix.map((row) => [row.id, row.group, row.state, row.tags.join(',') || '-', row.title].join('\t')).join('\n');
+  return matrix
+    .map((row) => [row.id, row.group, row.state, row.tags.join(',') || '-', row.title].join('\t'))
+    .join('\n');
 }
 
 // ---------------------------------------------------------------------------
@@ -139,7 +142,10 @@ export function inspectFuseProblem(inspectEnabled, executable) {
  * Resolve everything a run needs and list what is wrong with it, without starting anything.
  * `desktopDir` is apps/desktop. `exists(path)` and `readFuse(executable)` are injected.
  */
-export async function planRun(options, { desktopDir, platform = process.platform, exists, readFuse, nodeExe = process.execPath }) {
+export async function planRun(
+  options,
+  { desktopDir, platform = process.platform, exists, readFuse, nodeExe = process.execPath }
+) {
   const problems = [];
   const steps = [];
   const repo = resolve(desktopDir, '..', '..');
@@ -155,24 +161,38 @@ export async function planRun(options, { desktopDir, platform = process.platform
         id: 'core-build',
         cwd: repo,
         file: 'cargo',
-        args: ['build', '--locked', '--manifest-path', 'native/core/Cargo.toml', '-p', 'easyhub-cli', '--bin', 'easyhubd', '--features', 'dev-controls'],
+        args: [
+          'build',
+          '--locked',
+          '--manifest-path',
+          'native/core/Cargo.toml',
+          '-p',
+          'easyhub-cli',
+          '--bin',
+          'easyhubd',
+          '--features',
+          'dev-controls',
+        ],
         checkpointed: true,
       });
     }
   }
 
   if (options.mode === 'unpackaged') {
-    if (!options.build && !exists(entry)) problems.push(`built app missing: ${entry} (run with --build or: npm run build:fast)`);
+    if (!options.build && !exists(entry))
+      problems.push(`built app missing: ${entry} (run with --build or: npm run build:fast)`);
     if (!options.build && !exists(rendererEntry)) problems.push(`built renderer missing: ${rendererEntry}`);
   } else {
-    if (!options.executable) problems.push('packaged mode needs --executable (or E2E_EXECUTABLE) naming the packaged EasyHub executable');
+    if (!options.executable)
+      problems.push('packaged mode needs --executable (or E2E_EXECUTABLE) naming the packaged EasyHub executable');
     else if (!exists(options.executable)) problems.push(`packaged executable missing: ${options.executable}`);
     else {
       const verdict = inspectFuseProblem(await readFuse(options.executable), options.executable);
       if (verdict) problems.push(verdict);
     }
   }
-  if (!options.build && !exists(core)) problems.push(`core binary missing: ${core} (build it with --build, or name one with --core / E2E_CORE_BIN)`);
+  if (!options.build && !exists(core))
+    problems.push(`core binary missing: ${core} (build it with --build, or name one with --core / E2E_CORE_BIN)`);
 
   const rows = options.checks.length > 0 ? options.checks.map((id) => rowById(id)) : [...MATRIX];
   const groups = [...new Set(rows.map((row) => row.group))];
@@ -269,7 +289,11 @@ export function summarizeReport(report) {
     const id = ROW_TITLE_PREFIX.exec(spec.title)?.[1];
     if (!id) continue;
     const statuses = (spec.tests ?? []).map(testStatus);
-    const status = statuses.includes('fail') ? 'fail' : statuses.every((value) => value === 'pass') && statuses.length > 0 ? 'pass' : 'skipped';
+    const status = statuses.includes('fail')
+      ? 'fail'
+      : statuses.every((value) => value === 'pass') && statuses.length > 0
+        ? 'pass'
+        : 'skipped';
     rows[id] = status;
     counts[status] += 1;
     counts.total += 1;
@@ -281,11 +305,18 @@ export function summarizeReport(report) {
  *  row the report never mentions. */
 export function runVerdict(summary, selectedIds) {
   const reasons = [];
-  if (summary.counts.fail > 0) reasons.push(`${summary.counts.fail} row(s) failed: ${Object.entries(summary.rows).filter(([, s]) => s === 'fail').map(([id]) => id).join(', ')}`);
+  if (summary.counts.fail > 0)
+    reasons.push(
+      `${summary.counts.fail} row(s) failed: ${Object.entries(summary.rows)
+        .filter(([, s]) => s === 'fail')
+        .map(([id]) => id)
+        .join(', ')}`
+    );
   if (summary.counts.pass === 0) reasons.push('no row passed');
   for (const id of selectedIds) {
     if (!(id in summary.rows)) reasons.push(`row ${id} is not in the report`);
-    else if (summary.rows[id] === 'skipped' && rowById(id).state === 'migrated') reasons.push(`migrated row ${id} was skipped`);
+    else if (summary.rows[id] === 'skipped' && rowById(id).state === 'migrated')
+      reasons.push(`migrated row ${id} was skipped`);
   }
   return { ok: reasons.length === 0, reasons };
 }

@@ -79,7 +79,11 @@ function printPlan(plan, options, write) {
   write(`core:    ${plan.core}`);
   if (options.shard) write(`shard:   ${options.shard.text}`);
   for (const step of plan.steps) {
-    const envText = step.env ? `${Object.entries(step.env).map(([key, value]) => `${key}=${value}`).join(' ')} ` : '';
+    const envText = step.env
+      ? `${Object.entries(step.env)
+          .map(([key, value]) => `${key}=${value}`)
+          .join(' ')} `
+      : '';
     write(`step ${step.id}: (cd ${step.cwd}) ${envText}${displayCommand(step.file, step.args)}`);
   }
   for (const problem of plan.problems) write(`PROBLEM: ${problem}`);
@@ -87,12 +91,20 @@ function printPlan(plan, options, write) {
 
 /** What each checkpointed step reads. Tracked files only, so build output can never look like a changed input. */
 const STEP_INPUTS = {
-  'desktop-build': ['apps/desktop/src', 'apps/desktop/package.json', 'apps/desktop/package-lock.json', 'apps/desktop/electron.vite.config.ts', 'packages'],
+  'desktop-build': [
+    'apps/desktop/src',
+    'apps/desktop/package.json',
+    'apps/desktop/package-lock.json',
+    'apps/desktop/electron.vite.config.ts',
+    'packages',
+  ],
   'core-build': ['native/core'],
 };
 
 async function trackedDigest(repo, pathspecs) {
-  const { stdout } = await execFileAsync('git', ['-C', repo, 'ls-files', '-z', '--', ...pathspecs], { maxBuffer: 64 * 1024 * 1024 });
+  const { stdout } = await execFileAsync('git', ['-C', repo, 'ls-files', '-z', '--', ...pathspecs], {
+    maxBuffer: 64 * 1024 * 1024,
+  });
   return hashFileList(repo, stdout.split('\0').filter(Boolean));
 }
 
@@ -158,7 +170,10 @@ export async function main(argv, env = process.env) {
   const store = new CheckpointStore(join(outputDir, '..', 'e2e-cache'));
   const completed = () => new Date().toISOString();
   const fail = async (step, reason) => {
-    await writeFile(join(outputDir, 'e2e-failed.txt'), formatFailedMarker({ reason, step, outputDir, completed: completed() }));
+    await writeFile(
+      join(outputDir, 'e2e-failed.txt'),
+      formatFailedMarker({ reason, step, outputDir, completed: completed() })
+    );
     write(`failed at ${step}: ${reason}`);
     return 1;
   };
@@ -186,7 +201,12 @@ export async function main(argv, env = process.env) {
     const outcome = await runCheckpointed({
       store,
       stepId: step.id,
-      descriptor: { platform: process.platform, arch: process.arch, command: displayCommand(step.file, step.args), tree: await trackedDigest(plan.repo, STEP_INPUTS[step.id]) },
+      descriptor: {
+        platform: process.platform,
+        arch: process.arch,
+        command: displayCommand(step.file, step.args),
+        tree: await trackedDigest(plan.repo, STEP_INPUTS[step.id]),
+      },
       outputs: [{ kind: 'file', path: output }],
       resume: options.resume,
       log: write,
@@ -199,9 +219,14 @@ export async function main(argv, env = process.env) {
   const summary = summarizeReport(JSON.parse(readFileSync(reportFile, 'utf8')));
   for (const [id, status] of Object.entries(summary.rows)) write(`${id.padEnd(5)} ${status}`);
   const verdict = runVerdict(summary, plan.rows);
-  write(`pass=${summary.counts.pass} fail=${summary.counts.fail} skipped=${summary.counts.skipped} total=${summary.counts.total}`);
+  write(
+    `pass=${summary.counts.pass} fail=${summary.counts.fail} skipped=${summary.counts.skipped} total=${summary.counts.total}`
+  );
   if (!verdict.ok) return fail('verdict', verdict.reasons.join('; '));
-  await writeFile(join(outputDir, 'e2e-done.txt'), formatDoneMarker({ counts: summary.counts, outputDir, completed: completed() }));
+  await writeFile(
+    join(outputDir, 'e2e-done.txt'),
+    formatDoneMarker({ counts: summary.counts, outputDir, completed: completed() })
+  );
   return 0;
 }
 

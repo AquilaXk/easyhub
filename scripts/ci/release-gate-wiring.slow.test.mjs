@@ -553,6 +553,11 @@ test('release-gate.yml: core-tests install only the packages the tests read, wit
   assert.ok(existsSync(new URL('scripts/check-machine-paths.mjs', ROOT)));
 });
 
+test('release-gate.yml: the client-input corpus check runs in changes', () => {
+  assert.ok(stepsOf(gate.jobs.changes).some((step) => step.run === 'node scripts/collect-client-inputs.mjs --check'));
+  assert.ok(existsSync(new URL('scripts/collect-client-inputs.mjs', ROOT)));
+});
+
 test('release-gate.yml: a split cache restore never falls back to an entry built for another lockfile', () => {
   const restores = (name) => stepsOf(gate.jobs[name]).filter((step) => step.uses?.startsWith('actions/cache/restore@'));
   // Targets of standalone crates: the lockfile hash is in every restore key, the sources may differ.

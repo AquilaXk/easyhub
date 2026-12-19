@@ -24,7 +24,17 @@ function git(cwd, args) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
   return execFileSync(
     'git',
-    ['-c', 'user.name=EasyHub Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args],
+    [
+      '-c',
+      'user.name=EasyHub Test',
+      '-c',
+      'user.email=test@example.invalid',
+      '-c',
+      'commit.gpgsign=false',
+      '-c',
+      'core.autocrlf=false',
+      ...args,
+    ],
     { cwd, env, encoding: 'utf8', windowsHide: true }
   );
 }
