@@ -41,6 +41,7 @@ import { useSidebarPanelDismiss } from './sidebar-panel-surface';
 import { useSidebarReferences, type SidebarReferenceKey } from './sidebar-reference-cache';
 import { copyTextToClipboard } from './text-format';
 import { useSidebarCapabilityRunner } from './use-sidebar-capability-runner';
+import { WEBHOOK_NAME_MAX_LENGTH, webhookNameProblem } from './webhook-name';
 import { CompactSwitch } from './settings/capability-controls';
 import type { RecordValue } from './desktop-types';
 import { emptyStateHost } from './empty-state-host';
@@ -358,12 +359,18 @@ function WebhookEditor({
             const data = new FormData(event.currentTarget);
             const text = (name: string) => String(data.get(name) || '').trim();
             setFormError('');
+            const name = editing ? draft.name : text('webhook-name');
+            const nameProblem = editing ? '' : webhookNameProblem(name);
+            if (nameProblem) {
+              setFormError(nameProblem);
+              return;
+            }
             // A NEW webhook persists the displayed pre-minted secret; an EDIT
             // sends a secret only after an explicit Regenerate (the store
             // preserves the existing secret on plain overwrite).
             const effectiveSecret = editing ? rotated : secret;
             onSave({
-              name: editing ? draft.name : text('webhook-name'),
+              name,
               description: draft.description,
               parser,
               // Session-only delivery (user decision, schedules parity): every
@@ -391,8 +398,11 @@ function WebhookEditor({
               // biome-ignore lint/a11y/noAutofocus: focuses the first field of the dialog on open
               autoFocus
               disabled={busy || editing}
-              maxLength={64}
-              onChange={(event) => setUrlName(event.currentTarget.value)}
+              maxLength={WEBHOOK_NAME_MAX_LENGTH}
+              onChange={(event) => {
+                setUrlName(event.currentTarget.value);
+                setFormError('');
+              }}
             />
           </label>
           {/* Field order (user decision): composer right under Name, then

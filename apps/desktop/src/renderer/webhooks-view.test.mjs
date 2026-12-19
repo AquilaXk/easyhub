@@ -126,6 +126,55 @@ test('a new webhook picks its agent, Mixy by default, and saves as an agent run'
   assert.equal(Object.hasOwn(save.args[0], 'runAsAgent'), false);
 });
 
+for (const [label, name, message] of [
+  [
+    'spaces and capitals',
+    'Functional test hook',
+    'Use only lowercase letters, digits, and hyphens, and start with a letter or digit.',
+  ],
+  ['leading hyphen', '-leading', 'Use only lowercase letters, digits, and hyphens, and start with a letter or digit.'],
+  ['blank', '   ', 'Enter a webhook name.'],
+]) {
+  test(`an invalid webhook name (${label}) shows the rule inline and does not save`, async (t) => {
+    const { calls } = await mountWithAgents(t, []);
+    await act(async () => document.querySelector('.webhooks-add').click());
+    document.querySelector('input[name="webhook-name"]').value = name;
+    document.querySelector('textarea[name="webhook-instructions"]').value = 'Triage';
+    await act(async () => document.querySelector('.webhooks-editor-dialog form').requestSubmit());
+    assert.equal(
+      calls.some((call) => call.capability === 'saveWebhook'),
+      false
+    );
+    assert.ok(document.querySelector('.webhooks-editor-dialog'));
+    const notice = document.querySelector('.webhooks-editor-dialog .error-notice');
+    assert.ok(notice);
+    assert.equal(notice.textContent.includes(message), true, notice.textContent);
+    assert.doesNotMatch(notice.textContent, /Couldn't save the webhook\./);
+    assert.doesNotMatch(notice.textContent, /\[a-z0-9\]/);
+  });
+}
+
+test('the webhook name cap is 64 characters: 64 saves, 65 is refused inline', async (t) => {
+  const { calls } = await mountWithAgents(t, []);
+  await act(async () => document.querySelector('.webhooks-add').click());
+  const name = () => document.querySelector('input[name="webhook-name"]');
+  assert.equal(name().maxLength, 64);
+  document.querySelector('textarea[name="webhook-instructions"]').value = 'Triage';
+  name().value = 'a'.repeat(65);
+  await act(async () => document.querySelector('.webhooks-editor-dialog form').requestSubmit());
+  assert.equal(
+    calls.some((call) => call.capability === 'saveWebhook'),
+    false
+  );
+  assert.match(
+    document.querySelector('.webhooks-editor-dialog .error-notice').textContent,
+    /Webhook name must be 64 characters or fewer\./
+  );
+  name().value = 'a'.repeat(64);
+  await act(async () => document.querySelector('.webhooks-editor-dialog form').requestSubmit());
+  assert.equal(calls.find((call) => call.capability === 'saveWebhook').args[0].name, 'a'.repeat(64));
+});
+
 test("a model-only webhook from before opens as Mixy's and saves with no model", async (t) => {
   const { host, calls } = await mountWithAgents(t, [
     { name: 'legacy', instructions: 'Triage', enabled: true, secretSet: true, model: 'anthropic/claude-sonnet-4-6' },

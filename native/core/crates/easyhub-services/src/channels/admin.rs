@@ -130,14 +130,16 @@ fn assert_schedule_name(name: Option<&Value>) -> Done<String> {
     Ok(value)
 }
 
-/// Webhook names are URL identifiers: `[a-z0-9][a-z0-9-]{0,63}`.
+/// Webhook names are URL identifiers: 1-64 lowercase letters, digits, or hyphens, starting
+/// with a letter or digit.
 fn assert_webhook_name(name: Option<&Value>) -> Done<String> {
+    const RULE: &str = "webhook name must be 1-64 lowercase letters, digits, or hyphens, starting with a letter or digit";
     let value = trimmed(name);
     let mut chars = value.chars();
     let ok = matches!(chars.next(), Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit())
         && value.len() <= 64
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-    if ok { Ok(value) } else { Err("webhook name must match /^[a-z0-9][a-z0-9-]{0,63}$/".into()) }
+    if ok { Ok(value) } else { Err(RULE.into()) }
 }
 
 fn normalize_cron(time: Option<&Value>) -> Done<String> {

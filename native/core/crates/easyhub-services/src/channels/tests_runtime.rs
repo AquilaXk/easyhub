@@ -406,7 +406,12 @@ async fn a_bad_webhook_save_is_refused_and_switching_and_deleting_work() {
         let admin = e.admin.clone();
         async move { message(admin.save_webhook(&entry).await.unwrap_err()) }
     };
-    assert_eq!(refuse(json!({"name": "Bad Name", "instructions": "x"})).await, "webhook name must match /^[a-z0-9][a-z0-9-]{0,63}$/");
+    let rule = "webhook name must be 1-64 lowercase letters, digits, or hyphens, starting with a letter or digit";
+    assert_eq!(refuse(json!({"name": "Bad Name", "instructions": "x"})).await, rule);
+    assert_eq!(refuse(json!({"name": "-leading", "instructions": "x"})).await, rule);
+    assert_eq!(refuse(json!({"name": "a".repeat(65), "instructions": "x"})).await, rule);
+    let longest = "a".repeat(64);
+    assert_eq!(e.admin.save_webhook(&json!({"name": longest, "instructions": "x"})).await.unwrap()["name"], longest);
     assert_eq!(refuse(json!({"name": "gh", "instructions": "x", "parser": "slack"})).await, "parser must be github, generic, stripe, sentry, or telegram");
     assert_eq!(refuse(json!({"name": "gh"})).await, "webhook instructions are required");
     e.admin.save_webhook(&json!({"name": "gh", "instructions": "x", "enabled": false})).await.unwrap();
