@@ -4,8 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { finished } from 'node:stream/promises';
-
 import {
   compareShippedVersions,
   desktopRequire,
@@ -132,11 +130,9 @@ async function buildRuntimeFixture({ zodVersion }) {
   await writeFile(join(modules, 'native', 'addon.node'), 'binary');
   await writeJson(join(modules, 'easyhub', 'package.json'), { name: 'easyhub', version: '1.3.2' });
   await mkdir(runtimeDir);
-  await finished(
-    await asar.createPackageWithOptions(source, join(runtimeDir, 'runtime.asar'), {
-      unpackDir: join('node_modules', 'native'),
-    })
-  );
+  await asar.createPackageWithOptions(source, join(runtimeDir, 'runtime.asar'), {
+    unpackDir: join('node_modules', 'native'),
+  });
   const lock = (packages) => ({
     lockfileVersion: 3,
     packages: { '': { name: 'easyhub', version: '1.3.2' }, ...packages },

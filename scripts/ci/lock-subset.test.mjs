@@ -173,7 +173,7 @@ test('a devDependency of another package is installable (apps/desktop: @electron
   });
   assert.ok(manifest.dependencies['@electron/asar']);
   assert.ok(lock.packages['node_modules/@electron/asar']);
-  assert.equal(Object.keys(lock.packages).length - 1, 16);
+  assert.equal(Object.keys(lock.packages).length - 1, 9);
   assert.deepEqual(
     Object.keys(lock.packages).filter((key) => lock.packages[key].optional),
     []

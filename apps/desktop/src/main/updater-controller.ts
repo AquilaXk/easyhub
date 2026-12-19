@@ -12,9 +12,14 @@ export type UpdaterUpdateInfo = {
   files?: ReadonlyArray<{ url?: string; sha512?: string; size?: number }>;
 };
 
+export type UpdaterDownloadedFiles = {
+  updateFile?: string;
+  packageFile?: string;
+};
+
 type UpdaterService = {
   checkForUpdates(): Promise<{ isUpdateAvailable?: boolean; updateInfo?: UpdaterUpdateInfo } | null | undefined>;
-  downloadUpdate(): Promise<unknown>;
+  downloadUpdate(): Promise<UpdaterDownloadedFiles>;
   quitAndInstall(): void;
 };
 
@@ -126,7 +131,10 @@ export function createUpdaterController(input: {
   /** Verifies update metadata (e.g., pinned macOS arm64 + sha512) before downloading or marking ready. */
   verifyUpdateInfo?: (updateInfo: UpdaterUpdateInfo | undefined) => void | Promise<void>;
   /** Verifies downloaded artifact checksums before persisting or exposing `ready`. */
-  verifyDownloadedFiles?: (downloaded: unknown, updateInfo: UpdaterUpdateInfo | undefined) => void | Promise<void>;
+  verifyDownloadedFiles?: (
+    downloaded: UpdaterDownloadedFiles,
+    updateInfo: UpdaterUpdateInfo | undefined
+  ) => void | Promise<void>;
   /** Unsigned macOS builds cannot apply in-place Squirrel.Mac updates; expose manual download guidance instead. */
   manualDownloadOnly?: boolean;
   manualDownloadUrlForVersion?: (version: string) => string;

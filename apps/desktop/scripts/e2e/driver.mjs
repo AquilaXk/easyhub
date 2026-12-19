@@ -51,8 +51,7 @@ const isFile = (path) => {
 /** The attach fuse of an executable: true, false, or null when the wire cannot be read. */
 export async function readInspectFuse(executable, platform = process.platform) {
   try {
-    const { FuseV1Options, getCurrentFuseWire } = require('@electron/fuses');
-    const { FuseState } = require('@electron/fuses/dist/constants');
+    const { FuseState, FuseV1Options, getCurrentFuseWire } = require('@electron/fuses');
     const wire = await getCurrentFuseWire(fuseCarrierPath(executable, platform));
     return wire[FuseV1Options.EnableNodeCliInspectArguments] === FuseState.ENABLE;
   } catch {

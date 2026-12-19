@@ -74,12 +74,12 @@
     "i18n:check": "node scripts/check-i18n.mjs"
   },
   "dependencies": {
-    "electron-updater": "^6.8.11",
+    "electron-updater": "^7.0.0-alpha.17",
     "koffi": "^3.3.4",
     "ws": "^8.21.1"
   },
   "devDependencies": {
-    "@electron/asar": "^3.4.1",
+    "@electron/asar": "^4.3.4",
     "@fontsource-variable/jetbrains-mono": "^5.3.0",
     "@git-diff-view/react": "0.1.8",
     "@monaco-editor/react": "^4.7.0",
@@ -112,7 +112,7 @@
     "dompurify": "^3.5.1",
     "echarts": "6.1.0",
     "electron": "^43.8.4",
-    "electron-builder": "^26.18.0",
+    "electron-builder": "^27.0.0-alpha.18",
     "electron-vite": "^5.0.0",
     "esbuild": "^0.28.2",
     "hast-util-to-jsx-runtime": "^2.3.6",

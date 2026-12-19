@@ -1,17 +1,18 @@
 appId: io.easyhub.desktop
 productName: EasyHub
 artifactName: easyhub-desktop-${os}-${arch}.${ext}
-asar: true
-asarUnpack:
-  # Remote UI assets stay readable without Electron's ASAR fs patch.
-  - out/renderer/**
-  # Keep the Win32 FFI loader and its platform-native binding on disk.
-  - node_modules/koffi/**
-  - node_modules/@koromix/koffi-*/**
+asar:
+  unpack:
+    # Remote UI assets stay readable without Electron's ASAR fs patch.
+    - out/renderer/**
+    # Keep the Win32 FFI loader and its platform-native binding on disk.
+    - node_modules/koffi/**
+    - node_modules/@koromix/koffi-*/**
 # Native modules ship as prebuilt binaries under runtime.asar.unpacked/node_modules
 # (prepare-runtime.mjs); never rebuild them against Electron headers here.
-npmRebuild: false
-nodeGypRebuild: false
+nativeModules:
+  npmRebuild: false
+  nodeGypRebuild: false
 # Notarizes and staples a signed macOS app before its dmg and zip are made.
 afterSign: scripts/notarize-mac.cjs
 # Flipped in the executable before signing; scripts/electron-fuses.slow.test.mjs reads them back.
@@ -42,62 +43,63 @@ protocols:
     - easyhub
 directories:
   buildResources: build
-files:
-  - out/**
-  - package.json
-  - '!out/main/capture-window.js'
-  - '!**/*.map'
-extraResources:
-  # BrowserWindow uses the same explicit icon as the executable/shortcut so
-  # Windows taskbar rendering never depends on Explorer's embedded-icon cache.
-  - from: build/easyhub.ico
-    to: easyhub.ico
-  # Linux tray icon: Electron reads ICO only on Windows.
-  - from: build/easyhub.png
-    to: easyhub.png
-  # The Rust core's resource root (scripts/core-layout.mjs): the easyhub package
-  # (src/rules, output-styles, agents, defaults, ...) the core reads with plain
-  # fs, the dependency closure of the pptxgenjs authoring script and the skill
-  # launchers, and the ONNX Runtime library with its siblings, as real files.
-  # No archive of it ships: nothing in the app opens one and the core refuses an
-  # archive package root. electron-builder filters a source path containing
-  # node_modules, so the preparation step stages the tree under this neutral
-  # root and it is mapped back to the path js-runtime.json and EASYHUB_ROOT name.
-  # scripts/verify-staged-package.mjs checks the built resources for all of it.
-  - from: .runtime/native-modules
-    to: runtime.asar.unpacked/node_modules
-  # The core this app starts (`easyhubd`, built for the app's own platform) and
-  # the manifest of the servers the SSH install uploads (servers.json: per
-  # Linux/macOS x64/arm64 the release asset, its length and sha256). The
-  # bundles themselves are assets of the GitHub release, fetched and checked
-  # against this manifest when an install needs one; the bundles a local
-  # staging leaves beside it are not packed. scripts/stage-core.mjs stages
-  # both from the release builds.
-  - from: .runtime/core
-    to: core
-  - from: .runtime/server-cores
-    to: server-cores
-    filter:
-      - servers.json
-  # Product-native executables stay canonical GitHub release assets. Desktop
-  # preparation downloads, verifies, and embeds only this platform's set,
-  # plus the in-repo helpers built from source: the Computer Use helper
-  # (easyhub-computer, .exe on Windows) and the main-process Node-API module
-  # (easyhub_main_native.node) on every platform, and on Windows the browser
-  # importer, the secure-desktop helper and the window library.
-  - from: .runtime/native-tools
-    to: native-tools
-  # License obligations travel with the installed app: MIT requires its
-  # permission notice alongside the derived files, Apache-2.0 the license
-  # text plus the upstream NOTICE.
-  - from: ../../LICENSE
-    to: LICENSE.txt
-  - from: ../../NOTICE.md
-    to: NOTICE.md
-  - from: ../../LICENSES
-    to: LICENSES
-  - from: THIRD-PARTY-NOTICES.txt
-    to: THIRD-PARTY-NOTICES.txt
+fileOptions:
+  files:
+    - out/**
+    - package.json
+    - '!out/main/capture-window.js'
+    - '!**/*.map'
+  extraResources:
+    # BrowserWindow uses the same explicit icon as the executable/shortcut so
+    # Windows taskbar rendering never depends on Explorer's embedded-icon cache.
+    - from: build/easyhub.ico
+      to: easyhub.ico
+    # Linux tray icon: Electron reads ICO only on Windows.
+    - from: build/easyhub.png
+      to: easyhub.png
+    # The Rust core's resource root (scripts/core-layout.mjs): the easyhub package
+    # (src/rules, output-styles, agents, defaults, ...) the core reads with plain
+    # fs, the dependency closure of the pptxgenjs authoring script and the skill
+    # launchers, and the ONNX Runtime library with its siblings, as real files.
+    # No archive of it ships: nothing in the app opens one and the core refuses an
+    # archive package root. electron-builder filters a source path containing
+    # node_modules, so the preparation step stages the tree under this neutral
+    # root and it is mapped back to the path js-runtime.json and EASYHUB_ROOT name.
+    # scripts/verify-staged-package.mjs checks the built resources for all of it.
+    - from: .runtime/native-modules
+      to: runtime.asar.unpacked/node_modules
+    # The core this app starts (`easyhubd`, built for the app's own platform) and
+    # the manifest of the servers the SSH install uploads (servers.json: per
+    # Linux/macOS x64/arm64 the release asset, its length and sha256). The
+    # bundles themselves are assets of the GitHub release, fetched and checked
+    # against this manifest when an install needs one; the bundles a local
+    # staging leaves beside it are not packed. scripts/stage-core.mjs stages
+    # both from the release builds.
+    - from: .runtime/core
+      to: core
+    - from: .runtime/server-cores
+      to: server-cores
+      filter:
+        - servers.json
+    # Product-native executables stay canonical GitHub release assets. Desktop
+    # preparation downloads, verifies, and embeds only this platform's set,
+    # plus the in-repo helpers built from source: the Computer Use helper
+    # (easyhub-computer, .exe on Windows) and the main-process Node-API module
+    # (easyhub_main_native.node) on every platform, and on Windows the browser
+    # importer, the secure-desktop helper and the window library.
+    - from: .runtime/native-tools
+      to: native-tools
+    # License obligations travel with the installed app: MIT requires its
+    # permission notice alongside the derived files, Apache-2.0 the license
+    # text plus the upstream NOTICE.
+    - from: ../../LICENSE
+      to: LICENSE.txt
+    - from: ../../NOTICE.md
+      to: NOTICE.md
+    - from: ../../LICENSES
+      to: LICENSES
+    - from: THIRD-PARTY-NOTICES.txt
+      to: THIRD-PARTY-NOTICES.txt
 win:
   icon: build/easyhub.ico
   verifyUpdateCodeSignature: false
@@ -124,8 +126,6 @@ mac:
   target:
     - dmg
     - zip
-  hardenedRuntime: true
-  gatekeeperAssess: false
   # Developer ID builds run under the hardened runtime. The entitlements keep
   # V8's JIT, bundled native modules, composer dictation, and the osascript
   # helpers (folder picker, clipboard attachments) working; helpers inherit them.
@@ -133,8 +133,10 @@ mac:
   # scripts/notarize-mac.cjs notarizes and staples (with a long staple retry)
   # in place of electron-builder's built-in step.
   notarize: false
-  entitlements: build/entitlements.mac.plist
-  entitlementsInherit: build/entitlements.mac.plist
+  sign:
+    hardenedRuntime: true
+    entitlements: build/entitlements.mac.plist
+    entitlementsInherit: build/entitlements.mac.plist
   extendInfo:
     NSMicrophoneUsageDescription: EasyHub uses the microphone for voice dictation.
     NSAppleEventsUsageDescription: EasyHub uses AppleScript to show native folder pickers and read clipboard attachments.
@@ -148,9 +150,10 @@ linux:
   icon: build/icons
   # GNOME Shell extension, copied for per-user install by the app (the .deb also
   # installs it system-wide, see deb.fpm).
-  extraResources:
-    - from: ../../native/gnome-extension/easyhub-windows@easyhub.io
-      to: gnome-extension/easyhub-windows@easyhub.io
+  fileOptions:
+    extraResources:
+      - from: ../../native/gnome-extension/easyhub-windows@easyhub.io
+        to: gnome-extension/easyhub-windows@easyhub.io
   synopsis: EasyHub desktop host
   maintainer: EasyHub <support@aquilaxk.site>
   desktop:

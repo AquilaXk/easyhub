@@ -7,12 +7,11 @@ import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
-import { extractFile, listPackage, statFile } from '@electron/asar';
+import { extractFile, getRawHeader, listPackage, statFile } from '@electron/asar';
 import { createAsarPackage } from './asar-pack.mjs';
 import { treeDigest } from './stage-js-bundle.mjs';
 
 const require = createRequire(import.meta.url);
-const { readAsarHeader } = require('app-builder-lib/out/asar/asar.js');
 const { NtExecutable, NtExecutableResource, Resource } = require('resedit');
 
 const desktopDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -59,7 +58,7 @@ function packagedAsarPosixPath(entry) {
 
 function packagedAsarFileSet(archivePath) {
   const files = new Set();
-  for (const entry of listPackage(archivePath)) {
+  for (const entry of listPackage(archivePath, { isPack: false })) {
     const posix = packagedAsarPosixPath(entry);
     if (posix) files.add(posix);
   }
@@ -621,10 +620,10 @@ async function createPlan({ installDir, statePath, planPath, forceFull = false }
 }
 
 async function hashAsarHeader(path) {
-  const { header } = await readAsarHeader(path);
+  const { headerString } = getRawHeader(path);
   return {
     algorithm: 'SHA256',
-    hash: createHash('sha256').update(header).digest('hex'),
+    hash: createHash('sha256').update(headerString).digest('hex'),
   };
 }
 
@@ -672,7 +671,7 @@ export async function extractStagedShell(archivePath, destination) {
   const followLinks = process.platform === 'win32';
   await mkdir(destination, { recursive: true });
   const failures = [];
-  for (const entry of listPackage(archivePath)) {
+  for (const entry of listPackage(archivePath, { isPack: false })) {
     const relativePath = entry.replace(/^[\\/]+/, '');
     if (isDiscardedStagedShellPath(relativePath)) continue;
     const destinationPath = join(destination, relativePath);

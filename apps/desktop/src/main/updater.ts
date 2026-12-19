@@ -110,13 +110,12 @@ export function startAutoUpdater(
   startPromise = (async () => {
     // Keep the import off the critical Electron bootstrap module evaluation,
     // while starting the updater immediately after app.whenReady().
-    const electronUpdater = (await import('electron-updater')).default;
-    const { autoUpdater } = electronUpdater;
+    const { autoUpdater } = await import('electron-updater');
     autoUpdater.channel = 'latest';
     autoUpdater.allowPrerelease = false;
     autoUpdater.allowDowngrade = false;
     autoUpdater.autoDownload = false;
-    autoUpdater.autoInstallOnAppQuit = false;
+    autoUpdater.autoInstallEvent = 'manual';
     // The packaged dev loop serves artifacts on 127.0.0.1. Never let an
     // inherited environment redirect the shipping updater to a remote feed.
     const requestedDevFeed = String(process.env.EASYHUB_UPDATER_DEV_FEED || '').trim();
@@ -176,9 +175,9 @@ export function startAutoUpdater(
       verifyDownloadedFiles: macArch
         ? async (downloaded, updateInfo) => {
             const expected = verifyMacUpdateInfoForArch(updateInfo, macArch);
-            const files = Array.isArray(downloaded)
-              ? downloaded.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0)
-              : [];
+            const files = [downloaded.updateFile, downloaded.packageFile].filter(
+              (entry): entry is string => typeof entry === 'string' && entry.length > 0
+            );
             const zipFile = files.find((filePath) => filePath.toLowerCase().endsWith('.zip'));
             if (!zipFile) {
               throw new Error(`Downloaded ${macArch} update archive path is missing for sha512 verification.`);

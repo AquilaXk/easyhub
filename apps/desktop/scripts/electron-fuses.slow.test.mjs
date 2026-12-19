@@ -1,21 +1,18 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { FuseState, FuseV1Options, flipFuses, getCurrentFuseWire } from '@electron/fuses';
+import { PlatformPackager } from 'app-builder-lib';
+import { getConfig, validateConfiguration } from 'app-builder-lib/internal';
+import { DebugLogger } from 'builder-util';
 import { electronBinary } from './electron-binary.mjs';
 
-const require = createRequire(import.meta.url);
-const { FuseV1Options, flipFuses, getCurrentFuseWire } = require('@electron/fuses');
-const { FuseState, SENTINEL } = require('@electron/fuses/dist/constants');
-const { getConfig, validateConfiguration } = require('app-builder-lib/out/util/config/config');
-const { PlatformPackager } = require('app-builder-lib');
-const { DebugLogger } = require('builder-util');
-
 const desktopDir = fileURLToPath(new URL('..', import.meta.url));
+const FUSE_SENTINEL = 'dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX';
 
 /** The fuse wire of the packaged executable: electron-builder's reading of electron-builder.yml, flipped by the
  *  builder's own mapping on the wire this Electron ships. Returns that wire before and after the flip. */
@@ -30,13 +27,13 @@ async function packagedFuses(t) {
       ? resolve(dirname(executable), '../Frameworks/Electron Framework.framework/Versions/A/Electron Framework')
       : executable;
   const binary = await readFile(fuseCarrier);
-  const start = binary.indexOf(SENTINEL);
+  const start = binary.indexOf(FUSE_SENTINEL);
   assert.ok(start >= 0, 'the Electron binary carries a fuse wire');
-  const wireLength = binary[start + SENTINEL.length + 1];
+  const wireLength = binary[start + FUSE_SENTINEL.length + 1];
   const dir = await mkdtemp(join(tmpdir(), 'easyhub-fuses-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const wire = join(dir, 'fuse-wire.bin');
-  await writeFile(wire, binary.subarray(start, start + SENTINEL.length + 2 + wireLength));
+  await writeFile(wire, binary.subarray(start, start + FUSE_SENTINEL.length + 2 + wireLength));
   const shipped = await getCurrentFuseWire(wire);
   await flipFuses(wire, fuses);
   return { shipped, packaged: await getCurrentFuseWire(wire), wireLength };
