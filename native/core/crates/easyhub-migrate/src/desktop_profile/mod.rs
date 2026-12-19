@@ -1,4 +1,4 @@
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "one-time migration: blocking std::fs and rusqlite on the migration thread")]
+#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "one-time migration: blocking std::fs on the migration thread")]
 
 mod config_values;
 pub mod connection_adoption;
