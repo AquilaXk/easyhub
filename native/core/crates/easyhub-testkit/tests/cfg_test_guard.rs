@@ -92,7 +92,11 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "a turn mark only the inline tests set (`delete_idle_tests`; they write no turn rows, as Node's `markSessionAskStart` does not): a replay build has no one to set it, so it reads false there as in a release build",
     ),
     ("easyhub-core-session/src/session/directory.rs", "ask_marked: Default::default(),", "the mark above"),
-    ("easyhub-core-session/src/session/actor.rs", "fn ask_marked(&self) -> bool {", "the mark above, and the release build's constant in its place"),
+    (
+        "easyhub-core-session/src/session/actor/predicates.rs",
+        "pub(super) fn ask_marked(&self) -> bool {",
+        "the mark above, and the release build's constant in its place",
+    ),
     (
         "easyhub-core-session/src/session/control.rs",
         "pub fn plant_retry(",
@@ -101,8 +105,8 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("easyhub-core-session/src/session/control.rs", "pub fn planted_retry(", "the planted retry above"),
     ("easyhub-core-session/src/session/control.rs", "retry: Option<super::quota_lane::RetryTurn>,", "the planted retry above"),
     ("easyhub-core-session/src/session/actor/queue.rs", "if let Some(retry) = self.cell.stop_latches.planted_retry(", "the planted retry above"),
-    ("easyhub-core-session/src/session/actor.rs", "AskEnded,", "the end of the mark above: only the inline tests send it"),
-    ("easyhub-core-session/src/session/actor.rs", "Inbox::AskEnded => {", "the end of the mark above"),
+    ("easyhub-core-session/src/session/actor/inbox.rs", "AskEnded,", "the end of the mark above: only the inline tests send it"),
+    ("easyhub-core-session/src/session/actor/inbox.rs", "Inbox::AskEnded => {", "the end of the mark above"),
     (
         "easyhub-core-session/src/session/control.rs",
         "pub fn latched_count(",
@@ -201,11 +205,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     (
         "easyhub-core-session/src/session/mark_journal.rs",
         "if let Some(hook) = self.test_hooks.sync_dir.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {",
-        "the fault-injection hooks above",
-    ),
-    (
-        "easyhub-core-session/src/session/mark_journal.rs",
-        "if let Some(result) = self.test_hooks.forget.lock().unwrap_or_else(PoisonError::into_inner).as_mut().and_then(|hook| hook(session)) {",
         "the fault-injection hooks above",
     ),
     (
