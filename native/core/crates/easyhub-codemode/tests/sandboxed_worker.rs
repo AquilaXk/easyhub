@@ -94,7 +94,7 @@ async fn real_macos_seatbelt_worker_runs_parallel_nested_tools_and_records_event
     if !easyhub_testkit::exists(std::path::Path::new(easyhub_sandboxing::seatbelt::SEATBELT_EXECUTABLE)) {
         return;
     }
-    let fixture = PathBuf::from(env!("CARGO_BIN_EXE_codemode_worker_fixture"));
+    let fixture = PathBuf::from(easyhub_testkit::bin_exe!("codemode_worker_fixture"));
     let temp = tempfile::tempdir().expect("temp");
     let cwd = easyhub_testkit::canonical(temp.path());
     let tokens = easyhub_rt::testing::tokens();
@@ -156,7 +156,7 @@ async fn real_macos_seatbelt_worker_blocks_malicious_loops_deadlocks_and_oom() {
     if !easyhub_testkit::exists(std::path::Path::new(easyhub_sandboxing::seatbelt::SEATBELT_EXECUTABLE)) {
         return;
     }
-    let fixture = PathBuf::from(env!("CARGO_BIN_EXE_codemode_worker_fixture"));
+    let fixture = PathBuf::from(easyhub_testkit::bin_exe!("codemode_worker_fixture"));
     let temp = tempfile::tempdir().expect("temp");
     let cwd = easyhub_testkit::canonical(temp.path());
     let tokens = easyhub_rt::testing::tokens();
@@ -222,7 +222,7 @@ async fn real_macos_seatbelt_cancels_inflight_nested_calls_on_early_exit_and_enf
         }
     }
 
-    let fixture = PathBuf::from(env!("CARGO_BIN_EXE_codemode_worker_fixture"));
+    let fixture = PathBuf::from(easyhub_testkit::bin_exe!("codemode_worker_fixture"));
     let temp = tempfile::tempdir().expect("temp");
     let cwd = easyhub_testkit::canonical(temp.path());
     let tokens = easyhub_rt::testing::tokens();
