@@ -15,8 +15,6 @@
 //! entries and exceptions that have no exact rule leave routing untouched. Any
 //! read failure means no system proxy.
 
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "the registry read is a bounded child process run on a blocking thread")]
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -29,6 +27,9 @@ use async_trait::async_trait;
 use easyhub_js::JsRegex;
 use easyhub_js::is_js_space;
 use easyhub_js::js_trim;
+use easyhub_rt::CancellationToken;
+use easyhub_rt::CpuBulk;
+use easyhub_rt::LaneToken;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::future::Shared;
@@ -624,7 +625,15 @@ impl Drop for ResolverHandle {
 }
 
 /// Reads `reg query` for the Internet Settings key (Windows).
-pub struct WindowsRegistry;
+pub struct WindowsRegistry {
+    lane: CpuBulk,
+}
+
+impl WindowsRegistry {
+    pub const fn new(lane: CpuBulk) -> Self {
+        Self { lane }
+    }
+}
 
 // WHY: caps reg.exe stdout buffered in memory when reading Windows Internet Settings.
 const MAX_REG_OUTPUT_BYTES: u64 = 1024 * 1024;
@@ -667,7 +676,8 @@ fn query_registry_key(key: &str) -> Option<HashMap<String, String>> {
 #[async_trait]
 impl RegistryReader for WindowsRegistry {
     async fn read(&self) -> Option<RegistryValues> {
-        let settings = tokio::task::spawn_blocking(|| query_registry_key(INTERNET_SETTINGS_KEY)).await.ok()??;
+        let job = self.lane.submit_wait(&CancellationToken::new(), |_| query_registry_key(INTERNET_SETTINGS_KEY)).await.ok()?;
+        let settings = job.await.ok()??;
         Some(registry_values(&settings))
     }
 }

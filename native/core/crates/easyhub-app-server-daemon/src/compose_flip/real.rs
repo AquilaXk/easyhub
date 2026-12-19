@@ -151,7 +151,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
     // The local provider needs only the data folder, the process manager, the config and the stop token.
     let local_provider = build_local_provider(&b.data_dir, &b.tidy_processes, &config, &b.cancel).map_err(ComposeError::ComposeDomains)?;
     // The one network stack (wp-ai-svc-13): after Config is open, before `ProcessServices` and `compose_domains`.
-    let net = easyhub_ai::netproxy::stack::NetworkStack::new(easyhub_ai::transport::KeepaliveSchedule::SPEC);
+    let net = easyhub_ai::netproxy::stack::NetworkStack::new(easyhub_ai::transport::KeepaliveSchedule::SPEC, b.tokens.cpu_bulk);
     boot.boot_mark("before-network-proxy");
     net.start(&easyhub_ai::service::network_proxy::NetworkProxyStore::network_proxy(&config)).await;
     let _network_follow = net.follow(Arc::new(config.clone()), config.changes()); // kept for the daemon's life

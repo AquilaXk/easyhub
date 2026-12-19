@@ -14,6 +14,7 @@ use easyhub_core_api::HostCapability;
 use easyhub_core_api::HostChannel;
 use easyhub_core_api::domain::keepalive::KeepaliveSchedule;
 use easyhub_core_api::ids::Method;
+use easyhub_rt::CpuBulk;
 use serde_json::Value;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -36,16 +37,17 @@ pub struct NetworkStack {
     pub system: Arc<SystemProxy>,
     /// `DomainSeams.routed_clients`, the clients of `config/testNetworkProxy`.
     pub clients: Arc<RoutedClients>,
+    registry: WindowsRegistry,
 }
 
 impl NetworkStack {
     /// `schedule` is the keepalive schedule of every provider link (`KeepaliveSchedule::SPEC`).
     /// Nothing may go out before [`start`](Self::start): the policy knows no setting until then.
-    pub fn new(schedule: KeepaliveSchedule) -> Self {
+    pub fn new(schedule: KeepaliveSchedule, registry_lane: CpuBulk) -> Self {
         let system = SystemProxy::default();
         let policy = NetworkProxy::new(Arc::new(ProcessEnv), system.clone());
         let clients = Arc::new(RoutedClients::new(policy.clone(), routed_builder(schedule, false)));
-        Self { policy, system: Arc::new(system), clients }
+        Self { policy, system: Arc::new(system), clients, registry: WindowsRegistry::new(registry_lane) }
     }
 
     /// `adoptSystemProxyAsync(process.env)` then the stored `networkProxy` (`config.agent.networkProxy`,
@@ -54,7 +56,7 @@ impl NetworkStack {
     /// `beginAdoption` does (`system-proxy.mjs:462`), so no child inherits it.
     pub async fn start(&self, stored: &Value) {
         let handoff = ProcessEnv.get(HANDOFF_VAR);
-        self.system.adopt(&ProcessEnv, handoff.as_deref(), cfg!(windows), &WindowsRegistry).await;
+        self.system.adopt(&ProcessEnv, handoff.as_deref(), cfg!(windows), &self.registry).await;
         self.policy.adopt(stored);
     }
 
@@ -149,7 +151,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_config_change_reaches_the_policy_and_a_changed_setting_moves_its_epoch() {
-        let stack = NetworkStack::new(KeepaliveSchedule::SPEC);
+        let stack = NetworkStack::new(KeepaliveSchedule::SPEC, easyhub_rt::testing::tokens().cpu_bulk);
         assert!(stack.policy.current().is_err(), "no setting is known before it is adopted");
         let store = Arc::new(Store(Mutex::new(json!({ "mode": "off" }))));
         let (tick, changes) = watch::channel(0u64);
