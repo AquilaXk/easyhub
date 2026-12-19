@@ -371,7 +371,7 @@ Compiled from C sources that a crate carries: **libwebp** (Copyright (c) 2010,
 Google Inc., BSD-3-Clause with the WebM patent grant) in `libwebp-sys`;
 **zstd** (Copyright (c) Meta Platforms, Inc. and affiliates; BSD-3-Clause is
 taken from its BSD OR GPL-2.0 offer) in `zstd-sys`; **BoringSSL** and **fiat-crypto**
-parts of `ring`; the IANA time-zone data of `chrono-tz`; the Unicode and ICU
+parts of `ring`; the IANA time-zone data of `jiff-tzdb` (vendored at 0.1.9, tzdata 2025b); the Unicode and ICU
 tables of `tree-sitter`, `regex-syntax`, `unicode-ident` and `icu_*`. Each text is
 reproduced in `LICENSES/rust-crates-NOTICE.txt` from the file the crate carries.
 
