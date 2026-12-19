@@ -472,14 +472,10 @@ impl LinkIo for easyhub_secure_desktop::client::Link {
 
 impl LinkConnector {
     /// The installed helper, dialled and authenticated by [`easyhub_secure_desktop::client::Link::connect`].
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "one read of the helper's small install-state file, where Node's client reads it synchronously: when the adapter is made and before a connect"
-    )]
     pub(super) fn installed(timers: Arc<dyn Timers>) -> Self {
         Self {
             available: Arc::new(|| {
-                std::fs::read_to_string(easyhub_secure_desktop::paths::state_file())
+                easyhub_fsio::read_to_string(&easyhub_fsio::Unlaned, easyhub_secure_desktop::paths::state_file())
                     .ok()
                     .and_then(|text| easyhub_secure_desktop::security::InstallState::from_json(&text).ok())
                     .is_some()
