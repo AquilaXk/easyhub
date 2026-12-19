@@ -329,27 +329,42 @@ test('[O1] Open a PDF and an Office file', async ({ page, workspace, launched })
 
   // Office files go through the converter; without an office engine the pane reports that state instead of rendering.
   await openThroughQuickOpen(page, 'sample.docx', 'sample.docx');
-  const officePreview = page.locator('.editor-pane-document [data-page="1"] img:visible');
-  const officeNotice = page.locator('.editor-pane-notice:visible');
+  // Retained tab panes stay mounted while another tab activates: read only the active pane of sample.docx, and wait for it
+  // to finish loading rather than taking a preview or notice from another pane or from a transient load state.
+  const officePane = page
+    .locator('.editor-tab-pane[data-surface-active="true"]')
+    .filter({ has: page.locator('.editor-breadcrumb-current', { hasText: 'sample.docx' }) });
+  const officePreview = officePane.locator('.editor-pane-document [data-page="1"] img');
+  const officeNotice = officePane.locator('.editor-pane-notice');
+  let officeOutcome = '';
   await expect
     .poll(
       async () => {
-        if ((await officePreview.count()) > 0) return 'preview';
+        if ((await officePreview.count()) > 0) {
+          const ready = await officePreview
+            .first()
+            .evaluate((image: HTMLImageElement) => image.complete && image.naturalWidth > 0)
+            .catch(() => false);
+          if (ready) {
+            officeOutcome = 'preview';
+            return officeOutcome;
+          }
+        }
         if ((await officeNotice.count()) > 0) {
           const text = ((await officeNotice.first().textContent()) ?? '').trim();
-          if (text && text !== 'Loading…') return 'notice';
+          if (text && text !== 'Loading…') {
+            officeOutcome = 'notice';
+            return officeOutcome;
+          }
         }
         return '';
       },
       { timeout: 60_000 }
     )
     .not.toBe('');
-  if ((await officePreview.count()) > 0) {
+  if (officeOutcome === 'preview') {
     await expect(officePreview).toBeVisible();
     await expect(officePreview).toHaveAttribute('alt', 'Preview page 1');
-    await expect
-      .poll(() => officePreview.evaluate((image: HTMLImageElement) => image.complete && image.naturalWidth > 0))
-      .toBe(true);
   } else {
     await expect(officeNotice).toContainText(
       /Previewing Office files needs LibreOffice or Microsoft Office|Binary file|File exceeds/
