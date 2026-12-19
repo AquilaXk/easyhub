@@ -310,11 +310,10 @@ fn make_link<P: WriteProof>(proof: &P, kind: &str, source: &Path, dest: &Path) -
 }
 
 #[cfg(windows)]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "Windows directory junctions use mklink /J on the maintenance lane")]
 fn junction(source: &Path, dest: &Path) -> std::io::Result<()> {
-    let mut command = std::process::Command::new("cmd");
+    let mut command = easyhub_spawn::command::Command::new("cmd");
     command.args(["/c", "mklink", "/J"]).arg(dest).arg(source);
-    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    command.creation_flags(0x0800_0000);
     let out = command.output()?;
     if out.status.success() { Ok(()) } else { Err(std::io::Error::other(String::from_utf8_lossy(&out.stdout).into_owned())) }
 }

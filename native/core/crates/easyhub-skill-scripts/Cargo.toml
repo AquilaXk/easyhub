@@ -20,6 +20,7 @@ required-features = ["test-support"]
 easyhub-fsio = { workspace = true }
 easyhub-js = { workspace = true }
 easyhub-mcp = { workspace = true }
+easyhub-spawn = { workspace = true, features = ["core"] }
 base64 = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

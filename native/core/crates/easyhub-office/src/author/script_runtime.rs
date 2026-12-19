@@ -95,10 +95,9 @@ fn run_blocking(runtime: &ScriptRuntime, request: &str, limit: Duration) -> Resu
     answer_of(&out, &err, status)
 }
 
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "runs on the thread of the script run: starts the interpreter")]
 fn spawn_interpreter(runtime: &ScriptRuntime) -> Result<Child, String> {
     let entry = runtime.package_root.join(ENTRY);
-    let mut command = std::process::Command::new(&runtime.program);
+    let mut command = easyhub_spawn::command::Command::new(&runtime.program);
     command.arg(&entry).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if runtime.electron {
         command.env("ELECTRON_RUN_AS_NODE", "1");
@@ -107,7 +106,6 @@ fn spawn_interpreter(runtime: &ScriptRuntime) -> Result<Child, String> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         // CREATE_NO_WINDOW: the interpreter of a windowless core opens no console.
         command.creation_flags(0x0800_0000);
     }

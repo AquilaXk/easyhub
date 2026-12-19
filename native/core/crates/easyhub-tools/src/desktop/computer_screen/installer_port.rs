@@ -65,17 +65,11 @@ impl ProcessRunner for ChildProcesses {
     }
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "Called only by ChildProcesses::run on its dedicated std thread, which owns and waits for the installer child even if the async receiver is dropped"
-)]
 fn run_child(program: &std::path::Path, args: &[String], stdin: Option<String>) -> Result<Exit, String> {
-    let mut command = std::process::Command::new(program);
+    let mut command = easyhub_spawn::command::Command::new(program);
     command.args(args).stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         command.creation_flags(CREATE_NO_WINDOW);
     }
     let mut child = command.spawn().map_err(|error| error.to_string())?;

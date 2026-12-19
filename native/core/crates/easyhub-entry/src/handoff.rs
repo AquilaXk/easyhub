@@ -4,17 +4,12 @@
 //! it, leaves Ctrl+C and Ctrl+Break to it (an exec's, the console's close too), as it shares this console, and ends it when this
 //! process is ended. No other `easyhubd` stands in for the one beside this program: a missing one, or one of another version, is
 //! refused.
-#![allow(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "the hand-off is this process's one start of another program, made instead of any work of its own"
-)]
-
 use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Command;
 use std::process::Stdio;
+
+use easyhub_spawn::command::Command;
 
 /// The file name of `easyhubd`.
 const DAEMON: &str = if cfg!(windows) { "easyhubd.exe" } else { "easyhubd" };
@@ -28,7 +23,7 @@ fn own_version() -> String {
 /// program's; `version` runs it with `--version`.
 pub fn daemon_beside(program: &Path, version: &dyn Fn(&Path) -> std::io::Result<String>) -> Result<PathBuf, String> {
     let daemon = program.with_file_name(DAEMON);
-    if !daemon.is_file() {
+    if !easyhub_fsio::is_file(&easyhub_fsio::Unlaned, &daemon) {
         return Err(format!("{} is missing: this program runs `exec` and the core's helpers on the easyhubd installed beside it", daemon.display()));
     }
     let reported = version(&daemon).map_err(|error| format!("cannot run {}: {error}", daemon.display()))?;
@@ -43,7 +38,7 @@ fn reported_version(daemon: &Path) -> std::io::Result<String> {
     let mut command = Command::new(daemon);
     command.arg("--version").stdin(Stdio::null()).stderr(Stdio::null());
     #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut command, console_flags());
+    command.creation_flags(console_flags());
     Ok(String::from_utf8_lossy(&command.output()?.stdout).into_owned())
 }
 
@@ -62,7 +57,6 @@ pub fn hand_off(words: &[OsString], exec: bool) -> i32 {
 
 #[cfg(unix)]
 fn run(daemon: &Path, words: &[OsString], _exec: bool) -> Result<i32, String> {
-    use std::os::unix::process::CommandExt;
     let error = Command::new(daemon).args(words).exec();
     Err(format!("cannot run {}: {error}", daemon.display()))
 }
@@ -73,7 +67,7 @@ fn run(daemon: &Path, words: &[OsString], exec: bool) -> Result<i32, String> {
     leave_interrupts_to_the_daemon(exec);
     let mut command = Command::new(daemon);
     command.args(words);
-    std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_SUSPENDED | console_flags());
+    command.creation_flags(CREATE_SUSPENDED | console_flags());
     let mut child = command.spawn().map_err(|error| format!("cannot run {}: {error}", daemon.display()))?;
     job::start_bound(&mut child).map_err(|error| format!("cannot run {}: {error}", daemon.display()))?;
     let status = child.wait().map_err(|error| format!("cannot run {}: {error}", daemon.display()))?;

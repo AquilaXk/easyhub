@@ -15,6 +15,7 @@ path = "tests/it/main.rs"
 [dependencies]
 easyhub-fsio = { workspace = true }
 easyhub-js = { workspace = true }
+easyhub-spawn = { workspace = true, features = ["core"] }
 easyhub-termtext = { workspace = true }
 easyhub-tui-style = { workspace = true }
 base64 = { workspace = true }
@@ -46,3 +47,6 @@ tempfile = { workspace = true }
 easyhub-fsio = { workspace = true, features = ["elide-syncs"] }
 easyhub-js = { workspace = true, features = ["prefilter-probe"] }
 easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }
+easyhub-core-api = { workspace = true, features = ["mock"] }
+easyhub-image-egress = { workspace = true, features = ["test-support"] }
+easyhub-spawn = { workspace = true, features = ["core", "core-test", "lease-clock", "scripted-shell"] }

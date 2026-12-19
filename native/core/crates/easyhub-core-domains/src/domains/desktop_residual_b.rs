@@ -776,16 +776,11 @@ impl InputAccessProbe for SystemInputAccess {
         easyhub_fsio::exists(lane, UINPUT_DEVICE).unwrap_or(false)
     }
 
-    #[allow(
-        clippy::disallowed_types,
-        clippy::disallowed_methods,
-        reason = "pkexec is created and waited inside this method's dedicated worker thread, never on the awaiting runtime"
-    )]
     async fn run_pkexec(&self, script: &str) -> PkexecStatus {
         let script = script.to_owned();
         let (sender, receiver) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || {
-            let status = match std::process::Command::new("pkexec")
+            let status = match easyhub_spawn::command::Command::new("pkexec")
                 .args(["/bin/sh", "-c", &script])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -1365,15 +1360,10 @@ pub fn with_homebrew_path(path: Option<&str>, exists: impl Fn(&str) -> bool) -> 
 }
 
 /// The account's login shell (what `chsh` chose; a Dock launch's `$SHELL` comes from launchd, not the user), then the fixed system shells.
-#[allow(
-    clippy::disallowed_types,
-    clippy::disallowed_methods,
-    reason = "login-shell adoption runs synchronously on daemon startup before boot_executors creates runtimes"
-)]
 fn login_shell_candidates() -> Vec<String> {
     let account = std::env::var("USER").or_else(|_| std::env::var("LOGNAME")).ok().and_then(|user| {
         if cfg!(target_os = "macos") {
-            let output = std::process::Command::new("dscl").args([".", "-read", &format!("/Users/{user}"), "UserShell"]).output().ok()?;
+            let output = easyhub_spawn::command::Command::new("dscl").args([".", "-read", &format!("/Users/{user}"), "UserShell"]).output().ok()?;
             String::from_utf8_lossy(&output.stdout).split_once(':').map(|(_, shell)| shell.trim().to_owned())
         } else {
             // Unlaned: synchronous daemon startup before lane executors exist.
@@ -1394,18 +1384,12 @@ fn login_shell_candidates() -> Vec<String> {
 }
 
 #[cfg(unix)]
-#[allow(
-    clippy::disallowed_types,
-    clippy::disallowed_methods,
-    reason = "the login shell starts in a session of its own (pre_exec) and its read ends on a mark; the wait is bounded by `timeout`"
-)]
 fn read_shell(shell: &str, timeout: Duration) -> Result<BTreeMap<String, String>, String> {
     use std::io::Read;
-    use std::os::unix::process::CommandExt;
     use std::os::unix::process::ExitStatusExt;
     let script = format!("printf '\\0%s\\0' {LOGIN_ENV_MARK}; command env -0 || exit 1; printf '\\0%s\\0' {LOGIN_ENV_MARK}; exit 0");
     // Interactive login mode runs the profile AND rc files, where most users export PATH. stdin is closed so a prompting rc file reads EOF.
-    let mut command = std::process::Command::new(shell);
+    let mut command = easyhub_spawn::command::Command::new(shell);
     command
         .args(["-ilc", &script])
         .current_dir(std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from))
@@ -1446,7 +1430,7 @@ fn read_shell(shell: &str, timeout: Duration) -> Result<BTreeMap<String, String>
     });
     receiver.recv_timeout(timeout).unwrap_or_else(|_| {
         // The whole group: rc files may have started children of their own.
-        let _ = std::process::Command::new("kill").args(["-KILL", &format!("-{pid}")]).status();
+        let _ = easyhub_spawn::command::Command::new("kill").args(["-KILL", &format!("-{pid}")]).status();
         Err("timeout".to_owned())
     })
 }

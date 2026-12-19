@@ -18,6 +18,7 @@ easyhub-core-api = { workspace = true }
 easyhub-fsio = { workspace = true }
 easyhub-rt = { workspace = true }
 easyhub-js = { workspace = true }
+easyhub-spawn = { workspace = true, features = ["core"] }
 easyhub-workspace = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }

@@ -43,13 +43,8 @@ fn scrubbed_env_keys(vars: impl IntoIterator<Item = (std::ffi::OsString, std::ff
     vars.into_iter().filter_map(|(key, _)| easyhub_js::env_scrub::is_scrubbed(&key.to_string_lossy()).then_some(key)).collect()
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "the skill-run process starts the interpreter it waits on with inherited stdio; it has no runtime or lane"
-)]
 fn run_interpreter(program: &Path, entry: &Path, electron: bool, script: &Path, args: &[String], carried: bool) -> i32 {
-    let mut command = std::process::Command::new(program);
+    let mut command = easyhub_spawn::command::Command::new(program);
     for key in scrubbed_env_keys(std::env::vars_os()) {
         command.env_remove(key);
     }
@@ -68,7 +63,7 @@ fn run_interpreter(program: &Path, entry: &Path, electron: bool, script: &Path, 
         command.env_remove("ELECTRON_RUN_AS_NODE");
     }
     #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    command.creation_flags(0x0800_0000);
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {

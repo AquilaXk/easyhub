@@ -10,12 +10,6 @@
 //! process on its own single-threaded-apartment thread: no PowerShell child. The other platforms run `osascript`,
 //! `zenity` or `kdialog` as Node did.
 
-#![allow(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "the helper programs of this module are short-lived child processes run on the caller's own thread"
-)]
-
 use std::io::{self, Read, Write};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -139,10 +133,10 @@ pub struct SystemRunner;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-fn hide_window(process: &mut std::process::Command) {
+fn hide_window(process: &mut easyhub_spawn::command::Command) {
     #[cfg(windows)]
     {
-        std::os::windows::process::CommandExt::creation_flags(process, CREATE_NO_WINDOW);
+        process.creation_flags(CREATE_NO_WINDOW);
     }
     #[cfg(not(windows))]
     {
@@ -182,7 +176,7 @@ fn capture_stdout(mut pipe: std::process::ChildStdout, limit: Option<usize>, ove
 
 impl Runner for SystemRunner {
     fn run(&self, command: &HelperCommand) -> Outcome {
-        let mut process = std::process::Command::new(&command.program);
+        let mut process = easyhub_spawn::command::Command::new(&command.program);
         process.args(&command.args);
         for (name, value) in &command.env {
             process.env(name, value);
@@ -231,13 +225,13 @@ impl Runner for SystemRunner {
     }
 
     fn spawn_detached(&self, program: &str, args: &[String]) -> io::Result<()> {
-        let mut process = std::process::Command::new(program);
+        let mut process = easyhub_spawn::command::Command::new(program);
         process.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         hide_window(&mut process);
         // POSIX: the child leads its own process group, so it outlives this process's terminal and is not signalled
         // with it. Windows: no detached flag, because DETACHED_PROCESS would make the hidden window visible.
         #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut process, 0);
+        process.process_group(0);
         let mut child = process.spawn()?;
         // Reaped on its own thread so a launcher that has finished is not left as a zombie.
         thread::spawn(move || {

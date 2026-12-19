@@ -32,6 +32,7 @@ serde_json = { workspace = true }
 easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
 easyhub-office-design = { workspace = true }
 easyhub-rt = { workspace = true }
+easyhub-spawn = { workspace = true, features = ["core"] }
 easyhub-xlsx-formula = { workspace = true }
 
 [dev-dependencies]
@@ -46,3 +47,4 @@ easyhub-js = { workspace = true, features = ["prefilter-probe"] }
 easyhub-office-com = { workspace = true, features = ["test-support"] }
 easyhub-image-egress = { workspace = true, features = ["test-support"] }
 easyhub-imaging = { workspace = true, features = ["test-support"] }
+easyhub-spawn = { workspace = true, features = ["core", "core-test", "lease-clock", "scripted-shell"] }

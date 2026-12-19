@@ -26,6 +26,7 @@ virtual-clock = ["easyhub-rt/virtual-clock"]
 [dependencies]
 rcgen = { workspace = true, optional = true }
 easyhub-rt = { workspace = true }
+easyhub-spawn = { workspace = true, features = ["core"] }
 easyhub-protocol = { workspace = true }
 easyhub-js = { workspace = true }
 easyhub-fsio = { workspace = true }
@@ -100,3 +101,4 @@ easyhub-protocol = { workspace = true }
 easyhub-fsio = { workspace = true, features = ["elide-syncs"] }
 easyhub-image-egress = { workspace = true, features = ["test-support"] }
 easyhub-imaging = { workspace = true, features = ["test-support"] }
+easyhub-spawn = { workspace = true, features = ["core", "core-test", "lease-clock", "scripted-shell"] }

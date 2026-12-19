@@ -86,22 +86,17 @@ pub struct EasyHubd {
     bin: Option<String>,
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "the office scripts start `easyhubd exec` and wait for its output, as skill-run's interpreter start does; they have no runtime or lane"
-)]
 impl ExecRunner for EasyHubd {
     fn run(&self, options: &ExecOptions) -> ExecResult {
         let bin = easyhubd_bin(self.bin.as_deref());
-        let mut command = std::process::Command::new(&bin);
+        let mut command = easyhub_spawn::command::Command::new(&bin);
         command.args(easyhubd_exec_args(options)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         if let Some(cwd) = options.cwd.as_ref().filter(|cwd| !cwd.as_os_str().is_empty()) {
             command.current_dir(cwd);
         }
         command.envs(options.env.iter().map(|(key, value)| (key, value)));
         #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+        command.creation_flags(0x0800_0000);
         match command.output() {
             Ok(output) => ExecResult {
                 code: output.status.code().unwrap_or(1),

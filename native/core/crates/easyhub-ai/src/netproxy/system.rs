@@ -642,10 +642,10 @@ fn read_bounded_output<R: std::io::Read>(reader: R, max_bytes: u64) -> Option<Ve
 }
 
 fn query_registry_key(key: &str) -> Option<HashMap<String, String>> {
-    let mut command = std::process::Command::new(reg_exe());
+    let mut command = easyhub_spawn::command::Command::new(reg_exe());
     command.args(["query", key]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
     #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    command.creation_flags(0x0800_0000);
     let mut child = command.spawn().ok()?;
     let stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();

@@ -23,3 +23,6 @@ serde_json = { workspace = true }
 easyhub-fsio = { workspace = true, features = ["elide-syncs"] }
 easyhub-js = { workspace = true, features = ["prefilter-probe"] }
 easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }
+easyhub-core-api = { workspace = true, features = ["mock"] }
+easyhub-image-egress = { workspace = true, features = ["test-support"] }
+easyhub-spawn = { workspace = true, features = ["core", "core-test", "lease-clock", "scripted-shell"] }

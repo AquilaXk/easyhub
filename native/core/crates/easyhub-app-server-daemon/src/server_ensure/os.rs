@@ -7,11 +7,11 @@ use std::io::Write;
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::Child;
-use std::process::Command;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use easyhub_spawn::command::Command;
 use serde::de::DeserializeOwned;
 
 use super::args::ProgramArgs;
@@ -299,9 +299,9 @@ impl CoreAccess for OsAccess {
         command.args(&launch.args).envs(launch.env.iter().cloned()).stdin(Stdio::null()).stdout(log.try_clone().map_err(failed)?).stderr(log);
         // The core leaves this ssh session's process group and survives it.
         #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        command.process_group(0);
         #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0000_0200 | 0x0800_0000);
+        command.creation_flags(0x0000_0200 | 0x0800_0000);
         let from = fs::metadata(&launch.log).map_or(0, |m| m.len());
         let at = std::time::Instant::now();
         *self.launched.borrow_mut() = Some(Launched { child: command.spawn().map_err(failed)?, log: launch.log.clone(), from, at });

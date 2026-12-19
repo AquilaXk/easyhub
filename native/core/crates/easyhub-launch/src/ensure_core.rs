@@ -2,7 +2,6 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::process::Command;
 use std::process::Stdio;
 use std::time::Duration;
 use std::time::Instant;
@@ -11,6 +10,7 @@ use easyhub_app_server_client::api::ClientError;
 use easyhub_app_server_client::discovery::Discovery;
 use easyhub_app_server_client::discovery::DiscoveryError;
 use easyhub_app_server_client::discovery::discovery_path;
+use easyhub_spawn::command::Command;
 use serde_json::Value;
 
 use crate::crash_capture::CaptureOptions;
@@ -108,7 +108,7 @@ pub trait CoreHost: Sync {
 /// session (Unix), so it outlives it; a core a launcher owns is an ordinary child with no window.
 #[cfg(windows)]
 fn detach(command: &mut Command, detached: bool) {
-    std::os::windows::process::CommandExt::creation_flags(command, if detached { DETACHED_FLAGS } else { CHILD_FLAGS });
+    command.creation_flags(if detached { DETACHED_FLAGS } else { CHILD_FLAGS });
 }
 
 #[cfg(unix)]
@@ -116,7 +116,7 @@ fn detach(command: &mut Command, detached: bool) {
     if detached {
         // SAFETY: `setsid` is async-signal-safe and touches no memory of this process; it runs between fork and exec.
         unsafe {
-            std::os::unix::process::CommandExt::pre_exec(command, || {
+            command.pre_exec(|| {
                 libc::setsid();
                 Ok(())
             });

@@ -20,6 +20,8 @@ easyhub-app-protocol = { workspace = true }
 # program shares with `easyhubd exec` (`command`).
 easyhub-launch = { workspace = true }
 easyhub-js = { workspace = true }
+easyhub-fsio = { workspace = true }
+easyhub-spawn = { workspace = true, features = ["core"] }
 # The two interactive runs: the terminal interface (`easyhub_tui::run::run_tui`) and the `--plain` REPL (`easyhub_repl::run`) with the
 # footer's renderer.
 easyhub-tui = { workspace = true }

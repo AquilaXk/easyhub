@@ -225,7 +225,7 @@ fn probe_version(runtime: &ScriptRuntime, cancel: &CancellationToken) -> Option<
 }
 #[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "one short version probe, run only as a lane job")]
 fn run_probe(runtime: &ScriptRuntime, cancel: &CancellationToken, output: &Path) -> Option<String> {
-    let mut command = std::process::Command::new(&runtime.program);
+    let mut command = easyhub_spawn::command::Command::new(&runtime.program);
     if runtime.electron {
         command.env("ELECTRON_RUN_AS_NODE", "1");
     }
@@ -239,10 +239,10 @@ fn run_probe(runtime: &ScriptRuntime, cancel: &CancellationToken, output: &Path)
     // SAFETY: enter_session is async-signal-safe.
     #[cfg(unix)]
     unsafe {
-        std::os::unix::process::CommandExt::pre_exec(&mut command, easyhub_spawn::warden::enter_session);
+        command.pre_exec(easyhub_spawn::warden::enter_session);
     }
     #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000 | 0x0000_0004);
+    command.creation_flags(0x0800_0000 | 0x0000_0004);
     let mut child = command.spawn().ok()?;
     let tree = match easyhub_mcp::containment::Containment::attach_std(&child) {
         Ok(tree) => tree,

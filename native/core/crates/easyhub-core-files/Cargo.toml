@@ -36,3 +36,4 @@ easyhub-imaging = { workspace = true, features = ["test-support"] }
 easyhub-js = { workspace = true, features = ["prefilter-probe"] }
 easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }
 easyhub-secrets = { workspace = true, features = ["count-work", "test-support"] }
+easyhub-spawn = { workspace = true, features = ["core", "core-test", "lease-clock", "scripted-shell"] }

@@ -34,3 +34,4 @@ easyhub-core-api = { workspace = true, features = ["mock"] }
 easyhub-fsio = { workspace = true, features = ["elide-syncs"] }
 easyhub-js = { workspace = true, features = ["prefilter-probe"] }
 easyhub-secrets = { workspace = true, features = ["count-work", "test-support"] }
+easyhub-spawn = { workspace = true, features = ["core", "core-test", "lease-clock", "scripted-shell"] }

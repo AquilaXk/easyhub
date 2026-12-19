@@ -1879,7 +1879,6 @@ fn stop_target_pid(data_dir: &Path, known: Option<Postmaster>) -> std::result::R
 /// awaits, so neither revocation nor an executor that stops driving tasks can hold it back. The pid is `known`'s or that of the pid file's writer
 /// (one small synchronous read), proven either way. Unix signals the postmaster directly; Windows spawns `pg_ctl stop -m fast -W`, whose child the
 /// record owns and the controller collects within [`DISPATCH_LIMIT`].
-#[allow(clippy::disallowed_methods, reason = "the delivery starts inside the transition's step, which must not await")]
 #[cfg_attr(unix, allow(unused_variables, reason = "the runtime delivers the signal on Windows only"))]
 fn initiate_fast_stop(runtime: &PgRuntime, data_dir: &Path, known: Option<Postmaster>) -> Initiated {
     let pid = match stop_target_pid(data_dir, known) {
@@ -1900,11 +1899,9 @@ fn initiate_fast_stop(runtime: &PgRuntime, data_dir: &Path, known: Option<Postma
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt as _;
         // A std child, not a tokio one: its stderr, once the child has ended, is read without a worker of tokio's blocking pool, which a stop
         // within DISPATCH_LIMIT cannot wait for.
-        #[allow(clippy::disallowed_types, reason = "a tokio child reads its stderr on the blocking pool, which the stop's dispatch limit cannot wait for")]
-        let spawned = std::process::Command::new(runtime.bin("pg_ctl"))
+        let spawned = easyhub_spawn::command::Command::new(runtime.bin("pg_ctl"))
             .args(["stop", "-m", "fast", "-W", "-D"])
             .arg(data_dir)
             .envs(runtime.env())

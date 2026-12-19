@@ -648,16 +648,11 @@ pub fn host_platform() -> &'static str {
 }
 
 /// The stdout of a listing command that exits 0 within the time limit and prints at most the buffer limit; any failure is `None`.
-#[allow(
-    clippy::disallowed_types,
-    clippy::disallowed_methods,
-    reason = "font listing runs inside the desktop/fonts/list durability-lane job and bounds its child wait"
-)]
 fn run_listing(file: &str, args: &[&str]) -> Option<String> {
-    let mut command = std::process::Command::new(file);
+    let mut command = easyhub_spawn::command::Command::new(file);
     command.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
     #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    command.creation_flags(0x0800_0000);
     let mut child = command.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     let (sender, receiver) = mpsc::channel();
