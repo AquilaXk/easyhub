@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
+use easyhub_rt::lock::Mutex as AsyncMutex;
 use easyhub_rt::{CancellationToken, DurabilityIo, InLane, LaneToken, TaskClass};
 use serde_json::Value;
 
@@ -71,7 +72,7 @@ struct Inner {
     io: DurabilityIo,
     state: Mutex<State>,
     /// The single-writer queue: one mutation or write at a time.
-    writer: tokio::sync::Mutex<()>,
+    writer: AsyncMutex<()>,
 }
 
 /// The credential database.
@@ -179,7 +180,7 @@ impl DeviceStore {
         let read_path = path.clone();
         let rows = lane_job(io, move |lane| persistence::load(lane, &read_path)).await.map_err(|error| LoadError(error.to_string()))?.map_err(LoadError)?;
         let state = State { devices: Devices::from_rows(rows), dirty: 0, saved: 0, timer: None };
-        Ok(Self { inner: Arc::new(Inner { path, io, state: Mutex::new(state), writer: tokio::sync::Mutex::new(()) }) })
+        Ok(Self { inner: Arc::new(Inner { path, io, state: Mutex::new(state), writer: AsyncMutex::new(()) }) })
     }
 
     /// `<dataDir>/devices.json`.

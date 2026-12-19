@@ -10,6 +10,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use easyhub_rt::MaintenanceIo;
+use easyhub_rt::lock::Mutex as AsyncMutex;
 
 use crate::error::ScmFailure;
 use crate::error::scrub_credentials;
@@ -149,8 +150,7 @@ async fn launch_spec(lane: MaintenanceIo, mut spec: ExecSpec, cancel: &Cancellat
         let launch = match git_launch::launch_if_resolved(&base) {
             Some(launch) => launch,
             None => {
-                #[allow(clippy::disallowed_types, reason = "serializes first-time Windows PATH git resolution across awaits")]
-                static FIRST_RESOLUTION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+                static FIRST_RESOLUTION: std::sync::LazyLock<AsyncMutex<()>> = std::sync::LazyLock::new(|| AsyncMutex::new(()));
                 // The resolution belongs to the PATH, not to a repository: every caller needs the same answer, so those that queued
                 // behind the first take it from the cache it filled instead of resolving again.
                 let _turn = FIRST_RESOLUTION.lock().await;

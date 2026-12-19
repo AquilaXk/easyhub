@@ -7,14 +7,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use easyhub_rt::lock::RwLock as AsyncRwLock;
 use easyhub_rt::{Liveness, MaintenanceIo, TaskClass};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 /// Many requests hold it shared while they run and close takes it alone: every request is admitted at once, none queues behind a count,
 /// and close waits for those in flight.
-#[allow(clippy::disallowed_types, reason = "the running gate is a many-readers/one-closer lock; a permit count would queue the request past its capacity")]
-type RunningGate = tokio::sync::RwLock<()>;
+type RunningGate = AsyncRwLock<()>;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::McpServerConfig;

@@ -28,6 +28,9 @@ use easyhub_core_base::support::on_lane_wait;
 use easyhub_rt::CancellationToken;
 use easyhub_rt::DurabilityIo;
 use easyhub_rt::TaskClass;
+use easyhub_rt::lock::Mutex as AsyncMutex;
+use easyhub_rt::lock::OwnedRwLockReadGuard;
+use easyhub_rt::lock::RwLock;
 use easyhub_statefile::new_task_receipt::Phase;
 use easyhub_statefile::new_task_receipt::Receipt;
 use serde_json::Value;
@@ -80,8 +83,7 @@ pub struct NewTaskReceipts {
     cut: Mutex<Cut>,
     /// A read hold per running attempt, shared by each receipt write it began; `shutdown` takes the write hold, so it returns
     /// once every attempt has ended and every write that began has ended whole.
-    #[allow(clippy::disallowed_types, reason = "a read hold is kept across an attempt's awaits and shutdown waits for the write hold")]
-    alive: Arc<tokio::sync::RwLock<()>>,
+    alive: Arc<RwLock<()>>,
     /// Told each time a request joins an attempt in flight.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) joined: tokio::sync::Notify,
@@ -92,8 +94,7 @@ pub struct NewTaskReceipts {
     #[cfg(any(test, feature = "test-support"))]
     pub(super) stall: Mutex<Option<Arc<WriteStall>>>,
     /// The identity of the folder as it was secured (`securedFolders`); held while it is secured, so a second request joins.
-    #[allow(clippy::disallowed_types, reason = "held across the awaited securing of the folder, so a second request waits for the first")]
-    secured: tokio::sync::Mutex<Option<String>>,
+    secured: AsyncMutex<Option<String>>,
     /// Every receipt written, as `phase` (`+refused` when marked) and whether it was flushed before being reported.
     #[cfg(test)]
     pub(super) writes: Mutex<Vec<(String, bool)>>,
@@ -111,7 +112,7 @@ pub struct Request {
     receipt: Mutex<Receipt>,
 }
 
-type Hold = Arc<tokio::sync::OwnedRwLockReadGuard<()>>;
+type Hold = Arc<OwnedRwLockReadGuard<()>>;
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -398,8 +399,7 @@ impl NewTaskReceipts {
             attempts: watch::Sender::new(0),
             #[cfg(any(test, feature = "test-support"))]
             stall: Mutex::default(),
-            #[allow(clippy::disallowed_types, reason = "see the field")]
-            secured: tokio::sync::Mutex::new(None),
+            secured: AsyncMutex::new(None),
             #[cfg(test)]
             writes: Mutex::default(),
         })
@@ -574,7 +574,7 @@ impl NewTaskReceipts {
         active: &mut HashMap<String, Active>,
         key: String,
         signature: String,
-        alive: tokio::sync::OwnedRwLockReadGuard<()>,
+        alive: OwnedRwLockReadGuard<()>,
         cut: Cut,
         execute: F,
     ) -> watch::Receiver<Option<Outcome>>

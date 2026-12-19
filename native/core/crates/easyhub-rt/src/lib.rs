@@ -52,6 +52,7 @@ pub mod exec;
 pub mod gate;
 pub mod lanes;
 pub mod liveness;
+pub mod lock;
 pub mod node_log;
 pub mod owner_gate;
 pub mod scoped;

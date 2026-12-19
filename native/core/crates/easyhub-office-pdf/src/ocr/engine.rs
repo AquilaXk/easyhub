@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
+use easyhub_rt::lock::Mutex as AsyncMutex;
 use easyhub_rt::time;
 use easyhub_rt::{CancellationToken, LaneTokens};
 use tokio::sync::watch;
@@ -354,7 +355,7 @@ impl EngineStarter for ManagedTesseract {
                 tessdata: config.cache_path,
                 work_root: config.ocr_root.join("work"),
                 lanes,
-                serial: tokio::sync::Mutex::new(()),
+                serial: AsyncMutex::new(()),
                 ended: CancellationToken::new(),
             });
             Ok(process)
@@ -369,7 +370,7 @@ struct TesseractProcess {
     work_root: PathBuf,
     lanes: LaneTokens,
     /// One page at a time, in arrival order: the engine itself is serial.
-    serial: tokio::sync::Mutex<()>,
+    serial: AsyncMutex<()>,
     ended: CancellationToken,
 }
 

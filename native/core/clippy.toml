@@ -121,8 +121,8 @@ disallowed-methods = [
 ]
 
 disallowed-types = [
-  { path = "tokio::sync::Mutex", allow-invalid = true, reason = "an async mutex held across .await stalls the runtime; use std::sync::Mutex for short sections or a channel/actor" },
-  { path = "tokio::sync::RwLock", allow-invalid = true, reason = "an async lock held across .await stalls the runtime; use std::sync::RwLock for short sections, ArcSwap, or a channel/actor" },
+  { path = "tokio::sync::Mutex", allow-invalid = true, reason = "async locking is owned by easyhub_rt::lock::Mutex; keep state in std::sync::Mutex between awaits" },
+  { path = "tokio::sync::RwLock", allow-invalid = true, reason = "async locking is owned by easyhub_rt::lock::RwLock; keep state in std::sync::RwLock between awaits" },
   { path = "tokio::fs::File", allow-invalid = true, reason = "tokio::fs hides a blocking pool; run file I/O as a lane job (easyhub-rt)" },
   { path = "tokio::fs::OpenOptions", allow-invalid = true, reason = "tokio::fs hides a blocking pool; run file I/O as a lane job (easyhub-rt)" },
   # std::fs handles: a File or ReadDir in hand means blocking reads through the Read/Write

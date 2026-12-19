@@ -78,6 +78,7 @@ use easyhub_agent::agent_tool::scope::TagRecord;
 use easyhub_agent::agent_tool::scope::clean;
 use easyhub_agent::agent_tool::scope::clean_str;
 use easyhub_core_api::ids::ThreadId;
+use easyhub_rt::lock::Mutex as AsyncMutex;
 use serde_json::Value;
 use tokio::sync::oneshot;
 
@@ -307,12 +308,10 @@ pub struct AgentRegistry {
     /// The tags reserved for spawns admitted and not yet bound ([`Registry::claim_tag`]).
     claimed: Arc<Mutex<HashSet<String>>>,
     /// One spawn takes its tag at a time.
-    #[allow(clippy::disallowed_types, reason = "one spawn's tag admission at a time, across the reads of the tag it awaits")]
-    spawn_admission: tokio::sync::Mutex<()>,
+    spawn_admission: AsyncMutex<()>,
     /// One listing of the index is read at a time ([`Self::listing`]): every agent-only session's row is parsed for it,
     /// so readers that arrive together would each hold a copy of the whole table.
-    #[allow(clippy::disallowed_types, reason = "one listing read at a time, across the store read it awaits")]
-    listing_read: tokio::sync::Mutex<Option<(u64, std::sync::Weak<Listing>)>>,
+    listing_read: AsyncMutex<Option<(u64, std::sync::Weak<Listing>)>>,
     /// Orders a caller's arrival against the start of each listing read.
     listing_clock: std::sync::atomic::AtomicU64,
     /// The listings of every agent session made ([`Self::list_sessions`]).
@@ -786,7 +785,6 @@ fn without_tombstone(map: &Row) -> Option<Row> {
 }
 
 impl AgentRegistry {
-    #[allow(clippy::disallowed_types, reason = "see `spawn_admission`")]
     pub fn new(store: Arc<dyn WorkerStore>, live: Arc<dyn LiveSessions>, reap: Arc<dyn ReapWindow>, clock: Arc<dyn Clock>) -> Self {
         Self {
             store,
@@ -802,8 +800,8 @@ impl AgentRegistry {
             sweeper: std::sync::OnceLock::new(),
             rows_held: tokio::sync::watch::Sender::new(Settlement::Open),
             claimed: Arc::default(),
-            spawn_admission: tokio::sync::Mutex::new(()),
-            listing_read: tokio::sync::Mutex::new(None),
+            spawn_admission: AsyncMutex::new(()),
+            listing_read: AsyncMutex::new(None),
             listing_clock: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             walks: std::sync::atomic::AtomicUsize::new(0),

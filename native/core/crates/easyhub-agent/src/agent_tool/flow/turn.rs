@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Weak;
 
+use easyhub_rt::lock::Mutex as AsyncMutex;
 use serde_json::Map;
 use serde_json::Value;
 
@@ -96,8 +97,7 @@ pub struct TurnRunner {
     early: Arc<EarlyNotice>,
     /// Each worker's turn in progress, by session id: one turn of a worker runs at a time, from its count of the
     /// session's rows to its outcome.
-    #[allow(clippy::disallowed_types, reason = "one turn of a worker runs at a time, held across the turn's awaits")]
-    running: std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    running: std::sync::Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
 }
 
 impl TurnRunner {
@@ -113,8 +113,7 @@ impl TurnRunner {
     }
 
     /// The turn of worker `session_id` in progress, whoever holds it; the workers with none are let go.
-    #[allow(clippy::disallowed_types, reason = "see TurnRunner::running")]
-    fn turn_of(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    fn turn_of(&self, session_id: &str) -> Arc<AsyncMutex<()>> {
         let mut running = self.running.lock().unwrap_or_else(|p| p.into_inner());
         running.retain(|_, turn| turn.strong_count() > 0);
         if let Some(turn) = running.get(session_id).and_then(Weak::upgrade) {

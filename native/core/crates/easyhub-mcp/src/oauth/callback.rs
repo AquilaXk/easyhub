@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use easyhub_rt::lock::Mutex as AsyncMutex;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
@@ -287,17 +288,13 @@ pub static LISTENER_CLOSED: tokio::sync::Notify = tokio::sync::Notify::const_new
 
 /// The listener's handle: stops it from accepting and destroys the connections it owns.
 #[derive(Clone)]
-#[allow(
-    clippy::disallowed_types,
-    reason = "the lock is held for the wait itself: every shutdown waits on the one receiver until the connection tasks have ended"
-)]
 pub struct Stopper {
     stop: CancellationToken,
     closed: CancellationToken,
     /// Destroys every connection task.
     kill: CancellationToken,
     /// Ends when every connection task has ended: they each hold a sender.
-    drained: Arc<tokio::sync::Mutex<mpsc::Receiver<()>>>,
+    drained: Arc<AsyncMutex<mpsc::Receiver<()>>>,
     /// Set by the first `shutdown`: Node clears `flow.listener`, so a second call does nothing.
     shut: Arc<AtomicBool>,
 }
@@ -832,13 +829,11 @@ async fn answer(
 /// Listens on the loopback `port` (0: any free one) for the callback of the login whose state is
 /// `state`; valid callbacks arrive on `tx`. The listener owns the connections it accepted: it stops accepting and
 /// destroys them through its [`Stopper`].
-#[allow(clippy::disallowed_types, reason = "makes the Stopper's drain lock (see Stopper)")]
 pub async fn listen(port: u16, state: String, server: String, tx: mpsc::UnboundedSender<Callback>) -> std::io::Result<Listener> {
     listen_with_issuer(port, state, server, IssuerExpectation::NotRequired, tx).await
 }
 
 /// [`listen`] initialized with an RFC 9207 [`IssuerExpectation`].
-#[allow(clippy::disallowed_types, reason = "makes the Stopper's drain lock (see Stopper)")]
 pub async fn listen_with_issuer(
     port: u16,
     state: String,
@@ -853,7 +848,7 @@ pub async fn listen_with_issuer(
         stop: CancellationToken::new(),
         closed: CancellationToken::new(),
         kill: CancellationToken::new(),
-        drained: Arc::new(tokio::sync::Mutex::new(drained)),
+        drained: Arc::new(AsyncMutex::new(drained)),
         shut: Arc::new(AtomicBool::new(false)),
     };
     let expected_issuer = Arc::new(std::sync::Mutex::new(issuer));

@@ -21,6 +21,8 @@ use std::time::Duration;
 use easyhub_core_api::domain::provider::DeliveryState;
 use easyhub_core_api::domain::provider::ErrorKind;
 use easyhub_core_api::domain::provider::ProviderError;
+use easyhub_rt::lock::Mutex as AsyncMutex;
+use easyhub_rt::lock::OwnedMutexGuard;
 use easyhub_statefile::Access;
 use easyhub_statefile::LockError;
 use easyhub_statefile::LockOpts;
@@ -33,13 +35,9 @@ use super::store::CredentialFile;
 
 /// What a process is to the lock protocol: the owner its records name, and its line per lock path, where its callers
 /// wait their turn before contending for the file (`lockQueue`).
-#[allow(
-    clippy::disallowed_types,
-    reason = "the line is the queue: a caller holds its turn across the whole contended attempt, first come first served, as Node's lockQueue"
-)]
 pub struct LockProcess {
     owner: LockOwner,
-    lines: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    lines: Mutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>,
 }
 
 impl LockProcess {
@@ -54,8 +52,7 @@ impl LockProcess {
         Self { owner, lines: Mutex::new(HashMap::new()) }
     }
 
-    #[allow(clippy::disallowed_types, reason = "see LockProcess")]
-    fn line(&self, lock: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    fn line(&self, lock: &Path) -> Arc<AsyncMutex<()>> {
         let mut lines = self.lines.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         lines.entry(lock.to_path_buf()).or_default().clone()
     }
@@ -95,11 +92,10 @@ pub fn lease_error(error: LockError) -> ProviderError {
 /// first and the turn second on every path. The unit travels into the acquiring lane job and out as its result, so a
 /// caller that went away after the lane took the lock drops it unclaimed with the same order, and no other local caller
 /// is let in while this process still holds the lock.
-#[allow(clippy::disallowed_types, reason = "see LockProcess")]
 struct Unit {
     /// Declared first: fields drop in declaration order.
     lease: Option<lock_steps::Lease>,
-    _turn: tokio::sync::OwnedMutexGuard<()>,
+    _turn: OwnedMutexGuard<()>,
 }
 
 impl CredentialFile {

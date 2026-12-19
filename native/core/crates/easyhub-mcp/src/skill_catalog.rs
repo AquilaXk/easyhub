@@ -12,6 +12,7 @@ use easyhub_js::JsRegex;
 use easyhub_js::js_trim;
 use easyhub_rt::LaneToken;
 use easyhub_rt::MaintenanceIo;
+use easyhub_rt::lock::Mutex as AsyncMutex;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -112,8 +113,7 @@ pub struct SkillCatalog {
     /// What the watcher watches, re-registered with every collection (set once at composition).
     watching: OnceLock<(Arc<SkillsWatch>, SkillWatchTargets)>,
     /// Held by the collection a miss runs: a read that misses meanwhile waits for it and takes what it collected.
-    #[allow(clippy::disallowed_types, reason = "one collection at a time, across the lane job it awaits")]
-    collecting: tokio::sync::Mutex<()>,
+    collecting: AsyncMutex<()>,
 }
 
 /// The directories the skill list depends on, evaluated on the maintenance lane.
@@ -148,7 +148,6 @@ pub fn skills_disabled(value: &str) -> bool {
     ["1", "true", "on", "yes"].iter().any(|flag| value.eq_ignore_ascii_case(flag))
 }
 impl SkillCatalog {
-    #[allow(clippy::disallowed_types, reason = "see SkillCatalog::collecting")]
     pub fn new(data_dir: PathBuf, maintenance: MaintenanceIo, roots: SkillRoots, settings: Arc<dyn SkillSettingsSource>, watch: &SkillsWatch) -> Arc<Self> {
         Arc::new(Self {
             data_dir,
@@ -158,7 +157,7 @@ impl SkillCatalog {
             changes: watch.subscribe(),
             cache: ArcSwap::from_pointee(None),
             watching: OnceLock::new(),
-            collecting: tokio::sync::Mutex::new(()),
+            collecting: AsyncMutex::new(()),
         })
     }
 

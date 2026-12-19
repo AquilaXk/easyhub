@@ -26,6 +26,7 @@ use easyhub_rt::DurabilityIo;
 use easyhub_rt::InLane;
 use easyhub_rt::LaneToken;
 use easyhub_rt::MaintenanceIo;
+use easyhub_rt::lock::Mutex as AsyncMutex;
 use serde_json::Value;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -76,8 +77,7 @@ pub struct SkillsService {
     durability: DurabilityIo,
     data_dir: PathBuf,
     /// Held across every read-change-write of the disabled list, so two changes never lose each other.
-    #[allow(clippy::disallowed_types, reason = "one change of the disabled list at a time, across the reads and the write it awaits")]
-    list_lock: tokio::sync::Mutex<()>,
+    list_lock: AsyncMutex<()>,
 }
 
 /// The folder a task opened in a Project runs in (Node `SessionHost.resolveSessionWorkspace`): a registered
@@ -201,10 +201,9 @@ pub struct SkillsServiceDeps {
 }
 
 impl SkillsService {
-    #[allow(clippy::disallowed_types, reason = "see `list_lock`")]
     pub fn new(deps: SkillsServiceDeps) -> Self {
         let SkillsServiceDeps { catalog, settings, config, host, projects, maintenance, durability, data_dir } = deps;
-        Self { catalog, settings, config, host, projects, maintenance, durability, data_dir, list_lock: tokio::sync::Mutex::new(()) }
+        Self { catalog, settings, config, host, projects, maintenance, durability, data_dir, list_lock: AsyncMutex::new(()) }
     }
 
     fn global_root(&self) -> PathBuf {

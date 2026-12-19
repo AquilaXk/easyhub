@@ -1,6 +1,7 @@
 # Crate-local clippy config for easyhub-rt, the home of the core's timers (src/time.rs wraps tokio::time and src/virtual_clock.rs
-# drives tokio's paused clock). Clippy reads the clippy.toml nearest the crate and does not merge with the workspace one, so this
-# file restates every workspace ban except the tokio::time timer functions. Keep the rest in step with ../../clippy.toml.
+# drives tokio's paused clock) and async coordination locks (src/lock.rs wraps tokio::sync::{Mutex, RwLock}). Clippy reads the
+# clippy.toml nearest the crate and does not merge with the workspace one, so this file restates every workspace ban except
+# the tokio::time timer functions and the two lock types src/lock.rs wraps. Keep the rest in step with ../../clippy.toml.
 
 disallowed-methods = [
   { path = "tokio::task::spawn_blocking", allow-invalid = true, reason = "uses tokio's unbounded blocking pool; submit a job to a lane token (easyhub-rt)" },
@@ -107,8 +108,6 @@ disallowed-methods = [
 ]
 
 disallowed-types = [
-  { path = "tokio::sync::Mutex", allow-invalid = true, reason = "an async mutex held across .await stalls the runtime; use std::sync::Mutex for short sections or a channel/actor" },
-  { path = "tokio::sync::RwLock", allow-invalid = true, reason = "an async lock held across .await stalls the runtime; use std::sync::RwLock for short sections, ArcSwap, or a channel/actor" },
   { path = "tokio::fs::File", allow-invalid = true, reason = "tokio::fs hides a blocking pool; run file I/O as a lane job (easyhub-rt)" },
   { path = "tokio::fs::OpenOptions", allow-invalid = true, reason = "tokio::fs hides a blocking pool; run file I/O as a lane job (easyhub-rt)" },
   # std::fs handles: a File or ReadDir in hand means blocking reads through the Read/Write
