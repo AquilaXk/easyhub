@@ -6419,6 +6419,9 @@ async fn a_message_drained_as_its_turn_ends_behind_a_read_leaves_the_queue_with_
     let waiting_for = format!("a thread/frame behind a turn/started on A's connection, after the frames drained before the release: {to_a:?}");
     to_a.extend(lane_frames(&drained_until(&a, &waiting_for, shown).await));
     assert_next_left_the_queue_with_its_row(&to_a);
+    // The completed turns' search ingests read the context through the inline lane: let them finish before the test's
+    // runtime is dropped with their tasks blocked on it.
+    eventually_on!(&[&rig.ingests.1], || (lock(&rig.ingests.0).len() == 3).then_some(())).await;
 }
 
 /// A frame queued in a lane before the fence is the old ranges': it keeps its row and is written before the window
