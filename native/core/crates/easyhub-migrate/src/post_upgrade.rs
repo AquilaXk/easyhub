@@ -13,17 +13,12 @@
 //! The executors live where their client is: the PostgreSQL reading of `legacyRoutines` is
 //! `easyhub_services::scheduler::legacy`, wired at the daemon's composition.
 
-#![allow(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "one-time migration: reads the state database directly on the caller's thread, as the migration does"
-)]
-
 use std::path::Path;
 
-use rusqlite::Connection;
+use easyhub_store::sqlite::connection::Connection;
 use rusqlite::OpenFlags;
 
+use crate::durable;
 use crate::error::Blocked;
 use crate::error::Result;
 
@@ -126,7 +121,7 @@ impl Report {
 /// state database has recorded nothing.
 pub fn read_report(data: &Path) -> Result<Report> {
     let path = data.join("state").join("core.sqlite");
-    if !path.exists() {
+    if !durable::exists(&path)? {
         return Ok(report(Vec::new()));
     }
     let blocked = |error: rusqlite::Error| Blocked::journal(format!("{}: {error}", path.display()));
@@ -181,7 +176,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(!read_report(dir.path()).unwrap().steps[0].done(), "no state database: nothing recorded");
         let state = dir.path().join("state");
-        std::fs::create_dir_all(&state).unwrap();
+        easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, &state).unwrap();
         let connection = Connection::open(state.join("core.sqlite")).unwrap();
         connection.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)").unwrap();
         connection

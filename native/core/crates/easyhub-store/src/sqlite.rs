@@ -21,6 +21,7 @@ use std::time::Instant;
 #[cfg(test)]
 mod batch_tests;
 mod catalog;
+pub mod connection;
 mod frames;
 mod gate;
 #[cfg(test)]

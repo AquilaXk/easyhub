@@ -6,8 +6,6 @@
 
 // The migration is a sanctioned blocking-I/O home (RL §13): it runs once, before the
 // runtime, on its own thread.
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "one-time migration: the ledger's SQLite file opened directly on the migration thread")]
-
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -25,7 +23,7 @@ use easyhub_store::schema::sql::LEDGER_V2_BASE;
 use easyhub_store::schema::sql::LEDGER_V2_DEV;
 use easyhub_store::schema::sql::LEDGER_V3_DELTA;
 use easyhub_store::schema::sql::LedgerShape;
-use rusqlite::Connection;
+use easyhub_store::sqlite::connection::Connection;
 use rusqlite::OpenFlags;
 use rusqlite::types::ValueRef;
 use sha2::Digest as _;
@@ -152,7 +150,7 @@ fn open(path: &Path) -> Result<Connection> {
 /// Whether the ledger records a completed import of the legacy usage files.
 pub fn imported_through(data: &Path) -> Result<bool> {
     let path = data.join(LEDGER_PATH);
-    if !path.is_file() {
+    if !durable::is_file(&path) {
         return Ok(false);
     }
     let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| Blocked::sqlite("open", &path, e))?;
@@ -170,11 +168,11 @@ pub struct LedgerDriver;
 
 impl ItemDriver for LedgerDriver {
     fn plan(&self, roots: &MigrationRoots, sink: &mut PlanSink) -> Result<()> {
-        if !roots.data.join(LEDGER_PATH).is_file() {
+        if !durable::is_file(&roots.data.join(LEDGER_PATH)) {
             return Ok(());
         }
         let rels: Vec<String> =
-            ["", "-wal", "-shm"].iter().map(|suffix| format!("{LEDGER_PATH}{suffix}")).filter(|rel| roots.data.join(rel).is_file()).collect();
+            ["", "-wal", "-shm"].iter().map(|suffix| format!("{LEDGER_PATH}{suffix}")).filter(|rel| durable::is_file(&roots.data.join(rel))).collect();
         sink.hash_ahead(Root::Data, &rels)?;
         let sources = rels.iter().map(|rel| sink.source(Root::Data, rel, false)).collect::<Result<Vec<_>>>()?;
         sink.add_item(plan::item(LEDGER_KEY, KindGroup::Data, ItemKind::Ledger, Contract::Convert, sources, Some(Target::Ledger))?)
@@ -214,7 +212,7 @@ impl ItemDriver for LedgerDriver {
         tx.execute_batch(LEDGER_V3_DELTA).map_err(|e| Blocked::sqlite("upgrade", &path, e))?;
         durable::step(durable::Step::SqliteCommit, &path, &[]);
         tx.commit().map_err(|e| Blocked::sqlite("commit", &path, e))?;
-        conn.close().map_err(|(_, e)| Blocked::sqlite("close", &path, e))
+        conn.close().map_err(|e| Blocked::sqlite("close", &path, e))
     }
 
     fn verify(&self, cx: &ItemContext<'_>, item: &ManifestItem) -> Result<Verdict> {

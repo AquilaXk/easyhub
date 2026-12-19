@@ -13,6 +13,7 @@ use serde_json::Value;
 use crate::bucket::Amount;
 use crate::bucket::Bucket;
 use crate::db::Connection;
+use crate::db::ConnectionRef;
 use crate::db::OptionalExtension;
 use crate::db::Transaction;
 use crate::db::TransactionBehavior;
@@ -67,7 +68,7 @@ pub(crate) struct Snapshot {
 /// Sums whole sessions from `from_next` until at least `budget` records are covered (always one
 /// session if any). Runs on any connection holding a snapshot, the writer's or a reader's: it
 /// counts and sums a session in full, so it belongs on a maintenance lane, never on the writer.
-pub(crate) fn aggregate_batch(conn: &Connection, from_next: i64, budget: i64) -> Result<Snapshot> {
+pub(crate) fn aggregate_batch(conn: &impl ConnectionRef, from_next: i64, budget: i64) -> Result<Snapshot> {
     let mut sessions = Vec::new();
     let mut cursor = from_next;
     let mut events = 0;

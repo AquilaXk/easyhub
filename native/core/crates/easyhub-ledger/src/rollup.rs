@@ -3,7 +3,7 @@ use serde_json::Value;
 
 use crate::bucket::Amount;
 use crate::bucket::Bucket;
-use crate::db::Connection;
+use crate::db::ConnectionRef;
 use crate::db::params;
 use crate::error::LedgerError;
 use crate::error::Result;
@@ -333,7 +333,7 @@ fn ts_expr(alias: &str, from_ts: i64, to_ts: i64) -> String {
     if from_ts > 0 || to_ts < MAX_SAFE_INTEGER { format!("{alias}ts") } else { format!("+{alias}ts") }
 }
 
-fn read_hourly_rows(conn: &Connection, query: &RollupQuery, hourly_day: &str, from_ts: i64, to_ts: i64) -> Result<Vec<HourRow>> {
+fn read_hourly_rows(conn: &impl ConnectionRef, query: &RollupQuery, hourly_day: &str, from_ts: i64, to_ts: i64) -> Result<Vec<HourRow>> {
     let date = parse_day(hourly_day)?;
     let (lo, hi) =
         (if query.from_ms.is_none() { local_midnight_ms(date) } else { from_ts }, if query.to_ms.is_none() { next_midnight_ms(date) } else { to_ts });
@@ -364,7 +364,7 @@ fn read_hourly_rows(conn: &Connection, query: &RollupQuery, hourly_day: &str, fr
 
 /// Partial calendar days must be rebuilt from retained timestamps; cached whole-day totals
 /// would include usage outside a rolling window.
-fn read_daily_amounts(conn: &Connection, query: &RollupQuery, from_ts: i64, to_ts: i64) -> Result<Vec<AmountRow>> {
+fn read_daily_amounts(conn: &impl ConnectionRef, query: &RollupQuery, from_ts: i64, to_ts: i64) -> Result<Vec<AmountRow>> {
     if query.from_ms.is_none() {
         let mut stmt = conn.prepare(&format!(
             "SELECT d.day,d.provider,d.model,d.kind,d.cost_source,d.conversation,d.turns,d.input,d.output,
@@ -417,7 +417,7 @@ fn fold_daily_amounts(days: &mut Days, amounts: &[AmountRow]) -> Result<()> {
 
 /// Premium-speed calls (the tier is on the route signature, not in the daily totals) read from
 /// the retained originals, to become a route of their own.
-fn read_premium_amounts(conn: &Connection, query: &RollupQuery, from_ts: i64, to_ts: i64) -> Result<Vec<(AmountRow, SpeedTier)>> {
+fn read_premium_amounts(conn: &impl ConnectionRef, query: &RollupQuery, from_ts: i64, to_ts: i64) -> Result<Vec<(AmountRow, SpeedTier)>> {
     let ts = ts_expr("e.", from_ts, to_ts);
     // Routes are few and events many: a ledger with no premium route
     // skips the event scan, and the tier is read once per route, not per event.
@@ -520,7 +520,7 @@ struct SessionRow {
 /// `day_sessions` cannot attribute an id to a route. Use the retained originals, without
 /// modifying them or guessing from account/pool ids. Compact integer keys are aggregated
 /// BEFORE the attribution is decoded.
-fn read_session_attribution(conn: &Connection, query: &RollupQuery, from_ts: i64, to_ts: i64) -> Result<Vec<SessionRow>> {
+fn read_session_attribution(conn: &impl ConnectionRef, query: &RollupQuery, from_ts: i64, to_ts: i64) -> Result<Vec<SessionRow>> {
     let ts = ts_expr("", from_ts, to_ts);
     let mut stmt = conn.prepare(&format!(
         "WITH grouped AS (
@@ -596,7 +596,7 @@ fn attribute(target: &mut Bucket, session_id: &str, named: bool, tokens: f64) {
 
 /// Output speed: output tokens over the wall time of the requests that produced them. Only
 /// timed requests with output count, so untimed output never dilutes a route's figure.
-fn read_output_speed(conn: &Connection, query: &RollupQuery, from_ts: i64, to_ts: i64) -> Result<Vec<SpeedRow>> {
+fn read_output_speed(conn: &impl ConnectionRef, query: &RollupQuery, from_ts: i64, to_ts: i64) -> Result<Vec<SpeedRow>> {
     let ts = ts_expr("", from_ts, to_ts);
     let mut stmt = conn.prepare(&format!(
         "WITH timed AS (
@@ -724,7 +724,7 @@ fn merge_legacy_bucket(target: &mut Bucket, source: &Value, kind: &str) {
     target.sessions_complete = false;
 }
 
-fn merge_legacy_days(conn: &Connection, days: &mut Days, hourly: &mut Option<Hourly>, query: &RollupQuery) -> Result<()> {
+fn merge_legacy_days(conn: &impl ConnectionRef, days: &mut Days, hourly: &mut Option<Hourly>, query: &RollupQuery) -> Result<()> {
     let mut stmt = conn.prepare("SELECT day, document FROM legacy_days WHERE day BETWEEN ?1 AND ?2")?;
     let documents: Vec<(String, String)> =
         stmt.query_map(params![query.from_day, query.to_day], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?;
@@ -779,7 +779,7 @@ fn merge_legacy_days(conn: &Connection, days: &mut Days, hourly: &mut Option<Hou
 }
 
 /// Reads cached amounts; groups retained attribution separately for distinct sessions.
-pub(crate) fn rollup_usage(conn: &Connection, query: &RollupQuery) -> Result<Rollup> {
+pub(crate) fn rollup_usage(conn: &impl ConnectionRef, query: &RollupQuery) -> Result<Rollup> {
     let (from_ts, to_ts) = resolve_window(query)?;
     let mut days = Days::default();
     let mut hourly = match &query.hourly_day {

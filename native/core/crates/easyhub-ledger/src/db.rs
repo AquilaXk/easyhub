@@ -2,7 +2,8 @@
 //! `SqliteStore` hands out (a writer step with `&mut Connection`, a reader snapshot with
 //! `&Connection`), so it never opens, pools or threads a connection itself.
 
-pub use rusqlite::Connection;
+pub use easyhub_store::sqlite::connection::Connection;
+pub use easyhub_store::sqlite::connection::ConnectionRef;
 pub use rusqlite::OptionalExtension;
 pub use rusqlite::Transaction;
 pub use rusqlite::TransactionBehavior;

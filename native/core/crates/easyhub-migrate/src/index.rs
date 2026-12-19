@@ -6,8 +6,6 @@
 
 // The migration is a sanctioned blocking-I/O home (RL §13): it runs once, before the
 // runtime, on its own thread.
-#![allow(clippy::disallowed_types, reason = "one-time migration: the index database read back directly on the migration thread")]
-
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -19,7 +17,7 @@ use easyhub_store::schema::migration::ManifestItem;
 use easyhub_store::schema::migration::QuarantineCode;
 use easyhub_store::schema::migration::StagedEntry;
 use easyhub_store::schema::migration::Target;
-use rusqlite::Connection;
+use easyhub_store::sqlite::connection::Connection;
 use rusqlite::OpenFlags;
 
 use crate::durable;

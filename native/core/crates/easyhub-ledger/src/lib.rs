@@ -3,9 +3,8 @@
 //! session-usage and token reads. Every function takes the `rusqlite` connection the
 //! store's writer or reader hands it.
 
-// The ledger's SQL runs on the connection `SqliteStore` lends it; `easyhub-store::sqlite` does not
-// re-export `rusqlite::Connection`, so the ledger names it directly (through `db`).
-#![allow(clippy::disallowed_types, reason = "easyhub-store::sqlite does not re-export rusqlite::Connection")]
+// The ledger's SQL runs on the connection `SqliteStore` lends it, named through `db` as
+// `easyhub-store::sqlite`'s own connection type.
 
 pub mod append;
 pub mod bucket;

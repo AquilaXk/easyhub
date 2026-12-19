@@ -9,7 +9,8 @@ use easyhub_store::schema::migration::ManifestItem;
 use easyhub_store::schema::migration::QuarantineCode;
 use easyhub_store::schema::migration::StateTable;
 use easyhub_store::schema::sql::STATE_DDL;
-use rusqlite::Connection;
+use easyhub_store::sqlite::connection::Connection;
+use easyhub_store::sqlite::connection::ConnectionRef;
 use rusqlite::TransactionBehavior;
 use rusqlite::params;
 use serde::Deserialize;
@@ -223,7 +224,7 @@ fn kept_key(item: &ManifestItem) -> String {
 }
 
 /// The keys of the source rows that were already in the table when they were published.
-fn kept_keys(connection: &Connection, item: &ManifestItem) -> Result<std::collections::BTreeSet<String>, rusqlite::Error> {
+fn kept_keys(connection: &impl ConnectionRef, item: &ManifestItem) -> Result<std::collections::BTreeSet<String>, rusqlite::Error> {
     let text: Option<String> =
         connection.query_row("SELECT value FROM meta WHERE key = ?1", [kept_key(item)], |row| row.get(0)).map(Some).or_else(|error| match error {
             rusqlite::Error::QueryReturnedNoRows => Ok(None),

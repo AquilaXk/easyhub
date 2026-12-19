@@ -6,6 +6,7 @@ use serde_json::Map;
 use serde_json::Value;
 
 use crate::db::Connection;
+use crate::db::ConnectionRef;
 use crate::db::TransactionBehavior;
 use crate::db::params;
 use crate::error::Result;
@@ -20,7 +21,7 @@ use crate::time::day_key;
 pub const RECOMPUTE_STEP_DAYS: usize = 8;
 
 /// Every day with any stored rollup input, with its revision fingerprint.
-pub fn day_fingerprints(conn: &Connection, from_day: &str, to_day: &str) -> Result<BTreeMap<String, String>> {
+pub fn day_fingerprints(conn: &impl ConnectionRef, from_day: &str, to_day: &str) -> Result<BTreeMap<String, String>> {
     let global: i64 = conn.query_row("SELECT COALESCE((SELECT rev FROM day_revisions WHERE day=''),0)", [], |r| r.get(0))?;
     let revisions: BTreeMap<String, i64> = conn
         .prepare("SELECT day,rev FROM day_revisions WHERE day<>'' AND day BETWEEN ?1 AND ?2")?
@@ -42,11 +43,11 @@ pub fn day_fingerprints(conn: &Connection, from_day: &str, to_day: &str) -> Resu
         .collect())
 }
 
-fn has_legacy_day(conn: &Connection, day: &str) -> Result<bool> {
+fn has_legacy_day(conn: &impl ConnectionRef, day: &str) -> Result<bool> {
     Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM legacy_days WHERE day=?1)", [day], |r| r.get(0))?)
 }
 
-fn day_value(conn: &Connection, day: &str) -> Result<Value> {
+fn day_value(conn: &impl ConnectionRef, day: &str) -> Result<Value> {
     let part = rollup_usage(conn, &RollupQuery::days(day, day))?;
     Ok(part.days.get(day).cloned().unwrap_or(Value::Null))
 }

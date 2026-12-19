@@ -17,6 +17,7 @@ use sha2::Sha256;
 use crate::append::UsageRecord;
 use crate::append::index_event;
 use crate::db::Connection;
+use crate::db::ConnectionRef;
 use crate::db::OptionalExtension;
 use crate::db::Transaction;
 use crate::db::TransactionBehavior;
@@ -35,7 +36,7 @@ pub struct Integrity {
 
 /// Hash of every record except its route and cost, in id order. The text hashed per record is
 /// the JSON object `{id(hex),ts,day,session,input,output,cache_read,cache_write,duration_ms}`.
-pub fn integrity(conn: &Connection) -> Result<Integrity> {
+pub fn integrity(conn: &impl ConnectionRef) -> Result<Integrity> {
     let mut hash = Sha256::new();
     let mut records = 0u64;
     let mut stmt = conn.prepare("SELECT id,ts,day,session,input,output,cache_read,cache_write,duration_ms FROM usage_events ORDER BY id")?;
@@ -178,7 +179,7 @@ pub fn cost_source(kind: &str, cost: Option<f64>, subscription: bool) -> &'stati
 }
 
 /// The rows a repair examines, with their route signatures.
-pub fn select_candidates(conn: &Connection, options: &RepairOptions) -> Result<Vec<Candidate>> {
+pub fn select_candidates(conn: &impl ConnectionRef, options: &RepairOptions) -> Result<Vec<Candidate>> {
     let since = if options.since_ts.is_some() { "AND e.ts>?2" } else { "" };
     let sql = if options.only_unpriced {
         format!(
