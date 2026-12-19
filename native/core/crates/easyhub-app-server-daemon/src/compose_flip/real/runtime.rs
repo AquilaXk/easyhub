@@ -69,7 +69,7 @@
     // The one archive retention record (`desktop.retentionState`): `PurgeOwners.retention` (wp-session-33/-40).
     let archive_retention = Arc::new(easyhub_core_session::session::thread_settings::ConfigArchiveRetention::new(
         config.clone(),
-        Arc::new(|| easyhub_rt::utc_now!().timestamp_millis()),
+        Arc::new(|| easyhub_rt::utc_now!().as_millisecond()),
     ));
     // flip-gaps-agent: the agent tool's `WorkerTurns` (the SAME value is `AgentParts.turns` and `PurgeOwners.worker_turns`); `changed` is `statusMayHaveChanged`.
     let worker_turns = easyhub_agent::agent_tool::flow::worker_turns::WorkerTurns::new(

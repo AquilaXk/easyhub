@@ -181,7 +181,7 @@ impl Heartbeat {
     }
 
     fn now(&self) -> i64 {
-        self.clock.now().timestamp_millis()
+        self.clock.now().as_millisecond()
     }
 
     fn breaker(&self) -> std::sync::MutexGuard<'_, Breaker> {

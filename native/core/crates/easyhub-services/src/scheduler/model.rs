@@ -1,10 +1,10 @@
 //! The schedule row, its failure-streak rules and the structured rename refusals.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::cron::CronExpr;
+use super::store::Ts;
 
 /// After a failure the next unattended fire waits `BACKOFF_BASE_MS * 2^(n-1)`; the
 /// routine switches itself off at `PAUSE_AFTER_FAILURES` failures in a row.
@@ -33,7 +33,7 @@ pub enum ScheduleStatus {
 pub struct Schedule {
     pub name: String,
     pub description: String,
-    pub when_at: Option<DateTime<Utc>>,
+    pub when_at: Option<Ts>,
     pub when_cron: Option<String>,
     pub timezone: Option<String>,
     pub cwd: Option<String>,
@@ -42,22 +42,22 @@ pub struct Schedule {
     pub prompt: String,
     pub enabled: bool,
     pub status: ScheduleStatus,
-    pub last_fired_at: Option<DateTime<Utc>>,
-    pub last_scheduled_at: Option<DateTime<Utc>>,
-    pub last_started_at: Option<DateTime<Utc>>,
-    pub last_success_at: Option<DateTime<Utc>>,
-    pub last_failed_at: Option<DateTime<Utc>>,
-    pub last_skipped_at: Option<DateTime<Utc>>,
+    pub last_fired_at: Option<Ts>,
+    pub last_scheduled_at: Option<Ts>,
+    pub last_started_at: Option<Ts>,
+    pub last_success_at: Option<Ts>,
+    pub last_failed_at: Option<Ts>,
+    pub last_skipped_at: Option<Ts>,
     #[serde(deserialize_with = "lead_if_empty")]
     pub owner_agent_id: String,
     pub executor_agent_id: Option<String>,
     pub consecutive_failures: u32,
     pub result_delivery: Option<Value>,
-    pub next_fire_at: Option<DateTime<Utc>>,
-    pub deferred_until: Option<DateTime<Utc>>,
-    pub skipped_until: Option<DateTime<Utc>>,
-    pub created_at: Option<DateTime<Utc>>,
-    pub updated_at: Option<DateTime<Utc>>,
+    pub next_fire_at: Option<Ts>,
+    pub deferred_until: Option<Ts>,
+    pub skipped_until: Option<Ts>,
+    pub created_at: Option<Ts>,
+    pub updated_at: Option<Ts>,
 }
 
 impl Default for Schedule {
@@ -119,20 +119,20 @@ impl Schedule {
     }
 
     /// The later of a still-future `deferredUntil` and `skippedUntil`, if any.
-    pub fn skip_until(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    pub fn skip_until(&self, now: Ts) -> Option<Ts> {
         [self.deferred_until, self.skipped_until].into_iter().flatten().filter(|t| *t > now).max()
     }
 }
 
 /// How long (ms) an unattended fire still waits after `consecutive_failures`, the latest
 /// at `last_failed_at`; 0 when it may run.
-pub fn backoff_remaining_ms(consecutive_failures: u32, last_failed_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> i64 {
+pub fn backoff_remaining_ms(consecutive_failures: u32, last_failed_at: Option<Ts>, now: Ts) -> i64 {
     let Some(at) = last_failed_at else { return 0 };
     if consecutive_failures < 1 {
         return 0;
     }
     let wait = BACKOFF_BASE_MS.saturating_mul(1i64 << (consecutive_failures - 1).min(40));
-    (at.timestamp_millis().saturating_add(wait) - now.timestamp_millis()).max(0)
+    (at.as_millisecond().saturating_add(wait) - now.as_millisecond()).max(0)
 }
 
 pub const SCHEDULE_NAME_TAKEN: &str = "SCHEDULE_NAME_TAKEN";
@@ -185,7 +185,7 @@ impl std::fmt::Display for ScheduleError {
 mod tests {
     use super::*;
 
-    fn at(s: &str) -> DateTime<Utc> {
+    fn at(s: &str) -> Ts {
         s.parse().unwrap()
     }
 

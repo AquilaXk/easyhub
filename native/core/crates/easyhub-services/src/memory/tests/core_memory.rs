@@ -253,7 +253,7 @@ async fn agent_memory_tool_refuses_purge_and_maintenance_actions_leaving_entries
     let lane = easyhub_rt::testing::tokens().durability_io;
     let recall = Recall::new(RecallDeps {
         db: db.clone(),
-        clock: Arc::new(|| Clock { now_ms: 1_748_736_000_000, zone: chrono_tz::UTC }),
+        clock: Arc::new(|| Clock { now_ms: 1_748_736_000_000, zone: easyhub_js::time::Tz::UTC }),
         embedder: None,
         session_cwd: None,
         lane,

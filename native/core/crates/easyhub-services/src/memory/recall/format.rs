@@ -439,7 +439,7 @@ mod tests {
 
     #[test]
     fn oversize_row_truncates_with_recall_id_marker_and_omits_collected_tag() {
-        let clock = Clock { now_ms: 1_773_543_600_000, zone: chrono_tz::UTC };
+        let clock = Clock { now_ms: 1_773_543_600_000, zone: easyhub_js::time::Tz::UTC };
         let long_text = "x".repeat(DEFAULT_MAX_BODY_CHARS + 500);
         let row = Row {
             id: 77,

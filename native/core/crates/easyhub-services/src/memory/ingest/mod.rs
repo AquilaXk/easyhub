@@ -41,7 +41,7 @@ const FLUSH_LIMIT: usize = 200;
 pub type NowMs = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 pub fn system_now() -> NowMs {
-    Arc::new(|| chrono::Utc::now().timestamp_millis())
+    Arc::new(|| jiff::Timestamp::now().as_millisecond())
 }
 
 struct Inner {

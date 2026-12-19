@@ -3,7 +3,7 @@
 //! Order: 1 quiet hours, 2 conversation override, 3 device scope, 4 event toggle,
 //! 5 automatic runs, 6 presence.
 
-use chrono::{Datelike, Local, TimeZone, Timelike};
+use easyhub_js::time::local_fields;
 use serde::{Deserialize, Serialize};
 
 use easyhub_core_base::rooms::ids::agent_id_of_home_session;
@@ -219,8 +219,10 @@ pub struct LocalClock {
 
 impl LocalClock {
     pub fn at(now_ms: i64) -> Self {
-        let at = Local.timestamp_millis_opt(now_ms).earliest().unwrap_or_else(|| Local.timestamp_millis_opt(0).unwrap());
-        Self { minute_of_day: at.hour() * 60 + at.minute(), weekday: at.weekday().num_days_from_sunday() }
+        let Some(at) = local_fields(now_ms as f64).or_else(|| local_fields(0.0)) else {
+            return Self { minute_of_day: 0, weekday: 0 };
+        };
+        Self { minute_of_day: at.hour * 60 + at.minute, weekday: at.weekday }
     }
 }
 

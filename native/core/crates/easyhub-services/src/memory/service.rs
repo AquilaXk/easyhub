@@ -315,7 +315,7 @@ mod tests {
         let lane = easyhub_rt::testing::tokens().durability_io;
         let recall = Recall::new(RecallDeps {
             db: db.clone(),
-            clock: Arc::new(|| Clock { now_ms: 0, zone: chrono_tz::UTC }),
+            clock: Arc::new(|| Clock { now_ms: 0, zone: easyhub_js::time::Tz::UTC }),
             embedder: None,
             session_cwd: None,
             lane,

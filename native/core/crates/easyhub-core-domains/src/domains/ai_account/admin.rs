@@ -417,7 +417,7 @@ impl ProviderAdmin {
     }
 
     fn sweep_account_usage(&self, provider: &str, rows: &[Account], selected: Option<&str>) {
-        let due = sweep_due(rows, selected, chrono::Utc::now().timestamp_millis());
+        let due = sweep_due(rows, selected, jiff::Timestamp::now().as_millisecond());
         if due.is_empty() || !self.usage_sweeps.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(provider.to_owned()) {
             return;
         }
@@ -696,7 +696,7 @@ impl ProviderAdmin {
             &pool.accounts,
             pool.selected_id.as_deref().filter(|id| !id.is_empty()).or_else(|| pool.accounts.first().map(|row| row.id.as_str())),
         );
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let use_credits = pool.uses_credits();
         let mut accounts: Vec<Value> = Vec::with_capacity(rows.len());
         for row in &rows {

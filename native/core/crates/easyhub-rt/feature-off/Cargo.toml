@@ -20,11 +20,11 @@ workspace = true
 [features]
 default = ["test-support"]
 test-support = []
-virtual-clock = ["tokio/test-util", "dep:chrono"]
+virtual-clock = ["tokio/test-util", "dep:jiff"]
 
 [dependencies]
 arc-swap = { workspace = true }
-chrono = { workspace = true, optional = true }
+jiff = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "net", "macros"] }
 tokio-util = { workspace = true }
 easyhub-workspace-hack = { version = "0.1", path = "../../easyhub-workspace-hack" }

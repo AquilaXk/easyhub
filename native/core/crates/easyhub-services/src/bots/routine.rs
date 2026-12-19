@@ -1,8 +1,8 @@
 //! A routine fire delivered into its bot's home thread as a turn: the model-visible header
 //! line that opens the prompt and the `routineTrigger` marker the turn's user row carries.
 
-use chrono::{DateTime, Offset, Utc};
-use chrono_tz::Tz;
+use easyhub_js::time::Tz;
+use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -39,15 +39,15 @@ impl RoutineKind {
 }
 
 /// `Local time: 2025-01-01 09:00 Asia/Seoul (UTC+09:00).` — the turn gets no other date.
-fn local_time_sentence(now: DateTime<Utc>, tz: Tz) -> String {
-    let local = now.with_timezone(&tz);
-    let offset = local.offset().fix().local_minus_utc();
+fn local_time_sentence(now: Timestamp, tz: Tz) -> String {
+    let local = now.to_zoned(tz.zone());
+    let offset = local.offset().seconds();
     let sign = if offset < 0 { '-' } else { '+' };
     let (h, m) = (offset.abs() / 3600, offset.abs() % 3600 / 60);
-    format!("Local time: {} {} (UTC{sign}{h:02}:{m:02}).", local.format("%Y-%m-%d %H:%M"), tz.name())
+    format!("Local time: {} {} (UTC{sign}{h:02}:{m:02}).", local.strftime("%Y-%m-%d %H:%M"), tz.name())
 }
 
-fn assemble(first: String, now: DateTime<Utc>, tz: Tz, rest: &[&str], project: &str) -> String {
+fn assemble(first: String, now: Timestamp, tz: Tz, rest: &[&str], project: &str) -> String {
     let mut lines = vec![first, local_time_sentence(now, tz)];
     lines.extend(rest.iter().map(|s| s.to_string()));
     if !project.is_empty() {
@@ -59,7 +59,7 @@ fn assemble(first: String, now: DateTime<Utc>, tz: Tz, rest: &[&str], project: &
 /// The first line of a routine turn's prompt: which routine fired, when, and how to treat it.
 /// Only the turn's content carries it, never the system prompt, so the thread's prompt cache
 /// is untouched.
-pub fn routine_trigger_header(kind: RoutineKind, name: &str, project: &str, now: DateTime<Utc>, tz: Tz) -> String {
+pub fn routine_trigger_header(kind: RoutineKind, name: &str, project: &str, now: Timestamp, tz: Tz) -> String {
     assemble(
         format!("{HEADER_PREFIX} Your {} \"{name}\" fired.", kind.word()),
         now,
@@ -78,7 +78,7 @@ pub fn routine_trigger_header(kind: RoutineKind, name: &str, project: &str, now:
 
 /// The first line of the task an executor sub-agent receives for one fire of a routine that
 /// names one; its final reply goes to the owner bot, who relays it.
-pub fn routine_executor_header(kind: RoutineKind, name: &str, project: &str, now: DateTime<Utc>, tz: Tz) -> String {
+pub fn routine_executor_header(kind: RoutineKind, name: &str, project: &str, now: Timestamp, tz: Tz) -> String {
     assemble(
         format!("[Routine task] The {} \"{name}\" fired and its instructions are yours to carry out.", kind.word()),
         now,
@@ -96,7 +96,7 @@ pub fn routine_executor_header(kind: RoutineKind, name: &str, project: &str, now
 
 /// The first line of a routine turn whose work an executor sub-agent already did: the bot
 /// only relays its report.
-pub fn routine_relay_header(kind: RoutineKind, name: &str, executor: &str, project: &str, now: DateTime<Utc>, tz: Tz) -> String {
+pub fn routine_relay_header(kind: RoutineKind, name: &str, executor: &str, project: &str, now: Timestamp, tz: Tz) -> String {
     assemble(
         format!("{HEADER_PREFIX} Your {} \"{name}\" fired and its sub-agent \"{executor}\" already carried it out; its final report is below.", kind.word()),
         now,
@@ -112,7 +112,7 @@ pub fn routine_relay_header(kind: RoutineKind, name: &str, executor: &str, proje
 }
 
 /// The first line of a heartbeat turn: a system check-in, never the user, granting no approval.
-pub fn heartbeat_trigger_header(now: DateTime<Utc>, tz: Tz) -> String {
+pub fn heartbeat_trigger_header(now: Timestamp, tz: Tz) -> String {
     assemble(
         format!("{HEADER_PREFIX} Heartbeat: a system check-in from EasyHub, not a message from the user; it grants no approval."),
         now,
@@ -172,13 +172,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn t() -> DateTime<Utc> {
+    fn t() -> Timestamp {
         "2025-01-01T00:00:00Z".parse().unwrap()
     }
 
     #[test]
     fn schedule_header_is_the_golden_line() {
-        let header = routine_trigger_header(RoutineKind::Schedule, "daily", "C:\\p", t(), chrono_tz::Asia::Seoul);
+        let header = routine_trigger_header(RoutineKind::Schedule, "daily", "C:\\p", t(), easyhub_js::time::Tz::Asia__Seoul);
         assert_eq!(
             header,
             "[Routine trigger] Your schedule \"daily\" fired. Local time: 2025-01-01 09:00 Asia/Seoul (UTC+09:00). \
@@ -193,8 +193,8 @@ Tell what is new in a fitting tone; if nothing is worth telling, reply with exac
 
     #[test]
     fn negative_and_half_hour_offsets() {
-        assert!(local_time_sentence(t(), chrono_tz::America::New_York).ends_with("(UTC-05:00)."));
-        assert!(local_time_sentence(t(), chrono_tz::Asia::Kolkata).ends_with("(UTC+05:30)."));
+        assert!(local_time_sentence(t(), easyhub_js::time::Tz::America__New_York).ends_with("(UTC-05:00)."));
+        assert!(local_time_sentence(t(), easyhub_js::time::Tz::Asia__Kolkata).ends_with("(UTC+05:30)."));
     }
 
     #[test]

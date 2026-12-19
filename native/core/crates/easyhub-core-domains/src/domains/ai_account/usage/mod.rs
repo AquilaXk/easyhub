@@ -61,7 +61,7 @@ pub trait SessionMetadata: Send + Sync {
 }
 
 pub fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    jiff::Timestamp::now().as_millisecond()
 }
 
 /// `isLeadVisibleRow({ sourceType: source, preview: source })`: rows of an internal run are hidden.

@@ -288,7 +288,7 @@ impl<S: RoomStore + 'static, H: RoomHost + 'static, R: RoomRunner + 'static> Roo
             .log_route(&probe.members, &known)
             .await
             .ok_or_else(|| RoomError::Invalid("No model selected. Choose a model for one of the room members first.".into()))?;
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let room_id = new_room_id(now);
         let session_id = room_session_id(&room_id).ok_or_else(|| RoomError::Port("room id is invalid".into()))?;
         let params = self.task_params(route).await;
@@ -386,7 +386,7 @@ impl<S: RoomStore + 'static, H: RoomHost + 'static, R: RoomRunner + 'static> Roo
             return Err(RoomError::Invalid("The room is still talking; stop it or wait before resetting.".into()));
         }
         let archived = self.host.start_over(&session_id).await?;
-        self.rooms.reset(room_id, chrono::Utc::now().timestamp_millis()).await?;
+        self.rooms.reset(room_id, jiff::Timestamp::now().as_millisecond()).await?;
         let publish = replied.hold();
         self.host.republish_catalog(&publish).await?;
         let mut failed = 0;

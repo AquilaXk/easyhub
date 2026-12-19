@@ -329,7 +329,7 @@ pub fn diagnostic_record(input: &Map<String, Value>) -> Map<String, Value> {
 }
 
 fn now_iso() -> String {
-    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+    jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
 
 fn failure(code: &str, error: impl std::fmt::Display) -> ComputerError {

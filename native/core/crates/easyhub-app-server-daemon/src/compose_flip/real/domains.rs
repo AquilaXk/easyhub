@@ -78,7 +78,7 @@
     let routine_host = easyhub_core::run_host::routine_host::SessionRoutineHost::new(routine_agents.clone(), routine_sessions.clone(), heartbeats.clone());
     let routine_records: Arc<dyn easyhub_services::bots::runtime::RoutineRecords> =
         Arc::new(easyhub_services::bots::runtime::StoreRoutineRecords::new(schedules.clone(), webhooks.clone()));
-    let local_tz: chrono_tz::Tz = easyhub_js::time::local_zone(); // the process zone Node's `Date` local fields use (`TZ`, else the OS zone)
+    let local_tz: easyhub_js::time::Tz = easyhub_js::time::local_zone(); // the process zone Node's `Date` local fields use (`TZ`, else the OS zone)
     let routines = easyhub_services::bots::runtime::RoutineRuntime::new(routine_host, routine_records.clone(), channel_clock.clone(), local_tz);
     let scheduler = easyhub_services::scheduler::Scheduler::new(
         schedule_store.clone(),

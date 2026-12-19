@@ -213,7 +213,7 @@ impl AgentHomeDelivery {
     }
 
     pub(super) fn now_ms(&self) -> i64 {
-        self.clock.now().timestamp_millis()
+        self.clock.now().as_millisecond()
     }
 
     pub(super) fn log(&self, line: &str) {

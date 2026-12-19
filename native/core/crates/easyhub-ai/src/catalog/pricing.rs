@@ -259,11 +259,10 @@ fn round6(value: f64) -> f64 {
 /// UTC weekday 1..=5 at 01:00-04:00 or 06:00-10:00 (DeepSeek's published
 /// peak window); an unrepresentable time is not peak, as an invalid Date.
 fn is_peak(ts: f64) -> bool {
-    use chrono::Datelike;
-    use chrono::Timelike;
-    let Some(date) = chrono::DateTime::from_timestamp_millis(ts as i64) else { return false };
+    let Ok(date) = jiff::Timestamp::from_millisecond(ts as i64) else { return false };
+    let date = date.to_zoned(jiff::tz::TimeZone::UTC).datetime();
     let hour = date.hour();
-    (1..=5).contains(&date.weekday().num_days_from_sunday()) && ((1..4).contains(&hour) || (6..10).contains(&hour))
+    (1..=5).contains(&date.weekday().to_sunday_zero_offset()) && ((1..4).contains(&hour) || (6..10).contains(&hour))
 }
 
 impl PricingCatalog {

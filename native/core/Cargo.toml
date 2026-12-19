@@ -312,13 +312,13 @@ async-trait = "0.1.92" # not in Codex
 base64 = "0.22.1"
 base64ct = { version = "1.8.3", features = ["alloc"] } # constant-time base64url of JWK private scalars (as elliptic-curve 0.13's JWK importer)
 bytes = "1.10.1"
-chrono = "0.4.43"
 deadpool-postgres = "0.14" # not in Codex (it uses sqlx); memory store pool
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-30", "directml"] } # not in Codex; embedding inference, ONNX Runtime 1.30 loaded at run time
 tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] } # not in Codex; memory + session_search over Postgres
 unicode-normalization = "0.1" # NFKC for the embedding tokenizer normalizer and import folding
 unicode-segmentation = "1" # grapheme clusters for the Goal title clip (Intl.Segmenter)
-chrono-tz = "0.10" # not in Codex (schedule timezones)
+jiff = { version = "=0.2.39", default-features = false, features = ["std", "tz-fat", "tzdb-bundle-always", "perf-inline", "serde"] } # not in Codex (chrono replacement, IANA tzdata)
+jiff-tzdb = "=0.1.9" # pins the bundled IANA tzdata to the 2025b release chrono-tz carried
 iana-time-zone = "0.1.65" # the OS zone for easyhub_js::time (JS Date local time)
 clap = "4"
 crossbeam-channel = "0.5.15"
@@ -355,9 +355,9 @@ p256 = { version = "0.14.0", default-features = false, features = ["ecdh", "std"
 pretty_assertions = "1.4.1"
 rand = "0.9"
 rquickjs = { version = "0.15.0", default-features = false, features = ["std"] }
-ttf-parser = "=0.25.1"
+skrifa = "=0.50.0"
+harfrust = "=0.16.2"
 tiny-skia = "=0.11.4"
-rustybuzz = "=0.20.1"
 unicode-script = "0.5"
 unicode-bidi = "0.3"
 rayon = "1" # not in Codex; WP-GRAPH-GIT parallel graph parse (same major as easyhub-graph)
@@ -457,6 +457,9 @@ ast-grep-core = { path = "vendor/ast-grep-core" }
 icu_collator = { path = "vendor/icu_collator" }
 # regress 0.10.5 with a start-anchored match tried at one position under the `utf16` feature (native/core/vendor/regress/EASYHUB.md).
 regress = { path = "vendor/regress" }
+# jiff-tzdb 0.1.9 carrying IANA tzdata 2025b (native/core/vendor/jiff-tzdb/EASYHUB.md): the zone rules and names
+# EasyHub pins its dates and schedules to.
+jiff-tzdb = { path = "vendor/jiff-tzdb" }
 # webrtc 0.21.1 that gathers TURN relay candidates over TCP and TLS as well as UDP, each connection owned with its TURN
 # client (native/core/vendor/webrtc/EASYHUB.md). `webrtc = "=0.21.1"` above pins the base the four copies are of.
 webrtc = { path = "vendor/webrtc" }

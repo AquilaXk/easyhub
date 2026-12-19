@@ -103,14 +103,10 @@ fn quota_window_opened(label: &str, reset_at: Option<f64>) -> Option<f64> {
     }
     // `setMonth(getMonth() - 1)` keeps the day number: a short month overflows into the next.
     let fields = local_fields(reset_at as i64);
-    let (year, month) = if chrono::Datelike::month(&fields) == 1 {
-        (chrono::Datelike::year(&fields) - 1, 12)
-    } else {
-        (chrono::Datelike::year(&fields), chrono::Datelike::month(&fields) - 1)
-    };
-    let first = chrono::NaiveDate::from_ymd_opt(year, month, 1)?;
-    let date = first + chrono::TimeDelta::days(i64::from(chrono::Datelike::day(&fields)) - 1);
-    Some(local_ms(date.and_time(fields.time())) as f64)
+    let (year, month) = if fields.month() == 1 { (fields.year() - 1, 12) } else { (fields.year(), fields.month() - 1) };
+    let first = jiff::civil::Date::new(year, month, 1).ok()?;
+    let date = first.checked_add(jiff::Span::new().days(i64::from(fields.day()) - 1)).ok()?;
+    Some(local_ms(date.to_datetime(fields.time())) as f64)
 }
 
 fn window_order(a: &str, b: &str) -> std::cmp::Ordering {
@@ -2173,7 +2169,7 @@ mod tests {
 
     #[test]
     fn a_record_running_past_midnight_is_read_with_the_day_it_ended_on() {
-        let midnight = local_ms(chrono::NaiveDate::from_ymd_opt(2026, 11, 24).unwrap().and_hms_opt(0, 0, 0).unwrap()) as f64;
+        let midnight = local_ms(jiff::civil::Date::new(2026, 11, 24).unwrap().at(0, 0, 0, 0)) as f64;
         let conn = ledger(&[(midnight + 5.0 * MIN_MS, 10.0 * MIN_MS)]);
 
         let events = read_quota_events(&conn, &selection("5H"), midnight - HOUR_MS, midnight - MIN_MS).unwrap();

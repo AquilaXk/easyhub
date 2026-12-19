@@ -44,8 +44,7 @@ easyhub-trace = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
-chrono = { workspace = true, features = ["serde"] }
-chrono-tz = { workspace = true }
+jiff = { workspace = true }
 deadpool-postgres = { workspace = true }
 ort = { workspace = true }
 thiserror = { workspace = true }

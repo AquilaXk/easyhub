@@ -998,7 +998,7 @@ pub(super) fn uses_relative_time(args: &JsonValue) -> bool {
 fn parse_modified_time(value: &JsonValue) -> Option<f64> {
     let text = value.as_str()?;
     if let Some(window) = relative_window(text) {
-        return Some(chrono::Utc::now().timestamp_millis() as f64 - window);
+        return Some(jiff::Timestamp::now().as_millisecond() as f64 - window);
     }
     let time = easyhub_js::time::date_parse(text);
     (!time.is_nan()).then_some(time)

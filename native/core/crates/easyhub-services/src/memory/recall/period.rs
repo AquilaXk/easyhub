@@ -6,8 +6,7 @@ use easyhub_js::time::{LocalDateTime, LocalFields, date_parse_in, local_fields_i
 use easyhub_js::{JsRegex, js_words};
 use std::sync::LazyLock;
 
-use chrono::{DateTime, TimeZone, Timelike, Utc};
-use chrono_tz::Tz;
+use easyhub_js::time::Tz;
 use unicode_normalization::UnicodeNormalization;
 
 /// The wall clock a recall runs against: the instant and the zone local
@@ -19,8 +18,8 @@ pub struct Clock {
 }
 
 impl Clock {
-    fn at(&self, ms: i64) -> DateTime<Tz> {
-        Utc.timestamp_millis_opt(ms).single().unwrap_or_default().with_timezone(&self.zone)
+    fn at(&self, ms: i64) -> jiff::Zoned {
+        jiff::Timestamp::from_millisecond(ms).unwrap_or(jiff::Timestamp::UNIX_EPOCH).to_zoned(self.zone.zone())
     }
 
     /// The local calendar fields of the clock's instant (`new Date()`'s getters).
@@ -41,20 +40,18 @@ impl Clock {
 
     /// `YYYY-MM-DD HH:mm` of an instant in the local zone.
     pub fn minute_label(&self, ms: i64) -> String {
-        self.at(ms).format("%Y-%m-%d %H:%M").to_string()
+        self.at(ms).strftime("%Y-%m-%d %H:%M").to_string()
     }
 
     /// `YYYY-MM-DD HH:mm +09:00`, the stamp a recall line carries.
     pub fn recall_stamp(&self, ms: i64) -> String {
         let time = self.at(ms);
-        let offset = time.offset().fix().local_minus_utc();
+        let offset = time.offset().seconds();
         let sign = if offset < 0 { '-' } else { '+' };
         let minutes = offset.abs() / 60;
-        format!("{} {sign}{:02}:{:02}", time.format("%Y-%m-%d %H:%M"), minutes / 60, minutes % 60)
+        format!("{} {sign}{:02}:{:02}", time.strftime("%Y-%m-%d %H:%M"), minutes / 60, minutes % 60)
     }
 }
-
-use chrono::Offset;
 
 /// A JavaScript number as a bound: NaN and the infinities are an absent bound, every finite value is kept (a value
 /// beyond `i64` saturates).
@@ -244,7 +241,7 @@ pub fn format_local_minute(clock: &Clock, ts: i64) -> String {
 
 /// Hour of the local day, for span headers.
 pub fn local_hour(clock: &Clock, ts: i64) -> u32 {
-    clock.at(ts).hour()
+    u32::from(clock.at(ts).hour().unsigned_abs())
 }
 
 #[cfg(test)]
@@ -263,12 +260,12 @@ mod tests {
     }
 
     fn utc_ms(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> i64 {
-        Utc.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap().timestamp_millis()
+        easyhub_js::time::utc_to_ms(i64::from(y), i64::from(mo), i64::from(d), i64::from(h), i64::from(mi), 0, 0) as i64
     }
 
     #[test]
     fn a_relative_period_follows_javascript_across_the_date_range() {
-        let clock = clock(chrono_tz::UTC);
+        let clock = clock(easyhub_js::time::Tz::UTC);
         // Node, `setDate(getDate() - n)` at this instant in UTC: valid down to the Date limit, invalid beyond it.
         let days = [
             ("100000000d", Some(-8_638_220_000_000_000)),
@@ -288,7 +285,7 @@ mod tests {
 
     #[test]
     fn a_day_past_the_end_of_its_month_rolls_into_the_next_as_javascript_dates_do() {
-        let clock = clock(chrono_tz::UTC);
+        let clock = clock(easyhub_js::time::Tz::UTC);
         let rolled = window(&clock, "2026-02-31");
         let march = window(&clock, "2026-03-03");
         assert_eq!((rolled.start_ms, rolled.end_ms), (march.start_ms, march.end_ms));
@@ -299,12 +296,12 @@ mod tests {
 
     #[test]
     fn a_wall_time_in_a_dst_gap_is_read_with_the_offset_before_the_gap() {
-        let new_york = clock(chrono_tz::America::New_York);
+        let new_york = clock(easyhub_js::time::Tz::America__New_York);
         // 02:30 does not exist on 2026-03-08; it reads as 03:30 EDT.
         let found = window(&new_york, "2026-03-08 02:30~04:30");
         assert_eq!(found.start_ms, Some(utc_ms(2026, 3, 8, 7, 30)));
         // Midnight itself is skipped on 2018-11-04 in São Paulo: it reads as 01:00 -02:00.
-        let sao_paulo = clock(chrono_tz::America::Sao_Paulo);
+        let sao_paulo = clock(easyhub_js::time::Tz::America__Sao_Paulo);
         assert_eq!(window(&sao_paulo, "2018-11-04").start_ms, Some(1_541_300_400_000));
     }
 }

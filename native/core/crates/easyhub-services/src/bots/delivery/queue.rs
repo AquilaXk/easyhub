@@ -551,7 +551,7 @@ impl RoutineResultQueue {
     }
 
     fn now_ms(&self) -> f64 {
-        self.clock.now().timestamp_millis() as f64
+        self.clock.now().as_millisecond() as f64
     }
 
     /// A damaged queue file is kept aside and its last good copy restored; it never blocks

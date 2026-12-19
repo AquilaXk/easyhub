@@ -326,13 +326,13 @@ impl RoutineRecords for NoRoutines {
     async fn list(&self, _: RoutineKind) -> Result<Vec<RoutineState>, String> {
         Ok(Vec::new())
     }
-    async fn record_skip(&self, _: RoutineKind, _: &str, _: chrono::DateTime<chrono::Utc>) -> Result<(), String> {
+    async fn record_skip(&self, _: RoutineKind, _: &str, _: jiff::Timestamp) -> Result<(), String> {
         Ok(())
     }
     async fn record_delivery(&self, _: RoutineKind, _: &str, _: &str, _: Option<Value>) -> Result<(), String> {
         Ok(())
     }
-    async fn record_webhook_run(&self, _: &str, _: easyhub_services::webhooks::RunStamp, _: chrono::DateTime<chrono::Utc>) -> Result<(), String> {
+    async fn record_webhook_run(&self, _: &str, _: easyhub_services::webhooks::RunStamp, _: jiff::Timestamp) -> Result<(), String> {
         Ok(())
     }
 }

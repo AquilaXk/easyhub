@@ -4,7 +4,6 @@
 //! - Passive response-header observation (`observe_usage_headers`) for rate-limit / quota headers.
 //! - Snapshot merging for passively observed quota windows.
 
-use chrono::DateTime;
 use serde_json::Map;
 use serde_json::Value;
 
@@ -72,8 +71,8 @@ pub fn parse_retry_after_ms(headers: &[(String, String)], now_ms: i64) -> Option
         let ms = i64::try_from(seconds.saturating_mul(1_000)).unwrap_or(MAX_RETRY_BACKOFF_MS);
         return Some(ms.clamp(1_000, MAX_RETRY_BACKOFF_MS));
     }
-    if let Ok(dt) = DateTime::parse_from_rfc2822(trimmed) {
-        let delta = dt.timestamp_millis().saturating_sub(now_ms);
+    if let Some(dt) = easyhub_js::time::parse_rfc2822_ms(trimmed) {
+        let delta = dt.saturating_sub(now_ms);
         if delta > 0 {
             return Some(delta.clamp(1_000, MAX_RETRY_BACKOFF_MS));
         }
@@ -114,7 +113,7 @@ fn parse_reset_ms(raw: Option<&str>) -> Option<i64> {
         let ms = if num < 10_000_000_000.0 { num * 1_000.0 } else { num };
         return Some(ms.round() as i64);
     }
-    DateTime::parse_from_rfc3339(text).ok().map(|dt| dt.timestamp_millis())
+    easyhub_js::time::parse_rfc3339_ms(text)
 }
 
 fn build_window(label: &str, used_pct: f64, reset_at: Option<i64>) -> Value {

@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{TimeZone, Utc};
 use easyhub_core_base::rooms::ids::{MIXY_AGENT_ID, agent_home_session_id};
 use easyhub_rt::testing::tokens;
+use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use super::digest::{SessionReader, TranscriptPage};
@@ -42,8 +42,8 @@ impl TestClock {
 }
 
 impl Clock for TestClock {
-    fn now(&self) -> chrono::DateTime<Utc> {
-        Utc.timestamp_millis_opt(self.at()).unwrap()
+    fn now(&self) -> Timestamp {
+        Timestamp::from_millisecond(self.at()).unwrap()
     }
 }
 
@@ -123,13 +123,13 @@ impl RoutineRecords for World {
     async fn list(&self, kind: RoutineKind) -> Result<Vec<RoutineState>, String> {
         Ok(if kind == RoutineKind::Schedule { self.routines.lock().unwrap().clone() } else { Vec::new() })
     }
-    async fn record_skip(&self, _kind: RoutineKind, _name: &str, _at: chrono::DateTime<Utc>) -> Result<(), String> {
+    async fn record_skip(&self, _kind: RoutineKind, _name: &str, _at: Timestamp) -> Result<(), String> {
         Ok(())
     }
     async fn record_delivery(&self, _kind: RoutineKind, _name: &str, _run_id: &str, _entry: Option<Value>) -> Result<(), String> {
         Ok(())
     }
-    async fn record_webhook_run(&self, _name: &str, _outcome: RunStamp, _at: chrono::DateTime<Utc>) -> Result<(), String> {
+    async fn record_webhook_run(&self, _name: &str, _outcome: RunStamp, _at: Timestamp) -> Result<(), String> {
         Ok(())
     }
 }

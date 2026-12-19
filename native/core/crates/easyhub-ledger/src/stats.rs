@@ -8,7 +8,6 @@
 use std::collections::BTreeSet;
 use std::collections::HashSet;
 
-use chrono::NaiveDate;
 use serde::Deserialize;
 use serde_json::Map;
 use serde_json::Value;
@@ -397,7 +396,7 @@ fn collect(rollup_days: &Map<String, Value>, window: Window, conversation_only: 
 
 /// Every calendar day from `first` to `last`, inclusive.
 fn calendar_days(first: &str, last: &str) -> Vec<String> {
-    let parse = |text: &str| NaiveDate::parse_from_str(text, "%Y-%m-%d").ok().map(local_midnight_ms);
+    let parse = |text: &str| text.parse::<jiff::civil::Date>().ok().map(local_midnight_ms);
     let (Some(mut cursor), Some(end)) = (parse(first), parse(last)) else {
         return Vec::new();
     };

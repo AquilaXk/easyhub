@@ -185,7 +185,7 @@ fn the_auto_hinter_puts_the_cap_height_and_baseline_on_pixel_rows() {
         Face::from_file(&Unlaned, &Path::new(env!("CARGO_MANIFEST_DIR")).join("../easyhub-pdf/assets/standard_fonts/LiberationSans-Regular.ttf")).unwrap();
     let parsed = face.parsed().unwrap();
     let metrics = autohint::metrics_of(&face).unwrap();
-    let glyph = parsed.glyph_index('H').unwrap().0;
+    let glyph = parsed.glyph_index('H').unwrap();
     for ppem in [12_i64, 16, 20, 33] {
         let hinted = metrics.hint(&parsed, glyph, ppem * 64, ppem * 64).unwrap();
         let ys: Vec<f32> = hinted.contours.iter().flatten().map(|point| point.1).collect();

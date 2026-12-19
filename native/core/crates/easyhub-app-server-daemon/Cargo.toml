@@ -60,8 +60,7 @@ easyhub-scm = { workspace = true }
 easyhub-exthost = { workspace = true }
 easyhub-services = { workspace = true }
 easyhub-ai = { workspace = true }
-chrono = { workspace = true, features = ["clock"] }
-chrono-tz = { workspace = true }
+jiff = { workspace = true }
 reqwest = { workspace = true }
 tokio-util = { workspace = true }
 bytes = { workspace = true }

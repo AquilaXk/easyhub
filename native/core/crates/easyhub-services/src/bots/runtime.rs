@@ -3,8 +3,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use chrono_tz::Tz;
+use easyhub_js::time::Tz;
 use serde_json::Value;
 
 use super::host::RoutineHost;
@@ -19,7 +18,7 @@ pub struct RoutineState {
     pub owner_agent_id: String,
     pub enabled: bool,
     pub consecutive_failures: u32,
-    pub last_failed_at: Option<DateTime<Utc>>,
+    pub last_failed_at: Option<jiff::Timestamp>,
     /// Results of finished runs not yet queued for the owner's thread, by run id.
     pub result_delivery: Option<Value>,
 }
@@ -30,11 +29,11 @@ pub trait RoutineRecords: Send + Sync {
     async fn state(&self, kind: RoutineKind, name: &str) -> Result<Option<RoutineState>, String>;
     async fn list(&self, kind: RoutineKind) -> Result<Vec<RoutineState>, String>;
     /// A run skipped because the previous one still runs, or its owner/backoff/pause refused it.
-    async fn record_skip(&self, kind: RoutineKind, name: &str, at: DateTime<Utc>) -> Result<(), String>;
+    async fn record_skip(&self, kind: RoutineKind, name: &str, at: jiff::Timestamp) -> Result<(), String>;
     async fn record_delivery(&self, kind: RoutineKind, name: &str, run_id: &str, entry: Option<Value>) -> Result<(), String>;
     /// Stamps a webhook run's outcome on its endpoint (a schedule's outcome is stamped by the
     /// scheduler).
-    async fn record_webhook_run(&self, name: &str, outcome: RunStamp, at: DateTime<Utc>) -> Result<(), String>;
+    async fn record_webhook_run(&self, name: &str, outcome: RunStamp, at: jiff::Timestamp) -> Result<(), String>;
 }
 
 /// `RoutineRecords` over the schedule table and the webhook endpoint table.
@@ -86,7 +85,7 @@ impl RoutineRecords for StoreRoutineRecords {
         })
     }
 
-    async fn record_skip(&self, kind: RoutineKind, name: &str, at: DateTime<Utc>) -> Result<(), String> {
+    async fn record_skip(&self, kind: RoutineKind, name: &str, at: jiff::Timestamp) -> Result<(), String> {
         match kind {
             RoutineKind::Schedule => self.schedules.mark_skipped(name, at).await.map_err(|e| e.to_string()),
             RoutineKind::Webhook => self.webhooks.mark_run(name, RunStamp::Skipped, at).await,
@@ -100,7 +99,7 @@ impl RoutineRecords for StoreRoutineRecords {
         }
     }
 
-    async fn record_webhook_run(&self, name: &str, outcome: RunStamp, at: DateTime<Utc>) -> Result<(), String> {
+    async fn record_webhook_run(&self, name: &str, outcome: RunStamp, at: jiff::Timestamp) -> Result<(), String> {
         self.webhooks.mark_run(name, outcome, at).await
     }
 }

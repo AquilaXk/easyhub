@@ -4,8 +4,6 @@
 
 use std::sync::LazyLock;
 
-use chrono::DateTime;
-use chrono::Utc;
 use easyhub_js::JsRegex;
 use easyhub_js::time;
 use easyhub_protocol::message_class::user_text::Blobs;
@@ -88,7 +86,7 @@ fn printed_zone(name: &str) -> &str {
 /// `formatLocalAndUtcTimestamp(new Date())` at `now_ms`: `Local: <date> <time> <zone> (UTC±hh:mm)` and `UTC: <ISO>`.
 pub fn timestamp(now_ms: f64) -> String {
     let Some(local) = time::local_fields(now_ms) else { return String::new() };
-    let Some(utc) = DateTime::<Utc>::from_timestamp_millis(now_ms as i64) else { return String::new() };
+    let Some(utc) = jiff::Timestamp::from_millisecond(now_ms as i64).ok() else { return String::new() };
     let offset_ms = time::local_offset_ms(now_ms);
     let sign = if offset_ms < 0 { '-' } else { '+' };
     let minutes = offset_ms.abs() / 60_000;
@@ -104,7 +102,7 @@ pub fn timestamp(now_ms: f64) -> String {
         sign,
         minutes / 60,
         minutes % 60,
-        utc.format("%Y-%m-%dT%H:%M:%S%.3fZ"),
+        utc.strftime("%Y-%m-%dT%H:%M:%S%.3fZ"),
     )
 }
 

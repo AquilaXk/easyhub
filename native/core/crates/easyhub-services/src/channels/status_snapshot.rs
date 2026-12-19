@@ -43,11 +43,11 @@ fn snapshot(schedules: &[Schedule], skipped: impl Fn(&str) -> bool, now_ms: i64,
     let crons = schedules
         .iter()
         .filter(|s| s.when_cron.is_some() && !skipped(&s.name))
-        .filter_map(|s| Some((s.name.as_str(), s.next_fire_at?.timestamp_millis(), "cron")));
+        .filter_map(|s| Some((s.name.as_str(), s.next_fire_at?.as_millisecond(), "cron")));
     let one_shots = schedules
         .iter()
         .filter(|s| s.when_cron.is_none() && !skipped(&s.name))
-        .filter_map(|s| Some((s.name.as_str(), s.when_at?.timestamp_millis(), "one-shot")));
+        .filter_map(|s| Some((s.name.as_str(), s.when_at?.as_millisecond(), "one-shot")));
     let mut next: Option<(&str, i64, &str)> = None;
     for candidate in crons.chain(one_shots) {
         if next.is_none_or(|(_, at, _)| candidate.1 < at) {
@@ -56,7 +56,7 @@ fn snapshot(schedules: &[Schedule], skipped: impl Fn(&str) -> bool, now_ms: i64,
     }
     let deferred: Vec<Value> = schedules
         .iter()
-        .filter_map(|s| s.deferred_until.map(|until| (s, until.timestamp_millis())))
+        .filter_map(|s| s.deferred_until.map(|until| (s, until.as_millisecond())))
         .filter(|(_, until)| *until > now_ms)
         .map(|(s, until)| json!({ "name": s.name, "until": until }))
         .collect();
@@ -82,12 +82,10 @@ fn stable_text(snapshot: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{TimeZone, Utc};
-
     use super::*;
 
-    fn at(ms: i64) -> Option<chrono::DateTime<Utc>> {
-        Utc.timestamp_millis_opt(ms).single()
+    fn at(ms: i64) -> Option<jiff::Timestamp> {
+        jiff::Timestamp::from_millisecond(ms).ok()
     }
 
     fn cron(name: &str, next: i64) -> Schedule {
@@ -173,7 +171,7 @@ impl StatusSnapshot {
     }
 
     async fn try_write(&self) -> Result<(), String> {
-        let now_ms = self.clock.now().timestamp_millis();
+        let now_ms = self.clock.now().as_millisecond();
         let rows: Vec<Schedule> = self.scheduler.status().iter().filter_map(|row| self.scheduler.find_schedule(&row.name)).collect();
         let public_url = self.base.hook_public_base().await?;
         let snap = snapshot(&rows, |name| self.scheduler.should_skip(name), now_ms, public_url);

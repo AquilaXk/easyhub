@@ -5,13 +5,12 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::model::{Schedule, ScheduleError};
 use super::rows;
 
-pub type Ts = DateTime<Utc>;
+pub type Ts = jiff::Timestamp;
 
 pub trait Clock: Send + Sync {
     fn now(&self) -> Ts;
@@ -20,7 +19,7 @@ pub trait Clock: Send + Sync {
 pub struct SystemClock;
 impl Clock for SystemClock {
     fn now(&self) -> Ts {
-        Utc::now()
+        Ts::now()
     }
 }
 
@@ -169,7 +168,7 @@ impl ScheduleStore for MemoryScheduleStore {
 impl ScheduleRecords for MemoryScheduleStore {
     async fn upsert(&self, def: &Schedule) -> Result<Schedule, ScheduleError> {
         let mut rows = self.rows.lock().unwrap();
-        let row = rows::redefined(def, rows.get(&def.name), Utc::now());
+        let row = rows::redefined(def, rows.get(&def.name), Ts::now());
         rows.insert(row.name.clone(), row.clone());
         Ok(row)
     }
@@ -179,7 +178,7 @@ impl ScheduleRecords for MemoryScheduleStore {
         if def.name != old && rows.contains_key(&def.name) {
             return Err(ScheduleError::NameTaken { name: def.name.clone() });
         }
-        let row = rows::renamed(&current, def, timing_changed, Utc::now());
+        let row = rows::renamed(&current, def, timing_changed, Ts::now());
         rows.remove(old);
         rows.insert(row.name.clone(), row.clone());
         Ok(Some(row))
@@ -190,7 +189,7 @@ impl ScheduleRecords for MemoryScheduleStore {
     async fn set_enabled(&self, name: &str, enabled: bool) -> Result<Option<Schedule>, ScheduleError> {
         Ok(self.rows.lock().unwrap().get_mut(name).map(|s| {
             rows::enabled(s, enabled);
-            s.updated_at = Some(Utc::now());
+            s.updated_at = Some(Ts::now());
             s.clone()
         }))
     }

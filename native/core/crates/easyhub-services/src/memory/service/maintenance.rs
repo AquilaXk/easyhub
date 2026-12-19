@@ -80,7 +80,7 @@ fn first_of<'a>(args: &'a Value, names: &[&str]) -> Option<&'a Value> {
 }
 
 fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    jiff::Timestamp::now().as_millisecond()
 }
 
 /// What an action that failed answers: the tool's own failure text.

@@ -185,7 +185,6 @@ impl ScheduleRecords for StateScheduleStore {
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
     use easyhub_rt::testing::tokens;
     use serde_json::json;
 
@@ -206,7 +205,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = open(dir.path()).await;
         store.upsert(&def("daily")).await.unwrap();
-        let slot = Utc::now();
+        let slot = Ts::now();
         assert!(store.claim_run("daily", slot, slot, None).await.unwrap());
         assert!(!store.claim_run("daily", slot, slot, None).await.unwrap());
         assert!(!store.claim_run("missing", slot, slot, None).await.unwrap());
@@ -224,7 +223,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(open(dir.path()).await);
         store.upsert(&def("daily")).await.unwrap();
-        let slot = Utc::now();
+        let slot = Ts::now();
         let claims = (0..8).map(|_| {
             let store = store.clone();
             tokio::spawn(async move { store.claim_run("daily", slot, slot, None).await.unwrap() })
@@ -259,7 +258,7 @@ mod tests {
         store.record_delivery("a", "r1", None).await.unwrap();
         assert_eq!(store.get("a").await.unwrap().unwrap().result_delivery, None);
         for _ in 0..5 {
-            store.mark_failure("a", Utc::now()).await.unwrap();
+            store.mark_failure("a", Ts::now()).await.unwrap();
         }
         assert!(!store.get("a").await.unwrap().unwrap().enabled);
         let on = store.set_enabled("a", true).await.unwrap().unwrap();

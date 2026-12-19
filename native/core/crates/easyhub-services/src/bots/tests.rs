@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono_tz::Tz;
+use easyhub_js::time::Tz;
 use easyhub_rt::CancelSource;
 use easyhub_rt::testing::tokens;
 use easyhub_store::state::CoreState;
@@ -188,7 +188,7 @@ async fn an_overlapping_switched_off_or_backing_off_fire_is_skipped_unless_a_per
     assert_eq!(skipped(fire(&f, &sched("daily")).await), "previous run still in progress");
     drop(held);
 
-    f.schedules.mark_failure("daily", chrono::Utc::now()).await.unwrap();
+    f.schedules.mark_failure("daily", jiff::Timestamp::now()).await.unwrap();
     assert_eq!(skipped(fire(&f, &sched("daily")).await), "backing off after failures");
     let attended = ScheduleRunOpts { attended: true, ..Default::default() };
     assert!(matches!(f.rt.run_schedule(&sched("daily"), attended.clone()).await, Ok(OwnedOutcome::Ran(_))));

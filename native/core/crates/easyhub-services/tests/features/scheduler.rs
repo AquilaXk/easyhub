@@ -4,21 +4,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use chrono_tz::Tz;
+use easyhub_js::time::Tz;
 use easyhub_services::channels::running::RunningWork;
 use easyhub_services::scheduler::{Clock, MemoryScheduleStore, RunOutcome, Schedule, ScheduleError, ScheduleRecords, ScheduleRunner, Scheduler};
+use jiff::{SignedDuration, Timestamp};
 
 const START: &str = "2030-01-01T00:00:00Z";
 
 struct PausedClock {
-    base: DateTime<Utc>,
+    base: Timestamp,
     start: tokio::time::Instant,
 }
 
 impl Clock for PausedClock {
-    fn now(&self) -> DateTime<Utc> {
-        self.base + chrono::Duration::from_std(self.start.elapsed()).unwrap()
+    fn now(&self) -> Timestamp {
+        self.base + SignedDuration::try_from(self.start.elapsed()).unwrap()
     }
 }
 
@@ -29,7 +29,7 @@ struct Runs(Mutex<Vec<(String, i64)>>, Mutex<Option<Arc<PausedClock>>>);
 impl ScheduleRunner for Runs {
     async fn run(&self, schedule: &Schedule, _prompt: &str) -> Result<RunOutcome, String> {
         let clock = self.1.lock().unwrap().clone().unwrap();
-        self.0.lock().unwrap().push((schedule.name.clone(), (clock.now() - clock.base).num_seconds()));
+        self.0.lock().unwrap().push((schedule.name.clone(), clock.now().duration_since(clock.base).as_secs()));
         Ok(RunOutcome::Done)
     }
 }
@@ -41,8 +41,8 @@ struct World {
 }
 
 fn one_shot(name: &str, after_secs: i64) -> Schedule {
-    let base: DateTime<Utc> = START.parse().unwrap();
-    Schedule { name: name.to_owned(), prompt: "go".to_owned(), when_at: Some(base + chrono::Duration::seconds(after_secs)), ..Schedule::default() }
+    let base: Timestamp = START.parse().unwrap();
+    Schedule { name: name.to_owned(), prompt: "go".to_owned(), when_at: Some(base + SignedDuration::from_secs(after_secs)), ..Schedule::default() }
 }
 
 fn world(rows: Vec<Schedule>) -> World {

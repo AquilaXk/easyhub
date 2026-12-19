@@ -35,8 +35,8 @@ const NOW: i64 = 1_793_900_000_000;
 
 /// The calendar day, in the zone the ledger reads days in, of a time.
 fn local_day(ts_ms: i64) -> String {
-    use chrono::TimeZone;
-    chrono::Local.timestamp_millis_opt(ts_ms).unwrap().format("%Y-%m-%d").to_string()
+    let fields = easyhub_js::time::local_fields(ts_ms as f64).unwrap();
+    format!("{:04}-{:02}-{:02}", fields.year, fields.month, fields.day)
 }
 
 #[tokio::test]

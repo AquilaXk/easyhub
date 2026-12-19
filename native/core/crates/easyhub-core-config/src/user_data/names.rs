@@ -4,8 +4,6 @@
 
 use std::cmp::Ordering;
 
-use chrono::NaiveDate;
-
 /// The folder of one data dir's backups starts with this.
 pub(super) const SCOPE_PREFIX: &str = "scope-";
 /// The newest backups a scope keeps.
@@ -38,8 +36,8 @@ fn parse_time(bytes: &[u8]) -> Option<i64> {
     if hour > 24 || (hour == 24 && (minute, second, milli) != (0, 0, 0)) {
         return None;
     }
-    let first = NaiveDate::from_ymd_opt(i32::try_from(year).ok()?, u32::try_from(month).ok()?, 1)?;
-    let midnight = first.and_hms_opt(0, 0, 0)?.and_utc().timestamp_millis();
+    let first = jiff::civil::Date::new(i16::try_from(year).ok()?, i8::try_from(month).ok()?, 1).ok()?;
+    let midnight = first.at(0, 0, 0, 0).to_zoned(jiff::tz::TimeZone::UTC).ok()?.timestamp().as_millisecond();
     Some(midnight + (day - 1) * 86_400_000 + hour * 3_600_000 + minute * 60_000 + second * 1000 + milli)
 }
 
@@ -91,7 +89,7 @@ pub(super) fn safe_reason(reason: &str) -> String {
 
 /// `new Date(ms).toISOString()`.
 pub(super) fn iso(ms: i64) -> String {
-    chrono::DateTime::from_timestamp_millis(ms).map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)).unwrap_or_default()
+    jiff::Timestamp::from_millisecond(ms).map_or_else(|_| String::new(), |at| at.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
 }
 
 impl Counter {

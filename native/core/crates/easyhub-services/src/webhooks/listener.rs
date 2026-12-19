@@ -376,7 +376,7 @@ fn peer(parts: &hyper::http::request::Parts) -> Peer {
 }
 
 fn date() -> String {
-    easyhub_rt::utc_now!().format("%a, %d %b %Y %H:%M:%S GMT").to_string()
+    easyhub_rt::utc_now!().strftime("%a, %d %b %Y %H:%M:%S GMT").to_string()
 }
 
 /// A reply hyper writes to an HTTP/1.1 peer, headers in Node's order (hyper writes them as given, in title case).

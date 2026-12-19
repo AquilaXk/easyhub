@@ -1,8 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, SecondsFormat, Utc};
-use chrono_tz::Tz;
+use easyhub_js::time::Tz;
 use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -100,11 +99,11 @@ fn truthy(value: Option<&Value>) -> bool {
     value.is_some_and(is_truthy)
 }
 
-fn iso(at: DateTime<Utc>) -> String {
-    at.to_rfc3339_opts(SecondsFormat::Millis, true)
+fn iso(at: jiff::Timestamp) -> String {
+    at.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
 
-fn iso_or_none(at: Option<DateTime<Utc>>) -> Option<String> {
+fn iso_or_none(at: Option<jiff::Timestamp>) -> Option<String> {
     at.map(iso)
 }
 
@@ -212,13 +211,13 @@ fn resolve_schedule_timezone(value: Option<&Value>, local: Tz) -> Done<String> {
 }
 
 /// `new Date(at)`: whatever `Date.parse` reads, with local time in `local`.
-fn parse_at_datetime(at: &str, local: Tz) -> Done<DateTime<Utc>> {
+fn parse_at_datetime(at: &str, local: Tz) -> Done<jiff::Timestamp> {
     let raw = easyhub_js::js_trim(at);
     if raw.is_empty() {
         return Err("at must be a datetime".into());
     }
     let ms = easyhub_js::time::date_parse_in(local, raw);
-    DateTime::from_timestamp_millis(ms as i64).filter(|_| ms.is_finite()).ok_or_else(|| AdminError::from(format!("at \"{at}\" is not a valid datetime")))
+    jiff::Timestamp::from_millisecond(ms as i64).ok().filter(|_| ms.is_finite()).ok_or_else(|| AdminError::from(format!("at \"{at}\" is not a valid datetime")))
 }
 
 /// Failures in a row and the results of finished runs still not queued for the owner.
@@ -312,7 +311,7 @@ fn skipped_run_message(name: &str, skip: Skip) -> String {
 }
 
 /// Whether `a` fires when `b` does: the same cron in the same zone, or the same instant.
-fn same_timing(existing: &Schedule, when_cron: &Option<String>, when_at: Option<DateTime<Utc>>, timezone: &Option<String>, local: Tz) -> bool {
+fn same_timing(existing: &Schedule, when_cron: &Option<String>, when_at: Option<jiff::Timestamp>, timezone: &Option<String>, local: Tz) -> bool {
     if &existing.when_cron != when_cron {
         return false;
     }
@@ -721,7 +720,7 @@ impl ChannelAdmin {
         probe.insert("sentAt".into(), sent_at.into());
         let body = Value::Object(probe).to_string();
         let parser = endpoint.parser.as_deref().filter(|p| !p.is_empty()).unwrap_or("github");
-        let headers = signed_test_headers(parser, &secret, &body, self.d.clock.now().timestamp());
+        let headers = signed_test_headers(parser, &secret, &body, self.d.clock.now().as_second());
         let reply = self.d.probe.post(&url, &headers, body, TEST_TIMEOUT).await;
         Ok(test_result(&id, &url, reply))
     }

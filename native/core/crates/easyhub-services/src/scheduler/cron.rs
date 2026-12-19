@@ -3,7 +3,10 @@
 //! steps on ranges, `L`, `L-n`, `nW`, `LW`, `nL`, `d#n` and `?`. Every field must match for a
 //! time to fire, the day-of-month and day-of-week fields included; weekday 7 is Sunday.
 
-use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, Offset, TimeZone, Timelike, Utc};
+use jiff::civil::{Date, DateTime as LocalDateTime};
+use jiff::{SignedDuration, Span, Timestamp};
+
+use super::zone::{ScheduleZone, resolve_local};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CronExpr {
@@ -34,7 +37,8 @@ struct WeekdayField {
 
 fn last_day_of_month(year: i32, month: u32) -> u32 {
     let (y, m) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
-    NaiveDate::from_ymd_opt(y, m, 1).and_then(|d| d.pred_opt()).map_or(31, |d| d.day())
+    let Some(date) = i16::try_from(y).ok().zip(i8::try_from(m).ok()).and_then(|(y, m)| Date::new(y, m, 1).ok()) else { return 31 };
+    date.yesterday().ok().map_or(31, |d| u32::from(d.day().unsigned_abs()))
 }
 
 fn nearest_weekday(year: i32, month: u32, target: u32) -> Option<u32> {
@@ -42,7 +46,8 @@ fn nearest_weekday(year: i32, month: u32, target: u32) -> Option<u32> {
     if target < 1 || target > last {
         return None;
     }
-    Some(match NaiveDate::from_ymd_opt(year, month, target)?.weekday().num_days_from_sunday() {
+    let date = Date::new(i16::try_from(year).ok()?, i8::try_from(month).ok()?, i8::try_from(target).ok()?).ok()?;
+    Some(match date.weekday().to_sunday_zero_offset() {
         6 if target == 1 => 3,
         6 => target - 1,
         0 if target == last => target - 2,
@@ -356,9 +361,9 @@ impl CronExpr {
         Ok(Self { seconds, minutes, hours, days: day_field, months: month_set, weekdays: weekday_field })
     }
 
-    fn day_matches(&self, date: NaiveDate) -> bool {
-        let (year, month, day) = (date.year(), date.month(), date.day());
-        let weekday = date.weekday().num_days_from_sunday();
+    fn day_matches(&self, date: Date) -> bool {
+        let (year, month, day) = (i32::from(date.year()), u32::from(date.month().unsigned_abs()), u32::from(date.day().unsigned_abs()));
+        let weekday = u32::from(date.weekday().to_sunday_zero_offset().unsigned_abs());
         let last = last_day_of_month(year, month);
         let days = &self.days;
         let day_ok = days.numbers.contains(&day)
@@ -373,31 +378,34 @@ impl CronExpr {
     }
 
     /// `TimeMatcher.match`: the whole expression against the wall clock of `local`.
-    fn matches_local(&self, local: NaiveDateTime) -> bool {
-        self.seconds.contains(&local.second())
-            && self.minutes.contains(&local.minute())
-            && self.hours.contains(&local.hour())
-            && self.months[local.month() as usize]
+    fn matches_local(&self, local: LocalDateTime) -> bool {
+        let at = |value: i8| u32::from(value.unsigned_abs());
+        self.seconds.contains(&at(local.second()))
+            && self.minutes.contains(&at(local.minute()))
+            && self.hours.contains(&at(local.hour()))
+            && self.months[usize::from(local.month().unsigned_abs())]
             && self.day_matches(local.date())
     }
 
     /// `firstTimeOnDay`: the day's hours, minutes and seconds in ascending order; a wall time is turned into an
     /// instant and counts when that instant is after `base` and the whole expression matches its own wall clock
     /// (a time a clock change skipped resolves to the later instant and is judged there).
-    fn first_time_on_day<Z: TimeZone>(&self, date: NaiveDate, lower: Option<NaiveDateTime>, base: i64, tz: &Z) -> Option<i64> {
+    fn first_time_on_day(&self, date: Date, lower: Option<LocalDateTime>, base: i64, zone: ScheduleZone) -> Option<i64> {
         for &hour in &self.hours {
-            if lower.is_some_and(|l| hour < l.hour()) {
+            if lower.is_some_and(|l| hour < u32::from(l.hour().unsigned_abs())) {
                 continue;
             }
             for &minute in &self.minutes {
                 for &second in &self.seconds {
-                    if lower.is_some_and(|l| hour * 3600 + minute * 60 + second <= l.hour() * 3600 + l.minute() * 60 + l.second()) {
+                    if lower.is_some_and(|l| {
+                        let at = |value: i8| u32::from(value.unsigned_abs());
+                        hour * 3600 + minute * 60 + second <= at(l.hour()) * 3600 + at(l.minute()) * 60 + at(l.second())
+                    }) {
                         continue;
                     }
-                    let local = date.and_hms_opt(hour, minute, second)?;
-                    let Some(ts) = resolve_local(tz, local) else { continue };
-                    let Some(at) = DateTime::from_timestamp(ts, 0) else { continue };
-                    if ts > base && self.matches_local(at.with_timezone(tz).naive_local()) {
+                    let local = date.at(hour as i8, minute as i8, second as i8, 0);
+                    let Some(ts) = resolve_local(zone, local) else { continue };
+                    if ts > base && zone.local_datetime(ts).is_some_and(|at| self.matches_local(at)) {
                         return Some(ts);
                     }
                 }
@@ -408,70 +416,49 @@ impl CronExpr {
 
     /// `getNextMatch(after)` (`MatcherWalker.matchNext`): the first fire instant strictly after `after`, searching 36600
     /// days from `after`'s own day - one deadline, however many wall times fail on the way.
-    pub fn next_after<Z: TimeZone>(&self, after: DateTime<Utc>, tz: Z) -> Option<DateTime<Utc>> {
-        let base = after.timestamp();
-        let base_local = DateTime::from_timestamp(base, 0)?.with_timezone(&tz).naive_local();
+    pub fn next_after(&self, after: Timestamp, zone: impl Into<ScheduleZone>) -> Option<Timestamp> {
+        let zone = zone.into();
+        let base = after.as_second();
+        let base_local = zone.local_datetime(base)?;
         let mut date = base_local.date();
-        let limit = date + Duration::days(SEARCH_DAYS - 1);
+        let limit = date.checked_add(Span::new().days(SEARCH_DAYS - 1)).ok()?;
         while date <= limit {
-            if !self.months[date.month() as usize] {
+            if !self.months[usize::from(date.month().unsigned_abs())] {
                 let (y, m) = if date.month() == 12 { (date.year() + 1, 1) } else { (date.year(), date.month() + 1) };
-                date = NaiveDate::from_ymd_opt(y, m, 1)?;
+                date = Date::new(y, m, 1).ok()?;
                 continue;
             }
             if self.day_matches(date) {
                 let lower = (date == base_local.date()).then_some(base_local);
-                if let Some(ts) = self.first_time_on_day(date, lower, base, &tz) {
-                    return DateTime::from_timestamp(ts, 0);
+                if let Some(ts) = self.first_time_on_day(date, lower, base, zone) {
+                    return Timestamp::from_second(ts).ok();
                 }
             }
-            date = date.succ_opt()?;
+            date = date.checked_add(Span::new().days(1)).ok()?;
         }
         None
     }
 }
 
-/// Port of node-cron's `localTimeToTimestamp` (seconds since the epoch): the wall time read as UTC, corrected by
-/// the zone's offset there and again by the offset at the result. When the two offsets differ and neither result
-/// reads back as the wall time (a skipped one), the later of the two stands.
-fn resolve_local<Z: TimeZone>(tz: &Z, local: NaiveDateTime) -> Option<i64> {
-    let offset = |ts: i64| -> Option<i64> {
-        let at = DateTime::from_timestamp(ts, 0)?.naive_utc();
-        Some(i64::from(tz.offset_from_utc_datetime(&at).fix().local_minus_utc()))
-    };
-    let reads_back = |ts: i64| DateTime::from_timestamp(ts, 0).is_some_and(|t| t.with_timezone(tz).naive_local() == local);
-    let guess = local.and_utc().timestamp();
-    let first = offset(guess)?;
-    let candidate1 = guess - first;
-    let second = offset(candidate1)?;
-    if second == first {
-        return Some(candidate1);
-    }
-    let candidate2 = guess - second;
-    Some(if reads_back(candidate1) {
-        candidate1
-    } else if reads_back(candidate2) {
-        candidate2
-    } else {
-        candidate1.max(candidate2)
-    })
+fn millis(duration: SignedDuration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(if duration.is_negative() { i64::MIN } else { i64::MAX })
 }
 
 /// What one heartbeat of node-cron decides (`planBeat`, node-cron `_shared.cjs`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BeatPlan {
     /// Slots that passed unrun: only logged, never run.
-    pub missed: Vec<DateTime<Utc>>,
+    pub missed: Vec<Timestamp>,
     /// The slot to run now: the one the beat is at most `tolerance_ms` late for.
-    pub run: Option<DateTime<Utc>>,
+    pub run: Option<Timestamp>,
     /// The slot the next beat waits for, computed from the present, never replayed.
-    pub next: Option<DateTime<Utc>>,
+    pub next: Option<Timestamp>,
 }
 
 /// Port of node-cron's `planBeat`: walks from the expected slot; a slot more than the
 /// tolerance late (or at least a whole gap late) is missed, and the walk ends at the first
 /// slot still ahead or runnable.
-pub fn plan_beat(expected: DateTime<Utc>, now: DateTime<Utc>, tolerance_ms: i64, next_match: impl Fn(DateTime<Utc>) -> Option<DateTime<Utc>>) -> BeatPlan {
+pub fn plan_beat(expected: Timestamp, now: Timestamp, tolerance_ms: i64, next_match: impl Fn(Timestamp) -> Option<Timestamp>) -> BeatPlan {
     let mut missed = Vec::new();
     let mut slot = expected;
     loop {
@@ -482,8 +469,8 @@ pub fn plan_beat(expected: DateTime<Utc>, now: DateTime<Utc>, tolerance_ms: i64,
             Some(next) if next > slot => next,
             _ => return BeatPlan { missed, run: None, next: next_match(now) },
         };
-        let gap = (next - slot).num_milliseconds();
-        let late_by = (now - slot).num_milliseconds();
+        let gap = millis(slot.duration_until(next));
+        let late_by = millis(slot.duration_until(now));
         if late_by <= tolerance_ms && late_by < gap {
             return BeatPlan { missed, run: Some(slot), next: Some(next) };
         }
@@ -494,11 +481,11 @@ pub fn plan_beat(expected: DateTime<Utc>, now: DateTime<Utc>, tolerance_ms: i64,
 
 #[cfg(test)]
 mod tests {
-    use chrono_tz::Tz;
+    use easyhub_js::time::Tz;
 
     use super::*;
 
-    fn utc(s: &str) -> DateTime<Utc> {
+    fn utc(s: &str) -> Timestamp {
         s.parse().unwrap()
     }
 
@@ -515,7 +502,7 @@ mod tests {
 
     #[test]
     fn named_months_and_weekdays_match_local_time() {
-        let seoul = chrono_tz::Asia::Seoul;
+        let seoul = easyhub_js::time::Tz::Asia__Seoul;
         // Start just before 09:00 on a Monday in December; the first January Monday is the 6th.
         let after = utc("2024-12-29T23:59:59Z");
         for expression in ["0 9 * January Monday", "0 9 * JaN mOn"] {
@@ -552,15 +539,15 @@ mod tests {
     #[test]
     fn timezone_shifts_the_instant() {
         let c = CronExpr::parse("0 9 * * *").unwrap();
-        let seoul = chrono_tz::Asia::Seoul;
-        assert_eq!(c.next_after(utc("2025-01-01T00:00:00Z"), seoul), Some(utc("2025-01-01T00:00:00Z") + Duration::days(1)));
+        let seoul = easyhub_js::time::Tz::Asia__Seoul;
+        assert_eq!(c.next_after(utc("2025-01-01T00:00:00Z"), seoul), Some(utc("2025-01-02T00:00:00Z")));
     }
 
     #[test]
     fn skipped_wall_time_does_not_fire_that_day() {
         // 2025-03-09 02:30 does not exist in New York.
         let c = CronExpr::parse("30 2 * * *").unwrap();
-        let ny = chrono_tz::America::New_York;
+        let ny = easyhub_js::time::Tz::America__New_York;
         assert_eq!(c.next_after(utc("2025-03-09T00:00:00Z"), ny), Some(utc("2025-03-10T06:30:00Z")));
     }
 
@@ -601,11 +588,11 @@ mod tests {
     fn ambiguous_wall_time_resolves_like_node_cron() {
         let c = CronExpr::parse("30 2 * * *").unwrap();
         // Berlin 02:30 occurs twice on 2025-10-26; node-cron picks standard time (01:30Z).
-        let berlin = chrono_tz::Europe::Berlin;
+        let berlin = easyhub_js::time::Tz::Europe__Berlin;
         assert_eq!(c.next_after(utc("2025-10-26T00:00:00Z"), berlin), Some(utc("2025-10-26T01:30:00Z")));
         // New York 01:30 on 2025-11-02: node-cron picks the first (daylight) occurrence.
         let c = CronExpr::parse("30 1 * * *").unwrap();
-        let ny = chrono_tz::America::New_York;
+        let ny = easyhub_js::time::Tz::America__New_York;
         assert_eq!(c.next_after(utc("2025-11-02T00:00:00Z"), ny), Some(utc("2025-11-02T05:30:00Z")));
     }
 
@@ -671,7 +658,7 @@ mod tests {
         // Lord Howe's 2025-10-05 02:00 -> 02:30 gap: 02:10 resolves to 02:40, which matches minute 40, and it comes before
         // 02:30 in node-cron's ascending walk of the day's wall times.
         let c = CronExpr::parse("10,30,40 2 * * *").unwrap();
-        assert_eq!(c.next_after(utc("2025-10-04T15:29:59Z"), chrono_tz::Australia::Lord_Howe), Some(utc("2025-10-04T15:40:00Z")));
+        assert_eq!(c.next_after(utc("2025-10-04T15:29:59Z"), easyhub_js::time::Tz::Australia__Lord_Howe), Some(utc("2025-10-04T15:40:00Z")));
     }
 
     #[test]

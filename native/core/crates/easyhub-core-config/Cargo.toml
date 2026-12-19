@@ -13,7 +13,7 @@ doctest = false
 [dependencies]
 arc-swap = { workspace = true }
 async-trait = { workspace = true }
-chrono = { workspace = true, features = ["clock"] }
+jiff = { workspace = true }
 easyhub-agent = { workspace = true }
 easyhub-ai = { workspace = true }
 easyhub-app-protocol = { workspace = true }
@@ -49,7 +49,6 @@ count-work = []
 [dev-dependencies]
 easyhub-testkit = { workspace = true }
 tempfile = { workspace = true }
-chrono-tz = { workspace = true }
 easyhub-services = { workspace = true, features = ["assigned-pg-port", "test-support"] }
 easyhub-core-api = { workspace = true, features = ["mock"] }
 easyhub-rt = { workspace = true, features = ["test-support", "virtual-clock"] }

@@ -13,9 +13,9 @@ futures = { workspace = true, features = ["alloc"] }
 easyhub-fsio = { workspace = true }
 easyhub-rt = { workspace = true }
 easyhub-statefile = { workspace = true }
-rustybuzz = { workspace = true }
+harfrust = { workspace = true }
 sha2 = { workspace = true }
-ttf-parser = { workspace = true }
+skrifa = { workspace = true }
 unicode-bidi = { workspace = true }
 unicode-script = { workspace = true }
 easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }

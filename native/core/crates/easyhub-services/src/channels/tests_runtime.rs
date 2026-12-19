@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono_tz::Tz;
 use easyhub_core_api::call::CallContext;
 use easyhub_core_api::ids::{Method, OpId};
 use easyhub_core_api::{CoreError, CoreRequest, DomainService, Reply};
+use easyhub_js::time::Tz;
 use easyhub_protocol::DomainErrorDetail;
 use easyhub_rt::testing::tokens;
 use easyhub_store::state::CoreState;
@@ -303,7 +303,7 @@ async fn schedule_name_allows_middle_dot_and_names_invalid_character_and_rule() 
 async fn saving_over_a_name_needs_overwrite_and_a_redefinition_clears_runtime_state() {
     let e = env().await;
     e.admin.save_schedule(&recurring("a")).await.unwrap();
-    e.schedules.mark_failure("a", chrono::Utc::now()).await.unwrap();
+    e.schedules.mark_failure("a", jiff::Timestamp::now()).await.unwrap();
     let taken = e.admin.save_schedule(&recurring("a")).await.unwrap_err();
     assert_eq!(taken, AdminError::Schedule(ScheduleError::NameTaken { name: "a".into() }));
     let mut again = recurring("a");
@@ -317,7 +317,7 @@ async fn saving_over_a_name_needs_overwrite_and_a_redefinition_clears_runtime_st
 async fn a_rename_moves_the_row_keeps_history_and_rearms_only_when_timing_changed() {
     let e = env().await;
     e.admin.save_schedule(&recurring("a")).await.unwrap();
-    let at = chrono::Utc::now();
+    let at = jiff::Timestamp::now();
     e.schedules.mark_success("a", at).await.unwrap();
     e.schedules.mark_fired("a", at).await.unwrap();
 
@@ -447,7 +447,7 @@ async fn the_test_request_is_signed_the_way_the_receiver_verifies_it() {
     // The real receiver accepts exactly this request, answers `verified` and runs nothing.
     let dispatch = Arc::new(HomeWebhookDispatch::new(e.routines.clone(), e.webhooks.clone(), None, e.work.clone()));
     let service =
-        WebhookService::new(e.webhooks.clone(), dispatch, WebhookConfig::default(), e.work.clone(), Arc::new(|| chrono::Utc::now().timestamp_millis()));
+        WebhookService::new(e.webhooks.clone(), dispatch, WebhookConfig::default(), e.work.clone(), Arc::new(|| jiff::Timestamp::now().as_millisecond()));
     let reply = service.handle_post("/webhook/gh", &headers, sent.2.as_bytes()).await;
     assert_eq!((reply.status, reply.body), (200, json!({"status": "verified", "test": true})));
     assert!(e.host.turns().is_empty());
@@ -548,7 +548,7 @@ async fn run_webhook_now_replays_the_latest_payload_behind_the_fence() {
     assert_eq!(message(e.admin.run_webhook_now("gh").await.unwrap_err()), "webhook \"gh\" does not exist");
     e.admin.save_webhook(&json!({"name": "gh", "instructions": "Summarise.", "owner": "gh-bot"})).await.unwrap();
     assert_eq!(message(e.admin.run_webhook_now("gh").await.unwrap_err()), "webhook \"gh\" has not received a payload yet");
-    e.webhooks.record_event("gh", json!({"body": {"action": "opened"}, "headers": {"x-github-event": "issues"}}), chrono::Utc::now()).await.unwrap();
+    e.webhooks.record_event("gh", json!({"body": {"action": "opened"}, "headers": {"x-github-event": "issues"}}), jiff::Timestamp::now()).await.unwrap();
     let ran = e.admin.run_webhook_now("gh").await.unwrap();
     assert_eq!(ran, json!({"name": "gh", "ok": true, "sessionId": "sess_home_gh-bot", "result": "ok"}));
     let turn = &e.host.turns()[0];
@@ -909,40 +909,34 @@ impl ScheduleStore for LateReloads {
         }
         self.inner.list().await
     }
-    async fn mark_fired(&self, name: &str, at: chrono::DateTime<chrono::Utc>) -> Result<(), ScheduleError> {
+    async fn mark_fired(&self, name: &str, at: jiff::Timestamp) -> Result<(), ScheduleError> {
         self.inner.mark_fired(name, at).await
     }
-    async fn set_next_fire(&self, name: &str, at: Option<chrono::DateTime<chrono::Utc>>) -> Result<(), ScheduleError> {
+    async fn set_next_fire(&self, name: &str, at: Option<jiff::Timestamp>) -> Result<(), ScheduleError> {
         self.inner.set_next_fire(name, at).await
     }
-    async fn advance_cursor(&self, name: &str, s: chrono::DateTime<chrono::Utc>, next: Option<chrono::DateTime<chrono::Utc>>) -> Result<bool, ScheduleError> {
+    async fn advance_cursor(&self, name: &str, s: jiff::Timestamp, next: Option<jiff::Timestamp>) -> Result<bool, ScheduleError> {
         self.inner.advance_cursor(name, s, next).await
     }
-    async fn claim_run(
-        &self,
-        name: &str,
-        s: chrono::DateTime<chrono::Utc>,
-        started: chrono::DateTime<chrono::Utc>,
-        next: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> Result<bool, ScheduleError> {
+    async fn claim_run(&self, name: &str, s: jiff::Timestamp, started: jiff::Timestamp, next: Option<jiff::Timestamp>) -> Result<bool, ScheduleError> {
         self.inner.claim_run(name, s, started, next).await
     }
-    async fn mark_success(&self, name: &str, at: chrono::DateTime<chrono::Utc>) -> Result<(), ScheduleError> {
+    async fn mark_success(&self, name: &str, at: jiff::Timestamp) -> Result<(), ScheduleError> {
         self.inner.mark_success(name, at).await
     }
-    async fn mark_failure(&self, name: &str, at: chrono::DateTime<chrono::Utc>) -> Result<(), ScheduleError> {
+    async fn mark_failure(&self, name: &str, at: jiff::Timestamp) -> Result<(), ScheduleError> {
         self.inner.mark_failure(name, at).await
     }
-    async fn mark_skipped(&self, name: &str, at: chrono::DateTime<chrono::Utc>) -> Result<(), ScheduleError> {
+    async fn mark_skipped(&self, name: &str, at: jiff::Timestamp) -> Result<(), ScheduleError> {
         self.inner.mark_skipped(name, at).await
     }
     async fn mark_done(&self, name: &str) -> Result<(), ScheduleError> {
         self.inner.mark_done(name).await
     }
-    async fn set_deferred(&self, name: &str, until: Option<chrono::DateTime<chrono::Utc>>) -> Result<(), ScheduleError> {
+    async fn set_deferred(&self, name: &str, until: Option<jiff::Timestamp>) -> Result<(), ScheduleError> {
         self.inner.set_deferred(name, until).await
     }
-    async fn set_skipped_until(&self, name: &str, until: Option<chrono::DateTime<chrono::Utc>>) -> Result<(), ScheduleError> {
+    async fn set_skipped_until(&self, name: &str, until: Option<jiff::Timestamp>) -> Result<(), ScheduleError> {
         self.inner.set_skipped_until(name, until).await
     }
 }

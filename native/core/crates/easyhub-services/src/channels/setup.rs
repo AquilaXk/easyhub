@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, SecondsFormat, Utc};
 use easyhub_protocol::ThreadId;
 use easyhub_tools::orch::util::PortError;
 use serde_json::{Map, Value, json};
@@ -201,7 +200,7 @@ pub(crate) fn assert_access(
 /// `new Date(whenAt).toISOString()`.
 fn iso(value: &str) -> Option<String> {
     let ms = easyhub_js::time::date_parse(value);
-    DateTime::<Utc>::from_timestamp_millis(ms as i64).filter(|_| ms.is_finite()).map(|t| t.to_rfc3339_opts(SecondsFormat::Millis, true))
+    jiff::Timestamp::from_millisecond(ms as i64).ok().filter(|_| ms.is_finite()).map(|t| t.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
 }
 
 impl AutomationSetup {

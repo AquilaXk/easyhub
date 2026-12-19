@@ -38,9 +38,7 @@ pub(super) async fn open_state_and_config(b: &Built) -> Result<(Arc<StateRuntime
     {
         let paths = retirement_paths(&b.package_root, &b.data_dir, &|name| (b.env)(name).map(std::ffi::OsString::from));
         easyhub_core_base::support::on_lane(b.tokens.maintenance_io, &easyhub_rt::CancellationToken::new(), move |lane| {
-            easyhub_core_config::workflow::retire::retire_seeded_copies(lane, &paths, &|| {
-                easyhub_rt::utc_now!().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-            })
+            easyhub_core_config::workflow::retire::retire_seeded_copies(lane, &paths, &|| easyhub_rt::utc_now!().strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
         })
         .await
         .map_err(|e| ComposeError::Config(format!("{e:?}")))?

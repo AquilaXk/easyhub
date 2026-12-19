@@ -115,7 +115,7 @@ impl Environment for FileEnvironment {
     }
 
     fn now_iso(&self) -> String {
-        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        jiff::Timestamp::now().strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
     }
 }
 

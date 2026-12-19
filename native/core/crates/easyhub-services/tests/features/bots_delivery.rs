@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use easyhub_services::bots::delivery::env::{
     DeliveryConfig, HomeAgent, HomeDirectory, HomeThreads, LiveSlot, Presence, RetryTimer, RoomRelay, ThreadSnapshot, WakeFollow,
 };
@@ -26,8 +25,8 @@ const LEAD: &str = "sess_home_lead";
 
 struct FixedClock(Mutex<i64>);
 impl Clock for FixedClock {
-    fn now(&self) -> DateTime<Utc> {
-        DateTime::from_timestamp_millis(*self.0.lock().unwrap()).unwrap()
+    fn now(&self) -> jiff::Timestamp {
+        jiff::Timestamp::from_millisecond(*self.0.lock().unwrap()).unwrap()
     }
 }
 

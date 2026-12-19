@@ -13,6 +13,7 @@ use easyhub_fsio::ReadProof;
 
 use crate::css_font::ParsedFont;
 use crate::face::FontStyle;
+use crate::face::Parsed;
 use crate::face::Slant;
 use crate::registry::FaceId;
 use crate::registry::Registry;
@@ -83,7 +84,7 @@ pub struct Chain<'r> {
     registry: &'r Registry,
     ids: Vec<FaceId>,
     default: bool,
-    parsed: Vec<Option<ttf_parser::Face<'r>>>,
+    parsed: Vec<Option<Parsed<'r>>>,
 }
 
 impl<'r> Chain<'r> {
@@ -126,7 +127,7 @@ impl<'r> Chain<'r> {
     }
 
     /// The face with this position in the chain, parsed.
-    pub fn parsed(&self, slot: usize) -> Option<&ttf_parser::Face<'r>> {
+    pub fn parsed(&self, slot: usize) -> Option<&Parsed<'r>> {
         self.parsed.get(slot).and_then(Option::as_ref)
     }
 }

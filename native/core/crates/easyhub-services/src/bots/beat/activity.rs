@@ -67,7 +67,7 @@ impl UserActivity {
     /// so after input stops the file is at most a minute behind. The first note of a process
     /// writes at once.
     pub fn note_user_input(self: &Arc<Self>, at: i64) {
-        let current = self.clock.now().timestamp_millis();
+        let current = self.clock.now().as_millisecond();
         self.last_app_input_at.fetch_max(at.min(current), Ordering::SeqCst);
         let mut writes = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
         if self.app_input_at() <= writes.at {
@@ -86,7 +86,7 @@ impl UserActivity {
                 let mut writes = this.writes.lock().unwrap_or_else(PoisonError::into_inner);
                 writes.timer = false;
                 if this.app_input_at() > writes.at {
-                    let now = this.clock.now().timestamp_millis();
+                    let now = this.clock.now().as_millisecond();
                     this.write_app_input(&mut writes, now);
                 }
             });

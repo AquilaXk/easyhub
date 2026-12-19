@@ -49,7 +49,7 @@ encoding_rs = { workspace = true }
 dom_query = { workspace = true }
 dom_smoothie = { workspace = true }
 futures = { workspace = true, features = ["std", "alloc"] }
-chrono = { workspace = true }
+jiff = { workspace = true }
 tokio-tungstenite = { workspace = true, features = ["connect", "handshake", "rustls-tls-native-roots"] }
 
 # code_graph / git / github (WP-GRAPH-GIT). easyhub-graph is linked as a library: crates/easyhub-graph builds

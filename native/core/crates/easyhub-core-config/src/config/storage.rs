@@ -98,7 +98,7 @@ fn successor(models: &[Value], model_id: &str, now_ms: i64) -> Option<Successor>
         return targets.first().map(|target| Successor { model: target["id"].clone(), parameters: Some(json!({ "daybreak": "on" })) });
     }
     let upgrade = entry.get("upgrade")?;
-    let retires_at = chrono::DateTime::parse_from_rfc3339(upgrade.get("retirementAt").and_then(Value::as_str).unwrap_or_default()).ok()?.timestamp_millis();
+    let retires_at = easyhub_js::time::parse_rfc3339_ms(upgrade.get("retirementAt").and_then(Value::as_str).unwrap_or_default())?;
     (truthy(upgrade.get("model")) && retires_at <= now_ms).then(|| Successor { model: upgrade["model"].clone(), parameters: None })
 }
 

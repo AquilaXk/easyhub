@@ -17,7 +17,7 @@ fn current_process_entry_uses_regional_locale_and_existing_zone_override() {
 fn data_versions_and_coverage_are_explicit() {
     assert_eq!(DATA["icu"], "77.1");
     assert_eq!(DATA["cldr"], "47.0");
-    assert_eq!(DATA["tz"], chrono_tz::IANA_TZDB_VERSION);
+    assert_eq!(DATA["tz"], jiff_tzdb::VERSION.expect("bundled tzdata version"));
     assert_eq!(DATA["locales"].as_object().unwrap().len(), 526);
     assert_eq!(DATA["zoneNames"].as_object().unwrap().len(), 639);
 }

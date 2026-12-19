@@ -2,7 +2,6 @@
 //! windows with their neighbours for paging, and custom date and clock ranges. Dates and
 //! clock times are the user's local time, as the Node service's `Date` reads them.
 
-use chrono::Datelike;
 use serde_json::Map;
 use serde_json::Value;
 
@@ -181,7 +180,7 @@ fn custom_period(request: &PeriodRequest, now: i64, today: String) -> Result<Val
     if end > midnight(now) {
         return Err(range_error("Usage range cannot include future dates"));
     }
-    let days = (local_fields(end).date() - local_fields(start).date()).num_days() + 1;
+    let days = local_fields(end).date().duration_since(local_fields(start).date()).as_secs() / 86_400 + 1;
     let from_ms = clock_ms(start, from.as_ref(), true);
     let to_ms = now.min(clock_ms(end, to.as_ref(), false));
     if from_ms > now {

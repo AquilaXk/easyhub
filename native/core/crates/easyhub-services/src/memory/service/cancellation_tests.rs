@@ -65,7 +65,7 @@ fn memory(entered: Arc<Notify>, cancelled: Arc<AtomicUsize>, db_calls: Arc<Atomi
     let lane = easyhub_rt::testing::tokens().durability_io;
     let recall = Recall::new(RecallDeps {
         db: db.clone(),
-        clock: Arc::new(|| Clock { now_ms: 1_700_000_000_000, zone: chrono_tz::UTC }),
+        clock: Arc::new(|| Clock { now_ms: 1_700_000_000_000, zone: easyhub_js::time::Tz::UTC }),
         embedder: Some(Arc::new(WaitingEmbedder { entered, cancelled })),
         session_cwd: None,
         lane,

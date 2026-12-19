@@ -365,7 +365,7 @@ async fn the_offset_write_and_the_trace_drain_are_owned_finalizers_fenced_inside
     })
     .await;
     let trace = stack.trace_sink().expect("tracing is on");
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let row = json!({"kind": "tool", "session_id": "finalizers", "tool_name": "read", "tool_ms": 1, "ts": now});
     easyhub_trace::RowSink::row(&*trace, row.as_object().expect("an object"), now);
     let (mut offsets, release_offsets) = fences::arm("state.transcript_offsets");

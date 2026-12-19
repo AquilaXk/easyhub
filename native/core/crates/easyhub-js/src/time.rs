@@ -6,10 +6,103 @@
 //! Times are JS time values: milliseconds since the epoch as `f64`, `NaN` for an invalid date.
 
 use std::cell::Cell;
-use std::sync::OnceLock;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 
-use chrono::{DateTime, Datelike, Offset, TimeZone, Timelike};
-pub use chrono_tz::Tz;
+use jiff::Timestamp;
+use jiff::tz::AmbiguousOffset;
+use jiff::tz::{TimeZone, TimeZoneDatabase};
+
+/// The bundled IANA tzdata pinned by the workspace (2025b).
+fn tz_db() -> &'static TimeZoneDatabase {
+    static DB: OnceLock<TimeZoneDatabase> = OnceLock::new();
+    DB.get_or_init(TimeZoneDatabase::bundled)
+}
+
+/// An IANA time zone name, resolved against the bundled tzdata when used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Tz(&'static str);
+
+#[allow(non_upper_case_globals)]
+impl Tz {
+    pub const UTC: Tz = Tz("UTC");
+    pub const Asia__Seoul: Tz = Tz("Asia/Seoul");
+    pub const America__New_York: Tz = Tz("America/New_York");
+    pub const America__Sao_Paulo: Tz = Tz("America/Sao_Paulo");
+    pub const Asia__Kolkata: Tz = Tz("Asia/Kolkata");
+    pub const Australia__Lord_Howe: Tz = Tz("Australia/Lord_Howe");
+    pub const Europe__Berlin: Tz = Tz("Europe/Berlin");
+
+    fn from_static(name: &'static str) -> Tz {
+        Tz(name)
+    }
+
+    fn intern(name: &str) -> &'static str {
+        static NAMES: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+        let mut names = NAMES.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(found) = names.get(name) {
+            return found;
+        }
+        let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+        names.insert(leaked);
+        leaked
+    }
+
+    /// The canonical IANA name.
+    pub fn name(self) -> &'static str {
+        self.0
+    }
+
+    /// The zone behind the name, for calendar arithmetic.
+    pub fn zone(self) -> TimeZone {
+        tz_db().get(self.0).unwrap_or(TimeZone::UTC)
+    }
+
+    /// Every IANA name in the bundled tzdata, in database order.
+    pub fn all() -> Vec<Tz> {
+        tz_db().available().map(|name| Tz::from_static(Tz::intern(name.as_str()))).collect()
+    }
+}
+
+impl std::fmt::Display for Tz {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::str::FromStr for Tz {
+    type Err = TzError;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        let zone = tz_db().get(name).map_err(|_| TzError)?;
+        let canonical = zone.iana_name().ok_or(TzError)?;
+        Ok(Tz(Tz::intern(canonical)))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TzError;
+
+impl std::fmt::Display for TzError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unknown time zone")
+    }
+}
+
+impl std::error::Error for TzError {}
+
+/// A strict RFC 3339 instant as epoch milliseconds.
+pub fn parse_rfc3339_ms(text: &str) -> Option<i64> {
+    text.parse::<Timestamp>().ok().map(Timestamp::as_millisecond)
+}
+
+/// An RFC 2822 date as epoch milliseconds.
+pub fn parse_rfc2822_ms(text: &str) -> Option<i64> {
+    let trimmed = text.trim();
+    let normalized =
+        if let Some(prefix) = trimmed.strip_suffix(" GMT").or_else(|| trimmed.strip_suffix(" UTC")) { format!("{prefix} +0000") } else { trimmed.to_owned() };
+    Timestamp::strptime("%a, %d %b %Y %H:%M:%S %z", normalized).ok().map(Timestamp::as_millisecond)
+}
 
 /// The largest magnitude of a valid JS time value.
 const MAX_TIME_MS: f64 = 8.64e15;
@@ -53,8 +146,23 @@ pub fn with_local_zone<R>(zone: Tz, run: impl FnOnce() -> R) -> R {
     result
 }
 
-fn instant(zone: Tz, ms: i64) -> Option<DateTime<Tz>> {
-    Some(zone.from_utc_datetime(&DateTime::from_timestamp_millis(ms)?.naive_utc()))
+/// Shifts `ms` by whole 400-year cycles into the range the calendar library holds.
+fn folded_ms(ms: i64) -> i64 {
+    let m = i128::from(ms);
+    let limit = i128::from(FAR_MS);
+    let cycles = (m.abs() - limit).div_euclid(i128::from(CYCLE_MS)) + 1;
+    (m - m.signum() * cycles * i128::from(CYCLE_MS)) as i64
+}
+
+fn offset_ms_of(zone: Tz, ts: Timestamp) -> i64 {
+    i64::from(zone.zone().to_offset(ts).seconds()) * 1000
+}
+
+fn offset_ms_at(zone: Tz, ms: i64) -> i64 {
+    match Timestamp::from_millisecond(ms) {
+        Ok(ts) => offset_ms_of(zone, ts),
+        Err(_) => Timestamp::from_millisecond(folded_ms(ms)).map_or(0, |ts| offset_ms_of(zone, ts)),
+    }
 }
 
 /// The local zone's offset from UTC at the instant `utc_ms`, in milliseconds, east positive
@@ -68,7 +176,7 @@ pub fn local_offset_ms_in(zone: Tz, utc_ms: f64) -> i64 {
     if !utc_ms.is_finite() {
         return 0;
     }
-    instant(zone, utc_ms.floor() as i64).map_or(0, |t| i64::from(t.offset().fix().local_minus_utc()) * 1000)
+    offset_ms_at(zone, utc_ms.floor() as i64)
 }
 
 /// Local calendar fields of an instant, as `Date#getFullYear` and friends read them.
@@ -96,17 +204,46 @@ pub fn local_fields_in(zone: Tz, utc_ms: f64) -> Option<LocalFields> {
     if !utc_ms.is_finite() || utc_ms.abs() > MAX_TIME_MS {
         return None;
     }
-    let t = instant(zone, utc_ms.floor() as i64)?;
+    let ms = utc_ms.floor() as i64;
+    if let Ok(ts) = Timestamp::from_millisecond(ms) {
+        let t = ts.to_zoned(zone.zone()).datetime();
+        return Some(LocalFields {
+            year: i32::from(t.year()),
+            month: t.month() as u32,
+            day: t.day() as u32,
+            hour: t.hour() as u32,
+            minute: t.minute() as u32,
+            second: t.second() as u32,
+            millisecond: t.millisecond() as u32,
+            weekday: t.weekday().to_sunday_zero_offset() as u32,
+        });
+    }
+    let local = i128::from(ms) + i128::from(offset_ms_at(zone, ms));
+    let days = local.div_euclid(i128::from(DAY_MS));
+    let clock = local.rem_euclid(i128::from(DAY_MS));
+    let (year, month, day) = civil_from_days(days);
     Some(LocalFields {
-        year: t.year(),
-        month: t.month(),
-        day: t.day(),
-        hour: t.hour(),
-        minute: t.minute(),
-        second: t.second(),
-        millisecond: t.timestamp_subsec_millis(),
-        weekday: t.weekday().num_days_from_sunday(),
+        year: year as i32,
+        month: month as u32,
+        day: day as u32,
+        hour: (clock / 3_600_000) as u32,
+        minute: (clock % 3_600_000 / 60_000) as u32,
+        second: (clock % 60_000 / 1000) as u32,
+        millisecond: (clock % 1000) as u32,
+        weekday: (days + 4).rem_euclid(7) as u32,
     })
+}
+
+fn civil_from_days(days: i128) -> (i128, i128, i128) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (yoe + era * 400 + i128::from(m <= 2), m, d)
 }
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -149,17 +286,16 @@ pub fn local_to_utc_ms(year: i64, month: i64, day: i64, hour: i64, minute: i64, 
 pub fn local_to_utc_ms_in(zone: Tz, dt: LocalDateTime) -> f64 {
     let LocalDateTime { year, month, day, hour, minute, second, ms } = dt;
     let wall = utc_to_ms(year, month, day, hour, minute, second, ms) as i64;
-    let Some(naive) = DateTime::from_timestamp_millis(wall).map(|t| t.naive_utc()) else {
-        // Beyond the calendar chrono represents (the last ~270k years): the rules repeat every
-        // 400 years, so the offset is read at the same point of the cycle inside the range.
-        let cycles = (wall.abs() - FAR_MS).div_euclid(CYCLE_MS) + 1;
-        let shifted = wall - wall.signum() * cycles * CYCLE_MS;
-        return time_clip((wall - local_offset_ms_in(zone, shifted as f64)) as f64);
+    let Some(civil) = Timestamp::from_millisecond(wall).ok().map(|t| t.to_zoned(TimeZone::UTC).datetime()) else {
+        // Beyond the calendar range: the rules repeat every 400 years, so the offset is read
+        // at the same point of the cycle inside the range.
+        return time_clip((wall - offset_ms_at(zone, folded_ms(wall))) as f64);
     };
-    let utc = match zone.from_local_datetime(&naive) {
-        chrono::LocalResult::Single(t) => t.timestamp_millis(),
-        chrono::LocalResult::Ambiguous(first, _) => first.timestamp_millis(),
-        chrono::LocalResult::None => {
+    let ambiguous = zone.zone().to_ambiguous_timestamp(civil);
+    let utc = match ambiguous.offset() {
+        AmbiguousOffset::Unambiguous { offset } => wall - i64::from(offset.seconds()) * 1000,
+        AmbiguousOffset::Fold { before, .. } => wall - i64::from(before.seconds()) * 1000,
+        AmbiguousOffset::Gap { .. } => {
             let before = local_offset_ms_in(zone, (wall - DAY_MS) as f64);
             wall - before
         }

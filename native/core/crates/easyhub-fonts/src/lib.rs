@@ -7,7 +7,7 @@
 //! * [`css_font`] parses the canvas `ctx.font` shorthand.
 //! * [`matching`] resolves a parsed font to faces the way Skia's paragraph does: exact family, CSS style matching,
 //!   one face per character from the family list.
-//! * [`shape`] shapes a run with rustybuzz (HarfBuzz's default features).
+//! * [`shape`] shapes a run with harfrust (HarfBuzz's default features).
 //! * [`measure`] answers `measureText`.
 //! * [`install`] downloads the Noto faces into the user font folder and registers them with the OS (`prepareOfficeFonts`).
 //! * [`provision`] finds the provisioned Noto faces and the Office-for-Mac faces and registers them in Node's order.

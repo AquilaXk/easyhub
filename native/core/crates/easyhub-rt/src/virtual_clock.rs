@@ -38,7 +38,7 @@
 //! A thread of its own reads the connection while commands run, so a closed connection or a malformed command ends the process at
 //! once, during an `advance` or a `wait` too. Every millisecond count on the wire is at most [`MAX_MS`] (2^53 - 1, JavaScript's
 //! largest exact integer), and the wall clock (wall-ms, then wall-ms + V) at most [`max_wall_ms`], the last millisecond every
-//! reader of it holds (chrono's `DateTime<Utc>`, this platform's `SystemTime`): a larger number, a `start` past it, or an
+//! reader of it holds (jiff's `Timestamp`, this platform's `SystemTime`): a larger number, a `start` past it, or an
 //! `advance` that would take wall-ms + V past it, ends the process, as do a wrong token, a non-loopback address and no settle
 //! within settle-ms: exit [`EXIT_CODE`], the cause on stderr.
 //!
@@ -396,14 +396,14 @@ pub fn system_now() -> SystemTime {
 }
 
 /// Whether every reader of the wall clock holds `ms` since the Unix epoch: the wire ([`MAX_MS`]), this platform's `SystemTime`
-/// ([`system_now`]) and chrono's `DateTime<Utc>` (`utc_now!`).
+/// ([`system_now`]) and jiff's `Timestamp` (`utc_now!`).
 fn wall_holds(ms: u64) -> bool {
     ms <= MAX_MS
         && UNIX_EPOCH.checked_add(Duration::from_millis(ms)).is_some()
-        && i64::try_from(ms).ok().and_then(chrono::DateTime::from_timestamp_millis).is_some()
+        && i64::try_from(ms).ok().and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok()).is_some()
 }
 
-/// The largest wall clock, in milliseconds since the Unix epoch, every reader holds: chrono's last instant (year 262142), or
+/// The largest wall clock, in milliseconds since the Unix epoch, every reader holds: jiff's last instant (year 9999), or
 /// sooner where this platform's `SystemTime` ends (Windows: year 30828).
 pub fn max_wall_ms() -> u64 {
     // `wall_holds` is true from 0 up to its bound and false past it.

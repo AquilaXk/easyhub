@@ -395,7 +395,7 @@ fn format_date(time: f64, zone_name: &str, locale: &str, now: i64, cached: bool)
     } else {
         display_name(z, canonical, locale, daylight, now)
     };
-    // The ICU data also supplies a consistent numeric fallback when chrono's
+    // The ICU data also supplies a consistent numeric fallback when the calendar's
     // supported year range or final transition horizon cannot represent V8.
     let local = seconds + offset;
     let days = local.div_euclid(DAY);

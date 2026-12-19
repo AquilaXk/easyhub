@@ -432,20 +432,20 @@ macro_rules! wall_clock {
     };
 }
 
-/// `chrono::Utc::now()` (the caller depends on `chrono`), on the replay's clock when one runs the process.
+/// `jiff::Timestamp::now()` (the caller depends on `jiff`), on the replay's clock when one runs the process.
 #[cfg(not(feature = "virtual-clock"))]
 #[macro_export]
 macro_rules! utc_now {
     () => {
-        ::chrono::Utc::now()
+        ::jiff::Timestamp::now()
     };
 }
 
-/// `chrono::Utc::now()` (the caller depends on `chrono`), on the replay's clock when one runs the process.
+/// `jiff::Timestamp::now()` (the caller depends on `jiff`), on the replay's clock when one runs the process.
 #[cfg(feature = "virtual-clock")]
 #[macro_export]
 macro_rules! utc_now {
     () => {
-        ::chrono::DateTime::<::chrono::Utc>::from($crate::virtual_clock::system_now())
+        ::jiff::Timestamp::try_from($crate::virtual_clock::system_now()).expect("the replay clock holds a jiff timestamp")
     };
 }

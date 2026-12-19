@@ -1,4 +1,4 @@
-//! Shaping with rustybuzz, a port of HarfBuzz, with HarfBuzz's default features (kern, liga, clig, ccmp, locl, mark,
+//! Shaping with harfrust, a port of HarfBuzz, with HarfBuzz's default features (kern, liga, clig, ccmp, locl, mark,
 //! mkmk, rlig, calt and the ones each script adds), which is what Skia's shaper asks for.
 //!
 //! Text is cut into runs of one script and one direction before it is shaped, as the paragraph shaper does: the
@@ -7,7 +7,12 @@
 
 use std::ops::Range;
 
-use rustybuzz::UnicodeBuffer;
+use harfrust::Buffer;
+use harfrust::Direction;
+use harfrust::Font;
+use harfrust::ShapeOptions;
+use harfrust::ShaperFont;
+use harfrust::Tag;
 use unicode_script::Script;
 use unicode_script::UnicodeScript;
 
@@ -85,33 +90,31 @@ pub fn runs(text: &str) -> Vec<Run> {
 }
 
 /// The shaping face of `face` with the variation coordinates applied (`(axis tag, value)`).
-pub fn hb_face<'a>(face: &'a Face, variations: &[(String, f32)]) -> Option<rustybuzz::Face<'a>> {
-    let mut shaping = rustybuzz::Face::from_slice(face.bytes()?, face.index())?;
-    let coordinates: Vec<rustybuzz::Variation> = variations
+pub fn hb_face(face: &Face, variations: &[(String, f32)]) -> Option<Font> {
+    let base = face.font()?;
+    let coordinates: Vec<(Tag, f32)> = variations
         .iter()
         .filter_map(|(tag, value)| {
             let bytes: [u8; 4] = tag.as_bytes().try_into().ok()?;
-            Some(rustybuzz::Variation { tag: rustybuzz::ttf_parser::Tag::from_bytes(&bytes), value: *value })
+            Some((Tag::new(&bytes), *value))
         })
         .collect();
-    if !coordinates.is_empty() {
-        shaping.set_variations(&coordinates);
-    }
-    Some(shaping)
+    if coordinates.is_empty() { Some(base.clone()) } else { Some(base.instance_builder().variations(coordinates).build()) }
 }
 
 /// Shapes one run (`text` is one script and one direction) and returns its glyphs in visual order, with clusters as
 /// byte offsets from `base`.
-pub fn shape_run(face: &rustybuzz::Face<'_>, text: &str, rtl: bool, base: usize) -> Vec<Glyph> {
-    let mut buffer = UnicodeBuffer::new();
+pub fn shape_run(face: &Font, text: &str, rtl: bool, base: usize) -> Vec<Glyph> {
+    let mut buffer = Buffer::new();
     buffer.push_str(text);
-    buffer.set_direction(if rtl { rustybuzz::Direction::RightToLeft } else { rustybuzz::Direction::LeftToRight });
+    buffer.set_direction(if rtl { Direction::RightToLeft } else { Direction::LeftToRight });
     buffer.guess_segment_properties();
-    let shaped = rustybuzz::shape(face, &[], buffer);
-    shaped
+    let shaper = ShaperFont::new(face);
+    let _ = harfrust::shape(&shaper, &mut buffer, ShapeOptions::new());
+    buffer
         .glyph_infos()
         .iter()
-        .zip(shaped.glyph_positions())
+        .zip(buffer.glyph_positions())
         .map(|(info, position)| Glyph {
             glyph_id: info.glyph_id as u16,
             cluster: base + info.cluster as usize,
@@ -124,7 +127,7 @@ pub fn shape_run(face: &rustybuzz::Face<'_>, text: &str, rtl: bool, base: usize)
 }
 
 /// Shapes `text` of one face run by run (script and direction), the glyphs of the runs in logical order.
-pub fn shape(face: &rustybuzz::Face<'_>, text: &str) -> Vec<Glyph> {
+pub fn shape(face: &Font, text: &str) -> Vec<Glyph> {
     runs(text).into_iter().flat_map(|run| shape_run(face, &text[run.range.clone()], run.rtl, run.range.start)).collect()
 }
 

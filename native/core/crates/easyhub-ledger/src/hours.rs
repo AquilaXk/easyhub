@@ -1,7 +1,6 @@
 //! The 24-hour view's hourly series (`usage-stats-hours.mjs`). Only retained timestamps
 //! establish an hour; legacy day totals stay in one unallocated bucket.
 
-use chrono::Timelike;
 use serde_json::Map;
 use serde_json::Value;
 

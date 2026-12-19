@@ -88,7 +88,7 @@ fn normalize_expires_at_ms(value: Option<&Value>) -> f64 {
         && easyhub_js::string_to_number(js_trim(text)).is_nan()
         && !js_trim(text).is_empty()
     {
-        return chrono::DateTime::parse_from_rfc3339(js_trim(text)).map_or(0.0, |at| at.timestamp_millis() as f64);
+        return easyhub_js::time::parse_rfc3339_ms(js_trim(text)).map_or(0.0, |ms| ms as f64);
     }
     let number = if truthy(Some(value)) { to_number(value) } else { 0.0 };
     if !number.is_finite() || number <= 0.0 {

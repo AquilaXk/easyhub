@@ -14,7 +14,6 @@ use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::time::Duration;
 
-use chrono::DateTime;
 use easyhub_js::slice_utf16;
 use serde_json::Map;
 use serde_json::Value;
@@ -235,7 +234,7 @@ fn url_with(base: &str, pairs: &[(&str, String)]) -> String {
 
 /// `ymd`: the UTC day of a millisecond time.
 fn ymd(ms: i64) -> String {
-    DateTime::from_timestamp_millis(ms).map_or_else(String::new, |d| d.format("%Y-%m-%d").to_string())
+    jiff::Timestamp::from_millisecond(ms).map_or_else(|_| String::new(), |d| d.strftime("%Y-%m-%d").to_string())
 }
 
 fn auth_headers(key: &str, extra: Vec<(&str, &str)>) -> Vec<(String, String)> {
@@ -765,8 +764,8 @@ impl ApiUsageService {
         if keys.is_empty() {
             return Ok(Some(self.unavailable_message("anthropic", "Set ANTHROPIC_ADMIN_API_KEY for usage/cost report")));
         }
-        let start =
-            DateTime::from_timestamp_millis(self.now() - USAGE_LOOKBACK_MS).map_or_else(String::new, |d| d.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
+        let start = jiff::Timestamp::from_millisecond(self.now() - USAGE_LOOKBACK_MS)
+            .map_or_else(|_| String::new(), |d| d.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
         let url = url_with(
             "https://api.anthropic.com/v1/organizations/cost_report",
             &[("starting_at", start), ("bucket_width", "1d".into()), ("limit", "31".into())],

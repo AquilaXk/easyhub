@@ -87,7 +87,8 @@ async fn existing_file_webhook_routes_signed_deliveries_without_displacing_datab
     );
     store.upsert(&EndpointRecord { name: "db".into(), secret: Some("db-key".into()), ..Default::default() }).await.unwrap();
     let schedules = Arc::new(StateScheduleStore::new(state, clock.clone()));
-    let routines = RoutineRuntime::new(Arc::new(HomeTurns::default()), Arc::new(StoreRoutineRecords::new(schedules, store.clone())), clock, chrono_tz::UTC);
+    let routines =
+        RoutineRuntime::new(Arc::new(HomeTurns::default()), Arc::new(StoreRoutineRecords::new(schedules, store.clone())), clock, easyhub_js::time::Tz::UTC);
     let work = RunningWork::default();
     let service = WebhookService::new(
         store.clone(),

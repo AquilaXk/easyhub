@@ -206,7 +206,7 @@ impl Real {
             // Settings → General → Sessions (`startSessionRetentionSchedule`, desktop-service.ts:1128): its own record over the same config; a pass every interval while this PC is idle.
             let record = Arc::new(easyhub_core_session::session::thread_settings::ConfigArchiveRetention::new(
                 self.config.clone(),
-                Arc::new(|| easyhub_rt::utc_now!().timestamp_millis()),
+                Arc::new(|| easyhub_rt::utc_now!().as_millisecond()),
             ));
             let log: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|line| easyhub_rt::node_stderr!("{line}"));
             let auto = easyhub_core_session::session::auto_retention::DirectoryAutoRetention::new(

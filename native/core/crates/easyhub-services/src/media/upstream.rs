@@ -10,6 +10,9 @@ use base64::Engine as _;
 use base64::alphabet;
 use base64::engine::general_purpose::{GeneralPurpose, NO_PAD};
 use easyhub_js::{js_trim, slice_utf16, to_number, value_to_string};
+use jiff::Timestamp;
+use jiff::civil::DateTime as LocalDateTime;
+use jiff::tz::TimeZone;
 use regex::Regex;
 use serde_json::Value;
 
@@ -130,21 +133,23 @@ fn delay_label(value: &Value) -> Option<String> {
     }
 }
 
-fn parse_http_date(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+fn parse_http_date(raw: &str) -> Option<Timestamp> {
     let trimmed = js_trim(raw);
     if trimmed.is_empty() {
         return None;
     }
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(trimmed) {
-        return Some(dt.with_timezone(&chrono::Utc));
+    if let Some(ms) = easyhub_js::time::parse_rfc2822_ms(trimmed) {
+        return Timestamp::from_millisecond(ms).ok();
     }
-    if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(trimmed, "%A, %d-%b-%y %H:%M:%S GMT") {
-        return Some(ndt.and_utc());
+    if let Some(body) = trimmed.strip_suffix(" GMT")
+        && let Ok(dt) = LocalDateTime::strptime("%A, %d-%b-%y %H:%M:%S", body)
+    {
+        return dt.to_zoned(TimeZone::UTC).ok().map(|z| z.timestamp());
     }
-    chrono::NaiveDateTime::parse_from_str(trimmed, "%a %b %e %H:%M:%S %Y").ok().map(|ndt| ndt.and_utc())
+    LocalDateTime::strptime("%a %b %e %H:%M:%S %Y", trimmed).ok().and_then(|dt| dt.to_zoned(TimeZone::UTC).ok()).map(|z| z.timestamp())
 }
 
-fn header_retry_after_at(headers: &Headers<'_>, now: chrono::DateTime<chrono::Utc>) -> (Option<String>, Option<chrono::DateTime<chrono::Utc>>) {
+fn header_retry_after_at(headers: &Headers<'_>, now: Timestamp) -> (Option<String>, Option<Timestamp>) {
     let ms_raw = headers.get("retry-after-ms");
     if !ms_raw.is_empty() {
         let ms = easyhub_js::string_to_number(&ms_raw);
@@ -159,9 +164,9 @@ fn header_retry_after_at(headers: &Headers<'_>, now: chrono::DateTime<chrono::Ut
             return (format_delay_ms((secs * 1000.0).ceil() as u64), None);
         }
         if let Some(target) = parse_http_date(&secs_raw) {
-            let delta_ms = target.signed_duration_since(now).num_milliseconds();
+            let delta_ms = now.duration_until(target).as_millis();
             if delta_ms > 0 {
-                return (format_delay_ms(delta_ms as u64), Some(target));
+                return (format_delay_ms(u64::try_from(delta_ms).unwrap_or(u64::MAX)), Some(target));
             }
         }
     }
@@ -170,14 +175,14 @@ fn header_retry_after_at(headers: &Headers<'_>, now: chrono::DateTime<chrono::Ut
 
 #[cfg(test)]
 fn header_delay_label(headers: &Headers<'_>) -> Option<String> {
-    header_retry_after_at(headers, chrono::Utc::now()).0
+    header_retry_after_at(headers, Timestamp::now()).0
 }
 
 impl GoogleErrorMeta {
-    fn set_reset_at(&mut self, dt: chrono::DateTime<chrono::Utc>) {
+    fn set_reset_at(&mut self, dt: Timestamp) {
         if self.reset_at_ts.is_none() {
-            self.reset_at_ts = Some(dt.timestamp());
-            self.reset_at_iso = Some(dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+            self.reset_at_ts = Some(dt.as_second());
+            self.reset_at_iso = Some(dt.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
         }
     }
 }
@@ -247,8 +252,8 @@ fn parse_google_error_meta(text: &str, detail: &str, headers: &Headers<'_>) -> G
                 if let Some(stamp_str) = metadata.get("quotaResetTimeStamp").and_then(Value::as_str) {
                     meta.quota_hint = true;
                     meta.has_structured_quota = true;
-                    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(js_trim(stamp_str)) {
-                        meta.set_reset_at(dt.with_timezone(&chrono::Utc));
+                    if let Ok(dt) = js_trim(stamp_str).parse::<Timestamp>() {
+                        meta.set_reset_at(dt);
                     }
                 }
             }
@@ -262,7 +267,7 @@ fn parse_google_error_meta(text: &str, detail: &str, headers: &Headers<'_>) -> G
         meta.delay = delay_label(&Value::String(raw.as_str().to_owned()));
     }
     if meta.delay.is_none() || meta.reset_at_ts.is_none() {
-        let (hdr_delay, hdr_reset) = header_retry_after_at(headers, chrono::Utc::now());
+        let (hdr_delay, hdr_reset) = header_retry_after_at(headers, Timestamp::now());
         if meta.delay.is_none() {
             meta.delay = hdr_delay;
         }
@@ -445,8 +450,8 @@ pub fn usage_limit_from_response(status: u16, text: &str, headers: &Headers<'_>)
 }
 
 fn format_reset_at(seconds: i64) -> String {
-    let at = chrono::DateTime::from_timestamp(seconds, 0).unwrap_or_default();
-    format!("{} UTC", at.format("%Y-%m-%d %H:%M"))
+    let at = Timestamp::from_second(seconds).unwrap_or_else(|_| Timestamp::UNIX_EPOCH);
+    format!("{} UTC", at.strftime("%Y-%m-%d %H:%M"))
 }
 
 /// The error a lane throws when the subscription's usage window is exhausted, and when it resets.
@@ -454,7 +459,7 @@ pub fn usage_limit_error(label: &str, limit: &UsageLimit) -> (LaneError, Option<
     static IMAGE: LazyLock<Regex> = LazyLock::new(|| rx(r"(?i)image"));
     let what = if IMAGE.is_match(&limit.limit_id) { "image generation usage limit reached" } else { "usage limit reached" };
     let when = limit.resets_at.map_or_else(|| "try again after the usage window resets".to_owned(), |at| format!("resets {}", format_reset_at(at)));
-    let resets = limit.resets_at.map(|at| chrono::DateTime::from_timestamp(at, 0).unwrap_or_default().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    let resets = limit.resets_at.map(|at| Timestamp::from_second(at).unwrap_or_else(|_| Timestamp::UNIX_EPOCH).strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
     (media_error(format!("{label}: {what} — {when}"), "MEDIA_USAGE_LIMIT", 429), resets)
 }
 
@@ -523,7 +528,6 @@ pub fn gemini_media_download_url(input: &Value) -> Result<String, LaneError> {
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeZone as _;
     use serde_json::json;
 
     use super::{Headers, delay_label, header_delay_label, header_retry_after_at, parse_google_error_meta, reason};
@@ -543,12 +547,12 @@ mod tests {
 
     #[test]
     fn header_retry_after_parses_rfc7231_http_dates() {
-        let now = chrono::Utc.with_ymd_and_hms(2026, 11, 26, 5, 0, 0).unwrap();
+        let now: jiff::Timestamp = "2026-11-26T05:00:00Z".parse().unwrap();
 
         let imf = [("Retry-After".to_owned(), "Thu, 26 Nov 2026 05:02:30 GMT".to_owned())];
         let (delay, target) = header_retry_after_at(&Headers(&imf), now);
         assert_eq!(delay.as_deref(), Some("2m30s"));
-        assert_eq!(target.map(|dt| dt.to_rfc3339()), Some("2026-11-26T05:02:30+00:00".to_owned()));
+        assert_eq!(target.map(|dt| dt.to_string()), Some("2026-11-26T05:02:30Z".to_owned()));
 
         let rfc850 = [("Retry-After".to_owned(), "Thursday, 26-Nov-26 05:01:00 GMT".to_owned())];
         assert_eq!(header_retry_after_at(&Headers(&rfc850), now).0.as_deref(), Some("1m"));
@@ -560,7 +564,7 @@ mod tests {
         assert_eq!(header_retry_after_at(&Headers(&past), now), (None, None));
         assert_eq!(header_delay_label(&Headers(&past)), None);
 
-        let future = (chrono::Utc::now() + chrono::Duration::seconds(120)).format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        let future = (jiff::Timestamp::now() + jiff::SignedDuration::from_secs(120)).strftime("%a, %d %b %Y %H:%M:%S GMT").to_string();
         let live = [("Retry-After".to_owned(), future)];
         assert!(header_delay_label(&Headers(&live)).is_some());
     }

@@ -309,9 +309,9 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use chrono::{DateTime, Utc};
-    use chrono_tz::Tz;
+    use easyhub_js::time::Tz;
     use easyhub_rt::testing::tokens;
+    use jiff::Timestamp as Ts;
 
     use super::*;
     use crate::channels::running::RunningWork;
@@ -319,7 +319,7 @@ mod tests {
     use crate::scheduler::{Scheduler, StateScheduleStore};
     use crate::webhooks::records::{EndpointRecords, StateWebhookStore};
 
-    fn at(s: &str) -> DateTime<Utc> {
+    fn at(s: &str) -> Ts {
         s.parse().unwrap()
     }
 
@@ -546,9 +546,9 @@ mod tests {
         }
     }
 
-    struct At(Mutex<DateTime<Utc>>);
+    struct At(Mutex<Ts>);
     impl Clock for At {
-        fn now(&self) -> DateTime<Utc> {
+        fn now(&self) -> Ts {
             *self.0.lock().unwrap()
         }
     }

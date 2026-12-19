@@ -104,16 +104,16 @@ fn window_id_shape(id: &str) -> bool {
 
 /// `Date.parse` of the forms a policy writes: RFC 3339, or a date with an optional time and no zone (read as UTC).
 fn parse_instant(text: &str) -> Option<f64> {
-    if let Ok(at) = chrono::DateTime::parse_from_rfc3339(text) {
-        return Some(at.timestamp_millis() as f64);
+    if let Some(at) = easyhub_js::time::parse_rfc3339_ms(text) {
+        return Some(at as f64);
     }
     for format in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M"] {
-        if let Ok(at) = chrono::NaiveDateTime::parse_from_str(text, format) {
-            return Some(at.and_utc().timestamp_millis() as f64);
+        if let Ok(at) = jiff::civil::DateTime::strptime(format, text) {
+            return Some(at.to_zoned(jiff::tz::TimeZone::UTC).ok()?.timestamp().as_millisecond() as f64);
         }
     }
-    let day = chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?;
-    Some(day.and_hms_opt(0, 0, 0)?.and_utc().timestamp_millis() as f64)
+    let day = text.parse::<jiff::civil::Date>().ok()?;
+    Some(day.at(0, 0, 0, 0).to_zoned(jiff::tz::TimeZone::UTC).ok()?.timestamp().as_millisecond() as f64)
 }
 
 /// A version 1 policy: the exact public actions, windows (by id and owning process) and launch targets a session may use, and when it
@@ -452,7 +452,7 @@ mod tests {
     const NOW: f64 = 1_800_000_000_000.0;
 
     fn expires(offset_ms: f64) -> String {
-        chrono::DateTime::from_timestamp_millis((NOW + offset_ms) as i64).unwrap().to_rfc3339()
+        jiff::Timestamp::from_millisecond((NOW + offset_ms) as i64).unwrap().to_string()
     }
 
     fn policy(extra: Value) -> Value {

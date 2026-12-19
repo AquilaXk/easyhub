@@ -2,21 +2,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
-use chrono_tz::Tz;
+use easyhub_js::time::Tz;
+use jiff::SignedDuration;
 use tokio::sync::Notify;
 
 use super::store::Ts;
 use super::*;
 use crate::channels::running::RunningWork;
 
-fn at(s: &str) -> DateTime<Utc> {
+fn at(s: &str) -> Ts {
     s.parse().unwrap()
 }
 
-struct FixedClock(Mutex<DateTime<Utc>>);
+struct FixedClock(Mutex<Ts>);
 impl Clock for FixedClock {
-    fn now(&self) -> DateTime<Utc> {
+    fn now(&self) -> Ts {
         *self.0.lock().unwrap()
     }
 }
@@ -175,7 +175,7 @@ async fn failures_count_and_pause_the_schedule_at_the_limit() {
     let f = fixture(vec![cron_row("daily")], Script::default());
     *f.runner.fail.lock().unwrap() = true;
     for day in 1..=5 {
-        f.sched.fire_cron_slot("daily", at("2025-01-01T09:00:00Z") + Duration::days(day)).await;
+        f.sched.fire_cron_slot("daily", at("2025-01-01T09:00:00Z") + SignedDuration::from_secs(i64::from(day) * 86_400)).await;
     }
     let row = f.store.get("daily").await.unwrap().unwrap();
     assert_eq!(row.consecutive_failures, 5);
@@ -335,12 +335,12 @@ impl ScheduleRunner for PromptLog {
 
 /// Time that follows tokio's (pausable) clock.
 struct TokioClock {
-    base: DateTime<Utc>,
+    base: Ts,
     start: tokio::time::Instant,
 }
 impl Clock for TokioClock {
-    fn now(&self) -> DateTime<Utc> {
-        self.base + Duration::from_std(self.start.elapsed()).unwrap()
+    fn now(&self) -> Ts {
+        self.base + SignedDuration::try_from(self.start.elapsed()).unwrap()
     }
 }
 #[tokio::test(start_paused = true)]
@@ -355,22 +355,22 @@ async fn armed_cron_fires_on_time() {
 }
 /// Tokio time plus a settable jump, like a suspend or a forward clock change.
 struct JumpClock {
-    base: DateTime<Utc>,
+    base: Ts,
     start: tokio::time::Instant,
-    jump: Mutex<Duration>,
+    jump: Mutex<SignedDuration>,
 }
 impl Clock for JumpClock {
-    fn now(&self) -> DateTime<Utc> {
-        self.base + Duration::from_std(self.start.elapsed()).unwrap() + *self.jump.lock().unwrap()
+    fn now(&self) -> Ts {
+        self.base + SignedDuration::try_from(self.start.elapsed()).unwrap() + *self.jump.lock().unwrap()
     }
 }
 #[tokio::test(start_paused = true)]
 async fn slots_missed_by_a_clock_jump_are_not_replayed() {
-    let clock = Arc::new(JumpClock { base: at("2025-01-01T08:59:00Z"), start: tokio::time::Instant::now(), jump: Mutex::new(Duration::zero()) });
+    let clock = Arc::new(JumpClock { base: at("2025-01-01T08:59:00Z"), start: tokio::time::Instant::now(), jump: Mutex::new(SignedDuration::ZERO) });
     let f = fixture_clock(vec![cron_row("daily")], Script::default(), clock.clone());
     f.sched.start();
     tokio::task::yield_now().await; // the job is now waiting for the 09:00 slot
-    *clock.jump.lock().unwrap() = Duration::days(2) + Duration::minutes(30);
+    *clock.jump.lock().unwrap() = SignedDuration::from_hours(48) + SignedDuration::from_mins(30);
     easyhub_rt::time::sleep(std::time::Duration::from_secs(61)).await;
     for _ in 0..10 {
         tokio::task::yield_now().await;
@@ -388,14 +388,14 @@ async fn slots_missed_by_a_clock_jump_are_not_replayed() {
 /// time, and the shown next fire is never left on a slot that has passed.
 #[tokio::test(start_paused = true)]
 async fn a_clock_corrected_during_the_wait_for_a_slot_still_fires_it_on_time() {
-    let clock = Arc::new(JumpClock { base: at("2025-01-01T09:00:30Z"), start: tokio::time::Instant::now(), jump: Mutex::new(Duration::zero()) });
+    let clock = Arc::new(JumpClock { base: at("2025-01-01T09:00:30Z"), start: tokio::time::Instant::now(), jump: Mutex::new(SignedDuration::ZERO) });
     let f = fixture_clock(vec![cron_row("daily")], Script::default(), clock.clone());
     f.sched.start();
     easyhub_rt::time::sleep(std::time::Duration::from_secs(12 * 3600)).await;
-    *clock.jump.lock().unwrap() = Duration::milliseconds(2_400);
+    *clock.jump.lock().unwrap() = SignedDuration::from_millis(2_400);
     // The slot of Jan 2 comes 2.4 s sooner than the wait that was begun for it ends.
-    let before_slot = at("2025-01-02T09:00:00Z") - clock.now();
-    easyhub_rt::time::sleep(before_slot.to_std().unwrap() + std::time::Duration::from_millis(500)).await;
+    let before_slot = clock.now().duration_until(at("2025-01-02T09:00:00Z"));
+    easyhub_rt::time::sleep(std::time::Duration::try_from(before_slot).unwrap() + std::time::Duration::from_millis(500)).await;
     f.runner.started.notified().await;
     assert_eq!(f.runner.runs.load(Ordering::SeqCst), 1);
     assert_eq!(f.sched.status()[0].next_fire.as_deref(), Some("2025-01-03T09:00:00.000Z"));
@@ -408,12 +408,12 @@ async fn a_slow_write_after_a_missed_slot_does_not_cost_the_next_slot() {
     let row = cron_row("daily");
     let store = Arc::new(OneShotStore { inner: MemoryScheduleStore::with([row.clone()]), next_fire_ack: Some(StampGate::default()), fail_success: false });
     let runner = Arc::new(Script::default());
-    let clock = Arc::new(JumpClock { base: at("2025-01-01T08:59:00Z"), start: tokio::time::Instant::now(), jump: Mutex::new(Duration::zero()) });
+    let clock = Arc::new(JumpClock { base: at("2025-01-01T08:59:00Z"), start: tokio::time::Instant::now(), jump: Mutex::new(SignedDuration::ZERO) });
     let sched = Scheduler::new(store.clone(), runner.clone(), clock.clone(), RunningWork::new(), Tz::UTC, vec![row]);
     sched.start();
     tokio::task::yield_now().await;
     // The PC was away for a day: the beat wakes 45 s before the slot of Jan 2, with that of Jan 1 missed.
-    *clock.jump.lock().unwrap() = Duration::days(1) - Duration::seconds(45);
+    *clock.jump.lock().unwrap() = SignedDuration::from_hours(24) - SignedDuration::from_secs(45);
     tokio::time::timeout(std::time::Duration::from_secs(120), runner.started.notified())
         .await
         .expect("the slot of Jan 2 runs while the write is unacknowledged");

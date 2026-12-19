@@ -466,7 +466,7 @@ pub(super) fn claim_backup_dir(lane: &InLane<DurabilityIo>, data_dir: &Path, now
     let parent = data_dir.join("backups");
     easyhub_statefile::create_dir_all(lane, &parent)
         .map_err(|error| ConfigError::Publish(easyhub_statefile::PublishFailure { step: easyhub_statefile::Step::Mkdir(parent.clone()), error }))?;
-    let stamp = chrono::DateTime::from_timestamp_millis(now_ms).map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)).unwrap_or_default();
+    let stamp = jiff::Timestamp::from_millisecond(now_ms).map_or_else(|_| String::new(), |at| at.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
     let stem = format!("defaults-separation-{}", stamp.replace([':', '.'], "-"));
     claim_dir(lane, &parent, &stem)
 }

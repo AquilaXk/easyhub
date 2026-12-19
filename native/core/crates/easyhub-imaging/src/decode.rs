@@ -306,7 +306,8 @@ pub fn rasterize_svg(bytes: &[u8], pixel_limit: u64, fit: Option<(u32, u32)>) ->
     let options = svg_options();
     let text = crate::svg_limits::document_text(bytes)?;
     let document = crate::svg_limits::parse(&text)?;
-    let tree = usvg::Tree::from_xmltree(&document, &options).map_err(|_| corrupt(Format::Svg, Stage::Header))?;
+    let resolvers = svg_resolvers();
+    let tree = usvg::Tree::from_xmltree(&document, &options, &resolvers).map_err(|_| corrupt(Format::Svg, Stage::Header))?;
     let size = tree.size().to_int_size();
     let (declared_width, declared_height) = (size.width(), size.height());
     let (width, height) = match fit {
@@ -325,23 +326,22 @@ pub fn rasterize_svg(bytes: &[u8], pixel_limit: u64, fit: Option<(u32, u32)>) ->
 
 /// usvg options at sharp's 72 DPI over the process-wide system font database; an SVG buffer has no base URL, so no
 /// external image reference resolves (embedded data images are still read by usvg).
-fn svg_options() -> resvg::usvg::Options<'static> {
+fn svg_options() -> resvg::usvg::Options {
+    resvg::usvg::Options { dpi: 72.0, ..resvg::usvg::Options::default() }
+}
+
+fn svg_resolvers() -> resvg::usvg::Resolvers<'static> {
     use resvg::usvg;
-    use std::sync::{Arc, OnceLock};
-    static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
-    let fonts = FONTS
-        .get_or_init(|| {
+    use std::sync::OnceLock;
+    static FONTS: OnceLock<usvg::FontdbResolver> = OnceLock::new();
+    let font = FONTS.get_or_init(|| {
+        usvg::FontdbResolver::new(|| {
             let mut fonts = usvg::fontdb::Database::new();
             fonts.load_system_fonts();
-            Arc::new(fonts)
+            fonts
         })
-        .clone();
-    usvg::Options {
-        dpi: 72.0,
-        fontdb: fonts,
-        image_href_resolver: usvg::ImageHrefResolver { resolve_string: Box::new(|_, _| None), ..usvg::ImageHrefResolver::default() },
-        ..usvg::Options::default()
-    }
+    });
+    usvg::Resolvers { image_href: usvg::ImageHrefResolver { resolve_string: Box::new(|_, _, _| None), ..usvg::ImageHrefResolver::default() }, font }
 }
 
 /// The pixmap as straight-alpha RGBA: the premultiplied byte over the alpha, truncated, which is what libvips writes

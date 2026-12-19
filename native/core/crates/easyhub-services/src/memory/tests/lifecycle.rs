@@ -24,7 +24,7 @@ fn memory_holding_claims(db: &Db, dir: &std::path::Path) -> (Arc<LocalMemory>, t
     let lane = easyhub_rt::testing::tokens().durability_io;
     let recall = Recall::new(RecallDeps {
         db: db.clone(),
-        clock: Arc::new(|| Clock { now_ms: 1_700_000_000_000, zone: chrono_tz::UTC }),
+        clock: Arc::new(|| Clock { now_ms: 1_700_000_000_000, zone: easyhub_js::time::Tz::UTC }),
         embedder: None,
         session_cwd: None,
         lane,
@@ -318,7 +318,7 @@ async fn scoped_operations_are_cut_mid_statement_and_refused_after_the_stop() {
 async fn a_close_waits_for_a_feed_batch_taken_before_its_delivery_and_writes_both_tables() {
     let pg = TestPg::start().await;
     let db = Arc::new(pg.db(Schema::Memory).await);
-    let now = chrono::Utc::now().timestamp_millis();
+    let now = jiff::Timestamp::now().as_millisecond();
     let store = crate::memory::trace::TraceStore::open(db.clone(), true, 0, now).await.expect("the store opens").expect("tracing is on");
     let (entered_tx, mut entered) = tokio::sync::mpsc::unbounded_channel();
     let release = Arc::new(tokio::sync::Semaphore::new(0));

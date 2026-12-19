@@ -5,7 +5,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use chrono::SecondsFormat;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
@@ -22,7 +21,7 @@ use easyhub_js::js_trim;
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 pub fn system_clock() -> Clock {
-    Arc::new(|| chrono::Utc::now().timestamp_millis())
+    Arc::new(|| jiff::Timestamp::now().as_millisecond())
 }
 
 /// What the session reports at `thread.started`.
@@ -124,7 +123,7 @@ pub struct Lifecycle {
 }
 
 fn iso(ms: i64) -> String {
-    chrono::DateTime::from_timestamp_millis(ms).expect("a millisecond clock value is a date").to_rfc3339_opts(SecondsFormat::Millis, true)
+    jiff::Timestamp::from_millisecond(ms).expect("a millisecond clock value is a date").strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
 
 fn count(value: u64) -> Value {

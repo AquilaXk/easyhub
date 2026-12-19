@@ -89,7 +89,7 @@ async fn the_status_counts_roots_raw_rows_categories_core_memory_and_the_age_of_
     let lane = easyhub_rt::testing::tokens().durability_io;
     let recall = Recall::new(RecallDeps {
         db: db.clone(),
-        clock: Arc::new(move || Clock { now_ms: NOW, zone: chrono_tz::UTC }),
+        clock: Arc::new(move || Clock { now_ms: NOW, zone: easyhub_js::time::Tz::UTC }),
         embedder: None,
         session_cwd: None,
         lane,

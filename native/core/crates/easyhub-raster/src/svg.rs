@@ -70,14 +70,21 @@ pub struct SvgMetadata {
 /// The faces SVG text is drawn with: a registry loaded into usvg's font database.
 #[derive(Clone)]
 pub struct SvgFonts {
-    database: Arc<fontdb::Database>,
+    resolver: Arc<usvg::FontdbResolver>,
     default_family: Option<String>,
+    #[cfg(test)]
+    database: Arc<fontdb::Database>,
 }
 
 impl SvgFonts {
     /// No faces: SVG text draws nothing.
     pub fn none() -> Self {
-        Self { database: Arc::new(fontdb::Database::new()), default_family: None }
+        Self {
+            resolver: Arc::new(usvg::FontdbResolver::default()),
+            default_family: None,
+            #[cfg(test)]
+            database: Arc::new(fontdb::Database::new()),
+        }
     }
 
     /// Every face of `registry` that can be read, under the family name it is registered under (a registry alias is not a name here). A face that cannot
@@ -89,7 +96,15 @@ impl SvgFonts {
         if let Some(default) = &default_family {
             route_unregistered_generics(&mut database, registry, default);
         }
-        Self { database: Arc::new(database), default_family }
+        let database = Arc::new(database);
+        #[cfg(test)]
+        let kept = Arc::clone(&database);
+        Self {
+            resolver: Arc::new(usvg::FontdbResolver::new(move || database)),
+            default_family,
+            #[cfg(test)]
+            database: kept,
+        }
     }
 }
 
@@ -305,16 +320,16 @@ impl Document {
         let blank = root.attribute("viewBox").is_some_and(|text| view_box_without_area(text));
         match extent(&root, density)? {
             Extent::Declared => {
-                let tree = build(&document, &options)?;
+                let tree = build(&document, &options, &fonts.resolver)?;
                 let size = tree.size();
                 Ok(Self { width: f64::from(size.width()), height: f64::from(size.height()), tree, ink: None, blank, smooth: None })
             }
             Extent::Derived { width, height, rewrite } => {
                 let tree = if rewrite {
                     let text = with_size(text, &root, width, height);
-                    build(&parse(&text)?, &options)?
+                    build(&parse(&text)?, &options, &fonts.resolver)?
                 } else {
-                    build(&document, &options)?
+                    build(&document, &options, &fonts.resolver)?
                 };
                 Ok(Self { tree, width, height, ink: None, blank, smooth: None })
             }
@@ -322,13 +337,13 @@ impl Document {
                 // A side that is negative or a percentage is no size here and usvg refuses it: the page is the ink without it.
                 let stripped;
                 let tree = if unusable.is_empty() {
-                    build(&document, &options)?
+                    build(&document, &options, &fonts.resolver)?
                 } else {
                     stripped = without_attributes(text, &root, &unusable);
-                    build(&parse(&stripped)?, &options)?
+                    build(&parse(&stripped)?, &options, &fonts.resolver)?
                 };
                 let ink = tree.root().abs_stroke_bounding_box();
-                let (width, height) = (f64::from(ink.width()), f64::from(ink.height()));
+                let (width, height) = ink.map_or((0.0, 0.0), |ink| (f64::from(ink.width()), f64::from(ink.height())));
                 if width <= 0.0 || height <= 0.0 {
                     return Err(bad_dimensions());
                 }
@@ -506,16 +521,19 @@ fn unit_region(node: &usvg::Node, scale: f64, left: f64, top: f64, width: usize,
         // The box usvg keeps for an image is moved a second time by the placement of the image: the box is the image rectangle at its
         // absolute transform.
         usvg::Node::Image(image) => {
-            image.size().to_rect(0.0, 0.0).and_then(|rect| rect.transform(image.abs_transform())).unwrap_or_else(|| node.abs_stroke_bounding_box())
+            image.size().to_rect(0.0, 0.0).and_then(|rect| rect.transform(image.abs_transform())).or_else(|| node.abs_stroke_bounding_box())
         }
         _ => node.abs_stroke_bounding_box(),
     };
-    let (mut min_x, mut min_y, mut max_x, mut max_y) =
-        (f64::from(stroke.left()), f64::from(stroke.top()), f64::from(stroke.right()), f64::from(stroke.bottom()));
+    let mut extent = stroke.map(|rect| (f64::from(rect.left()), f64::from(rect.top()), f64::from(rect.right()), f64::from(rect.bottom())));
     if let (Some(bbox), false) = (layer, matches!(node, usvg::Node::Image(_))) {
-        (min_x, min_y) = (min_x.min(f64::from(bbox.left())), min_y.min(f64::from(bbox.top())));
-        (max_x, max_y) = (max_x.max(f64::from(bbox.right())), max_y.max(f64::from(bbox.bottom())));
+        let bbox = (f64::from(bbox.left()), f64::from(bbox.top()), f64::from(bbox.right()), f64::from(bbox.bottom()));
+        extent = Some(match extent {
+            Some((min_x, min_y, max_x, max_y)) => (min_x.min(bbox.0), min_y.min(bbox.1), max_x.max(bbox.2), max_y.max(bbox.3)),
+            None => bbox,
+        });
     }
+    let Some((min_x, min_y, max_x, max_y)) = extent else { return None };
     let x0 = ((min_x * scale + left).floor() as i64 - 2).max(0);
     let y0 = ((min_y * scale + top).floor() as i64 - 2).max(0);
     let x1 = ((max_x * scale + left).ceil() as i64 + 2).min(width as i64);
@@ -583,6 +601,7 @@ fn paint_of(paint: &usvg::Paint, opacity: usvg::Opacity, anti_alias: bool) -> Op
             let (stops, mode) = stops_of(gradient);
             made.shader = tiny_skia::RadialGradient::new(
                 (gradient.fx(), gradient.fy()).into(),
+                0.0,
                 (gradient.cx(), gradient.cy()).into(),
                 gradient.r().get(),
                 stops,
@@ -1175,15 +1194,8 @@ fn mean_of_blocks(big: &[tiny_skia::PremultipliedColorU8], width: usize, height:
     out
 }
 
-fn options(fonts: &SvgFonts, density: f64, rendering: usvg::ImageRendering) -> usvg::Options<'static> {
-    let mut options = usvg::Options {
-        dpi: density as f32,
-        image_rendering: rendering,
-        fontdb: Arc::clone(&fonts.database),
-        // A buffer has no base URL: relative links are not followed; `data:` images are.
-        image_href_resolver: usvg::ImageHrefResolver { resolve_string: Box::new(|_, _| None), ..usvg::ImageHrefResolver::default() },
-        ..usvg::Options::default()
-    };
+fn options(fonts: &SvgFonts, density: f64, rendering: usvg::ImageRendering) -> usvg::Options {
+    let mut options = usvg::Options { dpi: density as f32, image_rendering: rendering, ..usvg::Options::default() };
     if let Some(family) = &fonts.default_family {
         options.font_family = family.clone();
     }
@@ -1196,8 +1208,13 @@ fn parse(text: &str) -> Result<roxmltree::Document<'_>, RasterError> {
     Ok(document)
 }
 
-fn build(document: &roxmltree::Document<'_>, options: &usvg::Options<'_>) -> Result<usvg::Tree, RasterError> {
-    usvg::Tree::from_xmltree(document, options).map_err(|error| match error {
+fn build(document: &roxmltree::Document<'_>, options: &usvg::Options, resolver: &usvg::FontdbResolver) -> Result<usvg::Tree, RasterError> {
+    let resolvers = usvg::Resolvers {
+        // A buffer has no base URL: relative links are not followed; `data:` images are.
+        image_href: usvg::ImageHrefResolver { resolve_string: Box::new(|_, _, _| None), ..usvg::ImageHrefResolver::default() },
+        font: resolver,
+    };
+    usvg::Tree::from_xmltree(document, options, &resolvers).map_err(|error| match error {
         usvg::Error::InvalidSize => bad_dimensions(),
         _ => invalid_svg(),
     })

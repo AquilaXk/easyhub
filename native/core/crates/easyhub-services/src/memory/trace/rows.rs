@@ -98,9 +98,11 @@ pub fn event_timestamp_ms(ev: &Event, now_ms: i64) -> f64 {
 /// `new Date(ms).toISOString()`.
 fn event_timestamp_iso(ev: &Event, now_ms: i64) -> Result<String, RowError> {
     let ms = event_timestamp_ms(ev, now_ms).trunc();
-    let stamp =
-        (ms.abs() <= 8.64e15).then(|| chrono::DateTime::from_timestamp_millis(ms as i64)).flatten().filter(|t| (0..=9999).contains(&chrono::Datelike::year(t)));
-    stamp.map(|t| t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()).ok_or_else(|| RowError("Invalid time value".into()))
+    let stamp = (ms.abs() <= 8.64e15)
+        .then(|| jiff::Timestamp::from_millisecond(ms as i64).ok())
+        .flatten()
+        .filter(|t| (0..=9999).contains(&i32::from(t.to_zoned(jiff::tz::TimeZone::UTC).datetime().year())));
+    stamp.map(|t| t.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()).ok_or_else(|| RowError("Invalid time value".into()))
 }
 
 // ---------------------------------------------------------------------------

@@ -2,7 +2,7 @@
 //! v22.20.0 run (ICU 77.1, CLDR 47, tzdata 2025b) of `new Intl.DateTimeFormat('en-US', { timeZone, timeZoneName:
 //! 'longOffset' })` over the spelling at the six instants of `INSTANTS`; `None` is a spelling `Intl` refused (RangeError).
 
-use chrono::{DateTime, Offset, TimeZone, Utc};
+use jiff::Timestamp;
 
 use super::cron::CronExpr;
 use super::zone::{ScheduleZone, resolve};
@@ -108,7 +108,7 @@ const INTL: &[(&str, Option<[i32; 6]>)] = &[
     ("+123", None),
 ];
 
-fn utc(text: &str) -> DateTime<Utc> {
+fn utc(text: &str) -> Timestamp {
     text.parse().unwrap()
 }
 
@@ -123,7 +123,7 @@ fn the_resolver_accepts_what_intl_accepts_with_the_offsets_intl_gives() {
         };
         let zone = resolved.unwrap_or_else(|| panic!("Intl accepted {spelling:?}"));
         for (instant, want) in INSTANTS.iter().zip(offsets) {
-            assert_eq!(zone.offset_from_utc_datetime(&utc(instant).naive_utc()).fix().local_minus_utc(), *want, "{spelling:?} at {instant}");
+            assert_eq!(zone.offset_at(utc(instant).as_second()), Some(*want), "{spelling:?} at {instant}");
         }
     }
 }
@@ -131,7 +131,7 @@ fn the_resolver_accepts_what_intl_accepts_with_the_offsets_intl_gives() {
 /// Every one of the 597 tzdata names `Intl` accepts is accepted too, in any letter case.
 #[test]
 fn every_tzdata_name_resolves_in_any_case() {
-    for zone in chrono_tz::TZ_VARIANTS {
+    for zone in easyhub_js::time::Tz::all() {
         let name = zone.name();
         assert_eq!(resolve(name), Some(ScheduleZone::Named(zone)), "{name}");
         assert!(resolve(&name.to_ascii_lowercase()).is_some() && resolve(&name.to_ascii_uppercase()).is_some(), "{name}");

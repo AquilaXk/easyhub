@@ -643,7 +643,7 @@ mod tests {
         let schedules = Arc::new(MemoryScheduleStore::default());
         let clock = Arc::new(SystemClock);
         let work = crate::channels::running::RunningWork::new();
-        let scheduler = Scheduler::new(schedules.clone(), Arc::new(NoRunner), clock, work, chrono_tz::UTC, Vec::new());
+        let scheduler = Scheduler::new(schedules.clone(), Arc::new(NoRunner), clock, work, easyhub_js::time::Tz::UTC, Vec::new());
         let runtime = ChannelRuntime::new(scheduler, schedules, Arc::new(NoWebhookServices), Arc::new(NoAgent));
         runtime.bind_outbound(Arc::new(DynamicOutbound {
             cfg: Arc::clone(&desired_config),
@@ -761,40 +761,34 @@ mod tests {
                 }
                 Ok(Vec::new())
             }
-            async fn mark_fired(&self, _: &str, _: chrono::DateTime<chrono::Utc>) -> Result<(), ScheduleError> {
+            async fn mark_fired(&self, _: &str, _: jiff::Timestamp) -> Result<(), ScheduleError> {
                 Ok(())
             }
-            async fn set_next_fire(&self, _: &str, _: Option<chrono::DateTime<chrono::Utc>>) -> Result<(), ScheduleError> {
+            async fn set_next_fire(&self, _: &str, _: Option<jiff::Timestamp>) -> Result<(), ScheduleError> {
                 Ok(())
             }
-            async fn advance_cursor(&self, _: &str, _: chrono::DateTime<chrono::Utc>, _: Option<chrono::DateTime<chrono::Utc>>) -> Result<bool, ScheduleError> {
+            async fn advance_cursor(&self, _: &str, _: jiff::Timestamp, _: Option<jiff::Timestamp>) -> Result<bool, ScheduleError> {
                 Ok(false)
             }
-            async fn claim_run(
-                &self,
-                _: &str,
-                _: chrono::DateTime<chrono::Utc>,
-                _: chrono::DateTime<chrono::Utc>,
-                _: Option<chrono::DateTime<chrono::Utc>>,
-            ) -> Result<bool, ScheduleError> {
+            async fn claim_run(&self, _: &str, _: jiff::Timestamp, _: jiff::Timestamp, _: Option<jiff::Timestamp>) -> Result<bool, ScheduleError> {
                 Ok(false)
             }
-            async fn mark_success(&self, _: &str, _: chrono::DateTime<chrono::Utc>) -> Result<(), ScheduleError> {
+            async fn mark_success(&self, _: &str, _: jiff::Timestamp) -> Result<(), ScheduleError> {
                 Ok(())
             }
-            async fn mark_failure(&self, _: &str, _: chrono::DateTime<chrono::Utc>) -> Result<(), ScheduleError> {
+            async fn mark_failure(&self, _: &str, _: jiff::Timestamp) -> Result<(), ScheduleError> {
                 Ok(())
             }
-            async fn mark_skipped(&self, _: &str, _: chrono::DateTime<chrono::Utc>) -> Result<(), ScheduleError> {
+            async fn mark_skipped(&self, _: &str, _: jiff::Timestamp) -> Result<(), ScheduleError> {
                 Ok(())
             }
             async fn mark_done(&self, _: &str) -> Result<(), ScheduleError> {
                 Ok(())
             }
-            async fn set_deferred(&self, _: &str, _: Option<chrono::DateTime<chrono::Utc>>) -> Result<(), ScheduleError> {
+            async fn set_deferred(&self, _: &str, _: Option<jiff::Timestamp>) -> Result<(), ScheduleError> {
                 Ok(())
             }
-            async fn set_skipped_until(&self, _: &str, _: Option<chrono::DateTime<chrono::Utc>>) -> Result<(), ScheduleError> {
+            async fn set_skipped_until(&self, _: &str, _: Option<jiff::Timestamp>) -> Result<(), ScheduleError> {
                 Ok(())
             }
         }
@@ -859,7 +853,7 @@ mod tests {
             Arc::new(NoRunner),
             Arc::new(SystemClock),
             crate::channels::running::RunningWork::new(),
-            chrono_tz::UTC,
+            easyhub_js::time::Tz::UTC,
             Vec::new(),
         );
         let rt_a = ChannelRuntime::new(scheduler_a, blocking_schedules, Arc::new(NoWebhooks), Arc::new(NoAgent));
@@ -932,7 +926,7 @@ mod tests {
             Arc::new(NoRunner),
             Arc::new(SystemClock),
             crate::channels::running::RunningWork::new(),
-            chrono_tz::UTC,
+            easyhub_js::time::Tz::UTC,
             Vec::new(),
         );
         let rt_b = ChannelRuntime::new(scheduler_b, schedules_b, Arc::new(NoWebhooks), Arc::new(NoAgent));

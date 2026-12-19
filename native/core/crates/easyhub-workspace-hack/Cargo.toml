@@ -17,8 +17,8 @@ publish = false
 [dependencies]
 aho-corasick = { version = "1" }
 arrayvec = { version = "0.7" }
-bytemuck = { version = "1", default-features = false, features = ["aarch64_simd", "extern_crate_alloc"] }
-chrono = { version = "0.4", features = ["serde"] }
+base64 = { version = "0.23" }
+bytemuck = { version = "1", default-features = false, features = ["aarch64_simd", "derive", "extern_crate_alloc", "min_const_generics"] }
 crc32fast = { version = "1" }
 crossbeam-utils = { version = "0.8" }
 crypto-common-6f8ce4dd05d13bba = { package = "crypto-common", version = "0.2", default-features = false, features = ["getrandom"] }
@@ -49,6 +49,7 @@ icu_normalizer = { version = "2", default-features = false, features = ["compile
 icu_properties = { version = "2", default-features = false, features = ["compiled_data"] }
 icu_provider = { version = "2", default-features = false, features = ["alloc", "baked"] }
 indexmap = { version = "2", features = ["serde"] }
+jiff = { version = "0.2", features = ["serde", "tzdb-bundle-always"] }
 libc = { version = "0.2", features = ["extra_traits"] }
 litemap = { version = "0.8", default-features = false, features = ["alloc"] }
 log = { version = "0.4", default-features = false, features = ["std"] }
@@ -74,6 +75,7 @@ serde_core = { version = "1", features = ["alloc", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value", "unbounded_depth"] }
 sha2 = { version = "0.11" }
 simd-adler32 = { version = "0.3" }
+skrifa = { version = "0.50" }
 slab = { version = "0.4" }
 smallvec = { version = "1", default-features = false, features = ["const_new", "union", "write"] }
 spki = { version = "0.8", default-features = false, features = ["pem", "std"] }
@@ -88,16 +90,12 @@ tokio-util = { version = "0.7", features = ["codec", "io"] }
 tracing = { version = "0.1" }
 tracing-core = { version = "0.1" }
 tracing-log = { version = "0.2" }
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-ttf-parser = { version = "0.25", features = ["no-std-float"] }
 tungstenite = { version = "0.28", default-features = false, features = ["__rustls-tls", "handshake"] }
 typenum = { version = "1", default-features = false, features = ["const-generics"] }
-unicode-properties = { version = "0.1" }
 uuid = { version = "1", features = ["v4", "v7"] }
 writeable = { version = "0.6", default-features = false, features = ["alloc"] }
-yoke = { version = "0.8", default-features = false, features = ["alloc", "derive"] }
+yoke = { version = "0.8", features = ["derive"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
-zerofrom = { version = "0.1", default-features = false, features = ["alloc", "derive"] }
 zeroize = { version = "1", features = ["derive"] }
 zerotrie = { version = "0.2", default-features = false, features = ["alloc", "yoke", "zerofrom"] }
 zerovec = { version = "0.11", default-features = false, features = ["alloc", "derive", "yoke"] }
@@ -131,6 +129,7 @@ cipher = { version = "0.4", default-features = false, features = ["alloc", "bloc
 concurrent-queue = { version = "2" }
 futures-io = { version = "0.3" }
 futures-util = { version = "0.3" }
+getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3", default-features = false, features = ["std"] }
 getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2", default-features = false, features = ["std"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy", "client-proxy-system"] }
 idna = { version = "1" }
@@ -140,7 +139,6 @@ mio = { version = "1", features = ["net", "os-ext"] }
 num = { version = "0.4" }
 rand_core = { version = "0.6", default-features = false, features = ["std"] }
 rustix = { version = "1", features = ["event", "fs", "net", "pipe", "process", "time"] }
-scopeguard = { version = "1" }
 toml_datetime = { version = "1", features = ["serde"] }
 toml_parser = { version = "1" }
 tower-http = { version = "0.6", default-features = false, features = ["decompression-br", "decompression-deflate", "decompression-gzip", "follow-redirect"] }
@@ -156,6 +154,7 @@ winnow = { version = "1" }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 brotli = { version = "9" }
 errno = { version = "0.3" }
+getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3", default-features = false, features = ["std"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy", "client-proxy-system"] }
 idna = { version = "1" }
 nix = { version = "0.31", default-features = false, features = ["fs", "net"] }
@@ -169,6 +168,7 @@ bitflags = { version = "2", default-features = false, features = ["std"] }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 brotli = { version = "9" }
 errno = { version = "0.3" }
+getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3", default-features = false, features = ["std"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy", "client-proxy-system"] }
 idna = { version = "1" }
 nix = { version = "0.31", default-features = false, features = ["fs", "net"] }
@@ -180,9 +180,9 @@ bitflags = { version = "2", default-features = false, features = ["std"] }
 
 [target.x86_64-pc-windows-msvc.dependencies]
 brotli = { version = "9" }
+getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3", default-features = false, features = ["std"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy", "client-proxy-system"] }
 idna = { version = "1" }
-scopeguard = { version = "1" }
 toml = { version = "1" }
 tower-http = { version = "0.6", default-features = false, features = ["decompression-br", "decompression-deflate", "decompression-gzip", "follow-redirect"] }
 winapi = { version = "0.3", default-features = false, features = ["basetsd", "commapi", "consoleapi", "fileapi", "guiddef", "handleapi", "impl-debug", "impl-default", "ioapiset", "minwinbase", "minwindef", "namedpipeapi", "processenv", "processthreadsapi", "std", "synchapi", "timezoneapi", "winbase", "winerror", "winnt", "winreg", "winsock2", "winuser", "ws2def", "ws2ipdef"] }

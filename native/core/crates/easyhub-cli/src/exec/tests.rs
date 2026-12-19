@@ -1297,7 +1297,7 @@ async fn a_tool_call_shown_first_as_its_card_starts_there_with_its_arguments() {
     let (started, done) = (&tool("item.started")["item"], &tool("item.completed")["item"]);
     assert_eq!((&started["id"], &started["arguments"], &done["arguments"]), (&json!("call_1"), &input, &input));
     assert_eq!(done["started_at"], started["started_at"], "the call started at its card");
-    let at = |value: &Value| chrono::DateTime::parse_from_rfc3339(value.as_str().unwrap()).unwrap().timestamp_millis();
+    let at = |value: &Value| easyhub_js::time::parse_rfc3339_ms(value.as_str().unwrap()).unwrap();
     let duration = at(&done["completed_at"]) - at(&started["started_at"]);
     assert!(duration > 0, "{done}");
     assert_eq!(done["duration_ms"], json!(duration));

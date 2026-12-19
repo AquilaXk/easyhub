@@ -164,7 +164,7 @@ impl SessionOps for DirectorySessions {
     }
 
     async fn create(&self, session_id: &str, params: &Value) -> Result<(), RoomError> {
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let mut header = Header::new();
         header.insert("createdAt".into(), json!(now));
         header.insert("updatedAt".into(), json!(now));
@@ -200,7 +200,7 @@ impl SessionOps for DirectorySessions {
         // Node stamps a new session twice: the record at `createdAt`, then the setup save (tools, title) that sets `updatedAt` from its
         // own clock read (`session-record.mjs:192-193`, then the `patch` of `updatedAt` with the setup fields: a room log recorded
         // createdAt 1794261561810, updatedAt 1794261561825).
-        let saved = chrono::Utc::now().timestamp_millis().max(now + 1);
+        let saved = jiff::Timestamp::now().as_millisecond().max(now + 1);
         self.patch(session_id, Map::from_iter([("updatedAt".to_owned(), json!(saved))])).await
     }
 

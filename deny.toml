@@ -14,31 +14,8 @@ feature-depth = 1
 unmaintained = "workspace"
 unsound = "workspace"
 yanked = "warn"
-# The ignore list below is shared by several lockfiles; entries that do not apply to a
-# particular workspace are not errors. native/core exercises all of them.
 unused-ignored-advisory = "allow"
-ignore = [
-    {
-        id = "RUSTSEC-2026-0192",
-        reason = "ttf-parser 0.25.1 is unmaintained (no fixed release). Replacing it with skrifa means rewriting the font face and shaping code in easyhub-fonts and easyhub-raster; tracked separately.",
-        expiry = "2027-06-30",
-    },
-    {
-        id = "RUSTSEC-2026-0206",
-        reason = "rustybuzz 0.20.1 is unmaintained (no fixed release). It is used directly by easyhub-fonts and transitively by usvg; migrating to harfrust needs a shaping-engine change.",
-        expiry = "2027-06-30",
-    },
-    {
-        id = "RUSTSEC-2026-0543",
-        reason = "chrono 0.4.45 is unmaintained (no fixed release). It is used across the core and by chrono-tz; migrating to time or jiff is a separate change.",
-        expiry = "2027-06-30",
-    },
-    {
-        id = "RUSTSEC-2026-0555",
-        reason = "chrono-tz 0.10.4 is unmaintained (no fixed release). It is used by several core crates for IANA time-zone data; migrating to jiff-tzdb is a separate change.",
-        expiry = "2027-06-30",
-    },
-]
+ignore = []
 
 [licenses]
 # Permissive and public-domain licences used by dependencies in this tree.

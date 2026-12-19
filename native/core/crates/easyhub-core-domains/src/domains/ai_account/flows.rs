@@ -250,7 +250,7 @@ impl OAuthFlows {
             let mut reg = self.lock();
             reg.supersede_active(&provider);
             reg.sequence += 1;
-            let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+            let now = jiff::Timestamp::now().as_millisecond().max(0) as u64;
             let id = format!("oauth_{}_{}", base36(now), base36(reg.sequence));
             let flow = Flow {
                 id: id.clone(),

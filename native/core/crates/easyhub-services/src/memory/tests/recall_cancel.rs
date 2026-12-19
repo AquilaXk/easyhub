@@ -28,7 +28,7 @@ impl QueryEmbedder for NoVector {
 async fn cancelled_after(db: &Db, point: &'static str, args: Value) {
     let recall = Recall::new(RecallDeps {
         db: db.clone(),
-        clock: Arc::new(|| Clock { now_ms: 1_700_000_000_000, zone: chrono_tz::UTC }),
+        clock: Arc::new(|| Clock { now_ms: 1_700_000_000_000, zone: easyhub_js::time::Tz::UTC }),
         embedder: Some(Arc::new(NoVector)),
         session_cwd: None,
         lane: easyhub_rt::testing::tokens().durability_io,

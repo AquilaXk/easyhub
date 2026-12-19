@@ -165,7 +165,7 @@ impl<S: RoomStore + 'static> HomePorts for SessionHomePorts<S> {
 
     /// `sess_<pid>_<ms>_<uuid>`: unused by any other session.
     fn mint_archive_id(&self) -> String {
-        format!("sess_{}_{}_{}", std::process::id(), chrono::Utc::now().timestamp_millis(), uuid::Uuid::new_v4().simple())
+        format!("sess_{}_{}_{}", std::process::id(), jiff::Timestamp::now().as_millisecond(), uuid::Uuid::new_v4().simple())
     }
 }
 
@@ -247,7 +247,7 @@ impl RoomHost for SessionRoomHost {
 
     /// As an agent home's reset: the archive mark is written before the copy exists, so the copy never lists as a live chat.
     async fn start_over(&self, session_id: &str) -> Result<Option<String>, RoomError> {
-        let archive_id = format!("sess_{}_{}_{}", std::process::id(), chrono::Utc::now().timestamp_millis(), uuid::Uuid::new_v4().simple());
+        let archive_id = format!("sess_{}_{}_{}", std::process::id(), jiff::Timestamp::now().as_millisecond(), uuid::Uuid::new_v4().simple());
         self.sessions.set_archived(&archive_id, true).await?;
         if let Err(error) = self.sessions.clear(session_id, &archive_id).await {
             let _ = self.sessions.set_archived(&archive_id, false).await;

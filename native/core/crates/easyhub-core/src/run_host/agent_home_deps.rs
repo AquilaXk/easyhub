@@ -176,7 +176,7 @@ impl HomeDeps for SessionHomeDeps {
 
     /// `sess_<pid>_<ms>_<uuid>`: unused by any other session.
     fn mint_archive_id(&self) -> String {
-        format!("sess_{}_{}_{}", std::process::id(), chrono::Utc::now().timestamp_millis(), uuid::Uuid::new_v4().simple())
+        format!("sess_{}_{}_{}", std::process::id(), jiff::Timestamp::now().as_millisecond(), uuid::Uuid::new_v4().simple())
     }
 
     async fn is_retired(&self, session_id: &str) -> Result<bool, DepError> {

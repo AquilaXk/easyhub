@@ -130,9 +130,11 @@ windows-sys = { version = "0.60", features = [
 libc = "0.2"
 
 # The core's crates are built here against the same patched sources as in their own workspace (`native/core/Cargo.toml`
-# `[patch.crates-io]`): `easyhub-js` calls what only the vendored `icu_collator` and `regress` have.
+# `[patch.crates-io]`): `easyhub-js` calls what only the vendored `icu_collator` and `regress` have, and its
+# zone rules and names come from the vendored jiff-tzdb 0.1.9 (IANA tzdata 2025b).
 [patch.crates-io]
 icu_collator = { path = "../core/vendor/icu_collator" }
+jiff-tzdb = { path = "../core/vendor/jiff-tzdb" }
 regress = { path = "../core/vendor/regress" }
 
 [profile.release]

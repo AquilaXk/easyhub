@@ -13,9 +13,19 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use easyhub_fsio::ReadProof;
-use ttf_parser::PlatformId;
-use ttf_parser::Tag;
-use ttf_parser::name_id;
+use skrifa::GlyphId;
+use skrifa::Tag;
+use skrifa::font::Blob;
+use skrifa::font::Font;
+use skrifa::font::Source;
+use skrifa::raw::FontRef;
+use skrifa::raw::TableProvider;
+use skrifa::raw::model::glyph::outline::DrawMemory;
+use skrifa::raw::model::glyph::outline::DrawOptions;
+use skrifa::raw::model::glyph::outline::PathSink;
+use skrifa::raw::tables::cmap::CmapSubtable;
+use skrifa::raw::tables::cmap::PlatformId;
+use skrifa::raw::tables::glyf::outline::PathContourStart;
 
 /// A font could not be read, parsed or measured.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +104,7 @@ pub struct VerticalMetrics {
 /// every font of the machine does not hold them all in memory.
 pub struct Face {
     data: OnceLock<Arc<[u8]>>,
+    font: OnceLock<Font>,
     path: Option<PathBuf>,
     index: u32,
     pub family: String,
@@ -125,38 +136,176 @@ fn be_u16(table: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes([*table.get(at)?, *table.get(at + 1)?]))
 }
 
+fn be_u32(table: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes([*table.get(at)?, *table.get(at + 1)?, *table.get(at + 2)?, *table.get(at + 3)?]))
+}
+
 fn be_i16(table: &[u8], at: usize) -> Option<i16> {
     be_u16(table, at).map(|value| value as i16)
 }
 
-/// The string of name `id`: Windows English, any Windows, Unicode, then Mac Roman English (FreeType's order).
-fn best_name(face: &ttf_parser::Face<'_>, id: u16) -> Option<String> {
+fn raw_table<'a>(face: &FontRef<'a>, tag: &[u8; 4]) -> Option<&'a [u8]> {
+    face.table_data(Tag::new(tag)).map(|data| data.as_bytes())
+}
+
+fn fonts_in_collection(data: &[u8]) -> Option<u32> {
+    if data.get(0..4)? != b"ttcf" {
+        return None;
+    }
+    be_u32(data, 8)
+}
+
+const TRUETYPE_MAGIC: u32 = 0x0001_0000;
+const TRUE_MAGIC: u32 = 0x7472_7565;
+const OPENTYPE_MAGIC: u32 = 0x4F54_544F;
+const COLLECTION_MAGIC: u32 = 0x7474_6366;
+
+fn read_magic(data: &[u8], at: usize) -> Result<u32, &'static str> {
+    let bytes = data.get(at..at.checked_add(4).ok_or("unknown magic")?).ok_or("unknown magic")?;
+    let magic = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    match magic {
+        TRUETYPE_MAGIC | TRUE_MAGIC | OPENTYPE_MAGIC | COLLECTION_MAGIC => Ok(magic),
+        _ => Err("unknown magic"),
+    }
+}
+
+/// Checks the face directory and its mandatory tables with the same checks and messages the earlier parser used.
+fn validate_sfnt(data: &[u8], index: u32) -> Result<(), &'static str> {
+    let magic = read_magic(data, 0)?;
+    let base;
+    if magic == COLLECTION_MAGIC {
+        let count = be_u32(data, 8).ok_or("malformed font")?;
+        let offsets_start = 12usize;
+        let offsets_len = usize::try_from(count).ok().and_then(|count| count.checked_mul(4)).ok_or("malformed font")?;
+        let offsets_end = offsets_start.checked_add(offsets_len).ok_or("malformed font")?;
+        if offsets_end > data.len() {
+            return Err("malformed font");
+        }
+        let face_index = usize::try_from(index).map_err(|_| "face index is out of bounds")?;
+        if face_index >= count as usize {
+            return Err("face index is out of bounds");
+        }
+        let face_offset = be_u32(data, offsets_start + face_index * 4).ok_or("malformed font")?;
+        let face_offset = usize::try_from(face_offset).map_err(|_| "malformed font")?;
+        if face_offset < offsets_end {
+            return Err("malformed font");
+        }
+        base = face_offset;
+        let face_magic = read_magic(data, base)?;
+        if face_magic == COLLECTION_MAGIC {
+            return Err("unknown magic");
+        }
+    } else {
+        if index != 0 {
+            return Err("face index is out of bounds");
+        }
+        base = 0;
+    }
+    let num_tables = be_u16(data, base + 4).ok_or("malformed font")?;
+    let records_start = base.checked_add(12).ok_or("malformed font")?;
+    let records_len = usize::from(num_tables).checked_mul(16).ok_or("malformed font")?;
+    let records_end = records_start.checked_add(records_len).ok_or("malformed font")?;
+    if records_end > data.len() {
+        return Err("malformed font");
+    }
+    let table = |tag: &[u8; 4]| -> Option<&[u8]> {
+        for record in 0..usize::from(num_tables) {
+            let at = records_start + record * 16;
+            if data.get(at..at + 4) == Some(tag.as_slice()) {
+                let offset = usize::try_from(be_u32(data, at + 8)?).ok()?;
+                let length = usize::try_from(be_u32(data, at + 12)?).ok()?;
+                let end = offset.checked_add(length)?;
+                return data.get(offset..end);
+            }
+        }
+        None
+    };
+    const NO_HEAD: &str = "the head table is missing or malformed";
+    let head = table(b"head").ok_or(NO_HEAD)?;
+    if head.len() < 54 {
+        return Err(NO_HEAD);
+    }
+    if !(16..=16384).contains(&be_u16(head, 18).ok_or(NO_HEAD)?) {
+        return Err(NO_HEAD);
+    }
+    if be_u16(head, 50).ok_or(NO_HEAD)? > 1 {
+        return Err(NO_HEAD);
+    }
+    const NO_HHEA: &str = "the hhea table is missing or malformed";
+    if table(b"hhea").ok_or(NO_HHEA)?.len() < 36 {
+        return Err(NO_HHEA);
+    }
+    const NO_MAXP: &str = "the maxp table is missing or malformed";
+    let maxp = table(b"maxp").ok_or(NO_MAXP)?;
+    let version = be_u32(maxp, 0).ok_or(NO_MAXP)?;
+    if version != 0x0000_5000 && version != 0x0001_0000 {
+        return Err(NO_MAXP);
+    }
+    if be_u16(maxp, 4).ok_or(NO_MAXP)? == 0 {
+        return Err(NO_MAXP);
+    }
+    Ok(())
+}
+
+/// The string of name `id`: Windows English, any Windows, Unicode (the records decodable as UTF-16BE).
+fn best_name(face: &FontRef<'_>, id: u16) -> Option<String> {
+    let data = raw_table(face, b"name")?;
+    let version = be_u16(data, 0)?;
+    let count = be_u16(data, 2)?;
+    let storage_offset = usize::from(be_u16(data, 4)?);
+    let mut at = 6usize;
+    if version == 1 {
+        let lang_tag_count = usize::from(be_u16(data, at)?);
+        at = at.checked_add(2)?.checked_add(lang_tag_count.checked_mul(4)?)?;
+    } else if version != 0 {
+        return None;
+    }
+    let records = usize::from(count);
+    let records_end = at.checked_add(records.checked_mul(12)?)?;
+    if records_end > data.len() {
+        return None;
+    }
+    let storage = data.get(storage_offset.max(records_end)..)?;
     let mut windows_english = None;
     let mut windows = None;
     let mut unicode = None;
-    let mut mac = None;
-    for name in face.names() {
-        if name.name_id != id {
+    for record in 0..records {
+        let at = at + record * 12;
+        let platform = be_u16(data, at)?;
+        if platform > 4 {
+            break;
+        }
+        let encoding = be_u16(data, at + 2)?;
+        let language = be_u16(data, at + 4)?;
+        let name_id = be_u16(data, at + 6)?;
+        let length = usize::from(be_u16(data, at + 8)?);
+        let offset = usize::from(be_u16(data, at + 10)?);
+        let Some(name) = storage.get(offset..offset.checked_add(length)?) else { break };
+        if name_id != id {
             continue;
         }
-        let Some(text) = name.to_string() else { continue };
-        match name.platform_id {
-            PlatformId::Windows if name.language_id == 0x409 => windows_english = windows_english.or(Some(text)),
-            PlatformId::Windows => windows = windows.or(Some(text)),
-            PlatformId::Unicode => unicode = unicode.or(Some(text)),
-            PlatformId::Macintosh if name.language_id == 0 => mac = mac.or(Some(text)),
+        let is_unicode = platform == 0 || (platform == 3 && matches!(encoding, 0 | 1));
+        if !is_unicode {
+            continue;
+        }
+        let units: Vec<u16> = name.chunks_exact(2).map(|pair| u16::from_be_bytes([pair[0], pair[1]])).collect();
+        let Ok(text) = String::from_utf16(&units) else { continue };
+        match platform {
+            3 if language == 0x409 => windows_english = windows_english.or(Some(text)),
+            3 => windows = windows.or(Some(text)),
+            0 => unicode = unicode.or(Some(text)),
             _ => {}
         }
     }
-    windows_english.or(windows).or(unicode).or(mac)
+    windows_english.or(windows).or(unicode)
 }
 
-fn font_style(raw: &ttf_parser::RawFace<'_>) -> FontStyle {
-    let mac_style = raw.table(Tag::from_bytes(b"head")).and_then(|head| be_u16(head, 44)).unwrap_or(0);
+fn font_style(raw: &FontRef<'_>) -> FontStyle {
+    let mac_style = raw_table(raw, b"head").and_then(|head| be_u16(head, 44)).unwrap_or(0);
     let mut weight = if mac_style & 1 != 0 { 700 } else { 400 };
     let mut width = 5;
     let mut slant = if mac_style & 2 != 0 { Slant::Italic } else { Slant::Upright };
-    if let Some(os2) = raw.table(Tag::from_bytes(b"OS/2"))
+    if let Some(os2) = raw_table(raw, b"OS/2")
         && be_u16(os2, 0) != Some(0xFFFF)
     {
         weight = be_u16(os2, 4).unwrap_or(weight);
@@ -168,39 +317,134 @@ fn font_style(raw: &ttf_parser::RawFace<'_>) -> FontStyle {
     FontStyle { weight: weight.min(1000), width: width.clamp(1, 9) as u8, slant }
 }
 
-/// FreeType's `ascender` and `descender`: the `hhea` pair, else the OS/2 typographic pair, else the Windows pair.
-fn vertical_metrics(face: &ttf_parser::Face<'_>, raw: &ttf_parser::RawFace<'_>) -> VerticalMetrics {
-    let hhea = VerticalMetrics { ascender: face.ascender(), descender: face.descender(), line_gap: face.line_gap() };
-    if hhea.ascender != 0 || hhea.descender != 0 {
-        return hhea;
+fn os2_table<'a>(raw: &FontRef<'a>) -> Option<&'a [u8]> {
+    let table = raw_table(raw, b"OS/2")?;
+    let needed = match be_u16(table, 0)? {
+        0 => 78,
+        1 => 86,
+        2..=4 => 96,
+        5 => 100,
+        _ => return None,
+    };
+    (table.len() >= needed).then_some(table)
+}
+
+fn uses_typographic_metrics(os2: &[u8]) -> bool {
+    be_u16(os2, 0).is_some_and(|version| version >= 4) && be_u16(os2, 62).is_some_and(|selection| selection & (1 << 7) != 0)
+}
+
+fn hhea_fields(raw: &FontRef<'_>) -> (i16, i16, i16) {
+    let table = raw_table(raw, b"hhea").unwrap_or(&[]);
+    (be_i16(table, 4).unwrap_or(0), be_i16(table, 6).unwrap_or(0), be_i16(table, 8).unwrap_or(0))
+}
+
+fn ascender_of(raw: &FontRef<'_>) -> i16 {
+    if let Some(os2) = os2_table(raw)
+        && uses_typographic_metrics(os2)
+    {
+        return be_i16(os2, 68).unwrap_or(0);
     }
-    let Some(os2) = raw.table(Tag::from_bytes(b"OS/2")) else { return hhea };
+    let (ascender, _, _) = hhea_fields(raw);
+    if ascender != 0 {
+        return ascender;
+    }
+    let Some(os2) = os2_table(raw) else { return 0 };
+    let typographic = be_i16(os2, 68).unwrap_or(0);
+    if typographic != 0 {
+        return typographic;
+    }
+    be_i16(os2, 74).unwrap_or(0)
+}
+
+fn descender_of(raw: &FontRef<'_>) -> i16 {
+    if let Some(os2) = os2_table(raw)
+        && uses_typographic_metrics(os2)
+    {
+        return be_i16(os2, 70).unwrap_or(0);
+    }
+    let (_, descender, _) = hhea_fields(raw);
+    if descender != 0 {
+        return descender;
+    }
+    let Some(os2) = os2_table(raw) else { return 0 };
+    let typographic = be_i16(os2, 70).unwrap_or(0);
+    if typographic != 0 {
+        return typographic;
+    }
+    be_i16(os2, 76).unwrap_or(0).wrapping_neg()
+}
+
+fn line_gap_of(raw: &FontRef<'_>) -> i16 {
+    if let Some(os2) = os2_table(raw)
+        && uses_typographic_metrics(os2)
+    {
+        return be_i16(os2, 72).unwrap_or(0);
+    }
+    let (hhea_ascender, hhea_descender, mut value) = hhea_fields(raw);
+    if (hhea_ascender == 0 || hhea_descender == 0)
+        && let Some(os2) = os2_table(raw)
+    {
+        let typographic_ascender = be_i16(os2, 68).unwrap_or(0);
+        let typographic_descender = be_i16(os2, 70).unwrap_or(0);
+        value = if typographic_ascender != 0 || typographic_descender != 0 { be_i16(os2, 72).unwrap_or(0) } else { 0 };
+    }
+    value
+}
+
+/// FreeType's `ascender` and `descender`: the `hhea` pair, else the OS/2 typographic pair, else the Windows pair.
+fn vertical_metrics(raw: &FontRef<'_>) -> VerticalMetrics {
+    let metrics = VerticalMetrics { ascender: ascender_of(raw), descender: descender_of(raw), line_gap: line_gap_of(raw) };
+    if metrics.ascender != 0 || metrics.descender != 0 {
+        return metrics;
+    }
+    let Some(os2) = raw_table(raw, b"OS/2") else { return metrics };
     let typographic =
         VerticalMetrics { ascender: be_i16(os2, 68).unwrap_or(0), descender: be_i16(os2, 70).unwrap_or(0), line_gap: be_i16(os2, 72).unwrap_or(0) };
     if typographic.ascender != 0 || typographic.descender != 0 {
         return typographic;
     }
     let win_descent = be_u16(os2, 76).unwrap_or(0) as i16;
-    VerticalMetrics { ascender: be_u16(os2, 74).unwrap_or(0) as i16, descender: win_descent.wrapping_neg(), line_gap: hhea.line_gap }
+    VerticalMetrics { ascender: be_u16(os2, 74).unwrap_or(0) as i16, descender: win_descent.wrapping_neg(), line_gap: metrics.line_gap }
 }
 
-fn axes_of(face: &ttf_parser::Face<'_>) -> Vec<Axis> {
-    face.variation_axes()
-        .into_iter()
-        .map(|axis| Axis {
-            tag: axis.tag.to_string(),
-            min: axis.min_value,
-            default: axis.def_value,
-            max: axis.max_value,
-            name: best_name(face, axis.name_id),
-            hidden: axis.hidden,
+fn fixed_be(value: u32) -> f32 {
+    (value as i32) as f32 / 65536.0
+}
+
+fn tag_string(bytes: [u8; 4]) -> String {
+    bytes.into_iter().map(char::from).collect()
+}
+
+fn axes_of(raw: &FontRef<'_>) -> Vec<Axis> {
+    let Some(fvar) = raw_table(raw, b"fvar") else { return Vec::new() };
+    let (Some(version), Some(axes_offset), Some(count)) = (be_u32(fvar, 0), be_u16(fvar, 4), be_u16(fvar, 8)) else {
+        return Vec::new();
+    };
+    if version != 0x0001_0000 || count == 0 {
+        return Vec::new();
+    }
+    let offset = usize::from(axes_offset);
+    let Some(end) = offset.checked_add(usize::from(count) * 20) else { return Vec::new() };
+    if end > fvar.len() {
+        return Vec::new();
+    }
+    (0..usize::from(count))
+        .map(|index| {
+            let at = offset + index * 20;
+            let tag_bytes = [fvar[at], fvar[at + 1], fvar[at + 2], fvar[at + 3]];
+            let default = fixed_be(be_u32(fvar, at + 8).unwrap_or(0));
+            let min = fixed_be(be_u32(fvar, at + 4).unwrap_or(0)).min(default);
+            let max = fixed_be(be_u32(fvar, at + 12).unwrap_or(0)).max(default);
+            let flags = be_u16(fvar, at + 16).unwrap_or(0);
+            let name_id = be_u16(fvar, at + 18).unwrap_or(0);
+            Axis { tag: tag_string(tag_bytes), min, default, max, name: best_name(raw, name_id), hidden: (flags >> 3) & 1 == 1 }
         })
         .collect()
 }
 
-/// The named instances of the `fvar` table, which ttf-parser does not expose.
-fn instances_of(face: &ttf_parser::Face<'_>, raw: &ttf_parser::RawFace<'_>, axes: &[Axis]) -> Vec<NamedInstance> {
-    let Some(fvar) = raw.table(Tag::from_bytes(b"fvar")) else { return Vec::new() };
+/// The named instances of the `fvar` table, which the face description keeps from its raw records.
+fn instances_of(raw: &FontRef<'_>, axes: &[Axis]) -> Vec<NamedInstance> {
+    let Some(fvar) = raw_table(raw, b"fvar") else { return Vec::new() };
     let (Some(axes_offset), Some(count), Some(axis_size), Some(instance_count), Some(instance_size)) =
         (be_u16(fvar, 4), be_u16(fvar, 8), be_u16(fvar, 10), be_u16(fvar, 12), be_u16(fvar, 14))
     else {
@@ -219,38 +463,96 @@ fn instances_of(face: &ttf_parser::Face<'_>, raw: &ttf_parser::RawFace<'_>, axes
         }
         let postscript = if has_postscript { be_u16(fvar, at + 4 + usize::from(count) * 4) } else { None };
         out.push(NamedInstance {
-            name: best_name(face, name_id),
-            postscript_name: postscript.filter(|id| *id != 0xFFFF).and_then(|id| best_name(face, id)),
+            name: best_name(raw, name_id),
+            postscript_name: postscript.filter(|id| *id != 0xFFFF).and_then(|id| best_name(raw, id)),
             coordinates,
         });
     }
     out
 }
 
+/// A parsed face: the font tables and the shaping model of a loaded face.
+pub struct Parsed<'a> {
+    font: &'a Font,
+    raw: FontRef<'a>,
+}
+
+impl Parsed<'_> {
+    pub fn units_per_em(&self) -> u16 {
+        self.font.units_per_em()
+    }
+
+    /// The glyph of `character`: the first Unicode cmap subtable that maps it, with glyph 0 treated as missing where the
+    /// earlier parser did.
+    pub fn glyph_index(&self, character: char) -> Option<u16> {
+        let cmap = self.raw.cmap().ok()?;
+        let data = cmap.offset_data();
+        let codepoint = u32::from(character);
+        for record in cmap.encoding_records() {
+            let Ok(subtable) = record.subtable(data) else { continue };
+            let is_unicode = match record.platform_id() {
+                PlatformId::Unicode => true,
+                PlatformId::Windows if record.encoding_id() == 1 => true,
+                PlatformId::Windows if record.encoding_id() == 10 => {
+                    matches!(subtable, CmapSubtable::Format12(_) | CmapSubtable::Format13(_))
+                }
+                _ => false,
+            };
+            if !is_unicode {
+                continue;
+            }
+            let Some(gid) = subtable.map_codepoint(codepoint) else { continue };
+            let gid = gid.to_u32();
+            if matches!(subtable, CmapSubtable::Format0(_)) && gid == 0 {
+                continue;
+            }
+            let Ok(gid) = u16::try_from(gid) else { continue };
+            return Some(gid);
+        }
+        None
+    }
+
+    pub fn glyph_hor_advance(&self, glyph: u16) -> Option<u16> {
+        self.raw.hmtx().ok()?.advance(GlyphId::new(u32::from(glyph)))
+    }
+
+    /// Draws the glyph at its default variation location into `sink`, in font units.
+    pub fn outline(&self, glyph: u16, sink: &mut dyn PathSink) -> Option<()> {
+        let outlines = self.font.outline_glyphs();
+        let outline = outlines.get(GlyphId::new(u32::from(glyph)))?;
+        let options = DrawOptions::new().with_contour_start(PathContourStart::ScanForward);
+        outline.draw(&options, DrawMemory::Scratch, sink).ok()?;
+        Some(())
+    }
+}
+
 impl Face {
     /// What a face is described by, read from font bytes without keeping them.
     fn describe(data: &[u8], index: u32) -> Result<Self, FontError> {
-        let face = ttf_parser::Face::parse(data, index).map_err(|error| FontError::NotAFont(format!("not a font: {error}")))?;
-        let raw = face.raw_face();
-        let legacy_family = best_name(&face, name_id::FAMILY).unwrap_or_default();
-        let family = best_name(&face, name_id::WWS_FAMILY).or_else(|| best_name(&face, name_id::TYPOGRAPHIC_FAMILY)).unwrap_or_else(|| legacy_family.clone());
-        let axes = axes_of(&face);
-        let instances = instances_of(&face, raw, &axes);
+        validate_sfnt(data, index).map_err(|error| FontError::NotAFont(format!("not a font: {error}")))?;
+        let raw = FontRef::from_index(data, index).map_err(|_| FontError::NotAFont("not a font: malformed font".to_owned()))?;
+        let legacy_family = best_name(&raw, 1).unwrap_or_default();
+        let family = best_name(&raw, 21).or_else(|| best_name(&raw, 16)).unwrap_or_else(|| legacy_family.clone());
+        let axes = axes_of(&raw);
+        let instances = instances_of(&raw, &axes);
+        let head = raw_table(&raw, b"head").unwrap_or(&[]);
+        let maxp = raw_table(&raw, b"maxp").unwrap_or(&[]);
         Ok(Self {
             family,
             legacy_family,
-            subfamily: best_name(&face, name_id::SUBFAMILY).unwrap_or_default(),
-            full_name: best_name(&face, name_id::FULL_NAME).unwrap_or_default(),
-            postscript_name: best_name(&face, name_id::POST_SCRIPT_NAME).unwrap_or_default(),
-            style: font_style(raw),
-            units_per_em: face.units_per_em(),
-            metrics: vertical_metrics(&face, raw),
-            glyph_count: face.number_of_glyphs(),
+            subfamily: best_name(&raw, 2).unwrap_or_default(),
+            full_name: best_name(&raw, 4).unwrap_or_default(),
+            postscript_name: best_name(&raw, 6).unwrap_or_default(),
+            style: font_style(&raw),
+            units_per_em: be_u16(head, 18).unwrap_or(1000),
+            metrics: vertical_metrics(&raw),
+            glyph_count: be_u16(maxp, 4).unwrap_or(0),
             axes,
             instances,
             index,
             path: None,
             data: OnceLock::new(),
+            font: OnceLock::new(),
         })
     }
 
@@ -271,7 +573,7 @@ impl Face {
     /// Every face of font file bytes: one for a ttf or otf, one per member for a ttc.
     pub fn load_all(data: Vec<u8>) -> Result<Vec<Self>, FontError> {
         let data: Arc<[u8]> = Arc::from(data);
-        let count = ttf_parser::fonts_in_collection(&data).unwrap_or(1);
+        let count = fonts_in_collection(&data).unwrap_or(1);
         (0..count).map(|index| Self::new(Arc::clone(&data), index)).collect()
     }
 
@@ -287,7 +589,7 @@ impl Face {
     /// Every face of a file found by a scan: described from `data`, which is not kept. The path is retained so the bytes are
     /// read the first time a face is used ([`Face::ensure_loaded`]).
     pub fn scanned_at(path: &Path, data: &[u8]) -> Result<Vec<Self>, FontError> {
-        let count = ttf_parser::fonts_in_collection(data).unwrap_or(1);
+        let count = fonts_in_collection(data).unwrap_or(1);
         (0..count)
             .map(|index| {
                 let mut face = Self::describe(data, index)?;
@@ -330,9 +632,23 @@ impl Face {
         self.index
     }
 
-    /// The face for reading tables and glyphs, once its bytes are loaded. Parsing reads the table directory only.
-    pub fn parsed(&self) -> Option<ttf_parser::Face<'_>> {
-        ttf_parser::Face::parse(self.data.get()?, self.index).ok()
+    /// The font model of the loaded face, shared by shaping and measurement.
+    pub(crate) fn font(&self) -> Option<&Font> {
+        if let Some(font) = self.font.get() {
+            return Some(font);
+        }
+        let data = self.data.get()?;
+        let shared: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(SharedBytes(data.clone()));
+        let font = Font::new(Source::Blob(Blob::Shared(shared)), self.index)?;
+        Some(self.font.get_or_init(|| font))
+    }
+
+    /// The face for reading tables and glyphs, once its bytes are loaded.
+    pub fn parsed(&self) -> Option<Parsed<'_>> {
+        let data = self.data.get()?;
+        let font = self.font()?;
+        let raw = FontRef::from_index(data, self.index).ok()?;
+        Some(Parsed { font, raw })
     }
 
     /// True when the cmap maps `character` to a glyph.
@@ -352,6 +668,7 @@ impl Face {
     pub(crate) fn stub(family: &str) -> Self {
         Self {
             data: OnceLock::new(),
+            font: OnceLock::new(),
             path: None,
             index: 0,
             family: family.to_owned(),
@@ -373,7 +690,7 @@ impl Face {
 mod tests {
     use super::*;
 
-    /// A minimal sfnt: the tables `ttf_parser` needs (head, hhea, maxp) plus the ones under test.
+    /// A minimal sfnt: the tables a face needs (head, hhea, maxp) plus the ones under test.
     fn sfnt(tables: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
         let mut out = vec![0, 1, 0, 0];
         out.extend((tables.len() as u16).to_be_bytes());
@@ -461,3 +778,11 @@ mod tests {
 }
 
 impl std::error::Error for FontError {}
+
+struct SharedBytes(Arc<[u8]>);
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}

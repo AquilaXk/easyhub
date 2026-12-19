@@ -333,7 +333,7 @@ pub(super) fn bot_of(row: &Row) -> String {
 }
 
 fn iso(ms: f64) -> String {
-    chrono::DateTime::from_timestamp_millis(ms as i64).map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)).unwrap_or_default()
+    jiff::Timestamp::from_millisecond(ms as i64).map(|at| at.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()).unwrap_or_default()
 }
 
 fn project_name_of_cwd(cwd: &str) -> String {

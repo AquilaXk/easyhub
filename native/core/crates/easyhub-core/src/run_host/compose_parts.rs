@@ -858,9 +858,7 @@ pub fn turn_path_parts(process: &ProcessServices, facts: Arc<dyn RouteFacts>, ea
             ready.hop.codex_declared.clone(),
         )),
         Arc::new(super::auto_effort::EffortDecisionLog::new(env, owed.paths.data_dir.clone(), owed.tokens.durability_io, owed.tokens.maintenance_io)),
-        Arc::new(move || {
-            chrono::DateTime::from_timestamp_millis(clock.now_ms()).map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)).unwrap_or_default()
-        }),
+        Arc::new(move || jiff::Timestamp::from_millisecond(clock.now_ms()).map(|at| at.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()).unwrap_or_default()),
     )));
     TurnPathParts {
         tokens: owed.tokens,

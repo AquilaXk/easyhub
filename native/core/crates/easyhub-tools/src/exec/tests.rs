@@ -240,8 +240,7 @@ impl easyhub_spawn::tasks::TaskPublisher for Strips {
 
 /// 2026-01-02T03:04:05.678Z, the instant the recorded Node tasks started.
 fn golden_ms() -> u64 {
-    use chrono::TimeZone;
-    chrono::Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap().timestamp_millis() as u64 + 678
+    easyhub_js::time::utc_to_ms(2026, 1, 2, 3, 4, 5, 678) as u64
 }
 
 pub(super) struct Rig {

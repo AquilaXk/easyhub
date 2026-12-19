@@ -48,7 +48,7 @@ async fn recall_over(pg: &TestPg) -> (Db, Recall) {
     ensure_memory_schema(&db, 384, &json!({ "model": "test" })).await.expect("schema");
     let recall = Recall::new(RecallDeps {
         db: db.clone(),
-        clock: Arc::new(|| Clock { now_ms: NOW, zone: chrono_tz::Asia::Seoul }),
+        clock: Arc::new(|| Clock { now_ms: NOW, zone: easyhub_js::time::Tz::Asia__Seoul }),
         embedder: None,
         session_cwd: None,
         lane: easyhub_rt::testing::tokens().durability_io,

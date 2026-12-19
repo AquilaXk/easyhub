@@ -3,7 +3,7 @@
 //! validation and arming, so a spelling is armed exactly when it is valid.
 //!
 //! What `Intl` accepted there (Node v22.20.0, ICU 77.1, CLDR 47, tzdata 2025b), and what this resolves:
-//! - IANA names and links, in any letter case (`chrono_tz`, tzdata 2025b);
+//! - IANA names and links, in any letter case (the bundled tzdata, 2025b);
 //! - fixed offsets `±HH`, `±HHMM`, `±HH:MM` with the sign `+`, `-` or U+2212, hours 00-23, minutes 00-59
 //!   (`+24:00`, `+9`, `+09:60`, `UTC+9` are refused);
 //! - the aliases ICU resolves that tzdata does not carry: CLDR 47 `common/bcp47/timezone.xml` aliases
@@ -14,8 +14,11 @@
 //!   October 02:00 daylight, every year), which no tzdata zone carries; it is applied to every instant, where ICU
 //!   used other rules before 1976.
 
-use chrono::{Datelike, Duration, FixedOffset, LocalResult, NaiveDate, NaiveDateTime, Offset, TimeZone, Weekday};
-use chrono_tz::Tz;
+use easyhub_js::time::Tz;
+use jiff::civil::Weekday;
+use jiff::civil::{Date, DateTime as CivilDateTime};
+use jiff::tz::TimeZone;
+use jiff::{Span, Timestamp};
 
 /// ICU legacy ids and CLDR aliases that are not tzdata names, with the zone ICU resolves each to.
 const ALIASES: &[(&str, &str)] = &[
@@ -69,9 +72,16 @@ const SYSTEM_V: &[(&str, i32, bool)] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScheduleZone {
     Named(Tz),
-    Fixed(FixedOffset),
+    /// A fixed offset in seconds east of UTC.
+    Fixed(i32),
     /// A `SystemV/*` zone with a daylight half; the standard offset in seconds east of UTC.
     Rule(i32),
+}
+
+impl From<Tz> for ScheduleZone {
+    fn from(zone: Tz) -> Self {
+        Self::Named(zone)
+    }
 }
 
 /// The zone `name` (already trimmed) names, or `None` when `Intl` would refuse it.
@@ -79,7 +89,7 @@ pub fn resolve(name: &str) -> Option<ScheduleZone> {
     if let Some(offset) = fixed_offset(name) {
         return Some(ScheduleZone::Fixed(offset));
     }
-    let named = |text: &str| text.parse::<Tz>().ok().or_else(|| chrono_tz::TZ_VARIANTS.iter().copied().find(|z| z.name().eq_ignore_ascii_case(text)));
+    let named = |text: &str| text.parse::<Tz>().ok().or_else(|| easyhub_js::time::Tz::all().iter().copied().find(|z| z.name().eq_ignore_ascii_case(text)));
     if let Some(zone) = named(name) {
         return Some(ScheduleZone::Named(zone));
     }
@@ -88,11 +98,11 @@ pub fn resolve(name: &str) -> Option<ScheduleZone> {
     }
     let (_, west, daylight) = SYSTEM_V.iter().find(|(id, _, _)| id.eq_ignore_ascii_case(name))?;
     let standard = -west * 3600;
-    Some(if *daylight { ScheduleZone::Rule(standard) } else { ScheduleZone::Fixed(FixedOffset::east_opt(standard)?) })
+    Some(if *daylight { ScheduleZone::Rule(standard) } else { ScheduleZone::Fixed(standard) })
 }
 
-/// `±HH`, `±HHMM`, `±HH:MM`.
-fn fixed_offset(text: &str) -> Option<FixedOffset> {
+/// `±HH`, `±HHMM`, `±HH:MM`, in seconds east of UTC.
+fn fixed_offset(text: &str) -> Option<i32> {
     let mut chars = text.chars();
     let sign = match chars.next()? {
         '+' => 1,
@@ -114,96 +124,78 @@ fn fixed_offset(text: &str) -> Option<FixedOffset> {
     if hours > 23 || minutes > 59 {
         return None;
     }
-    FixedOffset::east_opt(sign * (hours * 3600 + minutes * 60))
+    Some(sign * (hours * 3600 + minutes * 60))
 }
 
-/// The offset a [`ScheduleZone`] has at an instant; it keeps the zone so `DateTime::timezone` gives it back.
-#[derive(Debug, Clone, Copy)]
-pub struct ZoneOffset {
-    zone: ScheduleZone,
-    fixed: FixedOffset,
-}
-
-impl Offset for ZoneOffset {
-    fn fix(&self) -> FixedOffset {
-        self.fixed
-    }
-}
-
-impl std::fmt::Display for ZoneOffset {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.fixed.fmt(f)
-    }
-}
-
-fn last_sunday(year: i32, month: u32) -> Option<NaiveDate> {
-    let first_of_next = if month == 12 { NaiveDate::from_ymd_opt(year + 1, 1, 1)? } else { NaiveDate::from_ymd_opt(year, month + 1, 1)? };
-    let mut day = first_of_next.pred_opt()?;
-    while day.weekday() != Weekday::Sun {
-        day = day.pred_opt()?;
+fn last_sunday(year: i16, month: i8) -> Option<Date> {
+    let first_of_next = if month == 12 { Date::new(year.checked_add(1)?, 1, 1).ok()? } else { Date::new(year, month.checked_add(1)?, 1).ok()? };
+    let mut day = first_of_next.yesterday().ok()?;
+    while day.weekday() != Weekday::Sunday {
+        day = day.yesterday().ok()?;
     }
     Some(day)
 }
 
-/// Seconds east of UTC of a `Rule` zone at the UTC time `utc`.
-fn rule_offset(standard: i32, utc: &NaiveDateTime) -> i32 {
-    let at = |month, offset| last_sunday(utc.year(), month).and_then(|d| d.and_hms_opt(2, 0, 0)).map(|t| t - Duration::seconds(i64::from(offset)));
-    match (at(4, standard), at(10, standard + 3600)) {
+/// The UTC instant of 02:00 on the last Sunday of `month` in `year`, at the wall time `offset` seconds east of UTC.
+fn rule_boundary(year: i16, month: i8, offset: i32) -> Option<CivilDateTime> {
+    last_sunday(year, month)?.at(2, 0, 0, 0).checked_sub(Span::new().seconds(i64::from(offset))).ok()
+}
+
+/// Seconds east of UTC of a `Rule` zone at the UTC wall time `utc`.
+fn rule_offset(standard: i32, utc: &CivilDateTime) -> i32 {
+    match (rule_boundary(utc.year(), 4, standard), rule_boundary(utc.year(), 10, standard + 3600)) {
         (Some(start), Some(end)) if *utc >= start && *utc < end => standard + 3600,
         _ => standard,
     }
 }
 
 impl ScheduleZone {
-    fn at(self, fixed: FixedOffset) -> ZoneOffset {
-        ZoneOffset { zone: self, fixed }
+    /// Seconds east of UTC at the Unix second `seconds`.
+    pub(super) fn offset_at(self, seconds: i64) -> Option<i32> {
+        let ts = Timestamp::from_second(seconds).ok()?;
+        Some(match self {
+            Self::Named(tz) => tz.zone().to_offset(ts).seconds(),
+            Self::Fixed(offset) => offset,
+            Self::Rule(standard) => {
+                let utc = ts.to_zoned(TimeZone::UTC).datetime();
+                rule_offset(standard, &utc)
+            }
+        })
     }
 
-    fn east(self, utc: &NaiveDateTime) -> FixedOffset {
+    /// The wall-clock time of this zone at the Unix second `seconds`.
+    pub(super) fn local_datetime(self, seconds: i64) -> Option<CivilDateTime> {
+        let ts = Timestamp::from_second(seconds).ok()?;
         match self {
-            Self::Named(tz) => tz.offset_from_utc_datetime(utc).fix(),
-            Self::Fixed(fixed) => fixed,
-            Self::Rule(standard) => FixedOffset::east_opt(rule_offset(standard, utc)).expect("a whole-hour offset"),
+            Self::Named(tz) => Some(ts.to_zoned(tz.zone()).datetime()),
+            Self::Fixed(_) | Self::Rule(_) => {
+                let offset = self.offset_at(seconds)?;
+                let utc = ts.to_zoned(TimeZone::UTC).datetime();
+                utc.checked_add(Span::new().seconds(i64::from(offset))).ok()
+            }
         }
     }
 }
 
-impl TimeZone for ScheduleZone {
-    type Offset = ZoneOffset;
-
-    fn from_offset(offset: &ZoneOffset) -> Self {
-        offset.zone
+/// Port of node-cron's `localTimeToTimestamp` (seconds since the epoch): the wall time read as UTC, corrected by
+/// the zone's offset there and again by the offset at the result. When the two offsets differ and neither result
+/// reads back as the wall time (a skipped one), the later of the two stands.
+pub(super) fn resolve_local(zone: ScheduleZone, local: CivilDateTime) -> Option<i64> {
+    let offset = |ts: i64| zone.offset_at(ts).map(i64::from);
+    let reads_back = |ts: i64| zone.local_datetime(ts).is_some_and(|t| t == local);
+    let guess = local.to_zoned(TimeZone::UTC).ok()?.timestamp().as_second();
+    let first = offset(guess)?;
+    let candidate1 = guess.checked_sub(first)?;
+    let second = offset(candidate1)?;
+    if second == first {
+        return Some(candidate1);
     }
-
-    fn offset_from_local_date(&self, local: &NaiveDate) -> LocalResult<ZoneOffset> {
-        self.offset_from_local_datetime(&local.and_hms_opt(0, 0, 0).expect("midnight exists"))
-    }
-
-    fn offset_from_local_datetime(&self, local: &NaiveDateTime) -> LocalResult<ZoneOffset> {
-        match *self {
-            Self::Named(tz) => tz.offset_from_local_datetime(local).map(|o| self.at(o.fix())),
-            Self::Fixed(fixed) => LocalResult::Single(self.at(fixed)),
-            Self::Rule(standard) => {
-                // An offset is valid for the wall time when the instant it gives has that offset; the daylight one is the earlier instant.
-                let valid = |seconds: i32| {
-                    let fixed = FixedOffset::east_opt(seconds)?;
-                    let utc = *local - Duration::seconds(i64::from(seconds));
-                    (self.east(&utc) == fixed).then(|| self.at(fixed))
-                };
-                match (valid(standard + 3600), valid(standard)) {
-                    (Some(dst), Some(std)) => LocalResult::Ambiguous(dst, std),
-                    (Some(one), None) | (None, Some(one)) => LocalResult::Single(one),
-                    (None, None) => LocalResult::None,
-                }
-            }
-        }
-    }
-
-    fn offset_from_utc_date(&self, utc: &NaiveDate) -> ZoneOffset {
-        self.offset_from_utc_datetime(&utc.and_hms_opt(12, 0, 0).expect("noon exists"))
-    }
-
-    fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> ZoneOffset {
-        self.at(self.east(utc))
-    }
+    let candidate2 = guess.checked_sub(second)?;
+    Some(if reads_back(candidate1) {
+        candidate1
+    } else if reads_back(candidate2) {
+        candidate2
+    } else {
+        candidate1.max(candidate2)
+    })
 }

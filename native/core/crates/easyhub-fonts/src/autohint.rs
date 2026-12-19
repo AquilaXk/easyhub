@@ -16,10 +16,10 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
-use ttf_parser::GlyphId;
-use ttf_parser::OutlineBuilder;
+use skrifa::raw::model::glyph::outline::PathSink;
 
 use crate::face::Face;
+use crate::face::Parsed;
 
 const DIR_NONE: i8 = 4;
 const DIR_RIGHT: i8 = 1;
@@ -98,7 +98,7 @@ impl Gather {
     }
 }
 
-impl OutlineBuilder for Gather {
+impl PathSink for Gather {
     fn move_to(&mut self, x: f32, y: f32) {
         self.finish();
         self.push(x, y, Tag::On);
@@ -126,9 +126,9 @@ impl OutlineBuilder for Gather {
 
 /// The contours of a glyph as the font stores them: the on-curve points a quadratic outline implies between two control
 /// points are not points of the outline.
-pub fn raw_outline(face: &ttf_parser::Face<'_>, glyph: u16) -> Option<Vec<Vec<RawPoint>>> {
+pub fn raw_outline(face: &Parsed<'_>, glyph: u16) -> Option<Vec<Vec<RawPoint>>> {
     let mut gather = Gather { contours: Vec::new(), current: Vec::new() };
-    face.outline_glyph(GlyphId(glyph), &mut gather)?;
+    face.outline(glyph, &mut gather)?;
     gather.finish();
     let mut contours = Vec::new();
     for contour in gather.contours {
@@ -253,12 +253,12 @@ pub fn script_of(character: char) -> Script {
 }
 
 impl Metrics {
-    fn new(face: &ttf_parser::Face<'_>) -> Self {
+    fn new(face: &Parsed<'_>) -> Self {
         let upem = i64::from(face.units_per_em().max(1));
         Self { upem, latin: Zones::latin(face, upem, &LATIN_STRINGS, 'o'), hebrew: OnceLock::new(), cjk: OnceLock::new() }
     }
 
-    fn zones(&self, face: &ttf_parser::Face<'_>, script: Script) -> &Zones {
+    fn zones(&self, face: &Parsed<'_>, script: Script) -> &Zones {
         match script {
             Script::Latin => &self.latin,
             Script::Hebrew => self.hebrew.get_or_init(|| Zones::latin(face, self.upem, &HEBREW_STRINGS, '\u{5dd}')),
@@ -295,14 +295,14 @@ fn zone_of(rounds: &mut [i64], flats: &mut [i64], top: bool, adjustment: bool, a
 }
 
 impl Zones {
-    fn latin(face: &ttf_parser::Face<'_>, upem: i64, strings: &[BlueString], standard: char) -> Self {
+    fn latin(face: &Parsed<'_>, upem: i64, strings: &[BlueString], standard: char) -> Self {
         let blues = latin_blues(face, upem, strings);
         let (widths, edge_distance_threshold) = widths_of(face, upem, standard);
         Self { blues, widths, edge_distance_threshold, horizontal_edge_distance_threshold: 0 }
     }
 
     /// `af_cjk_metrics_init_blues` (vertical) and `af_cjk_metrics_init_widths` (the standard character is U+7530).
-    fn cjk(face: &ttf_parser::Face<'_>, upem: i64) -> Self {
+    fn cjk(face: &Parsed<'_>, upem: i64) -> Self {
         let mut blues = Vec::new();
         for (string, top) in [(CJK_TOP, true), (CJK_BOTTOM, false)] {
             let (mut fills, mut flats): (Vec<i64>, Vec<i64>) = (Vec::new(), Vec::new());
@@ -314,7 +314,7 @@ impl Zones {
                     continue;
                 }
                 let Some(glyph) = face.glyph_index(character) else { continue };
-                let Some(contours) = raw_outline(face, glyph.0) else { continue };
+                let Some(contours) = raw_outline(face, glyph) else { continue };
                 if contours.iter().map(Vec::len).sum::<usize>() <= 2 {
                     continue;
                 }
@@ -350,7 +350,7 @@ impl Zones {
     }
 }
 
-fn latin_blues(face: &ttf_parser::Face<'_>, upem: i64, strings: &[BlueString]) -> Vec<Blue> {
+fn latin_blues(face: &Parsed<'_>, upem: i64, strings: &[BlueString]) -> Vec<Blue> {
     let mut blues = Vec::new();
     let flat_threshold = upem / 14;
     for string in strings {
@@ -358,7 +358,7 @@ fn latin_blues(face: &ttf_parser::Face<'_>, upem: i64, strings: &[BlueString]) -
         let (mut ascender, mut descender) = (i64::MIN, i64::MAX);
         for character in string.chars.chars() {
             let Some(glyph) = face.glyph_index(character) else { continue };
-            let Some(contours) = raw_outline(face, glyph.0) else { continue };
+            let Some(contours) = raw_outline(face, glyph) else { continue };
             let mut best: Option<(usize, usize)> = None;
             let mut best_y = 0_i64;
             for (index, contour) in contours.iter().enumerate() {
@@ -445,14 +445,14 @@ fn latin_blues(face: &ttf_parser::Face<'_>, upem: i64, strings: &[BlueString]) -
 
 /// `af_latin_metrics_init_widths` (and its CJK twin): the stem widths of the standard character, almost identical ones
 /// merged, and the edge distance threshold taken from the narrowest.
-fn widths_of(face: &ttf_parser::Face<'_>, upem: i64, standard: char) -> (Vec<i64>, i64) {
+fn widths_of(face: &Parsed<'_>, upem: i64, standard: char) -> (Vec<i64>, i64) {
     widths_of_axis(face, upem, standard, false)
 }
 
-fn widths_of_axis(face: &ttf_parser::Face<'_>, upem: i64, standard: char, horizontal: bool) -> (Vec<i64>, i64) {
+fn widths_of_axis(face: &Parsed<'_>, upem: i64, standard: char, horizontal: bool) -> (Vec<i64>, i64) {
     let mut stem_widths: Vec<i64> = Vec::new();
     if let Some(glyph) = face.glyph_index(standard)
-        && let Some(mut contours) = raw_outline(face, glyph.0)
+        && let Some(mut contours) = raw_outline(face, glyph)
     {
         if horizontal {
             for point in contours.iter_mut().flatten() {
@@ -1589,12 +1589,12 @@ impl Metrics {
     }
 
     /// Hints a glyph at the given size (26.6 pixels per em, across and down). `None` when the glyph has no outline.
-    pub fn hint(&self, face: &ttf_parser::Face<'_>, glyph: u16, ppem_x: i64, ppem_y: i64) -> Option<HintedGlyph> {
+    pub fn hint(&self, face: &Parsed<'_>, glyph: u16, ppem_x: i64, ppem_y: i64) -> Option<HintedGlyph> {
         self.hint_script(face, glyph, ppem_x, ppem_y, Script::Latin)
     }
 
     /// Hints a glyph with the module of `script`.
-    pub fn hint_script(&self, face: &ttf_parser::Face<'_>, glyph: u16, ppem_x: i64, ppem_y: i64, script: Script) -> Option<HintedGlyph> {
+    pub fn hint_script(&self, face: &Parsed<'_>, glyph: u16, ppem_x: i64, ppem_y: i64, script: Script) -> Option<HintedGlyph> {
         // The style of a glyph comes from the character the font maps to it. The .notdef glyph (an unmapped character) is
         // covered by no script and gets the fallback style, which is the CJK one when the CJK module is built
         // (`AF_STYLE_FALLBACK` = `AF_STYLE_HANI_DFLT` in afglobal.h, applied in `af_face_globals_compute_style_coverage`).
@@ -1658,7 +1658,7 @@ impl Metrics {
 
 /// The outline at a size without hinting: the contours as the font stores them, scaled by `scale_x` and `scale_y` pixels per
 /// font unit.
-pub fn scaled_outline(face: &ttf_parser::Face<'_>, glyph: u16, scale_x: f32, scale_y: f32) -> Option<HintedGlyph> {
+pub fn scaled_outline(face: &Parsed<'_>, glyph: u16, scale_x: f32, scale_y: f32) -> Option<HintedGlyph> {
     let contours = raw_outline(face, glyph)?;
     Some(HintedGlyph {
         contours: contours.iter().map(|contour| contour.iter().map(|p| (p.x as f32 * scale_x, p.y as f32 * scale_y, p.tag)).collect()).collect(),

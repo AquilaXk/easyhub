@@ -9,8 +9,8 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
 
-use chrono::{Duration, Utc};
-use chrono_tz::Tz;
+use easyhub_js::time::Tz;
+use jiff::SignedDuration;
 use serde::Serialize;
 
 use tokio::task::JoinHandle;
@@ -101,7 +101,11 @@ impl Scheduler {
 }
 
 fn iso(t: Ts) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    t.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
+fn millis(from: Ts, to: Ts) -> i64 {
+    i64::try_from(from.duration_until(to).as_millis()).unwrap_or(if to >= from { i64::MAX } else { i64::MIN })
 }
 
 /// The zone a schedule's cron runs in: its own, or the machine's when it names none. A zone that
@@ -123,7 +127,7 @@ const MISSED_TOLERANCE_MS: i64 = 1000;
 
 /// node-cron `nowWithoutMs`.
 fn whole_seconds(t: Ts) -> Ts {
-    Ts::from_timestamp(t.timestamp(), 0).unwrap_or(t)
+    Ts::from_second(t.as_second()).unwrap_or(t)
 }
 
 fn std_delay(ms: i64) -> StdDuration {
@@ -208,7 +212,8 @@ impl Scheduler {
         if self.find_schedule(name).is_none() {
             return Err(ScheduleError::Run(format!("defer: unknown schedule \"{name}\" — use schedule_status to list valid names")));
         }
-        let until = self.inner.clock.now() + Duration::milliseconds((minutes * 60_000.0) as i64);
+        let delta = SignedDuration::from_millis((minutes * 60_000.0) as i64);
+        let until = self.inner.clock.now().checked_add(delta).map_err(|_| ScheduleError::Run("defer: the deferral is out of range".into()))?;
         self.inner.store.set_deferred(name, Some(until)).await?;
         self.inner.update(name, |s| s.deferred_until = Some(until));
         Ok(())
@@ -219,13 +224,10 @@ impl Scheduler {
         if self.find_schedule(name).is_none() {
             return Err(ScheduleError::Run(format!("skip_today: unknown schedule \"{name}\" — use schedule_status to list valid names")));
         }
-        let local = self.inner.clock.now().with_timezone(&self.inner.local_tz);
-        let end_of_day = local
-            .date_naive()
-            .and_hms_milli_opt(23, 59, 59, 999)
-            .and_then(|t| t.and_local_timezone(self.inner.local_tz).latest())
-            .map(|t| t.with_timezone(&Utc))
-            .ok_or_else(|| ScheduleError::Run("skip_today: end of day is not representable".into()))?;
+        let zone = self.inner.local_tz.zone();
+        let end_local = self.inner.clock.now().to_zoned(zone.clone()).datetime().date().at(23, 59, 59, 999_000_000);
+        let end_of_day =
+            zone.to_ambiguous_timestamp(end_local).later().ok().ok_or_else(|| ScheduleError::Run("skip_today: end of day is not representable".into()))?;
         self.inner.store.set_skipped_until(name, Some(end_of_day)).await?;
         self.inner.update(name, |s| s.skipped_until = Some(end_of_day));
         Ok(())
@@ -452,7 +454,7 @@ impl Inner {
             // then plan from the present. Slots a suspend or clock jump skipped are only
             // logged; the next wait is computed from now, never replayed.
             while let Some(slot) = expected {
-                let wait = (slot - inner.clock.now()).num_milliseconds();
+                let wait = millis(inner.clock.now(), slot);
                 easyhub_rt::time::sleep(std_delay(wait.min(MAX_BEAT_WAIT_MS))).await;
                 let plan = plan_beat(slot, whole_seconds(inner.clock.now()), MISSED_TOLERANCE_MS, |d| expr.next_after(d, tz));
                 expected = plan.next;
@@ -504,7 +506,7 @@ impl Inner {
             };
             let fire = async {
                 loop {
-                    let wait = (fire_at - inner.clock.now()).num_milliseconds();
+                    let wait = millis(inner.clock.now(), fire_at);
                     if wait <= 0 {
                         break;
                     }
@@ -686,7 +688,7 @@ impl Inner {
         let until = self.skip_until(&schedule.name);
         let target = [schedule.when_at, until].into_iter().flatten().max();
         let Some(target) = target else { return };
-        let min_target = self.clock.now() + Duration::milliseconds(1);
+        let min_target = self.clock.now().checked_add(SignedDuration::from_millis(1)).unwrap_or(Ts::MAX);
         self.arm_one_shot_at(&schedule.name, target.max(min_target), target);
     }
 

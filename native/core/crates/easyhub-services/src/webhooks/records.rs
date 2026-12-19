@@ -7,7 +7,6 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use easyhub_store::sqlite::DbError;
 use easyhub_store::state::{CoreState, StateTx};
 use serde::{Deserialize, Serialize};
@@ -19,7 +18,7 @@ use crate::scheduler::{Clock, model::PAUSE_AFTER_FAILURES};
 pub const ENDPOINT_PREFIX: &str = "webhook:endpoint:";
 pub const DELIVERY_PREFIX: &str = "webhook:delivery:";
 
-type Ts = DateTime<Utc>;
+type Ts = jiff::Timestamp;
 
 /// One stored endpoint. The signing secret and the last payload are stored but only ever
 /// read through `read_secret` and `last_payload`.
@@ -286,7 +285,7 @@ impl StateWebhookStore {
     /// Every delivery row with the columns webhooks-db.mjs reads (`DELIVERY_COLS`), ordered by delivery id as Node's
     /// `ORDER BY delivery_id`; the stamps as JSON writes a PostgreSQL `timestamptz` (ISO, milliseconds, `Z`).
     pub async fn delivery_rows(&self) -> Vec<Value> {
-        let stamp = |at: Ts| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let stamp = |at: Ts| at.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let mut rows: Vec<Value> = self
             .state
             .meta_prefix(DELIVERY_PREFIX)
@@ -587,8 +586,8 @@ mod tests {
         store.upsert(&def("gh")).await.unwrap();
         assert_eq!(store.read_secret("gh").await.unwrap().as_deref(), Some("s3cret"));
         assert_eq!(store.read_secret("nope").await.unwrap(), None);
-        store.record_event("gh", json!({"body":{"a":1},"headers":{}}), Utc::now()).await.unwrap();
-        store.mark_run("gh", RunStamp::Failed, Utc::now()).await.unwrap();
+        store.record_event("gh", json!({"body":{"a":1},"headers":{}}), jiff::Timestamp::now()).await.unwrap();
+        store.mark_run("gh", RunStamp::Failed, jiff::Timestamp::now()).await.unwrap();
         let mut edited = def("gh");
         edited.instructions = "new".into();
         let saved = store.upsert(&edited).await.unwrap();
@@ -603,12 +602,12 @@ mod tests {
         let store = open(dir.path()).await;
         store.upsert(&def("gh")).await.unwrap();
         for _ in 0..PAUSE_AFTER_FAILURES {
-            store.mark_run("gh", RunStamp::Failed, Utc::now()).await.unwrap();
+            store.mark_run("gh", RunStamp::Failed, jiff::Timestamp::now()).await.unwrap();
         }
         assert_eq!(store.load_endpoint("gh").await.unwrap().unwrap().enabled, Some(false));
         let on = store.set_enabled("gh", true).await.unwrap().unwrap();
         assert_eq!((on.enabled, on.consecutive_failures), (true, 0));
-        store.mark_run("gh", RunStamp::Success, Utc::now()).await.unwrap();
+        store.mark_run("gh", RunStamp::Success, jiff::Timestamp::now()).await.unwrap();
         assert!(store.load("gh").await.unwrap().unwrap().last_success_at.is_some());
     }
 

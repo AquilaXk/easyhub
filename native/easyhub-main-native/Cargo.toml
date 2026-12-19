@@ -30,9 +30,11 @@ napi-derive = "=3.6.3"
 easyhub-browser-rules = { path = "../core/crates/easyhub-browser-rules" }
 
 # The same patched crates as the core workspace (native/core/Cargo.toml [patch.crates-io]): easyhub-browser-rules reaches
-# easyhub-js, whose locale comparison calls the patched ICU collator, and a standalone workspace does not inherit the core's patches.
+# easyhub-js, whose locale comparison calls the patched ICU collator and whose zone rules and names come from the
+# vendored jiff-tzdb 0.1.9 (IANA tzdata 2025b), and a standalone workspace does not inherit the core's patches.
 [patch.crates-io]
 icu_collator = { path = "../core/vendor/icu_collator" }
+jiff-tzdb = { path = "../core/vendor/jiff-tzdb" }
 
 [build-dependencies]
 napi-build = "=2.4.1"

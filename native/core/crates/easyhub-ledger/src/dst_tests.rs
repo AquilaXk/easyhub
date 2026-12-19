@@ -2,8 +2,6 @@
 //! 25, and wall-clock times map to instants by `Date`'s rules.
 #![allow(clippy::disallowed_methods, reason = "test fixture: a temporary ledger file")]
 
-use chrono::DateTime;
-use chrono::NaiveDate;
 use easyhub_js::time::Tz;
 use easyhub_js::time::with_local_zone;
 use serde_json::Value;
@@ -25,7 +23,7 @@ use crate::time::parse_day;
 const HOUR: i64 = 3_600_000;
 
 fn utc(text: &str) -> i64 {
-    DateTime::parse_from_rfc3339(text).unwrap().timestamp_millis()
+    easyhub_js::time::parse_rfc3339_ms(text).unwrap()
 }
 
 fn record(id: &str, ts: i64) -> UsageRecord {
@@ -81,7 +79,7 @@ fn spring_forward_day_has_23_hours() {
         assert_eq!(day_key(end - 1), "2026-03-08");
         assert_eq!(day_key(end), "2026-03-09");
         // 02:30 does not exist: it reads with the offset before the change.
-        let gap = NaiveDate::from_ymd_opt(2026, 3, 8).unwrap().and_hms_opt(2, 30, 0).unwrap();
+        let gap = jiff::civil::Date::new(2026, 3, 8).unwrap().at(2, 30, 0, 0);
         assert_eq!(local_ms(gap), utc("2026-03-08T07:30:00Z"));
 
         let events = [start - 1, utc("2026-03-08T06:59:59Z"), utc("2026-03-08T07:00:00Z"), end - 1, end];
@@ -110,7 +108,7 @@ fn fall_back_day_has_25_hours() {
         assert_eq!(day_key(end - 1), "2026-11-01");
         assert_eq!(day_key(end), "2026-11-02");
         // 01:30 happens twice: the first occurrence.
-        let repeated = date.and_hms_opt(1, 30, 0).unwrap();
+        let repeated = date.at(1, 30, 0, 0);
         assert_eq!(local_ms(repeated), utc("2026-11-01T05:30:00Z"));
 
         let events = [start - 1, utc("2026-11-01T05:30:00Z"), utc("2026-11-01T06:30:00Z"), end - 1, end];

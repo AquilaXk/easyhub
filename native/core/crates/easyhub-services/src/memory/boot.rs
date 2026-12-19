@@ -527,7 +527,7 @@ impl MemoryStack {
             });
             let recall = Recall::new(RecallDeps {
                 db: memory_db.clone(),
-                clock: Arc::new(|| Clock { now_ms: chrono::Utc::now().timestamp_millis(), zone: easyhub_js::time::local_zone() }),
+                clock: Arc::new(|| Clock { now_ms: jiff::Timestamp::now().as_millisecond(), zone: easyhub_js::time::local_zone() }),
                 embedder: query,
                 session_cwd: None,
                 lane,
@@ -953,14 +953,14 @@ impl MemoryStack {
         let Some(opened) = self.opened.get() else { return };
         let enabled = self.trace_enabled().await;
         let days = crate::memory::trace::retention_days(std::env::var("EASYHUB_TRACE_RETENTION_DAYS").ok().as_deref());
-        match crate::memory::trace::TraceStore::open(Arc::new(opened.memory_db.clone()), enabled, days, chrono::Utc::now().timestamp_millis()).await {
+        match crate::memory::trace::TraceStore::open(Arc::new(opened.memory_db.clone()), enabled, days, jiff::Timestamp::now().as_millisecond()).await {
             Ok(Some(store)) => {
                 let unused = match self.trace.get() {
                     Some(sink) => sink.open(store),
                     None => Some(store),
                 };
                 if let Some(store) = unused {
-                    store.close(chrono::Utc::now().timestamp_millis()).await;
+                    store.close(jiff::Timestamp::now().as_millisecond()).await;
                 }
             }
             Ok(None) => {
@@ -1282,7 +1282,7 @@ impl MemoryStack {
     /// The trace store's close: its admission is sealed and its accepted work finished, then its queue drained (`closeTraceDatabase`).
     async fn close_trace(&self) {
         if let Some(store) = self.uninstall_trace() {
-            store.close(chrono::Utc::now().timestamp_millis()).await;
+            store.close(jiff::Timestamp::now().as_millisecond()).await;
         }
     }
 

@@ -32,7 +32,7 @@ fn io() -> TranscriptIo {
 }
 
 fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    jiff::Timestamp::now().as_millisecond()
 }
 
 async fn stored_rows(db: &Db) -> Vec<Value> {

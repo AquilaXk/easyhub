@@ -332,7 +332,7 @@ async fn woken(changes: &mut watch::Receiver<u64>, bindings: &mut Option<watch::
 #[cfg(any(test, feature = "test-support"))]
 #[cfg_attr(not(test), allow(dead_code, reason = "used by this crate's unit tests; compiled for test-support so the hooks around it behave as in a test build"))]
 pub(crate) fn recording_push() -> UsagePush {
-    UsagePush::new(Arc::new(easyhub_core_api::mock::MockStatePublisher::default()), Arc::new(|| chrono::Utc::now().timestamp_millis()))
+    UsagePush::new(Arc::new(easyhub_core_api::mock::MockStatePublisher::default()), Arc::new(|| jiff::Timestamp::now().as_millisecond()))
 }
 #[cfg(test)]
 mod feed_tests;

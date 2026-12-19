@@ -16,7 +16,7 @@ easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
 easyhub-fonts = { workspace = true }
 easyhub-fsio = { workspace = true }
 tiny-skia = { workspace = true }
-resvg = { version = "=0.45.1", default-features = false, features = ["text", "system-fonts", "raster-images"] }
+resvg = { version = "=0.51.0", default-features = false, features = ["text", "system-fonts", "raster-images"] }
 
 [dev-dependencies]
 base64 = { workspace = true }
