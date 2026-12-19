@@ -1323,6 +1323,7 @@ mod op_scope_tests {
     fn every_scope_the_composition_asks_for_has_a_gate() {
         let sources = [
             easyhub_testkit::fixture!("src/compose_flip.rs"),
+            include_str!("compose_flip/real.rs"),
             include_str!("compose_domains.rs"),
             include_str!("compose_domains/rows.rs"),
             include_str!("compose_domains/local.rs"),
