@@ -3399,7 +3399,7 @@ pub async fn real_core(b: Built) -> Result<Real, ComposeError> {
                 data_dir: b.data_dir.clone(),
                 package_root: b.package_root.clone(),
                 runtime: crate::domain_seams::doctor::ScriptRuntime { program: b.js_runtime.program.clone(), electron: b.js_runtime.electron },
-                io: b.tokens.interactive_io,
+                io: b.tokens.maintenance_io,
                 providers: provider_setup.clone(),
                 routes: config_hosts.clone(),
                 channel_runtime: channel_runtime.clone(),

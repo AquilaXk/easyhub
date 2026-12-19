@@ -72,9 +72,8 @@ pub struct CoreOwnership {
 
 /// LR §3 step 1: open the data directory (Unix: an `O_DIRECTORY` handle every
 /// later data-dir access is relative to) and take the lock without waiting.
-#[allow(clippy::disallowed_methods, reason = "runs once at core startup, before any async worker exists")]
 pub fn acquire(data_dir: &Path) -> Result<CoreOwnership, AcquireError> {
-    std::fs::create_dir_all(data_dir).map_err(AcquireError::Unavailable)?;
+    easyhub_fsio::create_dir_all(&easyhub_fsio::Unlaned, data_dir).map_err(AcquireError::Unavailable)?;
     let dir = DataDir::open(data_dir).map_err(AcquireError::Unavailable)?;
     let lock = sys::lock(&dir)?;
     Ok(CoreOwnership { instance_id: format!("{:032x}", rand::random::<u128>()), dir, lock, barrier: OnceLock::new(), fenced: OnceLock::new() })

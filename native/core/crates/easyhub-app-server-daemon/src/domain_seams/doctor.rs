@@ -14,7 +14,7 @@ use easyhub_core_domains::domains::ai_account::collaborators::ProviderSetup;
 use easyhub_core_domains::domains::diagnostics::Probe;
 use easyhub_core_domains::domains::diagnostics::ProbeFailed;
 use easyhub_protocol::ThreadId;
-use easyhub_rt::InteractiveIo;
+use easyhub_rt::MaintenanceIo;
 use easyhub_services::bots::live::LiveSurface;
 use easyhub_services::channels::ChannelRuntime;
 use easyhub_services::channels::setup::AutomationAdmin;
@@ -55,7 +55,7 @@ pub struct DoctorInputs {
     pub runtime: ScriptRuntime,
     /// The installed package whose engines.node defines the requirement.
     pub package_root: PathBuf,
-    pub io: InteractiveIo,
+    pub io: MaintenanceIo,
     pub providers: Arc<dyn ProviderSetup>,
     pub routes: Arc<dyn CompactionHost>,
     pub channel_runtime: Arc<ChannelRuntime>,
@@ -82,7 +82,7 @@ fn runtime_row(version: Option<String>, engines: Option<String>) -> Value {
 }
 
 /// Read the installed package requirement without executing any product JavaScript.
-async fn read_engines(io: InteractiveIo, package_root: &Path) -> Result<Option<String>, ProbeFailed> {
+async fn read_engines(io: MaintenanceIo, package_root: &Path) -> Result<Option<String>, ProbeFailed> {
     let path = package_root.join("package.json");
     let bytes = on_lane(io, &CancellationToken::new(), move |_lane| read_content(&path)).await.map_err(|_| ProbeFailed)?;
     let Ok(Some(bytes)) = bytes else { return Ok(None) };
@@ -135,7 +135,7 @@ fn legacy_ids_without_log(names: &[String]) -> Vec<String> {
 }
 
 /// `readSessionLogMigration(dataDir)` (`doctor-session-log.mjs`).
-fn session_log_status(data_dir: &Path, lane: &easyhub_rt::InLane<InteractiveIo>) -> std::io::Result<Value> {
+fn session_log_status(data_dir: &Path, lane: &easyhub_rt::InLane<MaintenanceIo>) -> std::io::Result<Value> {
     let Ok((complete, started, skipped)) = read_progress(&data_dir.join(PROGRESS_FILE)) else {
         return Ok(json!({ "unreadable": true }));
     };
@@ -213,18 +213,21 @@ fn with_migration_counts(mut status: Value, migration: Option<Value>) -> Value {
 /// when `cancel` fires (the check gave up: its own deadline ends it), so a hung interpreter or a descendant it left holding a
 /// handle leaves neither a process nor a job behind. The child writes to a file, never a pipe: the probe reads the file after
 /// the tree is ended, so no handle a descendant holds can block it. It has no limit of its own.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "one short version probe, run only as a lane job")]
-fn probe_version(runtime: &ScriptRuntime, cancel: &CancellationToken) -> Option<String> {
+fn probe_version<P: easyhub_fsio::ReadProof + easyhub_fsio::WriteProof>(lane: &P, runtime: &ScriptRuntime, cancel: &CancellationToken) -> Option<String> {
     if cancel.is_cancelled() {
         return None;
     }
     let output = std::env::temp_dir().join(format!("easyhub-doctor-node-{}.out", uuid::Uuid::now_v7()));
-    let version = run_probe(runtime, cancel, &output);
-    let _ = std::fs::remove_file(&output);
+    let version = run_probe(lane, runtime, cancel, &output);
+    let _ = easyhub_fsio::remove_file(lane, &output);
     version
 }
-#[allow(clippy::disallowed_methods, clippy::disallowed_types, reason = "one short version probe, run only as a lane job")]
-fn run_probe(runtime: &ScriptRuntime, cancel: &CancellationToken, output: &Path) -> Option<String> {
+fn run_probe<P: easyhub_fsio::ReadProof + easyhub_fsio::WriteProof>(
+    lane: &P,
+    runtime: &ScriptRuntime,
+    cancel: &CancellationToken,
+    output: &Path,
+) -> Option<String> {
     let mut command = easyhub_spawn::command::Command::new(&runtime.program);
     if runtime.electron {
         command.env("ELECTRON_RUN_AS_NODE", "1");
@@ -232,7 +235,7 @@ fn run_probe(runtime: &ScriptRuntime, cancel: &CancellationToken, output: &Path)
     command
         .args(["-p", "process.versions.node"])
         .stdin(std::process::Stdio::null())
-        .stdout(std::fs::File::create_new(output).ok()?)
+        .stdout(easyhub_fsio::File::create_new(lane, output).ok()?.into_std())
         .stderr(std::process::Stdio::null());
     // The child leads its own session, and so its group, which the core's warden ends with the core; on Windows it starts
     // suspended (and without a window) so it joins its job before it runs.
@@ -255,7 +258,7 @@ fn run_probe(runtime: &ScriptRuntime, cancel: &CancellationToken, output: &Path)
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if !cancel.is_cancelled() => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Ok(None) if !cancel.is_cancelled() => easyhub_fsio::sleep(lane, std::time::Duration::from_millis(20)),
             _ => break None,
         }
     };
@@ -269,7 +272,7 @@ fn run_probe(runtime: &ScriptRuntime, cancel: &CancellationToken, output: &Path)
     if !status?.success() {
         return None;
     }
-    let version = std::fs::read_to_string(output).ok()?.trim().to_owned();
+    let version = easyhub_fsio::read_to_string(lane, output).ok()?.trim().to_owned();
     (!version.is_empty()).then_some(version)
 }
 #[async_trait]
@@ -281,7 +284,7 @@ impl DoctorHost for DaemonDoctorHost {
         let cancel = CancellationToken::new();
         let _ends_with_the_check = cancel.clone().drop_guard();
         let probe_cancel = cancel.clone();
-        let version = on_lane(self.inputs.io, &cancel, move |_lane| probe_version(&runtime, &probe_cancel)).await.map_err(|_| ProbeFailed)?;
+        let version = on_lane(self.inputs.io, &cancel, move |lane| probe_version(lane, &runtime, &probe_cancel)).await.map_err(|_| ProbeFailed)?;
         Ok(Some(runtime_row(version, engines)))
     }
     async fn provider_setup(&self) -> Probe {
@@ -434,7 +437,7 @@ mod tests {
                 std::fs::write(path, text.as_str().unwrap()).unwrap();
             }
             let data = dir.path().to_path_buf();
-            let status = on_lane(easyhub_rt::testing::tokens().interactive_io, &CancellationToken::new(), move |lane| session_log_status(&data, lane))
+            let status = on_lane(easyhub_rt::testing::tokens().maintenance_io, &CancellationToken::new(), move |lane| session_log_status(&data, lane))
                 .await
                 .unwrap()
                 .unwrap();
@@ -452,11 +455,11 @@ mod tests {
         std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let runtime = ScriptRuntime { program: program.clone(), electron: false };
         let live = CancellationToken::new();
-        assert_eq!(probe_version(&runtime, &live).as_deref(), Some("18.0.1"));
+        assert_eq!(probe_version(&easyhub_fsio::Unlaned, &runtime, &live).as_deref(), Some("18.0.1"));
         std::fs::write(&program, body.replace("18.0.1", "22.3.0")).unwrap();
-        assert_eq!(probe_version(&runtime, &live).as_deref(), Some("22.3.0"));
+        assert_eq!(probe_version(&easyhub_fsio::Unlaned, &runtime, &live).as_deref(), Some("22.3.0"));
         std::fs::remove_file(&program).unwrap();
-        assert_eq!(probe_version(&runtime, &live), None);
+        assert_eq!(probe_version(&easyhub_fsio::Unlaned, &runtime, &live), None);
     }
     #[cfg(windows)]
     #[allow(clippy::disallowed_types, reason = "a test asks for the file unshared to learn that the script's handle closed")]
@@ -539,7 +542,7 @@ mod tests {
             }
         });
         let started = std::time::Instant::now();
-        assert_eq!(probe_version(&runtime, &cancel), None);
+        assert_eq!(probe_version(&easyhub_fsio::Unlaned, &runtime, &cancel), None);
         done.store(true, std::sync::atomic::Ordering::Release);
         assert!(started.elapsed() < std::time::Duration::from_secs(3), "the probe outlived its check");
         #[cfg(windows)]
@@ -611,7 +614,7 @@ mod tests {
         std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let runtime = ScriptRuntime { program, electron: false };
         let started = std::time::Instant::now();
-        assert_eq!(probe_version(&runtime, &CancellationToken::new()).as_deref(), Some("18.0.1"));
+        assert_eq!(probe_version(&easyhub_fsio::Unlaned, &runtime, &CancellationToken::new()).as_deref(), Some("18.0.1"));
         assert!(started.elapsed() < std::time::Duration::from_secs(3), "the probe waited for the descendant");
         #[cfg(windows)]
         wait_until_unlocked(&held);
@@ -623,7 +626,7 @@ mod tests {
     async fn the_engine_requirement_is_the_package_jsons() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("package.json"), json!({ "name": "easyhub", "version": "1.4.5", "engines": { "node": ENGINES } }).to_string()).unwrap();
-        let io = easyhub_rt::testing::tokens().interactive_io;
+        let io = easyhub_rt::testing::tokens().maintenance_io;
         assert_eq!(read_engines(io, dir.path()).await.unwrap().as_deref(), Some(ENGINES));
         std::fs::write(dir.path().join("package.json"), "not json").unwrap();
         assert_eq!(read_engines(io, dir.path()).await.unwrap(), None);
