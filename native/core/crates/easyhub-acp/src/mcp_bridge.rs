@@ -2,7 +2,6 @@
 //! a process the agent runs, which passes each message it is written to the session's listener and
 //! writes back the answer. It is told the listener's port and token in its environment, by the one
 //! agent that was handed them.
-#![allow(clippy::disallowed_methods, reason = "a plain blocking helper process and a test's client, not a runtime thread")]
 
 use std::io::BufRead;
 use std::io::Read;
