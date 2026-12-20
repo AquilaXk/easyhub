@@ -11,8 +11,15 @@
 //
 // Usage: node scripts/ci/check-npm-signatures.mjs <dir> [<dir> ...]
 import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { win32 } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
+
+export const NPM_CI_ARGS = Object.freeze(['ci', '--omit=dev', '--ignore-scripts', '--silent']);
+export const NPM_AUDIT_SIGNATURES_ARGS = Object.freeze(['audit', 'signatures', '--omit=dev']);
+
+const WINDOWS_ABSOLUTE_PATH = /^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/;
 
 const HARD_FAILURE_PATTERNS = [
   /\bEINTEGRITYSIGNATURE\b/,
@@ -56,14 +63,90 @@ export function classifySignatureAudit({ status, signal = null, stdout = '', std
   return { outcome: 'fail', reason: `npm audit signatures exited with status ${status ?? 'unknown'}` };
 }
 
-function defaultExec(command, args, cwd) {
-  const result = spawnSync(command, args, {
-    cwd,
-    encoding: 'utf8',
-    env: { ...process.env, NO_COLOR: '1', FORCE_COLOR: '0' },
-    maxBuffer: 32 * 1024 * 1024,
-    shell: process.platform === 'win32',
-  });
+function isWindowsAbsolutePath(value) {
+  return typeof value === 'string' && WINDOWS_ABSOLUTE_PATH.test(value);
+}
+
+function isWindowsNpmCli(candidate, exists) {
+  return (
+    isWindowsAbsolutePath(candidate) && win32.basename(candidate).toLowerCase() === 'npm-cli.js' && exists(candidate)
+  );
+}
+
+function windowsPathEntries(env) {
+  const raw = env?.PATH || env?.Path || '';
+  if (typeof raw !== 'string' || raw.length === 0) return [];
+  const entries = [];
+  for (const segment of raw.split(';')) {
+    const trimmed = segment.trim();
+    const unquoted =
+      trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"') ? trimmed.slice(1, -1).trim() : trimmed;
+    if (isWindowsAbsolutePath(unquoted)) entries.push(unquoted);
+  }
+  return entries;
+}
+
+// Resolves npm without invoking a shell. On Windows, Node.js rejects direct
+// shell-less spawning of `.cmd` batch scripts (CVE-2024-27980 / EINVAL), so
+// prefer running npm's JS entrypoint via `node.exe` (or a native `npm.exe`
+// shim) and fall back to `npm.cmd` still with `shell: false`.
+export function resolveNpmCommand(
+  npmArgs,
+  { platform = process.platform, env = process.env, execPath = process.execPath, exists = existsSync } = {}
+) {
+  const args = [...npmArgs];
+  if (platform !== 'win32') {
+    return { command: 'npm', args };
+  }
+
+  const hasExecPath = typeof execPath === 'string' && execPath.length > 0;
+  const envNpmCli = env?.npm_execpath;
+  if (hasExecPath && isWindowsNpmCli(envNpmCli, exists)) {
+    return { command: execPath, args: [envNpmCli, ...args] };
+  }
+
+  if (isWindowsAbsolutePath(execPath)) {
+    const bundledCli = win32.join(win32.dirname(execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
+    if (isWindowsNpmCli(bundledCli, exists)) {
+      return { command: execPath, args: [bundledCli, ...args] };
+    }
+  }
+
+  for (const dir of windowsPathEntries(env)) {
+    const pathCli = win32.join(dir, 'node_modules', 'npm', 'bin', 'npm-cli.js');
+    if (hasExecPath && isWindowsNpmCli(pathCli, exists)) {
+      return { command: execPath, args: [pathCli, ...args] };
+    }
+    const pathExe = win32.join(dir, 'npm.exe');
+    if (exists(pathExe)) {
+      return { command: pathExe, args };
+    }
+  }
+
+  return { command: 'npm.cmd', args };
+}
+
+export function buildSpawnInvocation(command, args, cwd, options = {}) {
+  const resolved = command === 'npm' ? resolveNpmCommand(args, options) : { command, args: [...args] };
+  return {
+    command: resolved.command,
+    args: resolved.args,
+    options: {
+      cwd,
+      encoding: 'utf8',
+      env: { ...(options.env ?? process.env), NO_COLOR: '1', FORCE_COLOR: '0' },
+      maxBuffer: 32 * 1024 * 1024,
+      shell: false,
+      windowsHide: true,
+    },
+  };
+}
+
+export function defaultExec(command, args, cwd, { spawn, ...resolveOptions } = {}) {
+  const invocation = buildSpawnInvocation(command, args, cwd, resolveOptions);
+  const result = spawn
+    ? spawn(invocation.command, invocation.args, { ...invocation.options, shell: false })
+    : spawnSync(invocation.command, invocation.args, { ...invocation.options, shell: false });
   return {
     status: result.status,
     signal: result.signal ?? null,
@@ -77,7 +160,7 @@ export function auditDirectory(
   directory,
   { exec = defaultExec, log = console.log, warn = console.log, error = console.log } = {}
 ) {
-  const install = exec('npm', ['ci', '--omit=dev', '--ignore-scripts', '--silent'], directory);
+  const install = exec('npm', [...NPM_CI_ARGS], directory);
   if (install.stdout) log(install.stdout.trimEnd());
   if (install.stderr) log(install.stderr.trimEnd());
   if (install.error || install.signal || install.status !== 0) {
@@ -90,7 +173,7 @@ export function auditDirectory(
     return { outcome: 'fail', reason: `npm ci failed (${detail})` };
   }
 
-  const audit = exec('npm', ['audit', 'signatures', '--omit=dev'], directory);
+  const audit = exec('npm', [...NPM_AUDIT_SIGNATURES_ARGS], directory);
   if (audit.stdout) log(audit.stdout.trimEnd());
   if (audit.stderr) log(audit.stderr.trimEnd());
   if (audit.error) {
