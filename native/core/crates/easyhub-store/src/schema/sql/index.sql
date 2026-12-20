@@ -1,18 +1,20 @@
--- index/store.sqlite, user_version 22: catalog + history projection + submission receipts.
+-- index/store.sqlite, user_version 23: catalog + history projection + submission receipts.
 -- Bump user_version with every change to this file. 18 is the first released version, and every step from it ships
 -- with its own in-place step (18 to 19: `sqlite.rs` `upgrade_from_18`; 19 to 20: `upgrade_from_19`, the
 -- `history_turn` index; 20 to 21: `upgrade_from_20`, the turn end form and
 -- `compactions_cid`; 21 to 22: `upgrade_from_21`, drop six unused indexes and narrow
--- `sessions_worker_rev`) unless it changes what the logs are projected
+-- `sessions_worker_rev`; 22 to 23: `upgrade_from_22`, add partial `sessions_unreadable`)
+-- unless it changes what the logs are projected
 -- into: a rebuild reads every log, and on a long-used data directory it took minutes. A rebuild stays for an index no
 -- step reaches (a dev build's, a damaged one, a change whose rows must be derived again).
 -- Derived and rebuildable from sessions/*/log.* (FORMAT.md §8). Holds no user data.
 -- Connection settings (not stored here): journal_mode=WAL, synchronous=FULL,
--- wal_autocheckpoint=0, busy_timeout=0, foreign_keys=OFF.
+-- wal_autocheckpoint=0, journal_size_limit=WAL_CHECKPOINT_PAGES*page_size,
+-- temp_store=MEMORY, busy_timeout=0, foreign_keys=OFF; readers open READ_ONLY + query_only=1.
 
 PRAGMA application_id = 1297631576; -- 0x4D584958 'MXIX'
 PRAGMA auto_vacuum = INCREMENTAL;
-PRAGMA user_version = 22;
+PRAGMA user_version = 23;
 
 -- Key/value: GC state (`gc:*`), maintenance job cursors (`job:<id>`).
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -93,6 +95,8 @@ CREATE TABLE sessions (
 CREATE INDEX sessions_recent ON sessions(deleted, activity DESC, id);
 CREATE INDEX sessions_visibility_recent ON sessions(visibility, activity DESC, id);
 CREATE INDEX sessions_dirty ON sessions(id) WHERE dirty = 1;
+-- Unreadable non-deleted sessions in id order: serves `offload_referencers` without scanning healthy rows.
+CREATE INDEX sessions_unreadable ON sessions(deleted, id) WHERE deleted = 0 AND status <> 'ok';
 -- The search result order (archived last, newest activity, localeCompare id), over the
 -- searchable rows only: serves the empty query and short needles.
 CREATE INDEX sessions_search_order ON sessions(deleted, archived, activity DESC, id_key)

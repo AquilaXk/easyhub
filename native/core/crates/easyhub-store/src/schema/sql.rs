@@ -18,7 +18,9 @@ pub const INDEX_APPLICATION_ID: i32 = 0x4D58_4958;
 /// 22: drops six unused indexes (`history_page`, `history_model`, `sessions_created`, `sessions_owner`,
 /// `sessions_parent`, `sessions_cwd_recent`) and narrows `sessions_worker_rev` to `WHERE worker_rev > 0`; an index of
 /// version 21 applies those index changes in place at open (`upgrade_from_21`).
-pub const INDEX_USER_VERSION: i32 = 22;
+/// 23: adds partial covering index `sessions_unreadable` (`WHERE deleted = 0 AND status <> 'ok'`) for
+/// `offload_referencers`; an index of version 22 gains it in place at open (`upgrade_from_22`).
+pub const INDEX_USER_VERSION: i32 = 23;
 /// The first released index version: an index of it is brought to [`INDEX_USER_VERSION`] in place at open, never rebuilt
 /// from the logs (on a long-used data directory the rebuild held the first start after an update for minutes).
 pub const FIRST_RELEASED_INDEX_VERSION: i32 = 18;
@@ -40,13 +42,20 @@ pub fn session_id_key(id: &str) -> Vec<u8> {
 }
 
 /// `state/core.sqlite`, run once on an empty file (as `INDEX_DDL`).
-pub const STATE_DDL: &str = concat!(include_str!("sql/state_v1.sql"), include_str!("sql/state_v2_delta.sql"), include_str!("sql/state_v3_delta.sql"));
+pub const STATE_DDL: &str = concat!(
+    include_str!("sql/state_v1.sql"),
+    include_str!("sql/state_v2_delta.sql"),
+    include_str!("sql/state_v3_delta.sql"),
+    include_str!("sql/state_v4_delta.sql")
+);
 /// The v2 delta over `state_v1.sql`, run on an existing version 1 file.
 pub const STATE_V2_DELTA: &str = include_str!("sql/state_v2_delta.sql");
 /// The v3 delta over v2, adding scoped Park/Wake `park_checkpoints` and idempotent `memos`.
 pub const STATE_V3_DELTA: &str = include_str!("sql/state_v3_delta.sql");
+/// The v4 delta over v3, adding partial indexes for `ops` boot recovery and recoverable `park_checkpoints`.
+pub const STATE_V4_DELTA: &str = include_str!("sql/state_v4_delta.sql");
 pub const STATE_APPLICATION_ID: i32 = 0x4D58_5354;
-pub const STATE_USER_VERSION: i32 = 3;
+pub const STATE_USER_VERSION: i32 = 4;
 
 /// The 37 ledger objects written by the 1.4.5 tag (13 tables, 7 indexes, 1 view,
 /// 16 triggers), text byte-identical to its `sqlite_master.sql`.

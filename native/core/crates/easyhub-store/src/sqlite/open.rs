@@ -94,25 +94,77 @@ pub(crate) fn read_snapshot(c: &Connection) -> rusqlite::Result<Option<Transacti
     if c.is_autocommit() { c.unchecked_transaction().map(Some) } else { Ok(None) }
 }
 
-pub(crate) fn open_connection(path: &Path) -> Result<Connection, DbError> {
-    let conn = Connection::open(path)?;
+/// How much of a database file a connection maps ([`open_connection`], [`open_reader`]).
+pub(crate) const MMAP_BYTES: i64 = 256 * 1024 * 1024;
+/// WHY: Bound each incremental vacuum maintenance pass to 128 pages (~512 KiB at 4 KiB pages) so
+/// freelist reclamation after purges never stalls serving writes.
+pub(crate) const INCREMENTAL_VACUUM_PAGES: i64 = 128;
+/// WHY: `easyhub-store` connections execute more than rusqlite's default 16 cached statements across
+/// catalog, history, search, and worker queries; 64 avoids LRU eviction thrashing.
+pub(crate) const PREPARED_CACHE_CAPACITY: usize = 64;
+
+fn configure_connection(conn: &Connection) -> Result<(), DbError> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", crate::fsio::sqlite_synchronous())?;
     conn.pragma_update(None, "wal_autocheckpoint", 0)?;
     conn.pragma_update(None, "foreign_keys", "OFF")?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    let page_size: i64 = conn.pragma_query_value(None, "page_size", |r| r.get(0))?;
+    conn.pragma_update(None, "journal_size_limit", i64::from(WAL_CHECKPOINT_PAGES) * page_size)?;
     // Page reads come from the OS page cache by mapping, not by a read call and a copy into the connection's 2 MB cache:
     // a scan of the index costs no private memory and no I/O syscalls (the mapping is shared with the page cache).
     conn.pragma_update(None, "mmap_size", MMAP_BYTES)?;
+    conn.set_prepared_statement_cache_capacity(PREPARED_CACHE_CAPACITY);
     conn.busy_timeout(std::time::Duration::ZERO)?;
+    Ok(())
+}
+
+pub(crate) fn open_connection(path: &Path) -> Result<Connection, DbError> {
+    let conn = Connection::open(path)?;
+    configure_connection(&conn)?;
     Ok(conn)
 }
 
-/// How much of a database file a connection maps ([`open_connection`]).
-pub(crate) const MMAP_BYTES: i64 = 256 * 1024 * 1024;
+/// Opens a strictly read-only connection for [`ReadPool`]: `SQLITE_OPEN_READ_ONLY` plus `PRAGMA query_only = 1`
+/// so no reader can ever mutate the database or contend on write locks, with `temp_store = MEMORY` and mmap reads.
+pub(crate) fn open_reader(path: &Path) -> Result<Connection, DbError> {
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    conn.pragma_update(None, "query_only", true)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "mmap_size", MMAP_BYTES)?;
+    conn.set_prepared_statement_cache_capacity(PREPARED_CACHE_CAPACITY);
+    conn.busy_timeout(std::time::Duration::ZERO)?;
+    // Warm the connection's schema cache at open so the first query does not pay schema parsing cost.
+    let _: Option<i64> = conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |r| r.get(0)).optional()?;
+    Ok(conn)
+}
+
+/// Reclaims up to `pages` free pages when `auto_vacuum = INCREMENTAL` has accumulated a freelist.
+/// Checks `freelist_count` first (an O(1) header read) so an empty freelist never starts a write transaction.
+/// Returns how many freelist pages were reclaimed.
+pub(crate) fn incremental_vacuum(conn: &Connection, pages: i64) -> rusqlite::Result<i64> {
+    if pages <= 0 {
+        return Ok(0);
+    }
+    let before: i64 = conn.pragma_query_value(None, "freelist_count", |r| r.get(0))?;
+    if before == 0 {
+        return Ok(0);
+    }
+    conn.execute_batch(&format!("PRAGMA incremental_vacuum({pages})"))?;
+    let after: i64 = conn.pragma_query_value(None, "freelist_count", |r| r.get(0))?;
+    Ok(before.saturating_sub(after))
+}
 
 /// Opens the writer connection, running the DDL on an empty file and checking the ids.
 pub(crate) fn open_schema(path: &Path, ddl: &str, app_id: i32, user_version: i32) -> Result<Connection, DbError> {
-    let conn = open_connection(path)?;
+    let conn = Connection::open(path)?;
+    // On a new empty file, enable `auto_vacuum = INCREMENTAL` before `journal_mode = WAL` creates page 1;
+    // existing files are untouched so foreign/newer-version files stay byte-identical.
+    let page_count: i64 = conn.pragma_query_value(None, "page_count", |r| r.get(0))?;
+    if page_count == 0 {
+        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+    }
+    configure_connection(&conn)?;
     let tables: i64 = conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
     if tables == 0 {
         conn.execute_batch(ddl)?;
@@ -302,6 +354,20 @@ pub(super) fn upgrade_from_21(lane: &InLane<MaintenanceIo>, path: &Path) -> Resu
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute_batch(VERSION_22_DDL)?;
     tx.pragma_update(None, "user_version", 22)?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// The partial covering index version 23 adds for `offload_referencers`'s unreadable check.
+pub(super) const VERSION_23_DDL: &str = "CREATE INDEX IF NOT EXISTS sessions_unreadable ON sessions(deleted, id) WHERE deleted = 0 AND status <> 'ok';";
+
+/// Brings an index of version 22 to 23 in place, in one transaction: adds `sessions_unreadable`.
+/// `Ok(false)`: the file is not an index of version 22, and is left as it is.
+pub(super) fn upgrade_from_22(lane: &InLane<MaintenanceIo>, path: &Path) -> Result<bool, DbError> {
+    let Some(mut conn) = open_at_version(lane, path, 22)? else { return Ok(false) };
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(VERSION_23_DDL)?;
+    tx.pragma_update(None, "user_version", 23)?;
     tx.commit()?;
     Ok(true)
 }

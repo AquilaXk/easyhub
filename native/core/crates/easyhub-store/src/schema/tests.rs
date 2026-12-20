@@ -452,7 +452,7 @@ fn plan(conn: &Connection, sql: &str) -> String {
 
 #[test]
 fn ddl_has_no_carriage_returns() {
-    for ddl in [INDEX_DDL, STATE_DDL, LEDGER_V2_BASE, LEDGER_V2_DEV, LEDGER_DROP_DEV, LEDGER_V3_DELTA] {
+    for ddl in [INDEX_DDL, STATE_DDL, STATE_V4_DELTA, LEDGER_V2_BASE, LEDGER_V2_DEV, LEDGER_DROP_DEV, LEDGER_V3_DELTA] {
         assert!(!ddl.contains('\r'));
     }
 }
@@ -509,6 +509,8 @@ fn index_ddl_creates_the_catalog() {
     }
     let worker_rev_sql = indexes.iter().find(|(name, _)| name == "sessions_worker_rev").map(|(_, sql)| sql.as_str()).expect("sessions_worker_rev");
     assert!(worker_rev_sql.contains("WHERE worker_rev > 0"), "sessions_worker_rev must be partial: {worker_rev_sql}");
+    let unreadable_sql = indexes.iter().find(|(name, _)| name == "sessions_unreadable").map(|(_, sql)| sql.as_str()).expect("sessions_unreadable");
+    assert!(unreadable_sql.contains("WHERE deleted = 0 AND status <> 'ok'"), "sessions_unreadable must be partial: {unreadable_sql}");
 }
 
 #[test]
@@ -521,6 +523,7 @@ fn index_ddl_serves_bounded_queries() {
         SEARCH_SHORT,
         "SELECT sid FROM sessions WHERE title_kind IS NOT NULL",
         "SELECT id FROM sessions WHERE dirty = 1",
+        "SELECT id FROM sessions WHERE deleted = 0 AND status <> 'ok' ORDER BY id LIMIT 1",
         "SELECT summary FROM sessions WHERE deleted = 0 ORDER BY activity DESC, id LIMIT 200",
         "SELECT sid FROM sessions WHERE id = 'a'",
         "SELECT id FROM sessions WHERE worker_rev > 0 AND worker_rev > 5",
@@ -533,10 +536,14 @@ fn index_ddl_serves_bounded_queries() {
         "SELECT rid FROM turns WHERE session = 'a' AND started_ordinal < 99 ORDER BY started_ordinal DESC LIMIT 50",
     ] {
         let plan = plan(&conn, query);
-        // Allowed scans: the partial indexes of dirty rows and placeholder titles, and the
+        // Allowed scans: the partial indexes of dirty rows, unreadable rows, and placeholder titles, and the
         // trigram index MATCH.
         let full_scan = plan.split(" | ").any(|step| {
-            step.starts_with("SCAN") && !step.contains("sessions_dirty") && !step.contains("sessions_title_kind") && !step.contains("VIRTUAL TABLE INDEX 0:M")
+            step.starts_with("SCAN")
+                && !step.contains("sessions_dirty")
+                && !step.contains("sessions_unreadable")
+                && !step.contains("sessions_title_kind")
+                && !step.contains("VIRTUAL TABLE INDEX 0:M")
         });
         assert!(!full_scan, "{query}: {plan}");
         assert!(!plan.contains("TEMP B-TREE") || query == SEARCH_TRIGRAM, "{query}: {plan}");
@@ -618,6 +625,57 @@ fn state_ddl_creates_the_core_state() {
     assert_eq!(pragma(&conn, "user_version"), i64::from(STATE_USER_VERSION));
     let tables: Vec<String> = objects(&conn).into_iter().filter(|(t, _, _)| t == "table").map(|(_, name, _)| name).collect();
     assert_eq!(tables, ["memos", "meta", "op_watermarks", "ops", "park_checkpoints", "projects", "rooms"]);
+}
+
+/// A `user_version` 3 core state file upgrades atomically to v4 with partial indexes for `ops` boot recovery
+/// and recoverable `park_checkpoints` ordering, keeping all existing rows intact.
+#[test]
+fn state_v3_file_upgrades_to_v4_with_partial_indexes() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("core.sqlite");
+    {
+        let conn = Connection::open(&path).expect("open");
+        conn.execute_batch(concat!(include_str!("sql/state_v1.sql"), include_str!("sql/state_v2_delta.sql"), include_str!("sql/state_v3_delta.sql")))
+            .expect("v3 ddl");
+        conn.execute(
+            "INSERT INTO ops (scope, op_id, method, payload_digest, state, outcome, created_at, completed_at)
+             VALUES ('rooms', '01900000-0000-7000-8000-000000000001', 'rooms/update', 'sha256:01', 'inProgress', NULL, 1, NULL)",
+            [],
+        )
+        .expect("op");
+        conn.execute(
+            "INSERT INTO park_checkpoints (checkpoint_id, kind, state, wake_at_ms, wait_signals_json, payload_json, created_at_ms, updated_at_ms, generation)
+             VALUES ('cp1', 'dag', 'sleeping', 5000, '[]', '{}', 1, 10, 2)",
+            [],
+        )
+        .expect("cp");
+    }
+    assert_eq!(pragma(&Connection::open(&path).unwrap(), "user_version"), 3);
+    for _ in 0..2 {
+        crate::state::upgrade_v1(&path).expect("upgrade");
+        let conn = Connection::open(&path).expect("reopen");
+        assert_eq!(pragma(&conn, "user_version"), i64::from(STATE_USER_VERSION));
+        let ops_plan = plan(&conn, "UPDATE ops SET state = 'externalUnknown' WHERE state = 'inProgress'");
+        assert!(ops_plan.contains("SEARCH ops USING INDEX ops_in_progress"), "ops boot recovery must seek ops_in_progress: {ops_plan}");
+        assert!(!ops_plan.contains("SCAN ops"), "ops boot recovery must not full-scan ops: {ops_plan}");
+        let park_plan = plan(
+            &conn,
+            "SELECT checkpoint_id, kind, state, wake_at_ms, wait_signals_json, payload_json, created_at_ms, updated_at_ms, generation
+             FROM park_checkpoints WHERE state != 'terminal' ORDER BY updated_at_ms ASC, checkpoint_id ASC",
+        );
+        assert!(park_plan.contains("USING INDEX park_checkpoints_recoverable"), "recoverable checkpoints must use park_checkpoints_recoverable: {park_plan}");
+        assert!(!park_plan.contains("TEMP B-TREE"), "recoverable checkpoints must avoid temp B-tree sort: {park_plan}");
+        let wake_plan = plan(
+            &conn,
+            "SELECT checkpoint_id, kind, state, wake_at_ms, wait_signals_json, payload_json, created_at_ms, updated_at_ms, generation
+             FROM park_checkpoints WHERE state = 'sleeping' AND wake_at_ms IS NOT NULL AND wake_at_ms <= 5000
+             ORDER BY wake_at_ms ASC, checkpoint_id ASC LIMIT 10",
+        );
+        assert!(wake_plan.contains("USING INDEX park_checkpoints_state"), "wake_due_sleeping must seek park_checkpoints_state: {wake_plan}");
+        assert!(!wake_plan.contains("TEMP B-TREE"), "wake_due_sleeping must avoid temp B-tree sort: {wake_plan}");
+        let count: i64 = conn.query_row("SELECT count(*) FROM park_checkpoints WHERE checkpoint_id = 'cp1'", [], |r| r.get(0)).expect("cp survives");
+        assert_eq!(count, 1);
+    }
 }
 
 /// A `user_version` 2 core state file upgrades atomically to v3 with `park_checkpoints` and `memos` intact.

@@ -364,24 +364,34 @@ pub struct HistoryAnchor {
     pub named: u64,
 }
 
+/// Static single-id fast path for [`anchor_on`]: cached across calls without dynamic `IN (...)` formatting.
+pub(crate) const ANCHOR_BY_IID_ONE_SQL: &str = "SELECT min(h.ordinal), count(*) FROM history h INDEXED BY history_iid
+     WHERE h.session = ?1 AND h.iid = ?4 AND h.ordinal < ?2 AND h.visible = 1
+     AND (h.superseded_rev IS NULL OR h.superseded_rev >= ?3)";
+
 /// The oldest visible row of the lineage whose `iid` is one of `ids` or that `alias` names, found by the indexes of `iid` and
 /// of aliases, not by a walk of the history; `None` when no row is.
-pub(super) fn anchor_on(c: &Connection, lineage: &[LineageLevel], cut: Option<u64>, ids: &[String], alias: &str) -> Result<Option<HistoryAnchor>, DbError> {
+pub(crate) fn anchor_on(c: &Connection, lineage: &[LineageLevel], cut: Option<u64>, ids: &[String], alias: &str) -> Result<Option<HistoryAnchor>, DbError> {
     if ids.is_empty() {
         return Ok(None);
     }
     let rev: i64 = c.prepare_cached("SELECT history_rev FROM sessions WHERE id = ?1")?.query_row([&lineage[0].session], |r| r.get(0)).optional()?.unwrap_or(0);
-    let marks = (0..ids.len()).map(|i| format!("?{}", i + 4)).collect::<Vec<_>>().join(",");
     // Both by the id: the index of `iid` is named and the alias table leads its join. Left to itself the planner walks
     // the level's primary key below `?2`, every row of the level, for each of the two.
-    let by_iid = format!(
-        "SELECT min(h.ordinal), count(*) FROM history h INDEXED BY history_iid
-         WHERE h.session = ?1 AND h.iid IN ({marks}) AND h.ordinal < ?2 AND h.visible = 1
-         AND (h.superseded_rev IS NULL OR h.superseded_rev >= ?3)"
-    );
     let by_alias = "SELECT min(h.ordinal), count(*) FROM history_alias a CROSS JOIN history h ON h.session = a.session AND h.ordinal = a.ordinal
          WHERE a.session = ?1 AND a.alias = ?4 AND h.ordinal < ?2 AND h.visible = 1
          AND (h.superseded_rev IS NULL OR h.superseded_rev >= ?3)";
+    let mut multi_stmt = if ids.len() > 1 {
+        let marks = (0..ids.len()).map(|i| format!("?{}", i + 4)).collect::<Vec<_>>().join(",");
+        let by_iid = format!(
+            "SELECT min(h.ordinal), count(*) FROM history h INDEXED BY history_iid
+             WHERE h.session = ?1 AND h.iid IN ({marks}) AND h.ordinal < ?2 AND h.visible = 1
+             AND (h.superseded_rev IS NULL OR h.superseded_rev >= ?3)"
+        );
+        Some(c.prepare(&by_iid)?)
+    } else {
+        None
+    };
     let (mut found, mut named) = (None, 0u64);
     // The deepest level is the oldest: its first hit is the oldest row of all.
     for level in (0..lineage.len()).rev() {
@@ -390,9 +400,16 @@ pub(super) fn anchor_on(c: &Connection, lineage: &[LineageLevel], cut: Option<u6
         let session = &lineage[level].session;
         let by_name =
             c.prepare_cached(by_alias)?.query_row(params![session, before, floor, alias], |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, i64>(1)?)))?;
-        let mut args: Vec<&dyn rusqlite::ToSql> = vec![session, &before, &floor];
-        args.extend(ids.iter().map(|id| id as &dyn rusqlite::ToSql));
-        let by_id = c.prepare(&by_iid)?.query_row(args.as_slice(), |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, i64>(1)?)))?;
+        let by_id = match multi_stmt.as_mut() {
+            None => c
+                .prepare_cached(ANCHOR_BY_IID_ONE_SQL)?
+                .query_row(params![session, before, floor, &ids[0]], |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, i64>(1)?)))?,
+            Some(stmt) => {
+                let mut args: Vec<&dyn rusqlite::ToSql> = vec![session, &before, &floor];
+                args.extend(ids.iter().map(|id| id as &dyn rusqlite::ToSql));
+                stmt.query_row(args.as_slice(), |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, i64>(1)?)))?
+            }
+        };
         named += (by_name.1 + by_id.1) as u64;
         if found.is_none() {
             found = by_name.0.into_iter().chain(by_id.0).min().map(|ordinal| (level, ordinal as u64));

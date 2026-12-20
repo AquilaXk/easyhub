@@ -355,7 +355,7 @@ impl ReadPool {
         let conn = self.conns.lock().expect("pool lock").pop();
         let conn = match conn {
             Some(c) => c,
-            None => open_connection(&self.path)?,
+            None => open_reader(&self.path)?,
         };
         let out = f(&conn);
         let mut pool = self.conns.lock().expect("pool lock");

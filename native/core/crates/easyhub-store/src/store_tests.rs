@@ -5819,3 +5819,180 @@ async fn lead_rows_batches_lookups_with_exact_lead_row_parity() {
         assert_eq!(got, single, "lead_rows mismatch for {id}");
     }
 }
+
+#[test]
+fn q10_open_connection_and_read_pool_harden_pragmas_and_enforce_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("store.sqlite");
+    let writer =
+        crate::sqlite::open_schema(&db, crate::schema::sql::INDEX_DDL, crate::schema::sql::INDEX_APPLICATION_ID, crate::schema::sql::INDEX_USER_VERSION)
+            .unwrap();
+    let mode: String = writer.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap();
+    let auto_vacuum: i64 = writer.pragma_query_value(None, "auto_vacuum", |r| r.get(0)).unwrap();
+    let temp_store: i64 = writer.pragma_query_value(None, "temp_store", |r| r.get(0)).unwrap();
+    let page_size: i64 = writer.pragma_query_value(None, "page_size", |r| r.get(0)).unwrap();
+    let journal_limit: i64 = writer.pragma_query_value(None, "journal_size_limit", |r| r.get(0)).unwrap();
+    let mmap_size: i64 = writer.pragma_query_value(None, "mmap_size", |r| r.get(0)).unwrap();
+    assert_eq!(mode.to_ascii_lowercase(), "wal");
+    assert_eq!(auto_vacuum, 2, "auto_vacuum must be INCREMENTAL (2)");
+    assert_eq!(temp_store, 2, "temp_store must be MEMORY (2)");
+    assert_eq!(journal_limit, i64::from(crate::sqlite::WAL_CHECKPOINT_PAGES) * page_size);
+    assert_eq!(mmap_size, crate::sqlite::MMAP_BYTES);
+
+    let tokens = easyhub_rt::testing::tokens();
+    let pool = crate::sqlite::ReadPool::new(&db, tokens.interactive_io);
+    pool.with(|reader| {
+        let query_only: i64 = reader.pragma_query_value(None, "query_only", |r| r.get(0))?;
+        let r_temp: i64 = reader.pragma_query_value(None, "temp_store", |r| r.get(0))?;
+        let r_mmap: i64 = reader.pragma_query_value(None, "mmap_size", |r| r.get(0))?;
+        assert_eq!(query_only, 1, "ReadPool connection must enforce query_only=1");
+        assert_eq!(r_temp, 2, "ReadPool connection must use temp_store=MEMORY");
+        assert_eq!(r_mmap, crate::sqlite::MMAP_BYTES);
+        let write_err = reader.execute("INSERT INTO meta (key, value) VALUES ('x', 'y')", []).unwrap_err();
+        assert!(matches!(write_err.sqlite_error_code(), Some(rusqlite::ErrorCode::ReadOnly)), "ReadPool must reject writes with ReadOnly, got {write_err:?}");
+        Ok(())
+    })
+    .unwrap();
+    pool.close();
+}
+
+#[test]
+fn q10_incremental_vacuum_reclaims_freed_pages_bounded_after_purge() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("store.sqlite");
+    let conn = crate::sqlite::open_schema(&db, crate::schema::sql::INDEX_DDL, crate::schema::sql::INDEX_APPLICATION_ID, crate::schema::sql::INDEX_USER_VERSION)
+        .unwrap();
+    let big = "x".repeat(4000);
+    for i in 0..80_i64 {
+        conn.execute("INSERT INTO meta (key, value) VALUES (?1, ?2)", rusqlite::params![format!("pad:{i}"), &big]).unwrap();
+    }
+    conn.execute("DELETE FROM meta WHERE key LIKE 'pad:%'", []).unwrap();
+    let free_before: i64 = conn.pragma_query_value(None, "freelist_count", |r| r.get(0)).unwrap();
+    assert!(free_before > 10, "expected freed pages after delete, got {free_before}");
+    assert_eq!(crate::sqlite::incremental_vacuum(&conn, 0).unwrap(), 0);
+    let reclaimed_two = crate::sqlite::incremental_vacuum(&conn, 2).unwrap();
+    assert!(reclaimed_two > 0 && reclaimed_two <= 2, "bounded vacuum must reclaim <= 2 pages, got {reclaimed_two}");
+    let reclaimed_bound = crate::sqlite::incremental_vacuum(&conn, crate::sqlite::INCREMENTAL_VACUUM_PAGES).unwrap();
+    assert!(
+        reclaimed_bound > 0 && reclaimed_bound <= crate::sqlite::INCREMENTAL_VACUUM_PAGES,
+        "bounded pass must reclaim <= {} pages, got {reclaimed_bound}",
+        crate::sqlite::INCREMENTAL_VACUUM_PAGES
+    );
+    // Draining the rest in bounded passes reaches 0 freelist pages.
+    while conn.pragma_query_value::<i64, _>(None, "freelist_count", |r| r.get(0)).unwrap() > 0 {
+        assert!(crate::sqlite::incremental_vacuum(&conn, crate::sqlite::INCREMENTAL_VACUUM_PAGES).unwrap() > 0);
+    }
+    assert_eq!(crate::sqlite::incremental_vacuum(&conn, crate::sqlite::INCREMENTAL_VACUUM_PAGES).unwrap(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn q11_anchor_on_single_id_fast_path_caches_statement_and_matches_multi_id() {
+    let env = Env::new();
+    let w = env.create("b0", None).await;
+    let (_w, at) = env.commit(w, vec![item("m1"), item("m2"), item("m3")]).await;
+    let fork = env.create("c0", Some(("b0", at[2]))).await;
+    let (_fork, _) = env.commit(fork, vec![item("m4")]).await;
+
+    let conn = crate::sqlite::open_reader(&env.data.join(INDEX_FILE)).unwrap();
+    // EXPLAIN QUERY PLAN check for the static 1-id fast path.
+    let mut plan_stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {}", crate::sqlite::ANCHOR_BY_IID_ONE_SQL)).unwrap();
+    let plan: Vec<String> =
+        plan_stmt.query_map(rusqlite::params!["b0", 100_i64, 100_i64, "m2"], |r| r.get::<_, String>(3)).unwrap().collect::<Result<_, _>>().unwrap();
+    assert!(plan.iter().any(|s| s.contains("SEARCH") && s.contains("history_iid")), "{plan:?}");
+    assert!(plan.iter().all(|s| !s.starts_with("SCAN") && !s.contains("TEMP B-TREE")), "{plan:?}");
+
+    let count_cached_stmts = |c: &rusqlite::Connection| -> usize {
+        let mut n = 0;
+        let mut stmt = std::ptr::null_mut();
+        loop {
+            // SAFETY: `c` is an open connection owned by this thread; `sqlite3_next_stmt` walks its active/cached stmts.
+            stmt = unsafe { rusqlite::ffi::sqlite3_next_stmt(c.handle(), stmt) };
+            if stmt.is_null() {
+                break;
+            }
+            n += 1;
+        }
+        n
+    };
+
+    let lin = lineage(&[("c0", None), ("b0", Some(at[2]))]);
+    let first = crate::sqlite::anchor_on(&conn, &lin, None, &["m2".to_owned()], "m2").unwrap().unwrap();
+    let cached_after_first = count_cached_stmts(&conn);
+    let second = crate::sqlite::anchor_on(&conn, &lin, None, &["m2".to_owned()], "m2").unwrap().unwrap();
+    let cached_after_second = count_cached_stmts(&conn);
+    assert_eq!(first, second);
+    assert_eq!(first.cursor.level, 1);
+    assert_eq!(first.cursor.before, at[1] + 1);
+    assert_eq!(first.named, 1);
+    assert!(cached_after_first >= 3, "expected rev/alias/single-id statements cached, got {cached_after_first}");
+    assert_eq!(cached_after_first, cached_after_second, "repeated single-id anchor_on must reuse cached statements");
+
+    // Parity with multi-id path and empty input edge case.
+    let multi = crate::sqlite::anchor_on(&conn, &lin, None, &["m2".to_owned(), "m4".to_owned()], "m2").unwrap().unwrap();
+    assert_eq!(multi.cursor.level, 1);
+    assert_eq!(multi.cursor.before, at[1] + 1);
+    assert_eq!(multi.named, 2);
+    assert_eq!(crate::sqlite::anchor_on(&conn, &lin, None, &[], "").unwrap(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn q12_project_into_batches_final_upserts_preserving_healthy_and_damaged_sessions() {
+    let env = Env::new();
+    let mut ids = Vec::with_capacity(140);
+    for i in 0..140_usize {
+        let id = format!("sess_{i:03}");
+        let w = env.create(&id, None).await;
+        drop(env.commit(w, vec![item("hello")]).await);
+        ids.push(id);
+    }
+    // Corrupt one session's log tail so the batched upsert also exercises `set_status_on(..., Damaged, ...)`.
+    let damaged_log = env.dir("sess_135").join(log_name(0));
+    let mut bytes = std::fs::read(&damaged_log).unwrap();
+    bytes.extend_from_slice(b"corrupt-tail-bytes");
+    std::fs::write(&damaged_log, bytes).unwrap();
+    env.store.close();
+
+    let rebuilt_db = env.data.join("index/rebuilt_batch.sqlite");
+    crate::sqlite::project_index(&env.data, &rebuilt_db, &ids).unwrap();
+    let conn = rusqlite::Connection::open(&rebuilt_db).unwrap();
+    let total: i64 = conn.query_row("SELECT count(*) FROM sessions WHERE dirty = 0", [], |r| r.get(0)).unwrap();
+    assert_eq!(total, 140, "all 140 sessions across 2 batches (128 + 12) must be projected clean");
+    let status: String = conn.query_row("SELECT status FROM sessions WHERE id = 'sess_135'", [], |r| r.get(0)).unwrap();
+    assert_eq!(status, "damaged", "damaged status must be preserved inside batched upsert transaction");
+    let healthy: i64 = conn.query_row("SELECT count(*) FROM sessions WHERE status = 'ok'", [], |r| r.get(0)).unwrap();
+    assert_eq!(healthy, 139);
+}
+
+/// An index of version 22 gains `sessions_unreadable` in place at open without rebuilding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_of_version_22_adds_sessions_unreadable_in_place() {
+    let env = Env::new();
+    let w = env.create("s1", None).await;
+    drop(env.commit(w, vec![item("a")]).await);
+    env.store.set_status("s1", SessionStatus::Damaged, Some("{\"error\":\"boom\"}".to_owned())).await.unwrap();
+    env.store.close();
+    {
+        let old = rusqlite::Connection::open(env.data.join(INDEX_FILE)).unwrap();
+        old.execute_batch("DROP INDEX sessions_unreadable; PRAGMA user_version = 22;").unwrap();
+    }
+    let reopened = open_index(&env.data).unwrap();
+    assert!(reopened.boot_steps().iter().any(|(step, _)| *step == "upgraded-in-place"));
+    assert!(!reopened.rebuilding(), "v22 index must upgrade in place, not rebuild");
+    let conn = rusqlite::Connection::open(env.data.join(INDEX_FILE)).unwrap();
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+    assert_eq!(version, i64::from(crate::schema::sql::INDEX_USER_VERSION));
+    let idx_sql: String = conn.query_row("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'sessions_unreadable'", [], |r| r.get(0)).unwrap();
+    assert!(idx_sql.contains("WHERE deleted = 0 AND status <> 'ok'"), "{idx_sql}");
+    let plan: Vec<String> = conn
+        .prepare("EXPLAIN QUERY PLAN SELECT id FROM sessions WHERE deleted = 0 AND status <> 'ok' ORDER BY id LIMIT 1")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(plan.iter().any(|s| s.contains("sessions_unreadable")), "{plan:?}");
+    assert!(plan.iter().all(|s| !s.contains("TEMP B-TREE")), "{plan:?}");
+    let refs = reopened.offload_referencers("other", "boot-1").await.unwrap();
+    assert_eq!(refs.unreadable.as_deref(), Some("s1"));
+    reopened.close();
+}

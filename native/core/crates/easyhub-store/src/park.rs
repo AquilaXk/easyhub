@@ -360,7 +360,13 @@ pub(crate) fn list_recoverable_checkpoints(conn: &Connection) -> Result<Vec<(Par
 
 pub(crate) fn transition_checkpoint(tx: &Transaction<'_>, req: &ParkTransition) -> Result<ParkCheckpoint, ParkError> {
     validate_key(&req.checkpoint_id, MAX_CHECKPOINT_ID_BYTES, "checkpoint_id")?;
-    let mut current = get_checkpoint(tx, &req.checkpoint_id)?.ok_or_else(|| ParkError::NotFound(req.checkpoint_id.clone()))?;
+    let current = get_checkpoint(tx, &req.checkpoint_id)?.ok_or_else(|| ParkError::NotFound(req.checkpoint_id.clone()))?;
+    transition_loaded(tx, current, req)
+}
+
+/// Applies `req` to an already-loaded checkpoint row without re-reading it from SQLite.
+fn transition_loaded(tx: &Transaction<'_>, mut current: ParkCheckpoint, req: &ParkTransition) -> Result<ParkCheckpoint, ParkError> {
+    validate_key(&req.checkpoint_id, MAX_CHECKPOINT_ID_BYTES, "checkpoint_id")?;
     if current.generation != req.expected_generation {
         return Err(ParkError::GenerationMismatch { expected: req.expected_generation, actual: current.generation });
     }
@@ -439,11 +445,13 @@ pub(crate) fn deliver_signal(
     if !current.wait_signals.iter().any(|s| s == signal) {
         return Err(ParkError::SignalNotAwaited { checkpoint_id: checkpoint_id.to_owned(), signal: signal.to_owned() });
     }
-    transition_checkpoint(
+    let expected_generation = current.generation;
+    transition_loaded(
         tx,
+        current,
         &ParkTransition {
             checkpoint_id: checkpoint_id.to_owned(),
-            expected_generation: current.generation,
+            expected_generation,
             next_state: ParkState::Running,
             wake_at_ms: None,
             wait_signals: Vec::new(),
@@ -458,19 +466,27 @@ pub(crate) fn wake_due_sleeping(tx: &Transaction<'_>, now_ms: i64, limit: usize)
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let due_ids: Vec<(String, i64)> = {
-        let mut stmt = tx.prepare_cached(
-            "SELECT checkpoint_id, generation FROM park_checkpoints
+    let due: Vec<ParkCheckpoint> = {
+        let mut stmt = tx.prepare_cached(&format!(
+            "{CHECKPOINT_SELECT}
              WHERE state = 'sleeping' AND wake_at_ms IS NOT NULL AND wake_at_ms <= ?1
-             ORDER BY wake_at_ms ASC, checkpoint_id ASC LIMIT ?2",
-        )?;
+             ORDER BY wake_at_ms ASC, checkpoint_id ASC LIMIT ?2"
+        ))?;
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-        stmt.query_map(params![now_ms, limit_i64], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+        let mut rows = stmt.query(params![now_ms, limit_i64])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(decode_checkpoint_row(row)?);
+        }
+        out
     };
-    let mut woken = Vec::with_capacity(due_ids.len());
-    for (checkpoint_id, expected_generation) in due_ids {
-        let updated = transition_checkpoint(
+    let mut woken = Vec::with_capacity(due.len());
+    for current in due {
+        let checkpoint_id = current.checkpoint_id.clone();
+        let expected_generation = current.generation;
+        let updated = transition_loaded(
             tx,
+            current,
             &ParkTransition {
                 checkpoint_id,
                 expected_generation,
@@ -891,5 +907,139 @@ mod tests {
         let terminal_memo = restarted.write_park(|tx| tx.put_park_memo_idempotent("dag:release", "dag:late", "{}", 5_300)).await.unwrap_err();
         assert!(matches!(terminal_memo, ParkError::InvalidTransition { from: ParkState::Terminal, to: ParkState::Terminal }));
         restarted.close();
+    }
+
+    #[test]
+    fn wake_due_sleeping_and_deliver_signal_avoid_per_row_rereads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        unsafe extern "C" fn trace_stmt(
+            _mask: std::ffi::c_uint,
+            ctx: *mut std::ffi::c_void,
+            _p: *mut std::ffi::c_void,
+            _x: *mut std::ffi::c_void,
+        ) -> std::ffi::c_int {
+            // SAFETY: ctx points to an AtomicUsize on the stack that outlives the trace registration.
+            unsafe { &*ctx.cast::<AtomicUsize>() }.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+
+        fn count_stmts(conn: &Connection, f: impl FnOnce()) -> usize {
+            let count = AtomicUsize::new(0);
+            // SAFETY: conn is exclusively used on this thread and the trace callback is cleared right after `f`.
+            unsafe {
+                rusqlite::ffi::sqlite3_trace_v2(
+                    conn.handle(),
+                    rusqlite::ffi::SQLITE_TRACE_STMT as std::ffi::c_uint,
+                    Some(trace_stmt),
+                    std::ptr::from_ref(&count).cast_mut().cast(),
+                );
+            }
+            f();
+            // SAFETY: deregistering the trace callback.
+            unsafe {
+                rusqlite::ffi::sqlite3_trace_v2(conn.handle(), 0, None, std::ptr::null_mut());
+            }
+            count.load(Ordering::Relaxed)
+        }
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::schema::sql::STATE_DDL).unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            // 8 due sleeping checkpoints (out-of-order wake deadlines) + 2 future sleeping + 1 waiting.
+            for i in 0..10_i64 {
+                let id = format!("sleep:{i:02}");
+                let cp = create_checkpoint(
+                    &tx,
+                    &NewParkCheckpoint { checkpoint_id: id.clone(), kind: ParkKind::Dag, payload_json: format!(r#"{{"i":{i}}}"#), now_ms: 100 },
+                )
+                .unwrap();
+                let running = transition_checkpoint(
+                    &tx,
+                    &ParkTransition {
+                        checkpoint_id: id.clone(),
+                        expected_generation: cp.generation,
+                        next_state: ParkState::Running,
+                        wake_at_ms: None,
+                        wait_signals: Vec::new(),
+                        payload_json: None,
+                        now_ms: 110,
+                    },
+                )
+                .unwrap();
+                let wake_at = if i < 8 { 1_000 + (7 - i) * 10 } else { 9_000 + i };
+                transition_checkpoint(
+                    &tx,
+                    &ParkTransition {
+                        checkpoint_id: id,
+                        expected_generation: running.generation,
+                        next_state: ParkState::Sleeping,
+                        wake_at_ms: Some(wake_at),
+                        wait_signals: Vec::new(),
+                        payload_json: None,
+                        now_ms: 120,
+                    },
+                )
+                .unwrap();
+            }
+            let wait_cp = create_checkpoint(
+                &tx,
+                &NewParkCheckpoint { checkpoint_id: "wait:01".into(), kind: ParkKind::AskUser, payload_json: r#"{"q":1}"#.into(), now_ms: 100 },
+            )
+            .unwrap();
+            let wait_run = transition_checkpoint(
+                &tx,
+                &ParkTransition {
+                    checkpoint_id: "wait:01".into(),
+                    expected_generation: wait_cp.generation,
+                    next_state: ParkState::Running,
+                    wake_at_ms: None,
+                    wait_signals: Vec::new(),
+                    payload_json: None,
+                    now_ms: 110,
+                },
+            )
+            .unwrap();
+            transition_checkpoint(
+                &tx,
+                &ParkTransition {
+                    checkpoint_id: "wait:01".into(),
+                    expected_generation: wait_run.generation,
+                    next_state: ParkState::Waiting,
+                    wake_at_ms: None,
+                    wait_signals: vec!["reply".into()],
+                    payload_json: None,
+                    now_ms: 120,
+                },
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        // Waking 6 due sleeping checkpoints executes 1 SELECT + 6 UPDATE = 7 statements (no N+1 get_checkpoint re-reads).
+        let tx = conn.transaction().unwrap();
+        let mut woken = Vec::new();
+        let wake_stmts = count_stmts(&tx, || {
+            woken = wake_due_sleeping(&tx, 2_000, 6).unwrap();
+        });
+        assert_eq!(woken.len(), 6);
+        assert_eq!(wake_stmts, 7, "expected 1 SELECT + 6 UPDATE, got {wake_stmts}");
+        let expected_ids: Vec<String> = (2..8).rev().map(|i| format!("sleep:{i:02}")).collect();
+        assert_eq!(woken.iter().map(|c| c.checkpoint_id.clone()).collect::<Vec<_>>(), expected_ids);
+        assert!(woken.iter().all(|c| c.state == ParkState::Running && c.generation == 4 && c.wake_at_ms.is_none()));
+        assert_eq!(woken[0].payload_json, r#"{"i":7}"#);
+
+        // `deliver_signal` executes 1 SELECT + 1 UPDATE = 2 statements (no redundant get_checkpoint re-read).
+        let mut signaled = None;
+        let signal_stmts = count_stmts(&tx, || {
+            signaled = Some(deliver_signal(&tx, "wait:01", "reply", Some(r#"{"ok":true}"#.into()), 2_100).unwrap());
+        });
+        assert_eq!(signal_stmts, 2, "expected 1 SELECT + 1 UPDATE, got {signal_stmts}");
+        let signaled = signaled.unwrap();
+        assert_eq!(signaled.state, ParkState::Running);
+        assert_eq!(signaled.generation, 4);
+        assert_eq!(signaled.payload_json, r#"{"ok":true}"#);
+        tx.commit().unwrap();
     }
 }

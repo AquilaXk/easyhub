@@ -371,22 +371,26 @@ impl Writer {
     }
 
     pub(in crate::sqlite) fn boot_purge(&mut self, lane: &InLane<MaintenanceIo>, data: &Path, incomplete: &[String]) -> Result<(), DbError> {
+        let mut purged = false;
         for session in incomplete {
             while !self.purge_rows(session, false)? {}
-            forget_keys(&self.conn, session)?;
+            purged = true;
         }
         // A fork's edge is in the index only once its first frame is: while a session's projection is owed (a repair, a rebuild
         // cut off), a missing edge is no proof that no fork reads a deleted session's log, so nothing is purged.
-        if !owed_repairs(&self.conn)?.is_empty() {
-            return Ok(());
+        if owed_repairs(&self.conn)?.is_empty() {
+            loop {
+                let next = self.conn.prepare_cached(PURGEABLE_SQL)?.query_row([], |r| r.get::<_, String>(0)).optional()?;
+                let Some(session) = next else { break };
+                remove_session_dir(lane, &data.join("sessions").join(&session))?;
+                while !self.purge_rows(&session, false)? {}
+                purged = true;
+            }
         }
-        loop {
-            let next = self.conn.prepare_cached(PURGEABLE_SQL)?.query_row([], |r| r.get::<_, String>(0)).optional()?;
-            let Some(session) = next else { return Ok(()) };
-            remove_session_dir(lane, &data.join("sessions").join(&session))?;
-            while !self.purge_rows(&session, false)? {}
-            forget_keys(&self.conn, &session)?;
+        if purged {
+            let _ = incremental_vacuum(&self.conn, INCREMENTAL_VACUUM_PAGES);
         }
+        Ok(())
     }
 
     /// One bounded step of the oldest purge (`purge_rows`).
@@ -397,8 +401,9 @@ impl Writer {
         match step {
             Ok(false) => {}
             Ok(true) => {
-                let (session, ack) = self.purges.pop_front().expect("front");
-                let _ = ack.send(forget_keys(&self.conn, &session).map_err(|e| DbError::Write(e.to_string())));
+                let (_session, ack) = self.purges.pop_front().expect("front");
+                let _ = incremental_vacuum(&self.conn, INCREMENTAL_VACUUM_PAGES);
+                let _ = ack.send(Ok(()));
             }
             Err(e) => {
                 let (_, ack) = self.purges.pop_front().expect("front");

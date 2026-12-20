@@ -1,7 +1,8 @@
 -- state/core.sqlite, user_version 1: small non-derived core state (SPEC R30).
 -- User data: never rebuilt, never deleted by the core.
 -- Connection settings (not stored here): journal_mode=WAL, synchronous=FULL,
--- wal_autocheckpoint=0, busy_timeout=0.
+-- wal_autocheckpoint=0, journal_size_limit=WAL_CHECKPOINT_PAGES*page_size,
+-- temp_store=MEMORY, busy_timeout=0; readers open READ_ONLY + query_only=1.
 
 PRAGMA application_id = 1297634132; -- 0x4D585354 'MXST'
 PRAGMA auto_vacuum = INCREMENTAL;

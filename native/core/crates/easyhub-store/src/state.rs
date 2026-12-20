@@ -118,6 +118,11 @@ impl StateTx<'_> {
         Ok(self.tx.prepare_cached("DELETE FROM projects WHERE path = ?1")?.execute([path])? > 0)
     }
 
+    /// Every room `(room_id, doc)` read inside this transaction, by id.
+    pub fn rooms(&self) -> Result<Vec<(String, String)>, DbError> {
+        rooms_rows(self.tx)
+    }
+
     /// Writes the room document (JSON text).
     pub fn put_room(&self, room_id: &str, doc: &str) -> Result<(), DbError> {
         self.tx
@@ -241,6 +246,12 @@ fn meta_prefix_rows(conn: &Connection, prefix: &str) -> Result<Vec<(String, Stri
     Ok(rows)
 }
 
+fn rooms_rows(conn: &Connection) -> Result<Vec<(String, String)>, DbError> {
+    let mut stmt = conn.prepare_cached("SELECT room_id, doc FROM rooms ORDER BY room_id")?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 
 struct Shared {
@@ -250,7 +261,7 @@ struct Shared {
     commit_fault: std::sync::atomic::AtomicBool,
 }
 
-/// Brings a `user_version` 1 or 2 file to `STATE_USER_VERSION` (3) in one transaction.
+/// Brings a `user_version` 1, 2 or 3 file to `STATE_USER_VERSION` (4) in one transaction.
 /// Any other file is left to `open_schema`'s checks.
 pub(crate) fn upgrade_v1(path: &Path) -> Result<(), DbError> {
     if !easyhub_fsio::exists(&easyhub_fsio::Unlaned, path).unwrap_or(false) {
@@ -259,12 +270,15 @@ pub(crate) fn upgrade_v1(path: &Path) -> Result<(), DbError> {
     let mut conn = crate::sqlite::open_connection(path)?;
     let app: i32 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
     let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if app == STATE_APPLICATION_ID && (version == 1 || version == 2) {
+    if app == STATE_APPLICATION_ID && matches!(version, 1..=3) {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if version == 1 {
             tx.execute_batch(crate::schema::sql::STATE_V2_DELTA)?;
         }
-        tx.execute_batch(crate::schema::sql::STATE_V3_DELTA)?;
+        if version <= 2 {
+            tx.execute_batch(crate::schema::sql::STATE_V3_DELTA)?;
+        }
+        tx.execute_batch(crate::schema::sql::STATE_V4_DELTA)?;
         tx.commit()?;
     }
     Ok(())
@@ -493,6 +507,7 @@ impl CoreState {
         let recovered = tx.execute("UPDATE ops SET state = 'externalUnknown' WHERE state = 'inProgress'", [])?;
         let project_rows = if scan_rows { set_aside_project_rows(&tx)? } else { 0 };
         tx.commit()?;
+        let _ = crate::sqlite::incremental_vacuum(&conn, crate::sqlite::INCREMENTAL_VACUUM_PAGES);
         let (sender, rx) = mpsc::channel::<Job>();
         thread
             .spawn_thread("easyhub-state-writer", move |_| {
@@ -648,12 +663,7 @@ impl CoreState {
 
     /// Every room `(room_id, doc)`, by id.
     pub async fn rooms(&self) -> Result<Vec<(String, String)>, DbError> {
-        self.read(|c| {
-            let mut stmt = c.prepare_cached("SELECT room_id, doc FROM rooms ORDER BY room_id")?;
-            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
-            Ok(rows)
-        })
-        .await
+        self.read(rooms_rows).await
     }
 
     pub async fn meta(&self, key: &str) -> Result<Option<String>, DbError> {
@@ -775,10 +785,30 @@ impl CoreState {
         self.write(move |tx| tx.set_watermark(&scope, ms)).await
     }
 
-    /// `StateTx::delete_ops_before` in its own transaction.
+    /// `StateTx::delete_ops_before` in its own transaction, followed by bounded incremental vacuum when rows were deleted.
     pub async fn delete_ops_before(&self, scope: &str, ms: u64, limit: usize) -> Result<usize, DbError> {
         let scope = scope.to_owned();
-        self.write(move |tx| tx.delete_ops_before(&scope, ms, limit)).await
+        let (ack, rx) = oneshot::channel();
+        #[cfg(any(test, feature = "test-support"))]
+        let shared = self.shared.clone();
+        let job: Job = Box::new(move |conn| {
+            let result = (|| {
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let deleted = StateTx { tx: &tx }.delete_ops_before(&scope, ms, limit)?;
+                #[cfg(any(test, feature = "test-support"))]
+                if shared.commit_fault.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(DbError::Write(std::io::Error::other("injected EIO at the commit").to_string()));
+                }
+                tx.commit()?;
+                if deleted > 0 {
+                    let _ = crate::sqlite::incremental_vacuum(conn, crate::sqlite::INCREMENTAL_VACUUM_PAGES);
+                }
+                Ok(deleted)
+            })();
+            let _ = ack.send(result);
+        });
+        self.sender.send(job).map_err(|_| DbError::Stopped)?;
+        rx.await.map_err(|_| DbError::Stopped)?
     }
 }
 

@@ -257,3 +257,50 @@ fn purge_slice_respects_budget_across_composite_pk_tables_and_scales_independent
         large_steps
     );
 }
+
+#[test]
+fn purge_slice_folds_forget_keys_into_final_commit_only_when_dropping_edge() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("store.sqlite");
+    drop(open_writer(&db, Some(&runtime_ddl())).unwrap());
+    let mut w = Writer::start(&db).unwrap();
+    let insert_session = |conn: &Connection, id: &str| {
+        conn.execute(
+            "INSERT INTO sessions (id, dirty, status, deleted, log_id, newest_file_no, projected_file_no,
+                 projected_offset, projected_ordinal, history_rev, row_count, visible_count, activity,
+                 closed, archived, id_key, title_fold, id_fold, summary)
+             VALUES (?1, 0, 'ok', 1, '', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, CAST(?1 AS BLOB), '', ?1, '{}')",
+            [id],
+        )
+        .unwrap();
+        for key in [hole_key(id), mark_key(id), rebuild_key(id)] {
+            conn.execute("INSERT INTO meta (key, value) VALUES (?1, '1')", [key]).unwrap();
+        }
+    };
+    let meta_count = |conn: &Connection, id: &str| -> i64 {
+        conn.query_row("SELECT count(*) FROM meta WHERE key IN (?1, ?2, ?3)", [hole_key(id), mark_key(id), rebuild_key(id)], |r| r.get(0)).unwrap()
+    };
+
+    // Case 1: `keep_edge = true` (rebuild purge) preserves hole/mark/rebuild keys in `meta`.
+    insert_session(&w.conn, "keep_me");
+    assert!(w.purge_rows("keep_me", true).unwrap());
+    assert_eq!(meta_count(&w.conn, "keep_me"), 3, "keep_edge=true must preserve meta debt/mark keys");
+
+    // Case 2: `keep_edge = false` (`boot_purge` / final purge) folds `forget_keys` into the same single commit.
+    insert_session(&w.conn, "drop_me");
+    let commits = Arc::new(AtomicUsize::new(0));
+    let hook_counter = commits.clone();
+    w.conn
+        .commit_hook(Some(move || {
+            hook_counter.fetch_add(1, Ordering::Relaxed);
+            false
+        }))
+        .unwrap();
+    assert!(w.purge_rows("drop_me", false).unwrap());
+    w.conn.commit_hook(None::<fn() -> bool>).unwrap();
+    assert_eq!(meta_count(&w.conn, "drop_me"), 0, "keep_edge=false must forget meta keys atomically");
+    assert_eq!(commits.load(Ordering::Relaxed), 1, "purge_rows + forget_keys must commit in a single transaction");
+}

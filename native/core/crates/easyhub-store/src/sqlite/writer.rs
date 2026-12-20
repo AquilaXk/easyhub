@@ -470,6 +470,9 @@ pub(super) fn purge_slice(tx: &Transaction<'_>, session: &str, keep_edge: bool, 
         }
     }
     tx.prepare_cached("DELETE FROM sessions WHERE id = ?1")?.execute([session])?;
+    if !keep_edge {
+        forget_keys(tx, session)?;
+    }
     Ok(true)
 }
 
@@ -750,8 +753,9 @@ impl Writer {
         // Each step in turn: an index of version 18 takes them all.
         let steps_taken = upgrade_from_18(lane, data, path)
             .and_then(|from_18| Ok(upgrade_from_19(lane, path)? || from_18))
-            .and_then(|earlier| Ok(upgrade_from_20(lane, path)? || earlier));
-        match steps_taken.and_then(|earlier| Ok(upgrade_from_21(lane, path)? || earlier)) {
+            .and_then(|earlier| Ok(upgrade_from_20(lane, path)? || earlier))
+            .and_then(|earlier| Ok(upgrade_from_21(lane, path)? || earlier));
+        match steps_taken.and_then(|earlier| Ok(upgrade_from_22(lane, path)? || earlier)) {
             Ok(true) => steps.push(("upgraded-in-place", Instant::now())),
             Ok(false) => {}
             Err(_) => steps.push(("in-place-upgrade-refused", Instant::now())),

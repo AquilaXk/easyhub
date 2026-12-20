@@ -30,13 +30,19 @@ pub(super) fn project_into(data: &Path, db: &Path, sessions: &[String], ddl: &st
             break;
         }
     }
+    // WHY: Offline rebuild writes to an unpublished DB (`synchronous=OFF`); chunking final upserts
+    // avoids committing one transaction per session while keeping decoded header memory bounded to one session.
+    const REBUILD_UPSERT_BATCH: usize = 128;
     let labels = PlaceholderLabels::default();
-    for (held, damage) in heads {
-        let head = held.head()?;
+    let mut pending = heads.into_iter().peekable();
+    while pending.peek().is_some() {
         let tx = conn.transaction().map_err(|e| e.to_string())?;
-        upsert(&tx, &head, DirtyMark::Clear, &labels, None).map_err(|e| e.to_string())?;
-        if let Some(damage) = damage {
-            set_status_on(&tx, &head.session, SessionStatus::Damaged, Some(&damage)).map_err(|e| e.to_string())?;
+        for (held, damage) in pending.by_ref().take(REBUILD_UPSERT_BATCH) {
+            let head = held.head()?;
+            upsert(&tx, &head, DirtyMark::Clear, &labels, None).map_err(|e| e.to_string())?;
+            if let Some(damage) = damage {
+                set_status_on(&tx, &head.session, SessionStatus::Damaged, Some(&damage)).map_err(|e| e.to_string())?;
+            }
         }
         tx.commit().map_err(|e| e.to_string())?;
     }
