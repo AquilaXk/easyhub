@@ -2,7 +2,7 @@
 // server request, the card's answer goes back as a `ToolApprovalDecision`, and the core resolving the request elsewhere
 // (`serverRequest/resolved`) closes the card.
 import type { ProtocolClient } from '../../../../packages/protocol-client/src/index.ts';
-import type { ToolApprovalDecision } from '../../../../packages/protocol/src/index';
+import type { ToolApprovalDecision } from '@easyhub/protocol';
 import type { BrowserApprovalPrompt } from './BrowserApprovalHost';
 
 export type BrowserApprovalChoice = 'once' | 'session' | 'always' | 'deny';

@@ -4,7 +4,7 @@
  * `ready.videoLimit`; both go to the streamed page's remote control (browser/remote-control.ts).
  * A malformed request is `-32602`; the lazily resolved control exists once the browser does.
  */
-import type { HostBrowserLiveControlParams } from '../../../../../packages/protocol/src/index.ts';
+import type { HostBrowserLiveControlParams } from '@easyhub/protocol';
 import type { RemoteWebrtcResize, RemoteWebrtcVideoLimit } from '../../shared/remote-webrtc';
 import { HOST_INVALID_PARAMS, type HostConnection, HostRpcError, objectParams } from './connection';
 

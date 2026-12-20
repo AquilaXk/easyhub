@@ -12,6 +12,9 @@
     "allowSyntheticDefaultImports": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
+    "paths": {
+      "@easyhub/protocol": ["../../packages/protocol/src/index.ts"]
+    },
     "types": ["node"]
   },
   "files": ["src/preload/index.d.ts"],

@@ -1,6 +1,6 @@
 // The core reports how its one-time `desktop` defaults separation ended in the `initialize` reply (`defaultsSeparation`); a failure
 // is handed on to be recorded in the desktop's diagnostics log (main/boot-timeline.ts), and never stops the desktop.
-import type { InitializeResponse } from '../../../../../packages/protocol/src/index';
+import type { InitializeResponse } from '@easyhub/protocol';
 
 export function reportDefaultsSeparation(
   reply: Pick<InitializeResponse, 'defaultsSeparation'>,

@@ -13,7 +13,7 @@
  *    moves to `blob/put` (the result then carries `blob`), anything else
  *    fails with a plain error.
  */
-import type { BrowserBlobRef, PageFacts, Precondition } from '../../../../../../packages/protocol/src/index.ts';
+import type { BrowserBlobRef, PageFacts, Precondition } from '@easyhub/protocol';
 import { redactBrowserText } from '../../browser/redaction';
 import { HOST_INVALID_PARAMS, type HostConnection, HostRpcError, isPlainObject, objectParams } from '../connection';
 import { MAX_INLINE_RESULT_BYTES, uploadBlob } from './blob-upload';

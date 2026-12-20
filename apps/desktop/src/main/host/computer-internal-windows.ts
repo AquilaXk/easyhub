@@ -2,7 +2,7 @@
  * `host/computer/internalWindows`: the desktop's own Computer Use windows (cursor overlay, pill, screen indicator), which the
  * core leaves out of every window list (`computer/overlay/internal-windows.ts`).
  */
-import type { HostComputerInternalWindowsResult } from '../../../../../packages/protocol/src/index.ts';
+import type { HostComputerInternalWindowsResult } from '@easyhub/protocol';
 import { listComputerUseInternalWindowIds } from '../computer/overlay/internal-windows';
 import type { HostConnection } from './connection';
 

@@ -8,7 +8,7 @@ import {
   type InitializeCapabilities,
   type SectionName,
 } from '../../../../../packages/protocol-client/src/index.ts';
-import type { InitializeResponse } from '../../../../../packages/protocol/src/index';
+import type { InitializeResponse } from '@easyhub/protocol';
 import type { SECTION_NAMES } from '../../shared/contract-sections';
 import type { ConnectionClient } from './connection';
 import { createWsConnector, type WsEndpoint } from './ws-connector';

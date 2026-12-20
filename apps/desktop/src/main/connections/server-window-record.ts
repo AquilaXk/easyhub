@@ -1,8 +1,4 @@
-import type {
-  ConnectionEndpoint,
-  ConnectionIdParams,
-  SshOpenEphemeralParams,
-} from '../../../../../packages/protocol/src/index.ts';
+import type { ConnectionEndpoint, ConnectionIdParams, SshOpenEphemeralParams } from '@easyhub/protocol';
 import type { CoreEndpoint, CoreSlot } from '../core-port/relay';
 import { LOCAL_CONNECTION_ID } from './contract';
 

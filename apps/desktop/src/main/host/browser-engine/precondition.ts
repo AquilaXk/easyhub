@@ -6,7 +6,7 @@
  * a handler reaches the check through `guardedSend`, which makes the pair one
  * synchronous step.
  */
-import type { PageFacts, Precondition } from '../../../../../../packages/protocol/src/index.ts';
+import type { PageFacts, Precondition } from '@easyhub/protocol';
 import type { PendingFileChooser } from '../../browser/host-types';
 import type { EnginePage } from './context';
 import { preconditionFailed } from './errors';

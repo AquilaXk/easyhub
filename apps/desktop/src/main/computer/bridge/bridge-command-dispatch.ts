@@ -1,8 +1,4 @@
-import type {
-  ComputerBridgeAbortParams,
-  ComputerBridgeRunParams,
-  ComputerBridgeRunResult,
-} from '../../../../../../packages/protocol/src/index.ts';
+import type { ComputerBridgeAbortParams, ComputerBridgeRunParams, ComputerBridgeRunResult } from '@easyhub/protocol';
 import type { BridgeCommand } from './request-policy';
 import type { CallCore } from './bridge-server-contract';
 

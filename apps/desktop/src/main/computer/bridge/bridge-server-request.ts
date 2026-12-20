@@ -4,7 +4,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { bridgeDiscoveryPublicIdentity } from '../../bridge/discovery-ownership';
 import { MAX_COMPUTER_REQUEST_BYTES } from '../../../shared/desktop-runtime/runtime/computer-bridge/limits.mjs';
-import type { ComputerBridgeRunResult } from '../../../../../../packages/protocol/src/index.ts';
+import type { ComputerBridgeRunResult } from '@easyhub/protocol';
 import type { BridgeServerHost, BridgeServerState } from './bridge-server-contract';
 import { runOnCore, sessionKeyOf } from './bridge-command-dispatch';
 import { assertPublicComputerRequest, type BridgeCommand } from './request-policy';

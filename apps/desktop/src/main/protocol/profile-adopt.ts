@@ -1,10 +1,6 @@
 // Tells an attached core the Electron profile directory when files still need moving or the canonical Markdown
 // preference is still absent. A failure is logged and can be retried on the next attach without a restart.
-import type {
-  MigrateProfileAdopted,
-  MigrateProfileAdoptParams,
-  MigrateProfileStatus,
-} from '../../../../../packages/protocol/src/index.ts';
+import type { MigrateProfileAdopted, MigrateProfileAdoptParams, MigrateProfileStatus } from '@easyhub/protocol';
 
 /** Generation 3 of the native profile supplement moves User/settings.json. */
 export const EXPECTED_PROFILE_GENERATION = 3;

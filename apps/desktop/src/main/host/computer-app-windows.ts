@@ -10,7 +10,7 @@ import type {
   HostComputerAppWindowKind,
   HostComputerAppWindowsResult,
   HostComputerBounds,
-} from '../../../../../packages/protocol/src/index.ts';
+} from '@easyhub/protocol';
 import { nativeWindowId as appWindowId } from '../computer/observation/native-window-id';
 import { listComputerUseInternalWindowIds } from '../computer/overlay/internal-windows';
 import { dipToNative } from '../computer/shared/native-coordinates';

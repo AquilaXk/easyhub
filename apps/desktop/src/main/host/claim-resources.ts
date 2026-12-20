@@ -1,6 +1,6 @@
 import { dirname, join } from 'node:path';
 
-import type { HostClaimResources } from '../../../../../packages/protocol/src/index.ts';
+import type { HostClaimResources } from '@easyhub/protocol';
 import { coreBinaryPath } from '../protocol/local-core';
 
 /**

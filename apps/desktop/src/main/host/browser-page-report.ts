@@ -4,7 +4,7 @@
  * phone's input coordinates need the geometry, so a change is sent as the
  * notification `host/browser/page`. `geometry: null` means the stream ended.
  */
-import type { HostBrowserPageParams } from '../../../../../packages/protocol/src/index.ts';
+import type { HostBrowserPageParams } from '@easyhub/protocol';
 import type { RemoteWebrtcGeometry } from '../../shared/remote-webrtc';
 import type { HostConnection } from './connection';
 

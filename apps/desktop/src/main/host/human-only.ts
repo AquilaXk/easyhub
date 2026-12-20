@@ -5,11 +5,7 @@
  * (`host/humanOnly/end`). The core ends a hold with the connection that declared it, so a dialog still
  * open then is declared again on the next connection (`redeclare`, at each claim).
  */
-import type {
-  HostHumanOnlyBeginParams,
-  HostHumanOnlyBeginResult,
-  HostHumanOnlyEndParams,
-} from '../../../../../packages/protocol/src/index.ts';
+import type { HostHumanOnlyBeginParams, HostHumanOnlyBeginResult, HostHumanOnlyEndParams } from '@easyhub/protocol';
 import { setCoreHumanOnlyHolds } from '../human-only-approval';
 import { HOST_METHOD, type HostConnection } from './connection';
 

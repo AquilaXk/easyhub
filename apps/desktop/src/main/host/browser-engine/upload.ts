@@ -14,7 +14,7 @@
  */
 import type { WebContents } from 'electron';
 
-import type { BrowserUploadReceiver, Precondition } from '../../../../../../packages/protocol/src/index.ts';
+import type { BrowserUploadReceiver, Precondition } from '@easyhub/protocol';
 import { beginEdit } from '../../browser/host-state';
 import type { PendingFileChooser } from '../../browser/host-types';
 import { createRefUpload } from '../../browser/ref-upload';

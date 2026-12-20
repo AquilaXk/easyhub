@@ -12,7 +12,7 @@
  * the lifecycle, which also reports each reveal and hide as
  * `host/browser/surface` (registerBrowserSurfaceReport listens to it).
  */
-import type { PageDescriptor, PageFacts } from '../../../../../../packages/protocol/src/index.ts';
+import type { PageDescriptor, PageFacts } from '@easyhub/protocol';
 import type { BrowserGuestStateStore } from '../../browser/host-state';
 import { browserSessionId, type BrowserSessionRegistry } from '../../browser/session-registry';
 import type { createBrowserGuestLifecycle } from '../../browser/guest-lifecycle';

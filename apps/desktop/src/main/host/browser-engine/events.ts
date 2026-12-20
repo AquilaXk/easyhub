@@ -5,11 +5,7 @@
  */
 import type { WebContents } from 'electron';
 
-import type {
-  BrowserEngineEvent,
-  HostBrowserEventsParams,
-  PageFacts,
-} from '../../../../../../packages/protocol/src/index.ts';
+import type { BrowserEngineEvent, HostBrowserEventsParams, PageFacts } from '@easyhub/protocol';
 import type { EngineEventSink } from '../../browser/cdp-event-router';
 import { type HostConnection, isPlainObject } from '../connection';
 import type { EngineContext } from './context';

@@ -5,7 +5,7 @@
  * `publish` is the browser host's `publishRemoteTabs`; while the host role is
  * held the tab watch runs, and the full list is sent again on every claim.
  */
-import type { HostStateSetParams } from '../../../../../packages/protocol/src/index.ts';
+import type { HostStateSetParams } from '@easyhub/protocol';
 import type { DesktopRemoteBrowserTab } from '../../shared/contract-browser';
 import type { HostConnection } from './connection';
 

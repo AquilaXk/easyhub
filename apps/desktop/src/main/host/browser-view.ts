@@ -5,10 +5,7 @@
  * and sends each frame's facts as `host/browser/frame` and its JPEG paint as
  * the X17 binary frame after them. Nothing is captured while nobody views.
  */
-import type {
-  HostBrowserFrameParams,
-  HostBrowserViewFramesParams,
-} from '../../../../../packages/protocol/src/index.ts';
+import type { HostBrowserFrameParams, HostBrowserViewFramesParams } from '@easyhub/protocol';
 import type { DesktopRemoteBrowserStreamFrame, DesktopRemoteBrowserStreamOptions } from '../../shared/contract';
 import { HOST_INVALID_PARAMS, HOST_METHOD, type HostConnection, HostRpcError, objectParams } from './connection';
 import { encodeMediaFrame, MEDIA_FLAG_FIT_FAILED, MEDIA_FLAG_FIT_SETTLED } from './media-frame';

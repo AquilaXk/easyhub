@@ -1,4 +1,4 @@
-import type { HostCommandParams } from '../../../../../packages/protocol/src/index.ts';
+import type { HostCommandParams } from '@easyhub/protocol';
 import type { DesktopRemoteBrowserControl } from '../../shared/contract';
 import {
   normalizeBrowserCredentialId,

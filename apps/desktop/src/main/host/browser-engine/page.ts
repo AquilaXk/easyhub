@@ -15,7 +15,7 @@ import type {
   FrameRef,
   PageFacts,
   Precondition,
-} from '../../../../../../packages/protocol/src/index.ts';
+} from '@easyhub/protocol';
 import {
   CDP_REQUEST_TIMEOUT_MS,
   EXTRACT_MAX_LIMIT,

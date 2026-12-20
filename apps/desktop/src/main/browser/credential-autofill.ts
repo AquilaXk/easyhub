@@ -1,6 +1,6 @@
 import type { WebContents } from 'electron';
 
-import type { PageFacts, Precondition } from '../../../../../packages/protocol/src/index.ts';
+import type { PageFacts, Precondition } from '@easyhub/protocol';
 import { HostRpcError } from '../host/connection';
 import type { EnginePage } from '../host/browser-engine/context';
 import { ENGINE_ERROR, preconditionFailed } from '../host/browser-engine/errors';

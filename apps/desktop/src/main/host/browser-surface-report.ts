@@ -4,7 +4,7 @@
  * reach a paired phone through the core instead of the window process.
  * A failed open reveals nothing, so it is not reported.
  */
-import type { HostBrowserSurfaceParams } from '../../../../../packages/protocol/src/index.ts';
+import type { HostBrowserSurfaceParams } from '@easyhub/protocol';
 import type { DesktopBrowserOpenRequest } from '../../shared/contract-browser';
 import type { HostConnection } from './connection';
 

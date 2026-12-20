@@ -4,7 +4,7 @@
  * their discovery files; there is no listener, token or heartbeat here.
  */
 import { screen } from 'electron';
-import type { HostClaimParams, HostClaimResources } from '../../../../../packages/protocol/src/index.ts';
+import type { HostClaimParams, HostClaimResources } from '@easyhub/protocol';
 import type { DesktopRemoteBrowserStreamFrame } from '../../shared/contract';
 import { createBrowserCommandHost, type BrowserCommandRunner, type BrowserInputControl } from './browser-command';
 import { type BrowserEnginePorts, serveBrowserEngine } from './browser-engine';

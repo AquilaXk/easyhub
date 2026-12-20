@@ -4,7 +4,7 @@ import { registerHooks } from 'node:module';
 import { test } from 'node:test';
 
 import { createComputerPresence } from '../computer/presence/mirror.ts';
-import { methodTable } from '../../../../../packages/protocol/src/index.ts';
+import { methodTable } from '@easyhub/protocol';
 
 // The core computer host's modules read Electron's screen and windows at import; outside Electron stand-ins answer.
 registerHooks({

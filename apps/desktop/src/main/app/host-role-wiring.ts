@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { app, type BrowserWindow, Notification, powerMonitor, screen, session, shell } from 'electron';
-import type { InitializeResponse, WindowFocusEntry } from '../../../../../packages/protocol/src/index.ts';
+import type { InitializeResponse, WindowFocusEntry } from '@easyhub/protocol';
 import { readDisplays } from '../computer/host/display-reads';
 import { readComputerPermissions, requestComputerPermissions } from '../computer/host/permission-reads';
 import { assertPublicComputerRequest } from '../computer/host/request-policy';

@@ -1,7 +1,7 @@
 // The core's JSON-RPC `message` is the bare reason (`domainError`), English for logs only, so a `domainError` is rebuilt
 // from the wire `message` (plain Error when no `code`; else an Error with `code` and the detail's fields as `details`).
 // `frame` then shapes it for the caller. Without a `message` the code stands in for it.
-import type { ErrorData } from '../../../../packages/protocol/src/index.ts';
+import type { ErrorData } from '@easyhub/protocol';
 
 export function coreFailure(error: unknown, frame: (coded: Error) => unknown = (coded) => coded): unknown {
   const failure = (error as { detail?: { kind?: unknown; data?: ErrorData } } | null)?.detail;

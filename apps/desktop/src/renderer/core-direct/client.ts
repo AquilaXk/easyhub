@@ -6,7 +6,7 @@ import {
   type SessionFold,
 } from '../../../../../packages/protocol-client/src/index.ts';
 import { createLinkLog } from '../../../../../packages/protocol-client/src/link-log.mjs';
-import type { InitializeResponse } from '../../../../../packages/protocol/src/index';
+import type { InitializeResponse } from '@easyhub/protocol';
 import { createPortConnector, type CorePortBridge, type PortSlot } from './port-connector.ts';
 
 /** The protocol client's display name (a product name: not a UI sentence, never translated). */

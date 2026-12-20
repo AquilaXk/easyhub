@@ -1,5 +1,5 @@
 import type { ProtocolClient, SessionFold } from '../../../../packages/protocol-client/src/index.ts';
-import type { UiOpenRequestedParams } from '../../../../packages/protocol/src/index.ts';
+import type { UiOpenRequestedParams } from '@easyhub/protocol';
 import {
   BROWSER_APPROVAL_SESSIONS_KEY,
   BROWSER_DIALOG_APPROVAL_SESSIONS_KEY,

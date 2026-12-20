@@ -7,10 +7,7 @@
  * answered `window_gone`. `key` takes the helper's key grammar, `wheel` signed CSS-pixel deltas, and every point is in
  * physical pixels relative to the window's bounds.
  */
-import type {
-  HostComputerAppInputParams,
-  HostComputerAppInputResult,
-} from '../../../../../packages/protocol/src/index.ts';
+import type { HostComputerAppInputParams, HostComputerAppInputResult } from '@easyhub/protocol';
 import {
   dispatchElectronInput,
   dispatchElectronPointer,

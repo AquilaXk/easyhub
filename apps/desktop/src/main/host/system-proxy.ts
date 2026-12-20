@@ -4,10 +4,7 @@
  * DIRECT when this does not answer in time. A failure answers with the
  * error's name only: its message may quote a PAC URL with credentials.
  */
-import type {
-  HostSystemProxyResolveParams,
-  HostSystemProxyResolveResponse,
-} from '../../../../../packages/protocol/src/index.ts';
+import type { HostSystemProxyResolveParams, HostSystemProxyResolveResponse } from '@easyhub/protocol';
 import {
   HOST_COMMAND_FAILED,
   HOST_INVALID_PARAMS,

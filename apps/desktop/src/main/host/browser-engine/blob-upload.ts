@@ -1,7 +1,7 @@
 /** `blob/put`: digest `sha256:` + 64 lowercase hex (`BlobDigest`); chunks whose base64 and envelope fit one 256 KiB inbound frame. */
 import { createHash } from 'node:crypto';
 
-import type { BrowserBlobRef } from '../../../../../../packages/protocol/src/index.ts';
+import type { BrowserBlobRef } from '@easyhub/protocol';
 import type { HostConnection } from '../connection';
 
 /** Raw bytes per `blob/put` (a multiple of 3, so no chunk but the last carries base64 padding). */

@@ -8,7 +8,7 @@ import type {
   RemoteHostPresenceParams,
   RemoteHostPresenceResult,
   RemoteHostRedeemParams,
-} from '../../../../packages/protocol/src/index.ts';
+} from '@easyhub/protocol';
 import type { DesktopRemoteHost } from '../shared/contract';
 import type { CoreCaller } from './connections/server-window-record';
 import { nativeT } from './native-i18n';

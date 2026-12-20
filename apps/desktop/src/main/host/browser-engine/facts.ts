@@ -10,11 +10,7 @@
  */
 import type { WebContents } from 'electron';
 
-import type {
-  BrowserPendingDialog,
-  HostBrowserPageFactsParams,
-  PageFacts,
-} from '../../../../../../packages/protocol/src/index.ts';
+import type { BrowserPendingDialog, HostBrowserPageFactsParams, PageFacts } from '@easyhub/protocol';
 import { type BrowserGuestStateStore, browserDocumentId } from '../../browser/host-state';
 import { redactBrowserUrl } from '../../browser/redaction';
 import type { HostConnection } from '../connection';

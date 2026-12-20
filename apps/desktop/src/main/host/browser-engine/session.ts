@@ -15,12 +15,7 @@ import { isAbsolute } from 'node:path';
 
 import type { Session, WebContents } from 'electron';
 
-import type {
-  DownloadItem,
-  EmulationSpec,
-  InterceptRule,
-  Precondition,
-} from '../../../../../../packages/protocol/src/index.ts';
+import type { DownloadItem, EmulationSpec, InterceptRule, Precondition } from '@easyhub/protocol';
 import type { BrowserFetchPattern, BrowserInterceptRule } from '../../browser/intercept';
 import type { GuestSlot } from '../../browser/host-types';
 import { downloadMimeType, MAX_BROWSER_DOWNLOAD_BYTES, type TrackedBrowserDownload } from '../../browser/downloads';

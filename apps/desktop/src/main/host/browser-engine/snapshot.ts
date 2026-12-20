@@ -16,7 +16,7 @@ import type {
   BrowserSnapshotPayload,
   FrameRef,
   HostBrowserSnapshotResult,
-} from '../../../../../../packages/protocol/src/index.ts';
+} from '@easyhub/protocol';
 import type { BrowserCommand } from '../../browser/host-types';
 import { parseBrowserQuery } from '../../browser/semantic-query';
 import { HOST_INVALID_PARAMS, type HostConnection, HostRpcError } from '../connection';

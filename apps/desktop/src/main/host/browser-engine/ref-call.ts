@@ -10,7 +10,7 @@
  */
 import type { WebContents } from 'electron';
 
-import type { BrowserExceptionDetails, Precondition } from '../../../../../../packages/protocol/src/index.ts';
+import type { BrowserExceptionDetails, Precondition } from '@easyhub/protocol';
 import { beginEdit } from '../../browser/host-state';
 import { redactBrowserText } from '../../browser/redaction';
 import { browserRefElementSource } from '../../browser/ref-access';

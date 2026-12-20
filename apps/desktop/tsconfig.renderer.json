@@ -10,6 +10,9 @@
     "skipLibCheck": true,
     "allowImportingTsExtensions": true,
     "resolveJsonModule": true,
+    "paths": {
+      "@easyhub/protocol": ["../../packages/protocol/src/index.ts"]
+    },
     "types": ["vite/client"]
   },
   "files": [

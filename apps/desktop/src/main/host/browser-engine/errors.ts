@@ -1,5 +1,5 @@
 /** The same numbers as `BROWSER_ENGINE_ERR_*` in easyhub-app-protocol `v2/browser_engine.rs`. */
-import type { PageFacts } from '../../../../../../packages/protocol/src/index.ts';
+import type { PageFacts } from '@easyhub/protocol';
 import { HOST_COMMAND_FAILED, HostRpcError } from '../connection';
 
 export const ENGINE_ERROR = {

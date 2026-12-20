@@ -9,10 +9,7 @@
  * offers only `answerBridgeCommand` (the composition has not supplied the endpoint) runs it unfenced: the whole command is counted
  * by `trackUnfenced`, and one still out at the revocation leaves the scope's admission unconfirmed.
  */
-import type {
-  HostComputerCommandParams,
-  HostComputerCommandResult,
-} from '../../../../../packages/protocol/src/index.ts';
+import type { HostComputerCommandParams, HostComputerCommandResult } from '@easyhub/protocol';
 import { uploadBlob } from './browser-engine/blob-upload';
 import { COMPUTER_UNAVAILABLE } from './computer';
 import type { CommandEndpoint } from '../computer/host/command-fence';

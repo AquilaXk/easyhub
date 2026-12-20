@@ -1,7 +1,7 @@
 // What a saved server's settings say about the model calls its window runs on this PC's sign-ins: whether the server runs
 // models with its own logins, and which providers it may use through this PC. The saved servers are this PC's core's
 // (`connections/ssh/list`); the answers are read from the list as it was when a window opened or the lists last changed.
-import type { SshHost } from '../../../../../packages/protocol/src/index.ts';
+import type { SshHost } from '@easyhub/protocol';
 import type { CoreCaller } from './server-window-record';
 
 export interface ServerModelAccess {

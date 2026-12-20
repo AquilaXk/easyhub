@@ -5,7 +5,7 @@
  * body, the result is the value the bridge wrapped as `{ ...value, ok: true }`,
  * and a failure carries the same message the bridge answered as `{ ok: false, error }`.
  */
-import type { HostVisualizeCommandParams, VisualizeHostValue } from '../../../../../packages/protocol/src/index.ts';
+import type { HostVisualizeCommandParams, VisualizeHostValue } from '@easyhub/protocol';
 import type { VisualizeHostEvent, VisualizeHostState } from '../../shared/visualize';
 import { HOST_COMMAND_FAILED, HostRpcError, type HostConnection, objectParams } from './connection';
 import { HOST_STATE_SET, sendHostState } from './browser-tabs';

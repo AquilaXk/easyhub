@@ -4,7 +4,7 @@ import type {
   HostWindowOpenParams,
   HostWindowOpenResult,
   WindowFocusEntry,
-} from '../../../../../packages/protocol/src/index.ts';
+} from '@easyhub/protocol';
 import { type HostConnection, HostRpcError, HOST_INVALID_PARAMS, HOST_METHOD, objectParams } from '../host/connection';
 
 export const WINDOW_HOST_METHOD = {

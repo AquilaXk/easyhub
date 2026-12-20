@@ -4,7 +4,7 @@
  * core has already matched each event to a helper line it understands and a phase the overlay paints (`worker-pool.ts` `reportPointerProgress`); the events
  * are fed to the same consumer the PowerShell worker fed, in the helper's order, and the request is answered `null`.
  */
-import type { HostComputerPointerFeedbackParams } from '../../../../../packages/protocol/src/index.ts';
+import type { HostComputerPointerFeedbackParams } from '@easyhub/protocol';
 import { publishPointerProgress } from '../computer/host/pointer-cursor';
 import { recordCursorDiagnostic } from '../computer/overlay/cursor-diagnostics';
 import type { ComputerScopes } from './computer-scope';

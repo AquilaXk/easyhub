@@ -1,6 +1,6 @@
 import type { WebContents } from 'electron';
 
-import type { PageFacts } from '../../../../../../packages/protocol/src/index.ts';
+import type { PageFacts } from '@easyhub/protocol';
 import type { BrowserCdpPort } from '../../browser/cdp';
 import type { BrowserGuestStateStore } from '../../browser/host-state';
 import type { Leases } from './lease';

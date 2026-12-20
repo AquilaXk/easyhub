@@ -5,10 +5,7 @@
  * ends it and Stop holds the desktop until the stopped turns have ended. The controls fit `ComputerUseOverlayControls`, whose
  * Stop also ends the turns through the session service: the caller does that, since this module knows only the computer.
  */
-import type {
-  ComputerUserControlParams,
-  ComputerUserControlResult,
-} from '../../../../../packages/protocol/src/index.ts';
+import type { ComputerUserControlParams, ComputerUserControlResult } from '@easyhub/protocol';
 import type { ComputerUseOverlayControls } from '../computer/overlay/controls';
 import { confirmComputerTurnsStopped } from '../computer/overlay/stop-turns';
 import type { ComputerUseSnapshot } from '../computer/session/coordinator';

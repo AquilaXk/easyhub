@@ -6,10 +6,7 @@
  * in between. The owner writes its answer as the reply line a worker would read on its stdin; the core writes that
  * line to the helper, so here it becomes the request's result.
  */
-import type {
-  HostComputerForegroundLeaseParams,
-  HostComputerForegroundLeaseResult,
-} from '../../../../../packages/protocol/src/index.ts';
+import type { HostComputerForegroundLeaseParams, HostComputerForegroundLeaseResult } from '@easyhub/protocol';
 import {
   createHostForegroundLock,
   FOREGROUND_LOCK_REPLY_PREFIX,

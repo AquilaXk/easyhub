@@ -1,6 +1,6 @@
 import type { WebContents } from 'electron';
 
-import type { EmulationSpec } from '../../../../../packages/protocol/src/index.ts';
+import type { EmulationSpec } from '@easyhub/protocol';
 import { BROWSER_INPUT_WAIT_MS, browserTypingInput } from '../../shared/browser-input-policy';
 import type { DesktopBrowserPageControl, DesktopBrowserViewportConfig } from '../../shared/contract';
 import type { BrowserCommand } from './host-types';

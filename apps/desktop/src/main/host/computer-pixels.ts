@@ -3,7 +3,7 @@
  * store with `blob/put` before the answer, which is the blob reference. The desktop keeps no capture
  * state: the core owns the frames and chooses the backend; the attempts tried ride the answer and a failed capture's error.
  */
-import type { HostComputerPixelsParams, HostComputerPixelsResult } from '../../../../../packages/protocol/src/index.ts';
+import type { HostComputerPixelsParams, HostComputerPixelsResult } from '@easyhub/protocol';
 import {
   acquirePixels,
   electronPixelSources,

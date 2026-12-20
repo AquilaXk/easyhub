@@ -3,10 +3,7 @@
  * `request` first lets macOS show its own Accessibility and Screen Recording prompts (`requestComputerPermissions`); absent
  * or false only reads. The reads reach Electron, which this module does not, so the process that owns it hands them in.
  */
-import type {
-  HostComputerPermissionsParams,
-  HostComputerPermissionsResult,
-} from '../../../../../packages/protocol/src/index.ts';
+import type { HostComputerPermissionsParams, HostComputerPermissionsResult } from '@easyhub/protocol';
 import type { ComputerPermissions } from '../computer/shared/permissions';
 import { HOST_INVALID_PARAMS, HostRpcError, type HostConnection, objectParams } from './connection';
 

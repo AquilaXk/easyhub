@@ -1,4 +1,4 @@
-import type { UiNewTabCreatedParams, UiOpenRequestedParams } from '../../../../../packages/protocol/src/index.ts';
+import type { UiNewTabCreatedParams, UiOpenRequestedParams } from '@easyhub/protocol';
 import type { ConnectionClientEvent } from './connection';
 
 export const UI_OPEN_REQUESTED = 'ui/openRequested';

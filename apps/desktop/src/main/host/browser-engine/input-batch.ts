@@ -24,7 +24,7 @@ import type {
   HostBrowserInputBatchResult,
   InputStep,
   Precondition,
-} from '../../../../../../packages/protocol/src/index.ts';
+} from '@easyhub/protocol';
 import { createBrowserHitTarget } from '../../browser/hit-target';
 import { createBrowserInputDriver, normalizeModifierMask, normalizeMouseButton } from '../../browser/input';
 import { createBrowserInputDispatch } from '../../browser/input-dispatch';

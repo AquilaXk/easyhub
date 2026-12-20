@@ -3,7 +3,7 @@
  * owned by the main-process client; this file is the one seam the host side
  * needs from it, so every host module is testable against an in-memory pair.
  */
-import type { HostCapabilities } from '../../../../../packages/protocol/src/index.ts';
+import type { HostCapabilities } from '@easyhub/protocol';
 
 export const HOST_METHOD = {
   claim: 'host/claim',

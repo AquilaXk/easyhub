@@ -11,7 +11,7 @@
  */
 import type { Rectangle, WebContents } from 'electron';
 
-import type { HostBrowserScreenshotResult } from '../../../../../../packages/protocol/src/index.ts';
+import type { HostBrowserScreenshotResult } from '@easyhub/protocol';
 import type { createBrowserScreenshotService } from '../../browser/screenshot';
 import { type EncodedBrowserScreenshot, screenshotWireImage } from '../../browser/screenshot-image';
 import { normalizeScreenshotOptions } from '../../browser/screenshot-policy';

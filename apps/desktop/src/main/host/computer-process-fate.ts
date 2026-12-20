@@ -3,10 +3,7 @@
  * bind a saved-login owner to its process when the desktop runs the commands: the worker's `process_fate` is no command a
  * bridge caller may send, so it has its own method, which takes a process alone and never a session or a command.
  */
-import type {
-  HostComputerProcessFateParams,
-  HostComputerProcessFateResult,
-} from '../../../../../packages/protocol/src/index.ts';
+import type { HostComputerProcessFateParams, HostComputerProcessFateResult } from '@easyhub/protocol';
 import type { ReadProcessFate } from '../computer/host/process-fate';
 import { COMPUTER_UNAVAILABLE } from './computer';
 import {

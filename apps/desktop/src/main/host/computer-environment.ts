@@ -5,7 +5,7 @@
  * A transition is reported only while the core drives the computer (`coreDrivesComputer`): while the desktop's own host runs
  * Computer Use, its in-process guard (`computer/host/powershell-host.ts`) takes over its sessions and the core is not told.
  */
-import type { ComputerUserControlParams, ComputerTakeoverReason } from '../../../../../packages/protocol/src/index.ts';
+import type { ComputerUserControlParams, ComputerTakeoverReason } from '@easyhub/protocol';
 import { bindComputerEnvironmentGuard } from '../computer/host/environment-guard';
 import { COMPUTER_USER_CONTROL, type CallCore } from './computer-user-control';
 

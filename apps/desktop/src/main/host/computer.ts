@@ -5,11 +5,7 @@
  * run through the bridge's own answer (`answerPublicCommand`: policy, dispatch, sealed reply), so the frame is
  * fitted and encoded by the host's capture engine and not again here.
  */
-import type {
-  HostComputerCaptureParams,
-  HostComputerCaptureResult,
-  HostComputerDisplay,
-} from '../../../../../packages/protocol/src/index.ts';
+import type { HostComputerCaptureParams, HostComputerCaptureResult, HostComputerDisplay } from '@easyhub/protocol';
 import { registerComputerInternalWindows } from './computer-internal-windows';
 import { registerComputerLease } from './computer-lease';
 import { registerComputerPointer } from './computer-pointer';

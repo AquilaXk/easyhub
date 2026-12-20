@@ -4,7 +4,7 @@ import type {
   HostUpdateCommandParams,
   HostUpdateReportParams,
   JsonValue,
-} from '../../../../../packages/protocol/src/index.ts';
+} from '@easyhub/protocol';
 import { BROWSER_DIALOG_APPROVAL_SESSIONS_KEY } from '../../shared/browser-approval-sessions';
 import { sendHostState } from './browser-tabs';
 import { HOST_METHOD, type HostConnection, HostRpcError, HOST_INVALID_PARAMS, objectParams } from './connection';

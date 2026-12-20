@@ -10,7 +10,7 @@ import type {
   HostNotificationClickedParams,
   HostNotificationShowParams,
   HostNotificationStatus,
-} from '../../../../../packages/protocol/src/index.ts';
+} from '@easyhub/protocol';
 import { retainNotification } from '../notification-window';
 import { HOST_METHOD, type HostConnection, HostRpcError, HOST_INVALID_PARAMS, objectParams } from './connection';
 

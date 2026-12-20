@@ -12,7 +12,7 @@ import {
   screen,
   session,
 } from 'electron';
-import type { InitializeResponse } from '../../../../packages/protocol/src/index.ts';
+import type { InitializeResponse } from '@easyhub/protocol';
 import { watchCore } from '../../../../packages/protocol-client/src/launch/ensure-core.mjs';
 import { createLinkLog } from '../../../../packages/protocol-client/src/link-log.mjs';
 import { defaultBrowserPermissionPolicy } from '../shared/browser-permission-policy';
@@ -665,7 +665,9 @@ const playNotificationSound = async (volume?: number, options?: { ok?: boolean }
   if (effectiveVolume === 0) return 'suppressed:volume-muted';
   if (useMacNotificationPanel()) {
     const panel = getMacNotificationPanel();
-    return panel ? panel.playChime({ volume: effectiveVolume, ...(options?.ok !== undefined ? { ok: options.ok } : {}) }) : 'unsupported';
+    return panel
+      ? panel.playChime({ volume: effectiveVolume, ...(options?.ok !== undefined ? { ok: options.ok } : {}) })
+      : 'unsupported';
   }
   if (process.platform !== 'win32') return 'unsupported';
   return playWindowsNotificationSound(

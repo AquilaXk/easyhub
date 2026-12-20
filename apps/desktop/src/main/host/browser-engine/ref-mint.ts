@@ -5,7 +5,7 @@
  * pointer resolve it the same way. Backend ids of the top document stay unique across every target of an observation, so the
  * minted ref is `<snapshot>-t<backendNodeId>`: a selector-local counter could alias two fields of a batch.
  */
-import type { Precondition } from '../../../../../../packages/protocol/src/index.ts';
+import type { Precondition } from '@easyhub/protocol';
 import { redactBrowserText } from '../../browser/redaction';
 import type { HostConnection } from '../connection';
 import type { EngineContext } from './context';
