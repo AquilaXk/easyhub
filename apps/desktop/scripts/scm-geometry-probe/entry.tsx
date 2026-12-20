@@ -21,6 +21,7 @@ const changedFile = (path: string, overrides: Partial<DesktopGitFile> = {}): Des
 
 const status: DesktopGitStatus = {
   repository: true,
+  root: 'C:\\work\\easyhub',
   branch: 'feature/source-control-overlays',
   detached: false,
   unborn: false,
@@ -185,7 +186,6 @@ function Probe() {
         projectPath="C:\\work\\easyhub"
         status={rows === 'many' ? manyStatus : status}
         statusReady={true}
-        loading={false}
         statusError=""
         onRefreshStatus={async () => {}}
         headerSlot={slot}

@@ -21,7 +21,8 @@
     "src/preload/index.d.ts",
     "src/shared/**/*.ts",
     "src/renderer/**/*.ts",
-    "src/renderer/**/*.tsx"
+    "src/renderer/**/*.tsx",
+    "src/renderer/**/*.d.mts"
   ],
   "exclude": ["src/shared/native-push-crypto.ts"]
 }
