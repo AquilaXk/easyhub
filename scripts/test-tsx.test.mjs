@@ -93,19 +93,17 @@ async function runProbe(t, { withTmpdir, cacheOverride }) {
   const token = `cache-probe-${randomUUID()}`;
   await writeFile(join(scratch, 'observer.mjs'), observer);
   const env = { ...process.env, TEMP: scratch, TMP: scratch, TMPDIR: scratch };
-  let selectedCache;
+  let candidateCache;
   if (cacheOverride !== undefined) {
     env.EASYHUB_TEST_TSX_CACHE_DIR = cacheOverride;
     const trimmedOverride = cacheOverride.trim();
-    if (trimmedOverride) {
-      selectedCache = join(resolve(scratch, trimmedOverride), `tsx-${tsxVersion}`);
-    } else {
-      selectedCache = canWriteDir(defaultCacheRoot) ? defaultCacheRoot : scratch;
-    }
+    candidateCache = trimmedOverride ? join(resolve(scratch, trimmedOverride), `tsx-${tsxVersion}`) : defaultCacheRoot;
   } else {
     if (resolvedEnvCacheDir) env.EASYHUB_TEST_TSX_CACHE_DIR = resolvedEnvCacheDir;
-    selectedCache = cacheRoot;
+    candidateCache = cacheRoot;
   }
+  const persistent = canWriteDir(candidateCache);
+  const selectedCache = persistent ? candidateCache : scratch;
   await writeFile(join(scratch, 'probe.mjs'), probe(token, selectedCache));
   await writeFile(join(scratch, 'typed.ts'), `export const value: string = ${JSON.stringify(token)};\n`);
   if (!withTmpdir) delete env.TMPDIR;
@@ -118,25 +116,30 @@ async function runProbe(t, { withTmpdir, cacheOverride }) {
   );
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
-  return { scratch, selectedCache, token, report: JSON.parse(result.stdout.trim().split('\n').at(-1)) };
+  return { scratch, persistent, selectedCache, token, report: JSON.parse(result.stdout.trim().split('\n').at(-1)) };
 }
 
 test('root tsx loads with its cache in the persistent folder, and tests see the run temp directory again', async (t) => {
-  const { scratch, token, report } = await runProbe(t, { withTmpdir: true });
-  assert.deepEqual(report.whileTsxLoads, { TEMP: cacheRoot, TMP: cacheRoot, TMPDIR: cacheRoot });
+  const { scratch, persistent, selectedCache, token, report } = await runProbe(t, { withTmpdir: true });
+  assert.deepEqual(report.whileTsxLoads, { TEMP: selectedCache, TMP: selectedCache, TMPDIR: selectedCache });
   assert.deepEqual(report.after, { TEMP: scratch, TMP: scratch, hasTMPDIR: true, TMPDIR: scratch });
   assert.equal(report.tmpdir, scratch);
   assert.equal(report.value, token);
   assert.equal(report.cached, true);
-  assert.deepEqual(
-    (await readdir(scratch)).filter((name) => name.startsWith('tsx')),
-    []
-  );
+  const scratchTsxEntries = (await readdir(scratch)).filter((name) => name.startsWith('tsx'));
+  if (persistent) assert.deepEqual(scratchTsxEntries, []);
+  else assert.ok(scratchTsxEntries.length > 0);
 });
 
 test('a temp variable that was unset before root tsx loaded stays unset', async (t) => {
-  const { report } = await runProbe(t, { withTmpdir: false });
-  assert.equal(report.whileTsxLoads.TMPDIR, cacheRoot);
+  let cacheOverride;
+  if (!canWriteDir(cacheRoot)) {
+    cacheOverride = await mkdtemp(join(tmpdir(), 'easyhub-root-tsx-unset-tmpdir-'));
+    t.after(() => rm(cacheOverride, { recursive: true, force: true }));
+  }
+  const { persistent, selectedCache, report } = await runProbe(t, { withTmpdir: false, cacheOverride });
+  assert.equal(persistent, true);
+  assert.equal(report.whileTsxLoads.TMPDIR, selectedCache);
   assert.equal(report.after.hasTMPDIR, false);
 });
 
@@ -176,38 +179,39 @@ test('a whitespace-only EASYHUB_TEST_TSX_CACHE_DIR is ignored instead of creatin
 });
 
 test('an unwritable tsx cache directory falls back cleanly to the run temp directory', async (t) => {
-  const scratch = await mkdtemp(join(tmpdir(), 'easyhub-root-tsx-fallback-'));
-  t.after(() => rm(scratch, { recursive: true, force: true }));
-  await writeFile(join(scratch, 'typed.ts'), 'export const value: number = 7;\n');
+  const fallbackScratch = await mkdtemp(join(tmpdir(), 'easyhub-root-tsx-fallback-'));
+  t.after(() => rm(fallbackScratch, { recursive: true, force: true }));
   // A regular file as the cache root fails mkdirSync on every OS (including Windows and root POSIX).
-  const blockedFile = join(scratch, 'blocked-cache-root');
+  const blockedFile = join(fallbackScratch, 'blocked-cache-root');
   await writeFile(blockedFile, 'not a directory');
   const unwritableRoots = [blockedFile];
   if (process.platform !== 'win32' && process.getuid?.() !== 0) {
-    const readonlyDir = join(scratch, 'readonly-cache-root');
+    const readonlyDir = join(fallbackScratch, 'readonly-cache-root');
     await mkdir(readonlyDir);
     await chmod(readonlyDir, 0o555);
     t.after(() => chmod(readonlyDir, 0o755).catch(() => {}));
     unwritableRoots.push(readonlyDir);
+
+    // An existing read-only versioned leaf passes mkdirSync({ recursive: true })
+    // and specifically exercises the accessSync(dir, constants.W_OK) check.
+    const readonlyLeafParent = join(fallbackScratch, 'readonly-leaf-parent');
+    const readonlyLeaf = join(readonlyLeafParent, `tsx-${tsxVersion}`);
+    await mkdir(readonlyLeaf, { recursive: true });
+    await chmod(readonlyLeaf, 0o555);
+    t.after(() => chmod(readonlyLeaf, 0o755).catch(() => {}));
+    unwritableRoots.push(readonlyLeafParent);
   }
   for (const badRoot of unwritableRoots) {
-    const env = { ...process.env, TEMP: scratch, TMP: scratch, TMPDIR: scratch, EASYHUB_TEST_TSX_CACHE_DIR: badRoot };
-    delete env.NODE_TEST_CONTEXT;
-    delete env.TSX_DISABLE_CACHE;
-    const result = spawnSync(
-      process.execPath,
-      [
-        '--import',
-        loaderUrl,
-        '--input-type=module',
-        '-e',
-        'const m = await import("./typed.ts"); console.log(m.value);',
-      ],
-      { cwd: scratch, env, encoding: 'utf8', windowsHide: true, timeout: 60_000 }
-    );
-    assert.ifError(result.error);
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout.trim(), '7');
+    const { scratch, persistent, selectedCache, token, report } = await runProbe(t, {
+      withTmpdir: true,
+      cacheOverride: badRoot,
+    });
+    assert.equal(persistent, false);
+    assert.equal(selectedCache, scratch);
+    assert.deepEqual(report.whileTsxLoads, { TEMP: scratch, TMP: scratch, TMPDIR: scratch });
+    assert.deepEqual(report.after, { TEMP: scratch, TMP: scratch, hasTMPDIR: true, TMPDIR: scratch });
+    assert.equal(report.value, token);
+    assert.equal(report.cached, true);
   }
 });
 
