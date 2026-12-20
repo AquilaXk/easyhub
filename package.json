@@ -63,6 +63,7 @@
     "setup": "node scripts/worktree-setup.mjs",
     "lint": "biome lint .",
     "lint:changed": "node scripts/ci/check-biome.mjs --working-tree",
+    "check:generated": "node scripts/check-generated.mjs",
     "check:rustfmt": "node scripts/check-rustfmt.mjs",
     "lint:rust": "node scripts/lint-rust.mjs",
     "format": "biome format --write .",

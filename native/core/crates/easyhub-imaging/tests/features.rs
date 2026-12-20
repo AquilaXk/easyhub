@@ -616,9 +616,19 @@ fn file_extensions_name_the_codecs_formats_and_browsers_draw_all_but_tiff() {
 
 /// The desktop reads every image extension fact (media type, provider acceptance, browser drawing) from one generated
 /// module; this renders it from the codec's table and fails when the committed file differs.
+/// `EASYHUB_UPDATE_IMAGE_TABLE=1` rewrites the generated file in place.
 #[test]
+#[allow(clippy::disallowed_methods, reason = "test fixture: checks or rewrites the committed generated TypeScript table")]
 fn the_desktop_image_table_is_rendered_from_the_codec() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../apps/desktop/src/shared/image-types.generated.ts");
+    let expected = easyhub_imaging::format_table::typescript();
+    if std::env::var_os("EASYHUB_UPDATE_IMAGE_TABLE").is_some() {
+        std::fs::write(path, &expected).expect("write generated desktop image table");
+        return;
+    }
     let committed = std::fs::read_to_string(path).expect("the generated desktop table").replace("\r\n", "\n");
-    assert_eq!(committed, easyhub_imaging::format_table::typescript());
+    assert_eq!(
+        committed, expected,
+        "stale desktop image table (rerun with EASYHUB_UPDATE_IMAGE_TABLE=1 cargo test --manifest-path native/core/Cargo.toml -p easyhub-imaging --test features the_desktop_image_table_is_rendered_from_the_codec)"
+    );
 }

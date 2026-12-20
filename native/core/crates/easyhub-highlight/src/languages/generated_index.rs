@@ -1,4 +1,13 @@
-//! Generated from the highlight.js 10.7.3 language definitions: do not edit.
+//! Generated from the highlight.js 10.7.3 language definitions (`data/_registry.json`,
+//! `data/*.json`, and `data_extra/*.json`): do not edit by hand.
+//!
+//! No upstream highlight.js extractor is checked into this repository (the mode-graph JSON
+//! snapshots were dumped once from `highlight.js@10.7.3`; see `NOTICE.md`). To regenerate
+//! this index from `data/_registry.json` after updating the checked-in language table, run
+//! from the repository root:
+//! ```sh
+//! node -e "const fs=require('node:fs'),d='native/core/crates/easyhub-highlight/src/languages';const r=JSON.parse(fs.readFileSync(d+'/data/_registry.json','utf8')),s=new Set(r.included),h=fs.readFileSync(d+'/generated_index.rs','utf8').split('/// \`(registered name')[0];const b=r.order.map(n=>\`    (\"\${n}\", include_str!(\"\${s.has(n)?'data':'data_extra'}/\${n}.json\")),\`).join('\n');fs.writeFileSync(d+'/generated_index.rs',h+'/// \`(registered name, dumped mode graph)\` of every language compiled into the crate, in registration order.\npub(super) const LANGUAGES: &[(&str, &str)] = &[\n'+b+'\n];\n\n/// Registration order of every highlight.js language, the final alias table and the core names.\npub(super) const REGISTRY: &str = include_str!(\"data/_registry.json\");\n');"
+//! ```
 
 /// `(registered name, dumped mode graph)` of every language compiled into the crate, in registration order.
 pub(super) const LANGUAGES: &[(&str, &str)] = &[
