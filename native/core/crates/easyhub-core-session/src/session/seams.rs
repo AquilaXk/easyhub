@@ -495,6 +495,15 @@ pub trait ThreadStore: Send + Sync + 'static {
     /// `threadNotFound` for an unknown or deleted one.
     fn read_header(&self, lane: &InLane<InteractiveIo>, id: &ThreadId) -> Result<Header, CoreError>;
 
+    /// Picks only `fields` from [`read_header`](Self::read_header) without cloning unrelated
+    /// header members (such as multi-megabyte prompt/tool catalogs). Unlike
+    /// [`read_header_fields`](Self::read_header_fields), this does not filter out worker-row-only
+    /// records so retention checks see the exact same membership as `read_header`.
+    fn pick_header_fields(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, fields: &[&str]) -> Result<Header, CoreError> {
+        let header = self.read_header(lane, id)?;
+        Ok(fields.iter().filter_map(|key| header.get(*key).map(|value| ((*key).to_owned(), value.clone()))).collect())
+    }
+
     /// The members of [`read_header`](Self::read_header) named in `fields`; `None` for a session kept only to host a
     /// worker row, which has no record a listing reads. A store that knows when a session's log was last written keeps
     /// the answer until then: the same few members of a finished worker are asked for again and again, and each was the

@@ -3,6 +3,8 @@
 //! `Rooms` saves the whole document under its single writer, so a save is a diff against the
 //! stored rows applied in one transaction: changed rooms are upserted, vanished ones deleted.
 
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use easyhub_store::state::CoreState;
 
@@ -44,25 +46,20 @@ impl RoomStore for StateRoomStore {
     }
 
     async fn save(&self, doc: &RoomDoc) -> Result<(), RoomError> {
-        let stored = self.state.rooms().await.map_err(port)?;
-        let mut upserts = Vec::new();
-        for (id, record) in doc {
-            let text = serde_json::to_string(record).map_err(port)?;
-            if stored.iter().find(|(stored_id, _)| stored_id == id).is_none_or(|(_, old)| *old != text) {
-                upserts.push((id.clone(), text));
-            }
-        }
-        let deletes: Vec<String> = stored.into_iter().map(|(id, _)| id).filter(|id| !doc.contains_key(id)).collect();
-        if upserts.is_empty() && deletes.is_empty() {
-            return Ok(());
-        }
+        let desired: HashMap<String, String> =
+            doc.iter().map(|(id, record)| Ok((id.clone(), serde_json::to_string(record).map_err(port)?))).collect::<Result<_, RoomError>>()?;
         self.state
             .write(move |tx| {
-                for (id, text) in &upserts {
-                    tx.put_room(id, text)?;
+                let stored: HashMap<String, String> = tx.rooms()?.into_iter().collect();
+                for (id, text) in &desired {
+                    if stored.get(id) != Some(text) {
+                        tx.put_room(id, text)?;
+                    }
                 }
-                for id in &deletes {
-                    tx.delete_room(id)?;
+                for id in stored.keys() {
+                    if !desired.contains_key(id) {
+                        tx.delete_room(id)?;
+                    }
                 }
                 Ok(())
             })
@@ -109,5 +106,76 @@ mod tests {
         assert_eq!(ids, ["room02"], "the unreadable record does not take the list down");
         assert_eq!(state.meta("corrupt:rooms:room01").await.unwrap().as_deref(), Some("{broken"), "it is kept, as it was");
         assert_eq!(state.room("room01").await.unwrap(), None, "and no longer in the table, so a save does not delete the kept copy");
+    }
+
+    #[tokio::test]
+    async fn save_diffs_many_rooms_atomically_via_hashmap_for_inserts_updates_deletes_and_noops() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.sqlite");
+        let t = easyhub_rt::testing::tokens();
+        let (state, _) = CoreState::open(t.sqlite_writer_thread, t.interactive_io, &path).unwrap();
+        let store = StateRoomStore::new(state.clone());
+
+        let make_record = |id: &str, name: &str| -> RoomRecord {
+            let config = crate::rooms::config::normalize_room_config(&RoomConfigInput {
+                name: name.into(),
+                members: vec!["lead".into(), "bench".into()],
+                ..Default::default()
+            })
+            .unwrap();
+            RoomRecord {
+                id: id.into(),
+                config,
+                created_at: 1,
+                cursors: HashMap::new(),
+                seen: HashMap::new(),
+                last_speaker: None,
+                last_at: None,
+                last_preview: None,
+                running: None,
+                interrupted_at: None,
+                interrupted_rounds: Vec::new(),
+                owed: None,
+                submissions: Vec::new(),
+            }
+        };
+
+        let mut doc = RoomDoc::new();
+        for i in 0..80_usize {
+            let id = format!("room_{i:03}");
+            doc.insert(id.clone(), make_record(&id, &format!("Initial {i}")));
+        }
+        store.save(&doc).await.unwrap();
+        assert_eq!(state.rooms().await.unwrap().len(), 80);
+
+        // No-op save keeps everything intact.
+        store.save(&doc).await.unwrap();
+        assert_eq!(state.rooms().await.unwrap().len(), 80);
+
+        // Delta save: update 2, add 3, delete 4.
+        doc.insert("room_005".into(), make_record("room_005", "Renamed 5"));
+        doc.insert("room_042".into(), make_record("room_042", "Renamed 42"));
+        for i in 80..83_usize {
+            let id = format!("room_{i:03}");
+            doc.insert(id.clone(), make_record(&id, &format!("Added {i}")));
+        }
+        for gone in ["room_000", "room_010", "room_020", "room_079"] {
+            doc.remove(gone);
+        }
+        store.save(&doc).await.unwrap();
+
+        let reloaded = store.load().await.unwrap();
+        assert_eq!(reloaded.len(), 79);
+        assert_eq!(reloaded["room_005"].config.name, "Renamed 5");
+        assert_eq!(reloaded["room_042"].config.name, "Renamed 42");
+        assert_eq!(reloaded["room_082"].config.name, "Added 82");
+        for gone in ["room_000", "room_010", "room_020", "room_079"] {
+            assert!(!reloaded.contains_key(gone), "{gone} must be deleted");
+        }
+
+        // Empty doc deletes all remaining rooms.
+        store.save(&RoomDoc::new()).await.unwrap();
+        assert!(state.rooms().await.unwrap().is_empty());
+        state.close();
     }
 }

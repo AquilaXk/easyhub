@@ -2861,6 +2861,10 @@ impl ThreadStore for StoreThreads {
         self.with_header(lane, id, easyhub_store::schema::shared_header::SharedHeader::to_map)
     }
 
+    fn pick_header_fields(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, fields: &[&str]) -> Result<Header, CoreError> {
+        self.with_header(lane, id, |header| fields.iter().filter_map(|key| header.get(key).map(|value| ((*key).to_owned(), value.clone()))).collect())
+    }
+
     /// Kept by the version of the session's log (`log_epoch`), as [`StoreThreads::shape`] is: the header is folded
     /// from the session's own log alone, so the picked members hold until an operation on that log begins.
     fn read_header_fields(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, fields: &'static [&'static str]) -> Result<Option<Header>, CoreError> {

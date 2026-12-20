@@ -1054,6 +1054,55 @@ impl DirInner {
         Ok(read.ok())
     }
 
+    /// Synchronously reads `fields` from an already-loaded thread's live header without touching the I/O lane.
+    pub(super) fn loaded_header_fields(&self, id: &ThreadId, fields: &[&str]) -> Option<easyhub_store::schema::record::Header> {
+        let handle = self.loaded(id)?;
+        let header = handle.cell.header.load_full();
+        Some(fields.iter().filter_map(|key| header.get(*key).map(|value| ((*key).to_owned(), value.clone()))).collect())
+    }
+
+    /// Batched [`try_stored_header`](Self::try_stored_header) restricted to `fields`: loaded threads are read
+    /// synchronously from memory, while unloaded threads wait on one `unheld_all` and run in bounded chunks
+    /// on the I/O lane (avoiding per-session lane hops and full-header clones).
+    pub(super) async fn try_stored_headers_fields(
+        &self,
+        ids: &[ThreadId],
+        fields: &'static [&'static str],
+    ) -> Result<Vec<Option<easyhub_store::schema::record::Header>>, CoreError> {
+        // WHY: Chunking unloaded header reads to 64 per lane job cuts 1,000+ sequential lane round trips to
+        // a handful while keeping individual jobs bounded so interactive session opens are not starved.
+        const BATCH_SIZE: usize = 64;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out: Vec<Option<easyhub_store::schema::record::Header>> = vec![None; ids.len()];
+        let mut unloaded: Vec<(usize, ThreadId)> = Vec::new();
+        for (at, id) in ids.iter().enumerate() {
+            if let Some(header) = self.loaded_header_fields(id, fields) {
+                out[at] = Some(header);
+            } else {
+                unloaded.push((at, id.clone()));
+            }
+        }
+        if unloaded.is_empty() {
+            return Ok(out);
+        }
+        let asked: Vec<ThreadId> = unloaded.iter().map(|(_, id)| id.clone()).collect();
+        self.deps.store.unheld_all(&asked).await;
+        for chunk in unloaded.chunks(BATCH_SIZE) {
+            let store = self.deps.store.clone();
+            let batch_ids: Vec<ThreadId> = chunk.iter().map(|(_, id)| id.clone()).collect();
+            let batch = easyhub_core_base::support::on_lane_wait(self.deps.lanes.io, &CancellationToken::new(), move |lane| {
+                batch_ids.into_iter().map(|thread| store.pick_header_fields(lane, &thread, fields).ok()).collect::<Vec<_>>()
+            })
+            .await?;
+            for ((at, _), header) in chunk.iter().zip(batch) {
+                out[*at] = header;
+            }
+        }
+        Ok(out)
+    }
+
     /// The header a listing reads of a session it does not open (the Agents pool reads every worker the index names): the
     /// live one of a loaded thread, else the stored record. It answers what an open would have read without loading the
     /// session: the read waits out a full lane, and a session kept only to host a worker row has no record (`None`, as
@@ -2756,6 +2805,20 @@ impl SessionDirectory {
     /// is not a deleted one.
     pub async fn try_stored_header(&self, id: &ThreadId) -> Result<Option<easyhub_store::schema::record::Header>, CoreError> {
         self.inner.try_stored_header(id).await
+    }
+
+    /// Synchronously reads `fields` from a loaded thread's live header; `None` if not loaded.
+    pub fn loaded_header_fields(&self, id: &ThreadId, fields: &[&str]) -> Option<easyhub_store::schema::record::Header> {
+        self.inner.loaded_header_fields(id, fields)
+    }
+
+    /// Batched [`try_stored_header`](Self::try_stored_header) restricted to `fields`.
+    pub async fn try_stored_headers_fields(
+        &self,
+        ids: &[ThreadId],
+        fields: &'static [&'static str],
+    ) -> Result<Vec<Option<easyhub_store::schema::record::Header>>, CoreError> {
+        self.inner.try_stored_headers_fields(ids, fields).await
     }
 
     /// What is known of a stored session (`storedSessionPresence`): `Some(true)` present, `Some(false)` known to be gone

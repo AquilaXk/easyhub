@@ -173,6 +173,15 @@ pub trait RetentionHost: Send + Sync {
     /// The session's header, the live one of an open session; `None` when it is unknown or deleted.
     /// `Err` when the read never ran: that session is neither known nor deleted.
     async fn stored_header(&self, id: &str) -> Result<Option<Header>, CoreError>;
+    /// Batched [`stored_header`](Self::stored_header) for all `ids`, in order. Implementations
+    /// backed by a session directory override this to avoid per-session async/I/O round trips.
+    async fn stored_headers(&self, ids: &[String]) -> Result<Vec<Option<Header>>, CoreError> {
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.push(self.stored_header(id).await?);
+        }
+        Ok(out)
+    }
     /// Whether the session is open in this process (`_isSessionLive`).
     fn is_live(&self, id: &str) -> bool;
     /// Whether its archive state (resolved in `header`) may be acted on: not when it may hide a lost entry of the authority.
@@ -194,11 +203,13 @@ pub trait RetentionHost: Send + Sync {
 
 /// The members among the stored agent-only sessions.
 pub async fn members_of(host: &dyn RetentionHost) -> Result<Vec<Member>, CoreError> {
-    let mut members = Vec::new();
-    for id in host.agent_only_ids().await? {
+    let ids = host.agent_only_ids().await?;
+    let headers = host.stored_headers(&ids).await?;
+    let mut members = Vec::with_capacity(ids.len());
+    for (id, header) in ids.into_iter().zip(headers) {
         // An unread record fails the pass: a tree judged without one of its members could be
         // archived or deleted whole while that member is still in use.
-        if let Some(header) = host.stored_header(&id).await?
+        if let Some(header) = header
             && let Some(mut found) = member(&id, &header)
         {
             // A state that may hide a lost entry (a restore the user made) is of unknown age: its tree is left alone.
@@ -518,21 +529,75 @@ impl RetentionHost for DirectoryRetention {
     async fn stored_header(&self, id: &str) -> Result<Option<Header>, CoreError> {
         let thread = ThreadId::from(id);
         let stamp = self.current.lock().unwrap_or_else(|p| p.into_inner()).get(id).cloned().filter(|stamp| !stamp.is_empty());
-        let loaded = self.directory.handle(&thread).is_some();
-        if !loaded
-            && let Some(stamp) = &stamp
+        if let Some(header) = self.directory.loaded_header_fields(&thread, &KEPT_FIELDS) {
+            return Ok(Some(self.directory.archive_resolved(id, &header)));
+        }
+        if let Some(stamp) = &stamp
             && let Some((held, header)) = self.read.lock().unwrap_or_else(|p| p.into_inner()).get(id)
             && held == stamp
         {
             return Ok(Some(self.directory.archive_resolved(id, header)));
         }
         // Only the fields a pass reads are answered (and kept), so a fresh read and a kept one answer alike.
-        let header = self.directory.try_stored_header(&thread).await?.map(|header| kept(&header));
-        if let (false, Some(stamp), Some(header)) = (loaded, stamp, header.as_ref()) {
+        let header = self.directory.try_stored_headers_fields(std::slice::from_ref(&thread), &KEPT_FIELDS).await?.pop().flatten();
+        if let (Some(stamp), Some(header)) = (stamp, header.as_ref()) {
             self.read.lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_owned(), (stamp, header.clone()));
             self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         Ok(header.map(|header| self.directory.archive_resolved(id, &header)))
+    }
+
+    async fn stored_headers(&self, ids: &[String]) -> Result<Vec<Option<Header>>, CoreError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out: Vec<Option<Header>> = vec![None; ids.len()];
+        let mut misses: Vec<(usize, ThreadId, Option<String>)> = Vec::new();
+        {
+            let current = self.current.lock().unwrap_or_else(|p| p.into_inner());
+            let read = self.read.lock().unwrap_or_else(|p| p.into_inner());
+            for (at, id) in ids.iter().enumerate() {
+                let thread = ThreadId::from(id.as_str());
+                if let Some(header) = self.directory.loaded_header_fields(&thread, &KEPT_FIELDS) {
+                    out[at] = Some(self.directory.archive_resolved(id, &header));
+                    continue;
+                }
+                let stamp = current.get(id).filter(|stamp| !stamp.is_empty());
+                if let Some(stamp) = stamp
+                    && let Some((held, header)) = read.get(id)
+                    && held == stamp
+                {
+                    out[at] = Some(self.directory.archive_resolved(id, header));
+                    continue;
+                }
+                misses.push((at, thread, stamp.cloned()));
+            }
+        }
+        if misses.is_empty() {
+            return Ok(out);
+        }
+        let miss_ids: Vec<ThreadId> = misses.iter().map(|(_, thread, _)| thread.clone()).collect();
+        let fetched = self.directory.try_stored_headers_fields(&miss_ids, &KEPT_FIELDS).await?;
+        let mut newly_cached: Vec<(String, String, Header)> = Vec::new();
+        for ((at, thread, stamp), header) in misses.into_iter().zip(fetched) {
+            if let Some(header) = header {
+                let id = thread.as_str();
+                out[at] = Some(self.directory.archive_resolved(id, &header));
+                if let Some(stamp) = stamp
+                    && self.directory.handle(&thread).is_none()
+                {
+                    newly_cached.push((id.to_owned(), stamp, header));
+                }
+            }
+        }
+        if !newly_cached.is_empty() {
+            let mut read = self.read.lock().unwrap_or_else(|p| p.into_inner());
+            for (id, stamp, header) in newly_cached {
+                read.insert(id, (stamp, header));
+            }
+            self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(out)
     }
 
     fn trusted(&self, id: &str, header: &Header) -> bool {
@@ -742,5 +807,58 @@ mod unconverted_tests {
         // Six days and 23 hours idle is not seven.
         let almost: BTreeMap<String, Header> = [("sess_almost".to_owned(), worker("sess_lead", 6.96))].into();
         assert!(deleted_before_conversion(&almost, &BTreeSet::new(), &trusted, NOW).is_empty());
+    }
+
+    #[test]
+    fn members_of_uses_batched_stored_headers_in_one_call() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct BatchOnlyHost {
+            ids: Vec<String>,
+            headers: HashMap<String, Header>,
+            single_calls: AtomicUsize,
+            batch_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl RetentionHost for BatchOnlyHost {
+            async fn agent_only_ids(&self) -> Result<Vec<String>, CoreError> {
+                Ok(self.ids.clone())
+            }
+            async fn stored_header(&self, _id: &str) -> Result<Option<Header>, CoreError> {
+                self.single_calls.fetch_add(1, Ordering::SeqCst);
+                unreachable!("members_of must call batched stored_headers, not per-id stored_header")
+            }
+            async fn stored_headers(&self, ids: &[String]) -> Result<Vec<Option<Header>>, CoreError> {
+                self.batch_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(ids.iter().map(|id| self.headers.get(id).cloned()).collect())
+            }
+            fn is_live(&self, _id: &str) -> bool {
+                false
+            }
+            fn trusted(&self, id: &str, _header: &Header) -> bool {
+                id != "sess_untrusted"
+            }
+            async fn archive(&self, _id: &str) -> Result<(), CoreError> {
+                Ok(())
+            }
+            async fn delete(&self, _id: &str, _activity: f64, _peers: &[(String, f64)], _cancel: &CancellationToken) -> Result<bool, CoreError> {
+                Ok(false)
+            }
+        }
+
+        let ids: Vec<String> = (0..50).map(|i| format!("sess_w{i:02}")).chain(["sess_untrusted".into(), "sess_gone".into()]).collect();
+        let mut headers = HashMap::new();
+        for i in 0..50 {
+            headers.insert(format!("sess_w{i:02}"), worker("sess_lead", 5.0));
+        }
+        headers.insert("sess_untrusted".into(), worker("sess_lead", 10.0));
+        let host = BatchOnlyHost { ids, headers, single_calls: AtomicUsize::new(0), batch_calls: AtomicUsize::new(0) };
+
+        let members = futures::executor::block_on(members_of(&host)).unwrap();
+        assert_eq!(host.single_calls.load(Ordering::SeqCst), 0, "no per-id stored_header calls");
+        assert_eq!(host.batch_calls.load(Ordering::SeqCst), 1, "one batched stored_headers call");
+        assert_eq!(members.len(), 51);
+        assert!(members.iter().find(|m| m.id == "sess_untrusted").unwrap().last_active.is_nan());
     }
 }
