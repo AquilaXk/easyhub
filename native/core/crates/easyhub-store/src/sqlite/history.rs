@@ -459,9 +459,231 @@ pub(super) fn row_switches(c: &Connection, lineage: &[LineageLevel], level: usiz
 
 /// Every live amend of row `?2` of session `?1` for a reader at the version bound `?3` (the bound the page's amend join
 /// takes), oldest first.
-pub(crate) const ROW_AMENDS_SQL: &str = "SELECT ordinal, file_no, frame_offset, frame_len FROM amends
+pub(crate) const ROW_AMENDS_SQL: &str = "SELECT ordinal, file_no, frame_offset, frame_len FROM amends INDEXED BY amends_target
      WHERE session = ?1 AND target_ordinal = ?2 AND ordinal < ?3 AND (superseded_rev IS NULL OR superseded_rev >= ?3)
      ORDER BY ordinal ASC";
+
+/// Batched form of [`ROW_AMENDS_SQL`] across multiple amended rows on one page.
+/// Drives from `json_each` via `CROSS JOIN` so SQLite seeks `amends_target(session, target_ordinal, ordinal)`
+/// per amended row instead of scanning all amends of the session.
+pub(crate) const ROW_AMENDS_BATCH_SQL: &str = "SELECT a.target_ordinal, a.ordinal, a.file_no, a.frame_offset, a.frame_len
+     FROM json_each(?2) j
+     CROSS JOIN amends a INDEXED BY amends_target
+       ON a.session = ?1 AND a.target_ordinal = j.value AND a.ordinal < ?3
+     WHERE (a.superseded_rev IS NULL OR a.superseded_rev >= ?3)";
+
+/// Whether `session` has any live compaction in `(min_ordinal, floor)` that could hold kept copies.
+pub(crate) const HAS_COMPACTION_AFTER_SQL: &str = "SELECT EXISTS (
+     SELECT 1 FROM compactions
+     WHERE session = ?1 AND ordinal > ?2 AND ordinal < ?3
+       AND (superseded_rev IS NULL OR superseded_rev >= ?3))";
+
+/// Batched form of [`KEPT_SQL`] across all distinct model-message `iid`s on one page.
+/// Drives from `json_each` via `CROSS JOIN` so SQLite seeks `message_rows_iid(session, iid, ordinal)`
+/// per page `iid` instead of scanning every replacement entry written by later restarts.
+pub(crate) const KEPT_BATCH_SQL: &str = "SELECT m.iid, c.ordinal, c.file_no, c.frame_offset, c.frame_len, m.idx
+     FROM json_each(?2) j
+     CROSS JOIN message_rows m INDEXED BY message_rows_iid
+       ON m.session = ?1 AND m.iid = j.value AND m.ordinal > ?3 AND m.ordinal < ?4
+     JOIN compactions c ON c.session = m.session AND c.ordinal = m.ordinal
+     WHERE m.ver = m.ordinal
+       AND (m.superseded_rev IS NULL OR m.superseded_rev >= ?4)
+       AND (c.superseded_rev IS NULL OR c.superseded_rev >= ?4)
+     ORDER BY m.ordinal";
+
+/// Range form of [`MODEL_SWITCHES_SQL`] across all anchors in `[min_ordinal, max_ordinal]` of one page.
+pub(crate) const MODEL_SWITCHES_RANGE_SQL: &str = "SELECT anchor_ordinal, anchor_iid, provider, model_id, at
+     FROM model_switches INDEXED BY model_switches_anchor
+     WHERE session = ?1 AND anchor_ordinal >= ?2 AND anchor_ordinal <= ?3 AND ordinal < ?4
+     ORDER BY anchor_ordinal, ordinal";
+
+struct RawPageRow {
+    ordinal: u64,
+    iid: String,
+    turn: Option<String>,
+    form: Form,
+    model: bool,
+    pos: FramePos,
+    frame_len: u64,
+    amend: Option<(FramePos, u64)>,
+    facets: Option<crate::message_facets::Facets>,
+    end: Option<TurnEndForm>,
+}
+
+enum PendingUnit {
+    Boundary(Divider),
+    Item(usize),
+}
+
+fn raw_page_row(r: &rusqlite::Row<'_>, frame: RowFrame) -> rusqlite::Result<RawPageRow> {
+    let (frame_len, amend) = frame;
+    let ordinal = r.get::<_, i64>(0)? as u64;
+    let form = if r.get::<_, i64>(3)? == 1 { Form::Display } else { Form::Message };
+    let model: bool = r.get(4)?;
+    let facets = if model && form == Form::Message {
+        r.get::<_, Option<String>>(12)?.and_then(|f| serde_json::from_str::<crate::message_facets::Facets>(&f).ok())
+    } else {
+        None
+    };
+    Ok(RawPageRow {
+        ordinal,
+        iid: r.get(1)?,
+        turn: r.get(2)?,
+        form,
+        model,
+        pos: FramePos { ordinal, file_no: r.get(5)?, offset: r.get::<_, i64>(6)? as u64 },
+        frame_len,
+        amend,
+        facets,
+        end: (r.get::<_, i64>(13)? == 1).then_some(TurnEndForm::Display),
+    })
+}
+
+fn kept_copies_batch(c: &Connection, session: &str, rows: &[RawPageRow], min_ordinal: u64, floor: i64) -> Result<HashMap<String, Vec<KeptCopy>>, DbError> {
+    let mut seen = HashSet::new();
+    let mut iids = Vec::new();
+    for row in rows {
+        if row.model && row.form == Form::Message && seen.insert(row.iid.as_str()) {
+            iids.push(row.iid.as_str());
+        }
+    }
+    if iids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let has_compaction: bool = c.prepare_cached(HAS_COMPACTION_AFTER_SQL)?.query_row(params![session, clamp_i64(min_ordinal), floor], |r| r.get(0))?;
+    if !has_compaction {
+        return Ok(HashMap::new());
+    }
+    let iid_json = serde_json::to_string(&iids).expect("strings serialize");
+    let mut stmt = c.prepare_cached(KEPT_BATCH_SQL)?;
+    let mut by_iid: HashMap<String, Vec<KeptCopy>> = HashMap::new();
+    let mut found = stmt.query(params![session, iid_json, clamp_i64(min_ordinal), floor])?;
+    while let Some(k) = found.next()? {
+        let iid: String = k.get(0)?;
+        by_iid.entry(iid).or_default().push(KeptCopy {
+            compaction: FramePos { ordinal: k.get::<_, i64>(1)? as u64, file_no: k.get(2)?, offset: k.get::<_, i64>(3)? as u64 },
+            frame_len: k.get::<_, i64>(4)? as u64,
+            idx: k.get(5)?,
+        });
+    }
+    Ok(by_iid)
+}
+
+fn row_switches_batch(
+    c: &Connection,
+    lineage: &[LineageLevel],
+    level: usize,
+    min_ordinal: u64,
+    max_ordinal: u64,
+) -> Result<HashMap<(u64, String), Vec<ModelSwitchEntry>>, DbError> {
+    let mut by_anchor: HashMap<(u64, String), Vec<ModelSwitchEntry>> = HashMap::new();
+    for holder in lineage[..=level].iter().rev() {
+        let end = holder.end.map_or(i64::MAX, clamp_i64);
+        let mut stmt = c.prepare_cached(MODEL_SWITCHES_RANGE_SQL)?;
+        let mut found = stmt.query(params![holder.session, clamp_i64(min_ordinal), clamp_i64(max_ordinal), end])?;
+        while let Some(s) = found.next()? {
+            let anchor_ordinal = s.get::<_, i64>(0)? as u64;
+            let anchor_iid: String = s.get(1)?;
+            by_anchor.entry((anchor_ordinal, anchor_iid)).or_default().push(ModelSwitchEntry { provider: s.get(2)?, model_id: s.get(3)?, at: s.get(4)? });
+        }
+    }
+    Ok(by_anchor)
+}
+
+fn row_amends_batch(c: &Connection, session: &str, rows: &[RawPageRow], bound: i64) -> Result<HashMap<u64, Vec<(FramePos, u64)>>, DbError> {
+    let amended: Vec<i64> = rows.iter().filter(|r| r.amend.is_some()).map(|r| clamp_i64(r.ordinal)).collect();
+    if amended.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut by_target: HashMap<u64, Vec<(FramePos, u64)>> = HashMap::new();
+    if amended.len() == 1 {
+        let target = amended[0];
+        let mut stmt = c.prepare_cached(ROW_AMENDS_SQL)?;
+        let mut found = stmt.query(params![session, target, bound])?;
+        let mut list = Vec::new();
+        while let Some(a) = found.next()? {
+            list.push((FramePos { ordinal: a.get::<_, i64>(0)? as u64, file_no: a.get(1)?, offset: a.get::<_, i64>(2)? as u64 }, a.get::<_, i64>(3)? as u64));
+        }
+        by_target.insert(target as u64, list);
+        return Ok(by_target);
+    }
+    let target_json = serde_json::to_string(&amended).expect("ints serialize");
+    let mut stmt = c.prepare_cached(ROW_AMENDS_BATCH_SQL)?;
+    let mut found = stmt.query(params![session, target_json, bound])?;
+    while let Some(a) = found.next()? {
+        let target = a.get::<_, i64>(0)? as u64;
+        by_target
+            .entry(target)
+            .or_default()
+            .push((FramePos { ordinal: a.get::<_, i64>(1)? as u64, file_no: a.get(2)?, offset: a.get::<_, i64>(3)? as u64 }, a.get::<_, i64>(4)? as u64));
+    }
+    for list in by_target.values_mut() {
+        list.sort_by_key(|(pos, _)| pos.ordinal);
+    }
+    Ok(by_target)
+}
+
+/// Enriches all page rows from one lineage level with batched compaction verdicts, kept copies,
+/// model switches, and amend chains.
+fn enrich_level_rows(
+    c: &Connection,
+    scope: HistoryRowScope<'_>,
+    compactions: &mut crate::archive_index::Compactions<'_>,
+    raw_rows: Vec<RawPageRow>,
+) -> Result<Vec<HistoryRow>, DbError> {
+    if raw_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let HistoryRowScope { lineage, level, floor, bound } = scope;
+    let session = &lineage[level].session;
+    let (min_ordinal, max_ordinal) = raw_rows.iter().fold((u64::MAX, 0u64), |(lo, hi), r| (lo.min(r.ordinal), hi.max(r.ordinal)));
+
+    let verdict_inputs: Vec<(usize, (u64, &str, &crate::message_facets::Facets))> =
+        raw_rows.iter().enumerate().filter_map(|(idx, r)| r.facets.as_ref().map(|f| (idx, (r.ordinal, r.iid.as_str(), f)))).collect();
+    let mut verdicts: Vec<Option<crate::archive_index::Verdict>> = vec![None; raw_rows.len()];
+    if !verdict_inputs.is_empty() {
+        let items: Vec<(u64, &str, &crate::message_facets::Facets)> = verdict_inputs.iter().map(|(_, item)| *item).collect();
+        let computed = compactions.verdicts_for_level(level, &items)?;
+        for ((idx, _), verdict) in verdict_inputs.into_iter().zip(computed) {
+            verdicts[idx] = Some(verdict);
+        }
+    }
+
+    let kept_map = kept_copies_batch(c, session, &raw_rows, min_ordinal, floor)?;
+    let mut switches_map = row_switches_batch(c, lineage, level, min_ordinal, max_ordinal)?;
+    let mut amends_map = row_amends_batch(c, session, &raw_rows, bound)?;
+
+    let mut out = Vec::with_capacity(raw_rows.len());
+    for (idx, raw) in raw_rows.into_iter().enumerate() {
+        let verdict = verdicts[idx].take().unwrap_or_default();
+        let kept = if raw.model && raw.form == Form::Message {
+            kept_map.get(&raw.iid).map(|copies| copies.iter().filter(|copy| copy.compaction.ordinal > raw.ordinal).cloned().collect()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let model_switches = switches_map.remove(&(raw.ordinal, raw.iid.clone())).unwrap_or_default();
+        let amends = if raw.amend.is_some() { amends_map.remove(&raw.ordinal).unwrap_or_default() } else { Vec::new() };
+        out.push(HistoryRow {
+            session: session.clone(),
+            ordinal: raw.ordinal,
+            iid: raw.iid,
+            turn: raw.turn,
+            form: raw.form,
+            model: raw.model,
+            pos: raw.pos,
+            frame_len: raw.frame_len,
+            amend: raw.amend,
+            amends,
+            archived: verdict.archived,
+            dropped_text: verdict.text,
+            dropped_calls: verdict.calls,
+            kept,
+            model_switches,
+            end: raw.end,
+        });
+    }
+    Ok(out)
+}
 
 pub(super) struct HistoryRowScope<'a> {
     pub(super) lineage: &'a [LineageLevel],
@@ -535,7 +757,7 @@ pub(super) fn items_of(units: Vec<UnitRow>) -> Vec<HistoryRow> {
         .collect()
 }
 
-pub(super) fn page_on(c: &Connection, lineage: &[LineageLevel], cut: Option<u64>, cursor: Option<PageCursor>, limit: usize) -> Result<Page, DbError> {
+pub(crate) fn page_on(c: &Connection, lineage: &[LineageLevel], cut: Option<u64>, cursor: Option<PageCursor>, limit: usize) -> Result<Page, DbError> {
     let (units, next) = unit_page_on(c, lineage, cut, cursor, limit, false)?;
     Ok((items_of(units), next))
 }
@@ -577,38 +799,55 @@ pub(super) fn unit_page_on(
     while cur.level < lineage.len() && out.len() < limit {
         let level = &lineage[cur.level];
         let (before, floor) = level_bounds(lineage, cut, cur.level, cur.before);
+        let bound = amend_bound(lineage, cut, cur.level);
         let want = (limit - out.len()) as i64;
         let marks = if boundaries { boundaries_on(c, lineage, cur.level, (0, clamp_i64(before)), floor, want, true)? } else { Vec::new() };
         let marks_full = marks.len() as i64 == want;
         let mut marks = marks.into_iter().peekable();
-        let mut stmt = c.prepare_cached(PAGE_SQL)?;
-        let mut rows = stmt.query(params![level.session, clamp_i64(before), floor, want, amend_bound(lineage, cut, cur.level)])?;
+        let live = floor == i64::MAX && bound == i64::MAX;
+        let mut stmt = c.prepare_cached(if live { PAGE_LIVE_SQL } else { PAGE_SQL })?;
+        let mut rows = if live {
+            stmt.query(params![level.session, clamp_i64(before), want])?
+        } else {
+            stmt.query(params![level.session, clamp_i64(before), floor, want, bound])?
+        };
         let mut got = 0;
         let mut stopped = false;
+        let mut pending = Vec::new();
+        let mut raw_rows = Vec::new();
         while let Some(r) = rows.next()? {
             got += 1;
             #[cfg(any(test, feature = "test-support"))]
             crate::read_count::add(&lineage[0].session, 1);
             let ordinal = r.get::<_, i64>(0)? as u64;
             // The boundaries newer than the row come before it.
-            while out.len() < limit
+            while out.len() + pending.len() < limit
                 && let Some(mark) = marks.next_if(|mark| mark.pos.ordinal > ordinal)
             {
                 cur.before = mark.pos.ordinal;
-                out.push(UnitRow::Boundary(mark));
+                pending.push(PendingUnit::Boundary(mark));
             }
             let (frame, cost) = row_frame(r)?;
-            if out.len() >= limit || (!out.is_empty() && bytes + cost > PAGE_MAX_BYTES) {
+            if out.len() + pending.len() >= limit || (!(out.is_empty() && pending.is_empty()) && bytes + cost > PAGE_MAX_BYTES) {
                 stopped = true;
                 break;
             }
             bytes += cost;
-            let row =
-                history_row(c, HistoryRowScope { lineage, level: cur.level, floor, bound: amend_bound(lineage, cut, cur.level) }, &mut compactions, r, frame)?;
-            cur.before = row.ordinal;
-            out.push(UnitRow::Item(row));
+            let raw = raw_page_row(r, frame)?;
+            cur.before = raw.ordinal;
+            let idx = raw_rows.len();
+            raw_rows.push(raw);
+            pending.push(PendingUnit::Item(idx));
         }
         drop(rows);
+        let mut enriched: Vec<Option<HistoryRow>> =
+            enrich_level_rows(c, HistoryRowScope { lineage, level: cur.level, floor, bound }, &mut compactions, raw_rows)?.into_iter().map(Some).collect();
+        for unit in pending {
+            match unit {
+                PendingUnit::Boundary(mark) => out.push(UnitRow::Boundary(mark)),
+                PendingUnit::Item(idx) => out.push(UnitRow::Item(enriched[idx].take().expect("one item per slot"))),
+            }
+        }
         if stopped {
             break;
         }
@@ -637,7 +876,7 @@ pub(super) fn history_rev_on(c: &Connection, lineage: &[LineageLevel]) -> rusqli
 
 /// [`page_on`] from the other end: the rows from `cursor` on, oldest first (the deepest level is the oldest), under the
 /// same row and byte limits.
-pub(super) fn page_after_on(
+pub(crate) fn page_after_on(
     c: &Connection,
     lineage: &[LineageLevel],
     cut: Option<u64>,
@@ -670,38 +909,55 @@ pub(super) fn unit_page_after_on(
     while left && out.len() < limit {
         let level = &lineage[cur.level];
         let (before, floor) = level_bounds(lineage, cut, cur.level, u64::MAX);
+        let bound = amend_bound(lineage, cut, cur.level);
         let want = (limit - out.len()) as i64;
         let marks = if boundaries { boundaries_on(c, lineage, cur.level, (clamp_i64(cur.from), clamp_i64(before)), floor, want, false)? } else { Vec::new() };
         let marks_full = marks.len() as i64 == want;
         let mut marks = marks.into_iter().peekable();
-        let mut stmt = c.prepare_cached(PAGE_AFTER_SQL)?;
-        let mut rows = stmt.query(params![level.session, clamp_i64(before), floor, want, clamp_i64(cur.from), amend_bound(lineage, cut, cur.level)])?;
+        let live = floor == i64::MAX && bound == i64::MAX;
+        let mut stmt = c.prepare_cached(if live { PAGE_AFTER_LIVE_SQL } else { PAGE_AFTER_SQL })?;
+        let mut rows = if live {
+            stmt.query(params![level.session, clamp_i64(before), want, clamp_i64(cur.from)])?
+        } else {
+            stmt.query(params![level.session, clamp_i64(before), floor, want, clamp_i64(cur.from), bound])?
+        };
         let mut got = 0;
         let mut stopped = false;
+        let mut pending = Vec::new();
+        let mut raw_rows = Vec::new();
         while let Some(r) = rows.next()? {
             got += 1;
             #[cfg(any(test, feature = "test-support"))]
             crate::read_count::add(&lineage[0].session, 1);
             let ordinal = r.get::<_, i64>(0)? as u64;
             // The boundaries older than the row come before it.
-            while out.len() < limit
+            while out.len() + pending.len() < limit
                 && let Some(mark) = marks.next_if(|mark| mark.pos.ordinal < ordinal)
             {
                 cur.from = mark.pos.ordinal + 1;
-                out.push(UnitRow::Boundary(mark));
+                pending.push(PendingUnit::Boundary(mark));
             }
             let (frame, cost) = row_frame(r)?;
-            if out.len() >= limit || (!out.is_empty() && bytes + cost > PAGE_MAX_BYTES) {
+            if out.len() + pending.len() >= limit || (!(out.is_empty() && pending.is_empty()) && bytes + cost > PAGE_MAX_BYTES) {
                 stopped = true;
                 break;
             }
             bytes += cost;
-            let row =
-                history_row(c, HistoryRowScope { lineage, level: cur.level, floor, bound: amend_bound(lineage, cut, cur.level) }, &mut compactions, r, frame)?;
-            cur.from = row.ordinal + 1;
-            out.push(UnitRow::Item(row));
+            let raw = raw_page_row(r, frame)?;
+            cur.from = raw.ordinal + 1;
+            let idx = raw_rows.len();
+            raw_rows.push(raw);
+            pending.push(PendingUnit::Item(idx));
         }
         drop(rows);
+        let mut enriched: Vec<Option<HistoryRow>> =
+            enrich_level_rows(c, HistoryRowScope { lineage, level: cur.level, floor, bound }, &mut compactions, raw_rows)?.into_iter().map(Some).collect();
+        for unit in pending {
+            match unit {
+                PendingUnit::Boundary(mark) => out.push(UnitRow::Boundary(mark)),
+                PendingUnit::Item(idx) => out.push(UnitRow::Item(enriched[idx].take().expect("one item per slot"))),
+            }
+        }
         if stopped {
             break;
         }
@@ -747,6 +1003,15 @@ pub(crate) const ENTRY_SWITCHES_SQL: &str = "SELECT min(m.idx), s.ordinal, s.pro
        AND m.iid = s.anchor_iid
      WHERE s.session = ?1 AND s.anchor_ordinal = ?2 AND s.ordinal < ?4 GROUP BY s.ordinal";
 
+/// Live non-fork form of [`PAGE_SQL`]: reads `h.amend_ordinal` directly instead of running a
+/// correlated `max(x.ordinal)` subquery per row.
+pub(crate) const PAGE_LIVE_SQL: &str = "SELECT h.ordinal, h.iid, h.turn, h.form, h.model, h.file_no, h.frame_offset, h.frame_len,
+       a.ordinal, a.file_no, a.frame_offset, a.frame_len,
+       h.facets, h.end_form
+     FROM history h LEFT JOIN amends a ON a.session = h.session AND a.ordinal = h.amend_ordinal
+     WHERE h.session = ?1 AND h.ordinal < ?2 AND h.visible = 1 AND h.superseded_rev IS NULL
+     ORDER BY h.ordinal DESC LIMIT ?3";
+
 /// One history page level: visible rows below `?2`, live for the reader at `?3`.
 /// The amend subquery names `amends_target`: left to itself SQLite's min/max rewrite picks the
 /// primary key `(session, ordinal)` and scans every amend in the session for every row on the page.
@@ -764,6 +1029,14 @@ pub(crate) const PAGE_SQL: &str = "SELECT h.ordinal, h.iid, h.turn, h.form, h.mo
 pub(crate) const TURN_MESSAGES_SQL: &str = "SELECT h.ordinal, h.iid, h.form, h.facets FROM history h INDEXED BY history_turn
      WHERE h.session = ?1 AND h.turn = ?4 AND h.ordinal < ?2 AND h.model = 1 AND h.visible = 1
        AND (h.superseded_rev IS NULL OR h.superseded_rev >= ?3)";
+
+/// Live non-fork form of [`PAGE_AFTER_SQL`]: reads `h.amend_ordinal` directly.
+pub(crate) const PAGE_AFTER_LIVE_SQL: &str = "SELECT h.ordinal, h.iid, h.turn, h.form, h.model, h.file_no, h.frame_offset, h.frame_len,
+       a.ordinal, a.file_no, a.frame_offset, a.frame_len,
+       h.facets, h.end_form
+     FROM history h LEFT JOIN amends a ON a.session = h.session AND a.ordinal = h.amend_ordinal
+     WHERE h.session = ?1 AND h.ordinal < ?2 AND h.ordinal >= ?4 AND h.visible = 1 AND h.superseded_rev IS NULL
+     ORDER BY h.ordinal ASC LIMIT ?3";
 
 /// [`PAGE_SQL`] the other way: the level's visible rows from `?5` on, oldest first.
 pub(crate) const PAGE_AFTER_SQL: &str = "SELECT h.ordinal, h.iid, h.turn, h.form, h.model, h.file_no, h.frame_offset, h.frame_len,

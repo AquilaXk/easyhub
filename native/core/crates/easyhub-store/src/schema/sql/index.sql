@@ -1,8 +1,9 @@
--- index/store.sqlite, user_version 21: catalog + history projection + submission receipts.
+-- index/store.sqlite, user_version 22: catalog + history projection + submission receipts.
 -- Bump user_version with every change to this file. 18 is the first released version, and every step from it ships
 -- with its own in-place step (18 to 19: `sqlite.rs` `upgrade_from_18`; 19 to 20: `upgrade_from_19`, the
 -- `history_turn` index; 20 to 21: `upgrade_from_20`, the turn end form and
--- `compactions_cid`) unless it changes what the logs are projected
+-- `compactions_cid`; 21 to 22: `upgrade_from_21`, drop six unused indexes and narrow
+-- `sessions_worker_rev`) unless it changes what the logs are projected
 -- into: a rebuild reads every log, and on a long-used data directory it took minutes. A rebuild stays for an index no
 -- step reaches (a dev build's, a damaged one, a change whose rows must be derived again).
 -- Derived and rebuildable from sessions/*/log.* (FORMAT.md §8). Holds no user data.
@@ -11,7 +12,7 @@
 
 PRAGMA application_id = 1297631576; -- 0x4D584958 'MXIX'
 PRAGMA auto_vacuum = INCREMENTAL;
-PRAGMA user_version = 21;
+PRAGMA user_version = 22;
 
 -- Key/value: GC state (`gc:*`), maintenance job cursors (`job:<id>`).
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
@@ -90,11 +91,7 @@ CREATE TABLE sessions (
     worker_rev INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX sessions_recent ON sessions(deleted, activity DESC, id);
-CREATE INDEX sessions_created ON sessions(deleted, created_at DESC, id);
 CREATE INDEX sessions_visibility_recent ON sessions(visibility, activity DESC, id);
-CREATE INDEX sessions_cwd_recent ON sessions(cwd, activity DESC, id);
-CREATE INDEX sessions_owner ON sessions(owner_session_id) WHERE owner_session_id IS NOT NULL;
-CREATE INDEX sessions_parent ON sessions(parent_session_id) WHERE parent_session_id IS NOT NULL;
 CREATE INDEX sessions_dirty ON sessions(id) WHERE dirty = 1;
 -- The search result order (archived last, newest activity, localeCompare id), over the
 -- searchable rows only: serves the empty query and short needles.
@@ -131,7 +128,7 @@ CREATE TABLE worker_revision (
 INSERT INTO worker_revision (one, rev, floor, gen) VALUES (1, 0, 0, 0);
 CREATE TABLE worker_removed (id TEXT PRIMARY KEY, rev INTEGER NOT NULL) WITHOUT ROWID;
 CREATE INDEX worker_removed_rev ON worker_removed(rev);
-CREATE INDEX sessions_worker_rev ON sessions(worker_rev);
+CREATE INDEX sessions_worker_rev ON sessions(worker_rev) WHERE worker_rev > 0;
 CREATE TRIGGER worker_rev_insert AFTER INSERT ON sessions
     WHEN NEW.worker IS NOT NULL OR NEW.visibility IS 'agent-only'
 BEGIN
@@ -214,8 +211,6 @@ CREATE TABLE history (
     PRIMARY KEY (session, ordinal)
 ) WITHOUT ROWID;
 CREATE INDEX history_iid ON history(session, iid);
-CREATE INDEX history_page ON history(session, ordinal) WHERE visible = 1 AND superseded_rev IS NULL;
-CREATE INDEX history_model ON history(session, ordinal) WHERE model = 1 AND superseded_rev IS NULL;
 -- The model messages of one turn, wherever in the log they lie: a page that shows a turn's end without all of its
 -- messages asks for them by the turn (`sqlite.rs` `turn_messages_on`). The same index as `HISTORY_TURN_INDEX` there.
 CREATE INDEX history_turn ON history(session, turn, ordinal) WHERE model = 1;

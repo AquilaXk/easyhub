@@ -313,12 +313,12 @@ pub(super) fn scan_session_dirs(lane: &InLane<MaintenanceIo>, sessions: &Path, r
 
 /// The agent-only sessions in list order (`sessions_visibility_recent`).
 pub(crate) const AGENT_ONLY_SQL: &str = "SELECT summary, EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = sessions.id)
-    FROM sessions WHERE visibility = 'agent-only'
+    FROM sessions INDEXED BY sessions_visibility_recent WHERE visibility = 'agent-only'
     AND deleted = 0 AND log_id <> '' ORDER BY activity DESC, id";
 
 /// [`AGENT_ONLY_SQL`] of the sessions not closed.
 pub(crate) const AGENT_ONLY_OPEN_SQL: &str = "SELECT summary, EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = sessions.id)
-    FROM sessions WHERE visibility = 'agent-only' AND closed = 0
+    FROM sessions INDEXED BY sessions_visibility_recent WHERE visibility = 'agent-only' AND closed = 0
     AND deleted = 0 AND log_id <> '' ORDER BY activity DESC, id";
 
 pub(super) const UPSERT_SQL: &str = "

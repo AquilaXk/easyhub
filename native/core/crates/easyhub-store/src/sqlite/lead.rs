@@ -175,6 +175,29 @@ fn scan_batch(snapshot: &rusqlite::Connection, position: Option<&CatalogCursor>,
     }
 }
 
+/// Batched lookup of lead-visible rows by session id list (JSON array of strings).
+/// Drives from `json_each` with `CROSS JOIN` so SQLite seeks `sessions`'s unique `id` index per
+/// requested id instead of scanning `sessions_recent(deleted=0)`.
+pub(crate) const LEAD_ROWS_SQL: &str = "SELECT s.id, s.summary, s.archived, EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = s.id)
+     FROM json_each(?1) j
+     CROSS JOIN sessions s ON s.id = j.value
+     WHERE s.deleted = 0";
+
+fn decode_lead_row(
+    session: &str,
+    summary: &str,
+    archived: bool,
+    withheld: bool,
+    archive: Option<&crate::archive_state::ArchiveSnapshot>,
+) -> Result<Option<LeadRow>, DbError> {
+    let archived = resolved_archived(archive, session, archived);
+    let Ok(Value::Object(mut row)) = serde_json::from_str::<Value>(summary) else {
+        return Err(DbError::Sqlite(rusqlite::Error::InvalidColumnType(0, "summary".into(), rusqlite::types::Type::Text)));
+    };
+    withhold(withheld, &mut row);
+    Ok(is_lead_visible_row(&row).then_some(LeadRow { row, archived }))
+}
+
 impl SqliteStore {
     /// The listed row of `session` as [`SqliteStore::lead_page`] would list it; `None` when the
     /// session is deleted, unknown or not lead-visible. It names its session: a repair owed at open is waited for, and
@@ -189,12 +212,35 @@ impl SqliteStore {
                 .query_row(params![session], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                 .optional()?;
             let Some((summary, archived, withheld)) = found else { return Ok(None) };
-            let archived = resolved_archived(archive.as_deref(), &session, archived);
-            let Ok(Value::Object(mut row)) = serde_json::from_str::<Value>(&summary) else {
-                return Err(DbError::Sqlite(rusqlite::Error::InvalidColumnType(0, "summary".into(), rusqlite::types::Type::Text)));
-            };
-            withhold(withheld, &mut row);
-            Ok(is_lead_visible_row(&row).then_some(LeadRow { row, archived }))
+            decode_lead_row(&session, &summary, archived, withheld, archive.as_deref())
+        })
+        .await
+    }
+
+    /// Batched [`Self::lead_row`] across `sessions`, in input order and in one read transaction.
+    pub async fn lead_rows(&self, sessions: &[String]) -> Result<Vec<Option<LeadRow>>, DbError> {
+        if sessions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let refs: Vec<&str> = sessions.iter().map(String::as_str).collect();
+        let need = super::Need::of(&refs);
+        let sessions = sessions.to_vec();
+        let archive = self.archive_snapshot();
+        self.read(need, move |c| {
+            let ids_json = serde_json::to_string(&sessions).expect("strings serialize");
+            let mut stmt = c.prepare_cached(LEAD_ROWS_SQL)?;
+            let mut by_id = std::collections::HashMap::with_capacity(sessions.len());
+            let mut rows = stmt.query([ids_json])?;
+            while let Some(r) = rows.next()? {
+                let id: String = r.get(0)?;
+                let summary: String = r.get(1)?;
+                let archived: bool = r.get(2)?;
+                let withheld: bool = r.get(3)?;
+                if let Some(row) = decode_lead_row(&id, &summary, archived, withheld, archive.as_deref())? {
+                    by_id.insert(id, row);
+                }
+            }
+            Ok(sessions.iter().map(|id| by_id.get(id).cloned()).collect())
         })
         .await
     }

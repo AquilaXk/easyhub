@@ -282,6 +282,30 @@ pub(super) fn upgrade_from_20(lane: &InLane<MaintenanceIo>, path: &Path) -> Resu
     Ok(true)
 }
 
+/// The six unused indexes version 22 drops, and the narrowed partial `sessions_worker_rev` index it replaces.
+pub(super) const VERSION_22_DDL: &str = "
+DROP INDEX IF EXISTS history_page;
+DROP INDEX IF EXISTS history_model;
+DROP INDEX IF EXISTS sessions_created;
+DROP INDEX IF EXISTS sessions_owner;
+DROP INDEX IF EXISTS sessions_parent;
+DROP INDEX IF EXISTS sessions_cwd_recent;
+DROP INDEX IF EXISTS sessions_worker_rev;
+CREATE INDEX sessions_worker_rev ON sessions(worker_rev) WHERE worker_rev > 0;
+";
+
+/// Brings an index of version 21 to 22 in place, in one transaction: drops the six unused indexes and narrows
+/// `sessions_worker_rev` to rows with `worker_rev > 0`. `Ok(false)`: the file is not an index of version 21, and is
+/// left as it is.
+pub(super) fn upgrade_from_21(lane: &InLane<MaintenanceIo>, path: &Path) -> Result<bool, DbError> {
+    let Some(mut conn) = open_at_version(lane, path, 21)? else { return Ok(false) };
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(VERSION_22_DDL)?;
+    tx.pragma_update(None, "user_version", 22)?;
+    tx.commit()?;
+    Ok(true)
+}
+
 /// Whether an open of the index failed because of the file itself: another identity, or
 /// bytes SQLite cannot read as a database.
 pub(crate) fn needs_rebuild(e: &DbError) -> bool {

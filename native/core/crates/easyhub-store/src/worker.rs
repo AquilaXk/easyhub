@@ -141,7 +141,8 @@ pub struct TagSession {
 /// (`agent-tree.mjs` `listSessions`, `registry.ids()`), which a boot fills by rehydration
 /// from the stored listing, newest `updatedAt` first (`summary-cache.mjs`); its own ties
 /// fall to the directory scan, for which id stands.
-pub(crate) const NEWEST_TAG_SQL: &str = "SELECT id, summary, EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = sessions.id) FROM sessions
+pub(crate) const NEWEST_TAG_SQL: &str = "SELECT id, summary, EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = sessions.id)
+    FROM sessions INDEXED BY sessions_agent_tag
     WHERE agent_tag = ?1 AND agent_owner = ?2 AND deleted = 0 AND log_id <> ''
     ORDER BY created_at DESC, updated_at DESC, id LIMIT 1";
 
@@ -195,6 +196,9 @@ pub struct WorkerIndexRead {
 /// The columns of an [`IndexedSession`]; the listing filters are the worker rows' and `AGENT_ONLY_SQL`'s.
 macro_rules! indexed_sql {
     ($cond:literal) => {
+        indexed_sql!("", $cond)
+    };
+    ($from_extra:literal, $cond:literal) => {
         concat!(
             "SELECT id, created_at,
                 CASE WHEN worker_tag IS NOT NULL AND deleted = 0 AND log_id <> '' THEN worker END,
@@ -202,16 +206,23 @@ macro_rules! indexed_sql {
                 CASE WHEN visibility = 'agent-only' AND deleted = 0 AND log_id <> '' THEN summary END,
                 EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = sessions.id),
                 CASE WHEN deleted = 0 AND log_id <> '' THEN log_id END
-            FROM sessions WHERE ",
+            FROM sessions",
+            $from_extra,
+            " WHERE ",
             $cond
         )
     };
 }
 
-/// Every listed session.
-pub(crate) const INDEXED_ALL_SQL: &str = indexed_sql!("deleted = 0 AND log_id <> '' AND (worker_tag IS NOT NULL OR visibility = 'agent-only')");
-/// The sessions written since a revision.
-pub(crate) const INDEXED_SINCE_SQL: &str = indexed_sql!("worker_rev > ?1");
+/// Every listed session: disjoint union of worker rows (`sessions_workers`) and non-worker
+/// agent-only rows (`sessions_visibility_recent`), avoiding a scan of ordinary sessions.
+pub(crate) const INDEXED_ALL_SQL: &str = concat!(
+    indexed_sql!(" INDEXED BY sessions_workers", "worker_tag IS NOT NULL AND deleted = 0 AND log_id <> ''"),
+    " UNION ALL ",
+    indexed_sql!(" INDEXED BY sessions_visibility_recent", "visibility = 'agent-only' AND worker_tag IS NULL AND deleted = 0 AND log_id <> ''"),
+);
+/// The sessions written since a revision (`worker_rev > 0` matches the narrowed partial index).
+pub(crate) const INDEXED_SINCE_SQL: &str = indexed_sql!(" INDEXED BY sessions_worker_rev", "worker_rev > 0 AND worker_rev > ?1");
 /// One session by id.
 pub(crate) const INDEXED_ONE_SQL: &str = indexed_sql!("id = ?1");
 /// The listed sessions deleted without their delete mark since a revision.
@@ -237,9 +248,11 @@ fn positive_int(v: Option<&Value>) -> Option<i64> {
 /// The lookups, newest session first (`created_at`, then id). The row filter is the list
 /// filter of a summary: not deleted, with a readable `session` frame.
 macro_rules! rows_sql {
-    ($cond:literal) => {
+    ($index:literal, $cond:literal) => {
         concat!(
-            "SELECT id, worker, summary, EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = sessions.id) FROM sessions WHERE ",
+            "SELECT id, worker, summary, EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = sessions.id) FROM sessions INDEXED BY ",
+            $index,
+            " WHERE ",
             $cond,
             " AND deleted = 0 AND log_id <> '' ORDER BY created_at DESC, id"
         )
@@ -248,6 +261,14 @@ macro_rules! rows_sql {
 
 /// `[tag lookup][scope]`, scope in `Owner`, `HostPid`, `All` order.
 pub(crate) const ROWS_SQL: [[&str; 3]; 2] = [
-    [rows_sql!("worker_owner = ?1"), rows_sql!("worker_host_pid = ?1"), rows_sql!("worker_tag IS NOT NULL")],
-    [rows_sql!("worker_tag = ?2 AND worker_owner = ?1"), rows_sql!("worker_tag = ?2 AND worker_host_pid = ?1"), rows_sql!("worker_tag = ?1")],
+    [
+        rows_sql!("sessions_worker_owner", "worker_owner = ?1"),
+        rows_sql!("sessions_worker_pid", "worker_host_pid = ?1"),
+        rows_sql!("sessions_workers", "worker_tag IS NOT NULL"),
+    ],
+    [
+        rows_sql!("sessions_worker_tag", "worker_tag = ?2 AND worker_owner = ?1"),
+        rows_sql!("sessions_worker_pid", "worker_tag = ?2 AND worker_host_pid = ?1"),
+        rows_sql!("sessions_worker_tag", "worker_tag = ?1"),
+    ],
 ];

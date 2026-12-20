@@ -2462,18 +2462,89 @@ async fn worker_rows_are_indexed_by_tag_owner_and_host_pid() {
     s.mark_deleted("w1").await.unwrap();
     assert_eq!(ids(&s.worker_rows(None, All).await.unwrap()), ["w4", "w2"]);
 
-    // Every lookup is a seek on its index, never a scan of the sessions.
+    // Every lookup seeks its own selective index, never scanning all non-deleted sessions.
     let conn = rusqlite::Connection::open(env.data.join(INDEX_FILE)).unwrap();
-    let sqls = crate::worker::ROWS_SQL.iter().flatten().copied().chain([AGENT_ONLY_SQL, AGENT_ONLY_OPEN_SQL, crate::worker::NEWEST_TAG_SQL]);
-    for sql in sqls {
+    let expected_plans: [(&str, &str, &[&str], bool); 11] = [
+        ("ROWS_SQL[0][0]", crate::worker::ROWS_SQL[0][0], &["sessions_worker_owner"], false),
+        ("ROWS_SQL[0][1]", crate::worker::ROWS_SQL[0][1], &["sessions_worker_pid"], false),
+        ("ROWS_SQL[0][2]", crate::worker::ROWS_SQL[0][2], &["sessions_workers"], false),
+        ("ROWS_SQL[1][0]", crate::worker::ROWS_SQL[1][0], &["sessions_worker_tag"], false),
+        ("ROWS_SQL[1][1]", crate::worker::ROWS_SQL[1][1], &["sessions_worker_pid"], false),
+        ("ROWS_SQL[1][2]", crate::worker::ROWS_SQL[1][2], &["sessions_worker_tag"], true),
+        ("AGENT_ONLY_SQL", AGENT_ONLY_SQL, &["sessions_visibility_recent"], false),
+        ("AGENT_ONLY_OPEN_SQL", AGENT_ONLY_OPEN_SQL, &["sessions_visibility_recent"], false),
+        ("NEWEST_TAG_SQL", crate::worker::NEWEST_TAG_SQL, &["sessions_agent_tag"], false),
+        ("INDEXED_ALL_SQL", crate::worker::INDEXED_ALL_SQL, &["sessions_workers", "sessions_visibility_recent"], false),
+        ("INDEXED_SINCE_SQL", crate::worker::INDEXED_SINCE_SQL, &["sessions_worker_rev"], false),
+    ];
+    for (name, sql, indexes, allow_temp_sort) in expected_plans {
         let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         let args: Vec<rusqlite::types::Value> = (0..stmt.parameter_count()).map(|_| rusqlite::types::Value::Integer(1)).collect();
         let plan: Vec<String> = stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3)).unwrap().collect::<Result<_, _>>().unwrap();
-        // The withheld state is a subquery seeking its table's key.
+        for idx in indexes {
+            assert!(plan.iter().any(|p| p.contains(idx)), "{name} must use {idx}: {plan:?}");
+        }
+        assert!(!plan.iter().any(|p| p.contains("sessions_recent")), "{name} must not scan sessions_recent: {plan:?}");
+        assert!(allow_temp_sort || !plan.iter().any(|p| p.contains("TEMP B-TREE")), "{name} must not use TEMP B-TREE: {plan:?}");
         assert!(
-            plan.iter().all(|p| p.contains("USING INDEX") || p.contains("TEMP B-TREE") || p.contains("USING PRIMARY KEY") || p.contains("SUBQUERY")),
-            "{sql}: {plan:?}"
+            plan.iter().all(|p| !p.starts_with("SCAN sessions") || p.contains("USING INDEX sessions_workers")),
+            "{name} must not full-scan sessions: {plan:?}"
         );
+    }
+}
+
+/// Selective worker and agent-only queries stay O(matching) as ordinary sessions grow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_and_agent_only_queries_do_not_scale_with_ordinary_sessions() {
+    let measure = |ordinary_count: usize| async move {
+        let env = Env::new();
+        for i in 0..ordinary_count {
+            env.store.upsert(head(&format!("ord_{i:04}"), "task", "ordinary"), DirtyMark::Clear).await.unwrap();
+        }
+        // Two workers (one also agent-only, to verify UNION ALL disjointness) and one pure agent-only row.
+        env.store.upsert(worker_head("w_only", 10, json!({"tag":"t1","parentSessionId":"p1"})), DirtyMark::Clear).await.unwrap();
+        let mut both = worker_head("w_and_agent", 20, json!({"tag":"t1","parentSessionId":"p1"}));
+        both.header.insert("visibility".into(), json!("agent-only"));
+        both.header.insert("updatedAt".into(), json!(200));
+        env.store.upsert(both, DirtyMark::Clear).await.unwrap();
+        let mut agent_only = head("a_only", "task", "agent");
+        agent_only.header.insert("visibility".into(), json!("agent-only"));
+        agent_only.header.insert("updatedAt".into(), json!(100));
+        env.store.upsert(agent_only, DirtyMark::Clear).await.unwrap();
+
+        // Semantic check: UNION ALL returns each matching session exactly once with both fields intact.
+        let indexed = env.store.worker_index_since(None, Vec::new()).await.unwrap();
+        let mut ids: Vec<&str> = indexed.sessions.iter().map(|s| s.session.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, ["a_only", "w_and_agent", "w_only"]);
+        let both_row = indexed.sessions.iter().find(|s| s.session == "w_and_agent").unwrap();
+        assert!(both_row.worker.is_some() && both_row.agent.is_some());
+
+        let conn = rusqlite::Connection::open(env.data.join(INDEX_FILE)).unwrap();
+        let l = [LineageLevel { session: "worker_bench".into(), end: None }];
+        let steps_of = |f: &dyn Fn(&rusqlite::Connection) -> usize| -> u64 {
+            crate::read_count::take_steps("worker_bench");
+            let count = crate::sqlite::counted(&conn, &l, f);
+            assert!(count >= 2);
+            crate::read_count::take_steps("worker_bench")
+        };
+        let s_agent = steps_of(&|c| c.prepare_cached(AGENT_ONLY_SQL).unwrap().query_map([], |r| r.get::<_, String>(0)).unwrap().count());
+        let s_open = steps_of(&|c| c.prepare_cached(AGENT_ONLY_OPEN_SQL).unwrap().query_map([], |r| r.get::<_, String>(0)).unwrap().count());
+        let s_tag = steps_of(&|c| c.prepare_cached(crate::worker::ROWS_SQL[1][2]).unwrap().query_map(["t1"], |r| r.get::<_, String>(0)).unwrap().count());
+        let s_all = steps_of(&|c| c.prepare_cached(crate::worker::INDEXED_ALL_SQL).unwrap().query_map([], |r| r.get::<_, String>(0)).unwrap().count());
+        env.store.close();
+        (s_agent, s_open, s_tag, s_all)
+    };
+    let small = measure(20).await;
+    let large = measure(600).await;
+    for (name, s, l) in [
+        ("AGENT_ONLY_SQL", small.0, large.0),
+        ("AGENT_ONLY_OPEN_SQL", small.1, large.1),
+        ("ROWS_SQL[1][2]", small.2, large.2),
+        ("INDEXED_ALL_SQL", small.3, large.3),
+    ] {
+        let ratio = l as f64 / s.max(1) as f64;
+        assert!(ratio < 1.5, "{name} scaled with ordinary sessions: small={s} steps, large={l} steps (ratio={ratio:.2}x)");
     }
 }
 
@@ -5094,6 +5165,51 @@ async fn an_index_of_version_20_gains_the_boundary_columns_in_place() {
     reopened.close();
 }
 
+/// An index of version 21 drops its six unused indexes and narrows `sessions_worker_rev` in place at open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_of_version_21_drops_unused_indexes_in_place() {
+    let env = Env::new();
+    let w = env.create("s1", None).await;
+    drop(env.commit(w, vec![item("a")]).await);
+    env.store.upsert(worker_head("w1", 10, json!({"tag":"t1","parentSessionId":"p1"})), DirtyMark::Clear).await.unwrap();
+    env.store.close();
+    {
+        let old = rusqlite::Connection::open(env.data.join(INDEX_FILE)).unwrap();
+        old.execute_batch(
+            "CREATE INDEX history_page ON history(session, ordinal) WHERE visible = 1 AND superseded_rev IS NULL;
+             CREATE INDEX history_model ON history(session, ordinal) WHERE model = 1 AND superseded_rev IS NULL;
+             CREATE INDEX sessions_created ON sessions(deleted, created_at DESC, id);
+             CREATE INDEX sessions_owner ON sessions(owner_session_id) WHERE owner_session_id IS NOT NULL;
+             CREATE INDEX sessions_parent ON sessions(parent_session_id) WHERE parent_session_id IS NOT NULL;
+             CREATE INDEX sessions_cwd_recent ON sessions(cwd, activity DESC, id);
+             DROP INDEX sessions_worker_rev;
+             CREATE INDEX sessions_worker_rev ON sessions(worker_rev);
+             PRAGMA user_version = 21;",
+        )
+        .unwrap();
+    }
+    let reopened = open_index(&env.data).unwrap();
+    assert!(reopened.boot_steps().iter().any(|(step, _)| *step == "upgraded-in-place"), "{:?}", reopened.boot_steps().iter().map(|s| s.0).collect::<Vec<_>>());
+    assert!(!reopened.rebuilding(), "the index is brought up in place, not rebuilt");
+    let conn = rusqlite::Connection::open(env.data.join(INDEX_FILE)).unwrap();
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+    assert_eq!(version, i64::from(crate::schema::sql::INDEX_USER_VERSION));
+    for dropped in ["history_page", "history_model", "sessions_created", "sessions_owner", "sessions_parent", "sessions_cwd_recent"] {
+        let present: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)", [dropped], |r| r.get(0)).unwrap();
+        assert!(!present, "upgrade_from_21 must drop {dropped}");
+    }
+    let rev_sql: String = conn.query_row("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'sessions_worker_rev'", [], |r| r.get(0)).unwrap();
+    assert!(rev_sql.contains("WHERE worker_rev > 0"), "sessions_worker_rev must be narrowed: {rev_sql}");
+    let (rows, _) = reopened.history_page(lineage(&[("s1", None)]), None, None, 10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let idx = reopened.worker_index_since(None, Vec::new()).await.unwrap();
+    assert_eq!(idx.sessions.len(), 1);
+    let delta = reopened.worker_index_since(Some((idx.generation, 0)), Vec::new()).await.unwrap();
+    assert!(!delta.full);
+    assert_eq!(delta.sessions.len(), 1);
+    reopened.close();
+}
+
 /// A writer in a pending rollback that lost the log refuses `append` and `retry_storage` before it cuts the file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_append_and_a_retry_check_ownership_before_they_run_a_pending_rollback() {
@@ -5465,5 +5581,176 @@ async fn cursor_pagination_handles_activity_ties_archived_boundary_and_constant_
     ] {
         let ratio = bot as f64 / top.max(1) as f64;
         assert!(ratio < 1.5, "{name} deep cursor scanned earlier rows: top={top} steps, bottom={bot} steps (ratio={ratio:.2}x)");
+    }
+}
+
+#[test]
+fn batched_history_page_queries_use_selective_indexes() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(crate::schema::sql::INDEX_DDL).unwrap();
+    conn.execute_batch(crate::sqlite::WITHHELD_DDL).unwrap();
+    for (name, sql, expected_fragment, allow_temp) in [
+        ("PAGE_LIVE_SQL", crate::sqlite::PAGE_LIVE_SQL, "USING PRIMARY KEY (session=? AND ordinal<?)", false),
+        ("PAGE_AFTER_LIVE_SQL", crate::sqlite::PAGE_AFTER_LIVE_SQL, "USING PRIMARY KEY (session=? AND ordinal>? AND ordinal<?)", false),
+        ("HAS_COMPACTION_AFTER_SQL", crate::sqlite::HAS_COMPACTION_AFTER_SQL, "USING PRIMARY KEY (session=? AND ordinal>? AND ordinal<?)", false),
+        ("KEPT_BATCH_SQL", crate::sqlite::KEPT_BATCH_SQL, "USING INDEX message_rows_iid (session=? AND iid=? AND ordinal>? AND ordinal<?)", true),
+        (
+            "MODEL_SWITCHES_RANGE_SQL",
+            crate::sqlite::MODEL_SWITCHES_RANGE_SQL,
+            "USING INDEX model_switches_anchor (session=? AND anchor_ordinal>? AND anchor_ordinal<?)",
+            false,
+        ),
+        ("ROW_AMENDS_BATCH_SQL", crate::sqlite::ROW_AMENDS_BATCH_SQL, "USING INDEX amends_target (session=? AND target_ordinal=? AND ordinal<?)", false),
+        ("KEPT_ENTRIES_BATCH_SQL", crate::archive_index::KEPT_ENTRIES_BATCH_SQL, "COVERING INDEX message_rows_iid (session=? AND iid=? AND ordinal=?)", true),
+        ("COMPACTION_DROPPED_BATCH_SQL", crate::archive_index::COMPACTION_DROPPED_BATCH_SQL, "USING PRIMARY KEY (session=? AND kind=? AND id=?)", false),
+    ] {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let args: Vec<rusqlite::types::Value> = (0..stmt.parameter_count()).map(|_| rusqlite::types::Value::Integer(1)).collect();
+        let plan: Vec<String> = stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3)).unwrap().collect::<Result<_, _>>().unwrap();
+        assert!(plan.iter().any(|step| step.contains(expected_fragment)), "{name} must match {expected_fragment}: {plan:?}");
+        assert!(
+            plan.iter().all(|step| !step.starts_with("SCAN ") || step.contains("VIRTUAL TABLE INDEX") || step == "SCAN CONSTANT ROW"),
+            "{name} must not full-scan tables: {plan:?}"
+        );
+        assert!(allow_temp || !plan.iter().any(|step| step.contains("TEMP B-TREE")), "{name} must not use TEMP B-TREE: {plan:?}");
+    }
+    // PAGE_LIVE_SQL has no correlated subquery on amends.
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {}", crate::sqlite::PAGE_LIVE_SQL)).unwrap();
+    let plan: Vec<String> = stmt.query_map(rusqlite::params!["s", 100_i64, 50_i64], |r| r.get::<_, String>(3)).unwrap().collect::<Result<_, _>>().unwrap();
+    assert!(!plan.iter().any(|step| step.contains("CORRELATED")), "PAGE_LIVE_SQL must not run correlated subquery: {plan:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batched_history_page_preserves_exact_rows_and_cuts_query_count() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    unsafe extern "C" fn count_stmt(_t: u32, ctx: *mut std::ffi::c_void, _p: *mut std::ffi::c_void, _x: *mut std::ffi::c_void) -> std::ffi::c_int {
+        // SAFETY: ctx points to an AtomicUsize that outlives the trace registration.
+        unsafe { &*ctx.cast::<AtomicUsize>() }.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+    let env = Env::new();
+    // 1. Plain 50-row session: verify batched page uses O(1) SQLite statements (~5 vs ~150+ unbatched).
+    let w = env.create("plain50", None).await;
+    let batch: Vec<_> = (0..50).map(|n| reply(&format!("m{n}"), "t1")).collect();
+    let (_w, _) = env.commit(w, batch).await;
+    let conn = rusqlite::Connection::open(env.data.join(INDEX_FILE)).unwrap();
+    let levels = lineage(&[("plain50", None)]);
+    let stmt_count = AtomicUsize::new(0);
+    // SAFETY: conn is open and exclusively owned on this thread; trace is cleared before stmt_count drops.
+    unsafe {
+        rusqlite::ffi::sqlite3_trace_v2(conn.handle(), rusqlite::ffi::SQLITE_TRACE_STMT, Some(count_stmt), std::ptr::from_ref(&stmt_count).cast_mut().cast());
+    }
+    let (page_desc, _) = crate::sqlite::page_on(&conn, &levels, None, None, 50).unwrap();
+    let desc_stmts = stmt_count.swap(0, Ordering::Relaxed);
+    let (page_asc, _) = crate::sqlite::page_after_on(&conn, &levels, None, None, 50).unwrap();
+    let asc_stmts = stmt_count.swap(0, Ordering::Relaxed);
+    // SAFETY: deregistering the trace handler on this thread's open connection.
+    unsafe {
+        rusqlite::ffi::sqlite3_trace_v2(conn.handle(), 0, None, std::ptr::null_mut());
+    }
+    assert_eq!(page_desc.len(), 50);
+    assert_eq!(page_asc.len(), 50);
+    // Unbatched ran ~152 statements (1 rev + 1 page + 50 compactions + 50 kept + 50 switches); batched runs 5.
+    assert!(desc_stmts <= 6, "batched 50-row desc page ran too many statements: {desc_stmts}");
+    assert!(asc_stmts <= 6, "batched 50-row asc page ran too many statements: {asc_stmts}");
+
+    // 2. Complex forked session with amends (pre-fork & post-fork), DropMode::All/Ids/Nothing
+    // compactions, kept copies, and model switches across base + fork levels.
+    let base = env.create("b_mix", None).await;
+    let m1 = reply("m1", "t1");
+    let m2 = call_of("m2", Some("t1"), "c1");
+    let m3 = reply("m3", "t1");
+    let a1 = rec(json!({"k":"amend","iid":"m1","refs":[],"body":{"inline":{"role":"assistant","content":"m1-v2"}}}));
+    let a2 = rec(json!({"k":"amend","iid":"m1","refs":[],"body":{"inline":{"role":"assistant","content":"m1-v3"}}}));
+    let comp_nothing = rec(json!({
+        "k":"compacted","cid":"c_nothing","dropped_count":0,
+        "replacement":{"inline":[{"iid":"m1","body":{"role":"assistant","content":"m1-v3"}}]}
+    }));
+    let comp_ids = rec(json!({
+        "k":"compacted","cid":"c_ids","dropped":{"messageIds":["m1"],"callIds":["c1"]},
+        "replacement":{"inline":[{"iid":"m3","body":{"role":"assistant","content":"m3"}}]}
+    }));
+    let (base, at) = env.commit(base, vec![m1, m2, m3, a1, a2, comp_nothing, comp_ids]).await;
+    let sw_base = rec(json!({"k":"model_switch","anchor":{"iid":"m1","ordinal":at[0]},"entry":{"inline":{"provider":"p1","modelId":"mod1","at":10}}}));
+    let a3_post = rec(json!({"k":"amend","iid":"m1","refs":[],"body":{"inline":{"role":"assistant","content":"m1-post-fork"}}}));
+    let (_base, at2) = env.commit(base, vec![sw_base, a3_post]).await;
+    let fork_end = at2[0] + 1; // includes sw_base, excludes a3_post
+
+    let fork = env.create("f_mix", Some(("b_mix", fork_end))).await;
+    let sw_fork = rec(json!({"k":"model_switch","anchor":{"iid":"m1","ordinal":at[0]},"entry":{"inline":{"provider":"p2","modelId":"mod2","at":20}}}));
+    let f_msg = reply("f1", "t2");
+    let comp_all = rec(json!({
+        "k":"compacted","cid":"c_all",
+        "replacement":{"inline":[{"iid":"m3","body":{"role":"assistant","content":"m3"}},{"iid":"f1","body":{"role":"assistant","content":"f1"}}]}
+    }));
+    let (_fork, _) = env.commit(fork, vec![sw_fork, f_msg, comp_all]).await;
+
+    let fork_lineage = lineage(&[("f_mix", None), ("b_mix", Some(fork_end))]);
+    let (desc_rows, _) = env.store.history_page(fork_lineage.clone(), None, None, 20).await.unwrap();
+    let (asc_rows, _) = easyhub_rt::testing::tokens()
+        .interactive_io
+        .submit(&CancellationToken::new(), {
+            let store = env.store.clone();
+            let lin = fork_lineage.clone();
+            move |l| store.history_page_after_on_lane(l, &lin, None, None, 20).unwrap()
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let mut rev_asc = asc_rows.clone();
+    rev_asc.reverse();
+    assert_eq!(desc_rows, rev_asc, "batched desc and asc pages must return identical HistoryRows");
+
+    let row_m1 = desc_rows.iter().find(|r| r.iid == "m1").unwrap();
+    assert_eq!(row_m1.amends.len(), 2, "fork sees only the 2 pre-fork amends of m1");
+    assert_eq!(row_m1.amend.unwrap().0.ordinal, at[4]);
+    assert!(row_m1.archived && row_m1.dropped_text, "m1 dropped by c_ids and c_all");
+    assert_eq!(row_m1.kept.len(), 1, "m1 kept copy from DropMode::Nothing compaction must survive");
+    assert_eq!(row_m1.model_switches.len(), 2, "m1 carries both base and fork model switches in order");
+    assert_eq!(row_m1.model_switches[0].model_id, "mod1");
+    assert_eq!(row_m1.model_switches[1].model_id, "mod2");
+
+    let row_m2 = desc_rows.iter().find(|r| r.iid == "m2").unwrap();
+    assert!(row_m2.archived && row_m2.dropped_calls == vec!["c1".to_owned()]);
+
+    let row_m3 = desc_rows.iter().find(|r| r.iid == "m3").unwrap();
+    assert!(!row_m3.archived, "m3 kept by both c_ids and c_all");
+    assert_eq!(row_m3.kept.len(), 1, "m3 kept in base c_ids");
+
+    let row_f1 = desc_rows.iter().find(|r| r.iid == "f1").unwrap();
+    assert!(!row_f1.archived, "f1 kept by c_all");
+    assert_eq!(row_f1.kept.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lead_rows_batches_lookups_with_exact_lead_row_parity() {
+    let env = Env::new();
+    let mut active = head("l_active", "task", "Active");
+    active.header.insert("updatedAt".into(), json!(100));
+    let mut archived = head("l_archived", "task", "Archived");
+    archived.header.insert("updatedAt".into(), json!(90));
+    archived.header.insert("archivedAt".into(), json!(95));
+    let mut exec_hidden = head("l_exec", "task", "Exec");
+    exec_hidden.header.insert("sourceType".into(), json!("exec"));
+    let deleted = head("l_deleted", "task", "Deleted");
+    for h in [active, archived, exec_hidden, deleted] {
+        env.store.upsert(h, DirtyMark::Clear).await.unwrap();
+    }
+    env.store.mark_deleted("l_deleted").await.unwrap();
+
+    // EXPLAIN QUERY PLAN check: seeks sessions unique id index via json_each CROSS JOIN, no table scan.
+    let conn = rusqlite::Connection::open(env.data.join(INDEX_FILE)).unwrap();
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {}", crate::sqlite::lead::LEAD_ROWS_SQL)).unwrap();
+    let plan: Vec<String> = stmt.query_map(["[\"l_active\"]"], |r| r.get::<_, String>(3)).unwrap().collect::<Result<_, _>>().unwrap();
+    assert!(plan.iter().any(|s| s.contains("SEARCH s USING INDEX") && s.contains("id=?")), "{plan:?}");
+    assert!(plan.iter().all(|s| !s.contains("sessions_recent") && !s.starts_with("SCAN s")), "{plan:?}");
+
+    assert!(env.store.lead_rows(&[]).await.unwrap().is_empty());
+    let query_ids: Vec<String> = ["l_missing", "l_active", "l_exec", "l_deleted", "l_archived", "l_active"].into_iter().map(str::to_owned).collect();
+    let batched = env.store.lead_rows(&query_ids).await.unwrap();
+    assert_eq!(batched.len(), query_ids.len());
+    for (id, got) in query_ids.iter().zip(batched) {
+        let single = env.store.lead_row(id).await.unwrap();
+        assert_eq!(got, single, "lead_rows mismatch for {id}");
     }
 }

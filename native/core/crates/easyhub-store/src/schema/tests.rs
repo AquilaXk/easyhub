@@ -503,6 +503,12 @@ fn index_ddl_creates_the_catalog() {
             "worker_revision"
         ]
     );
+    let indexes: Vec<(String, String)> = objects(&conn).into_iter().filter(|(t, _, _)| t == "index").map(|(_, name, sql)| (name, sql)).collect();
+    for dropped in ["history_page", "history_model", "sessions_created", "sessions_owner", "sessions_parent", "sessions_cwd_recent"] {
+        assert!(!indexes.iter().any(|(name, _)| name == dropped), "dropped index {dropped} must not exist");
+    }
+    let worker_rev_sql = indexes.iter().find(|(name, _)| name == "sessions_worker_rev").map(|(_, sql)| sql.as_str()).expect("sessions_worker_rev");
+    assert!(worker_rev_sql.contains("WHERE worker_rev > 0"), "sessions_worker_rev must be partial: {worker_rev_sql}");
 }
 
 #[test]
@@ -517,6 +523,7 @@ fn index_ddl_serves_bounded_queries() {
         "SELECT id FROM sessions WHERE dirty = 1",
         "SELECT summary FROM sessions WHERE deleted = 0 ORDER BY activity DESC, id LIMIT 200",
         "SELECT sid FROM sessions WHERE id = 'a'",
+        "SELECT id FROM sessions WHERE worker_rev > 0 AND worker_rev > 5",
         "SELECT ordinal, file_no, frame_offset, frame_len FROM history WHERE session = 'a' AND ordinal < 99 AND visible = 1 AND superseded_rev IS NULL ORDER BY ordinal DESC LIMIT 200",
         "SELECT ordinal FROM history WHERE session = 'a' AND ordinal > 5 AND model = 1 AND superseded_rev IS NULL ORDER BY ordinal LIMIT 500",
         "SELECT ordinal FROM history WHERE session = 'a' AND iid = 'x'",
