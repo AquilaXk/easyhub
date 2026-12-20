@@ -1718,7 +1718,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "easyhub-acp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1775,7 +1775,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1820,7 +1820,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-ai"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "arc-swap",
@@ -1878,7 +1878,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-alloc-report"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustc-demangle",
  "serde_json",
@@ -1886,7 +1886,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-app-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-app-protocol",
  "easyhub-js",
@@ -1902,7 +1902,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-app-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1952,7 +1952,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-app-server-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1978,7 +1978,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-app-server-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2059,7 +2059,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-app-server-transport"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "easyhub-app-protocol",
@@ -2083,11 +2083,11 @@ dependencies = [
 
 [[package]]
 name = "easyhub-askpass"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "easyhub-browser-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2124,7 +2124,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-browser-policy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "easyhub-browser-rules",
@@ -2139,7 +2139,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-browser-rules"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-js",
  "url",
@@ -2147,7 +2147,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "clap",
@@ -2218,7 +2218,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-codemode"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2246,7 +2246,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-connections"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2298,7 +2298,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2370,7 +2370,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-core-agents"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2418,7 +2418,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-core-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2440,7 +2440,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-core-base"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2475,7 +2475,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-core-config"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2523,7 +2523,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-core-domains"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2585,7 +2585,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-core-files"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-ai",
  "easyhub-core-api",
@@ -2608,7 +2608,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-core-goal"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "easyhub-ai",
@@ -2648,7 +2648,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-core-ports"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "easyhub-agent",
@@ -2684,7 +2684,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-core-prompt"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "easyhub-agent",
@@ -2727,7 +2727,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-core-replays"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2794,7 +2794,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-core-review"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2835,7 +2835,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-core-rooms"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "easyhub-agent",
@@ -2878,7 +2878,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-core-run"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "easyhub-agent",
@@ -2920,7 +2920,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-core-session"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2987,7 +2987,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-core-session-replays"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3049,7 +3049,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-entry"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-acp",
  "easyhub-agent",
@@ -3113,7 +3113,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-exthost"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3154,7 +3154,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-exthost-worker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3211,7 +3211,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-fonts"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-fsio",
  "easyhub-js",
@@ -3229,7 +3229,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-fsio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-fsio",
  "easyhub-rt",
@@ -3263,7 +3263,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-graph-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-app-protocol",
  "easyhub-core-api",
@@ -3285,7 +3285,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-highlight"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-js",
  "regress",
@@ -3294,7 +3294,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-image-egress"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-image-egress",
  "easyhub-workspace-hack",
@@ -3303,7 +3303,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-image-vault"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "easyhub-ai",
@@ -3326,7 +3326,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-imaging"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "avif-parse",
  "base64 0.22.1",
@@ -3351,7 +3351,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-js"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-js",
  "flate2",
@@ -3368,7 +3368,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-jssyntax"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "regress",
  "serde_json",
@@ -3379,7 +3379,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-launch"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-acp",
  "easyhub-agent",
@@ -3430,7 +3430,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-ledger"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-app-protocol",
  "easyhub-core-api",
@@ -3454,7 +3454,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-markdown-ansi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-highlight",
  "easyhub-js",
@@ -3469,7 +3469,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3530,7 +3530,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-migrate"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3589,7 +3589,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-office"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-core-api",
  "easyhub-fonts",
@@ -3619,7 +3619,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-office-author"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3650,7 +3650,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-office-base"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-fsio",
  "easyhub-js",
@@ -3667,7 +3667,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-office-com"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-fsio",
  "easyhub-office-com",
@@ -3688,7 +3688,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-office-crypto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -3705,7 +3705,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-office-design"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "easyhub-fsio",
@@ -3728,7 +3728,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-office-pdf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "easyhub-fonts",
@@ -3757,7 +3757,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-office-quality"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "easyhub-core-api",
@@ -3780,7 +3780,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-ooxml"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "easyhub-fonts",
@@ -3813,7 +3813,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-ooxml-text"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "easyhub-fsio",
@@ -3839,7 +3839,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-pdf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "brotli",
@@ -3862,7 +3862,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-pdf-codec"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "easyhub-workspace-hack",
@@ -3873,7 +3873,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-js",
  "easyhub-protocol",
@@ -3887,7 +3887,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-raster"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "easyhub-fonts",
@@ -3908,7 +3908,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-relay"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "base64ct",
@@ -3950,7 +3950,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-remote"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -4003,7 +4003,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-repl"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "easyhub-acp",
@@ -4056,7 +4056,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-rt"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "easyhub-rt",
@@ -4071,7 +4071,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-rt-feature-off"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "easyhub-rt-feature-off",
@@ -4086,7 +4086,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-sandboxing"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-js",
  "easyhub-protocol",
@@ -4095,7 +4095,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-scm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4135,7 +4135,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-search-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "easyhub-ai",
@@ -4164,7 +4164,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-secrets"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4202,7 +4202,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-services"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4279,7 +4279,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-session-view"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "easyhub-app-protocol",
@@ -4296,7 +4296,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-skill-scripts"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "easyhub-ai",
@@ -4351,7 +4351,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-ssh"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4388,7 +4388,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-statefile"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "easyhub-fsio",
@@ -4407,7 +4407,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "easyhub-app-protocol",
@@ -4438,7 +4438,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-term"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "easyhub-core-api",
@@ -4463,7 +4463,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-termtext"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-js",
  "serde_json",
@@ -4473,7 +4473,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-testkit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "easyhub-workspace-hack",
@@ -4483,7 +4483,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-tools"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4551,7 +4551,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-trace"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-fsio",
  "easyhub-js",
@@ -4566,7 +4566,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-tui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-acp",
  "easyhub-agent",
@@ -4630,7 +4630,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-tui-style"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-js",
  "serde",
@@ -4639,7 +4639,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-tui-widgets"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-core-api",
  "easyhub-fsio",
@@ -4657,7 +4657,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-view-model"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-js",
  "easyhub-protocol",
@@ -4670,7 +4670,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-workspace"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4842,7 +4842,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-xlsx-formula"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-fsio",
  "easyhub-js",

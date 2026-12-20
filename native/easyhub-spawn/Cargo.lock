@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-app-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-js",
  "easyhub-protocol",
@@ -617,7 +617,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-core-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-fsio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-rt",
  "easyhub-workspace-hack",
@@ -645,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-image-egress"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-workspace-hack",
  "sha2 0.10.9",
@@ -653,7 +653,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-js"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "iana-time-zone",
@@ -669,7 +669,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "easyhub-js",
  "easyhub-workspace-hack",
@@ -680,7 +680,7 @@ dependencies = [
 
 [[package]]
 name = "easyhub-rt"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "easyhub-workspace-hack",

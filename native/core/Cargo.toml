@@ -125,7 +125,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.1.0" # == root package.json version; scripts/check-release-version.mjs enforces it
+version = "0.2.0" # == root package.json version; scripts/check-release-version.mjs enforces it
 edition = "2024"
 publish = false
 
