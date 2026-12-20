@@ -53,6 +53,23 @@ test('formatWindowsOnlyError and formatMissingPwshError emit accurate platform d
   assert.match(winOnlyMac, /cannot run on darwin/);
   assert.match(winOnlyMac, /update:dev:mac/);
 
+  for (const scriptPath of [
+    'apps/desktop/scripts/dev-update-windows.ps1',
+    'apps/desktop/scripts/dev-fast-snapshot.ps1',
+  ]) {
+    const desktopMac = formatWindowsOnlyError({ scriptPath, scriptArgs: [], platform: 'darwin' });
+    assert.match(desktopMac, /Windows-only/);
+    assert.match(desktopMac, /update:dev:mac/);
+  }
+
+  const e2eMac = formatWindowsOnlyError({
+    scriptPath: 'apps/desktop/scripts/direct-e2e-windows.ps1',
+    scriptArgs: [],
+    platform: 'darwin',
+  });
+  assert.match(e2eMac, /Windows-only/);
+  assert.doesNotMatch(e2eMac, /update:dev:mac/);
+
   const winOnlyLinux = formatWindowsOnlyError({
     scriptPath: 'scripts/deploy-remote.ps1',
     scriptArgs: [],

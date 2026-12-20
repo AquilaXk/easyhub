@@ -38,12 +38,16 @@ export function buildPwshInvocation({ scriptPath, scriptArgs = [], repoRoot = RE
   };
 }
 
+const MAC_DESKTOP_UPDATE_SCRIPTS = new Set(['deploy-remote.ps1', 'dev-update-windows.ps1', 'dev-fast-snapshot.ps1']);
+
 export function formatWindowsOnlyError({ scriptPath, scriptArgs = [], platform = process.platform } = {}) {
+  const normalized = String(scriptPath ?? '').replaceAll('\\', '/');
+  const scriptBase = normalized.slice(normalized.lastIndexOf('/') + 1);
   const hasFastDirect = scriptArgs.includes('-FastDirect');
   const lines = [
     `[pwsh] ${scriptPath} is Windows-only (it uses Windows paths and tooling) and cannot run on ${platform}.`,
   ];
-  if (platform === 'darwin' && (hasFastDirect || scriptPath.endsWith('deploy-remote.ps1'))) {
+  if (platform === 'darwin' && (hasFastDirect || MAC_DESKTOP_UPDATE_SCRIPTS.has(scriptBase))) {
     lines.push(
       '[pwsh] For a local macOS desktop update, run `npm run update:dev:mac --prefix apps/desktop` (`update:dev:mac:plan` for a dry run).'
     );

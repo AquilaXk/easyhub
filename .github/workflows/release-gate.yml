@@ -453,6 +453,30 @@ jobs:
       - name: Check the client-input corpus matches the senders
         run: node scripts/collect-client-inputs.mjs --check
 
+      # Reject new Biome lint or formatting drift on changed files before downstream jobs fan out.
+      # Installs only @biomejs/biome from package-lock.json outside the checkout so the working tree stays clean.
+      - name: Check Biome lint and formatting on changed files
+        id: biome
+        if: steps.paths.outputs.release_commit != 'true' && steps.proof.outputs.proven != 'true' && (github.event_name == 'pull_request' || github.event_name == 'push')
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BASE: ${{ github.event.before }}
+          HEAD_SHA: ${{ inputs.ref || github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="$PUSH_BASE"
+          if [[ "$EVENT_NAME" == pull_request ]]; then BASE="$PR_BASE"; fi
+          biome_dir="$RUNNER_TEMP/ci-biome"
+          node scripts/ci/lock-subset.mjs "$biome_dir" @biomejs/biome
+          for attempt in 1 2 3; do
+            npm ci --prefix "$biome_dir" --ignore-scripts --prefer-offline --no-audit --no-fund && break
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep $((attempt * 10))
+          done
+          node scripts/ci/check-biome.mjs --biome-bin "$biome_dir/node_modules/.bin/biome" --base "$BASE" --head "$HEAD_SHA" --fetch-base
+
       # The gate runs on this clean checkout. A tracked file that .gitignore also covers is not in a clean checkout of the change,
       # so a tracked Node test that reads one passes in the working tree that has it and fails here, or, when it skips a missing
       # file, passes without testing: this names it before any lane runs. Every event.

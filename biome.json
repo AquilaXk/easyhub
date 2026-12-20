@@ -25,7 +25,7 @@
       "docs-site/**/*.ts",
       "docs-site/**/*.tsx",
       "docs-site/**/*.css",
-      "!docs-site/.astro",
+      "!**/*.md",
       "!**/vendor",
       "!**/native/easyhub-graph/tests",
       "!benchmarks/token-lang/data",
@@ -52,7 +52,6 @@
       "!src/defaults/skills/pptx/scripts/review-deck.mjs",
       "!apps/desktop/src/renderer/test-support/whole-outcome.mjs",
       "!apps/desktop/src/renderer/test-support/phone-world.mjs",
-      "!apps/desktop/src/renderer/remote-protocol-chat-node-export.mjs",
       "!apps/desktop/src/shared/test-recorded/*.recorded.mjs",
       "!apps/desktop/src/renderer/remote-protocol-chat-harness/lib/pg-version.json",
       "!apps/desktop/src/renderer/*.core/*.json",
@@ -85,6 +84,9 @@
   },
   "linter": {
     "enabled": true,
+    "domains": {
+      "playwright": "none"
+    },
     "rules": {
       "preset": "recommended",
       "style": {
@@ -93,6 +95,14 @@
     }
   },
   "overrides": [
+    {
+      "includes": ["**/*.e2e.ts"],
+      "linter": {
+        "domains": {
+          "playwright": "recommended"
+        }
+      }
+    },
     {
       "includes": ["**/*.test.*"],
       "linter": {
