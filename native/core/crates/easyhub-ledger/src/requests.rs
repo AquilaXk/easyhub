@@ -131,8 +131,17 @@ pub fn page_sql(source: Source, cursor: bool, completed: bool, routes: usize) ->
     format!("SELECT {COLUMNS} FROM {from} WHERE {} ORDER BY {alias}.ts DESC, {alias}.id DESC LIMIT ?", wheres.join(" AND "))
 }
 
-fn run_page(conn: &Connection, sql: &str, params: Vec<Sql>) -> Result<Vec<Row>> {
-    let mut stmt = conn.prepare_cached(sql)?;
+fn run_page(conn: &Connection, sql: &str, params: Vec<Sql>, cached: bool) -> Result<Vec<Row>> {
+    if cached {
+        let mut stmt = conn.prepare_cached(sql)?;
+        query_page_rows(&mut stmt, params)
+    } else {
+        let mut stmt = conn.prepare(sql)?;
+        query_page_rows(&mut stmt, params)
+    }
+}
+
+fn query_page_rows(stmt: &mut rusqlite::Statement<'_>, params: Vec<Sql>) -> Result<Vec<Row>> {
     let rows = stmt.query_map(params_from_iter(params), |row| {
         Ok(Row {
             id: row.get(0)?,
@@ -253,7 +262,7 @@ fn fetch_request_page(conn: &Connection, query: &RequestQuery) -> Result<(Vec<Ro
     let has_cursor = cursor.is_some();
     let run = |source: Source, completed: bool, routes: usize, mut params: Vec<Sql>| -> Result<Vec<Row>> {
         params.push(Sql::Integer(limit + 1));
-        run_page(conn, &page_sql(source, has_cursor, completed, routes), params)
+        run_page(conn, &page_sql(source, has_cursor, completed, routes), params, routes == 0)
     };
     let mut rows = match &model_routes {
         Some(routes) if routes.is_empty() => Vec::new(),

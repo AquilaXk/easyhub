@@ -480,7 +480,7 @@ pub(crate) const HAS_COMPACTION_AFTER_SQL: &str = "SELECT EXISTS (
 
 /// Batched form of [`KEPT_SQL`] across all distinct model-message `iid`s on one page.
 /// Drives from `json_each` via `CROSS JOIN` so SQLite seeks `message_rows_iid(session, iid, ordinal)`
-/// per page `iid` instead of scanning every replacement entry written by later restarts.
+/// per page `iid` without a temp B-tree; callers sort each iid's copies by compaction ordinal in Rust.
 pub(crate) const KEPT_BATCH_SQL: &str = "SELECT m.iid, c.ordinal, c.file_no, c.frame_offset, c.frame_len, m.idx
      FROM json_each(?2) j
      CROSS JOIN message_rows m INDEXED BY message_rows_iid
@@ -488,8 +488,7 @@ pub(crate) const KEPT_BATCH_SQL: &str = "SELECT m.iid, c.ordinal, c.file_no, c.f
      JOIN compactions c ON c.session = m.session AND c.ordinal = m.ordinal
      WHERE m.ver = m.ordinal
        AND (m.superseded_rev IS NULL OR m.superseded_rev >= ?4)
-       AND (c.superseded_rev IS NULL OR c.superseded_rev >= ?4)
-     ORDER BY m.ordinal";
+       AND (c.superseded_rev IS NULL OR c.superseded_rev >= ?4)";
 
 /// Range form of [`MODEL_SWITCHES_SQL`] across all anchors in `[min_ordinal, max_ordinal]` of one page.
 pub(crate) const MODEL_SWITCHES_RANGE_SQL: &str = "SELECT anchor_ordinal, anchor_iid, provider, model_id, at
@@ -539,25 +538,29 @@ fn raw_page_row(r: &rusqlite::Row<'_>, frame: RowFrame) -> rusqlite::Result<RawP
     })
 }
 
-fn kept_copies_batch(c: &Connection, session: &str, rows: &[RawPageRow], min_ordinal: u64, floor: i64) -> Result<HashMap<String, Vec<KeptCopy>>, DbError> {
+fn kept_copies_batch(c: &Connection, session: &str, rows: &[RawPageRow], floor: i64) -> Result<HashMap<String, Vec<KeptCopy>>, DbError> {
     let mut seen = HashSet::new();
     let mut iids = Vec::new();
+    let mut min_model_ordinal = u64::MAX;
     for row in rows {
-        if row.model && row.form == Form::Message && seen.insert(row.iid.as_str()) {
-            iids.push(row.iid.as_str());
+        if row.model && row.form == Form::Message {
+            min_model_ordinal = min_model_ordinal.min(row.ordinal);
+            if seen.insert(row.iid.as_str()) {
+                iids.push(row.iid.as_str());
+            }
         }
     }
     if iids.is_empty() {
         return Ok(HashMap::new());
     }
-    let has_compaction: bool = c.prepare_cached(HAS_COMPACTION_AFTER_SQL)?.query_row(params![session, clamp_i64(min_ordinal), floor], |r| r.get(0))?;
+    let has_compaction: bool = c.prepare_cached(HAS_COMPACTION_AFTER_SQL)?.query_row(params![session, clamp_i64(min_model_ordinal), floor], |r| r.get(0))?;
     if !has_compaction {
         return Ok(HashMap::new());
     }
     let iid_json = serde_json::to_string(&iids).expect("strings serialize");
     let mut stmt = c.prepare_cached(KEPT_BATCH_SQL)?;
     let mut by_iid: HashMap<String, Vec<KeptCopy>> = HashMap::new();
-    let mut found = stmt.query(params![session, iid_json, clamp_i64(min_ordinal), floor])?;
+    let mut found = stmt.query(params![session, iid_json, clamp_i64(min_model_ordinal), floor])?;
     while let Some(k) = found.next()? {
         let iid: String = k.get(0)?;
         by_iid.entry(iid).or_default().push(KeptCopy {
@@ -565,6 +568,9 @@ fn kept_copies_batch(c: &Connection, session: &str, rows: &[RawPageRow], min_ord
             frame_len: k.get::<_, i64>(4)? as u64,
             idx: k.get(5)?,
         });
+    }
+    for copies in by_iid.values_mut() {
+        copies.sort_by_key(|copy| copy.compaction.ordinal);
     }
     Ok(by_iid)
 }
@@ -649,7 +655,7 @@ fn enrich_level_rows(
         }
     }
 
-    let kept_map = kept_copies_batch(c, session, &raw_rows, min_ordinal, floor)?;
+    let kept_map = kept_copies_batch(c, session, &raw_rows, floor)?;
     let mut switches_map = row_switches_batch(c, lineage, level, min_ordinal, max_ordinal)?;
     let mut amends_map = row_amends_batch(c, session, &raw_rows, bound)?;
 
@@ -1008,7 +1014,7 @@ pub(crate) const ENTRY_SWITCHES_SQL: &str = "SELECT min(m.idx), s.ordinal, s.pro
 pub(crate) const PAGE_LIVE_SQL: &str = "SELECT h.ordinal, h.iid, h.turn, h.form, h.model, h.file_no, h.frame_offset, h.frame_len,
        a.ordinal, a.file_no, a.frame_offset, a.frame_len,
        h.facets, h.end_form
-     FROM history h LEFT JOIN amends a ON a.session = h.session AND a.ordinal = h.amend_ordinal
+     FROM history h LEFT JOIN amends a ON a.session = h.session AND a.ordinal = h.amend_ordinal AND a.superseded_rev IS NULL
      WHERE h.session = ?1 AND h.ordinal < ?2 AND h.visible = 1 AND h.superseded_rev IS NULL
      ORDER BY h.ordinal DESC LIMIT ?3";
 
@@ -1034,7 +1040,7 @@ pub(crate) const TURN_MESSAGES_SQL: &str = "SELECT h.ordinal, h.iid, h.form, h.f
 pub(crate) const PAGE_AFTER_LIVE_SQL: &str = "SELECT h.ordinal, h.iid, h.turn, h.form, h.model, h.file_no, h.frame_offset, h.frame_len,
        a.ordinal, a.file_no, a.frame_offset, a.frame_len,
        h.facets, h.end_form
-     FROM history h LEFT JOIN amends a ON a.session = h.session AND a.ordinal = h.amend_ordinal
+     FROM history h LEFT JOIN amends a ON a.session = h.session AND a.ordinal = h.amend_ordinal AND a.superseded_rev IS NULL
      WHERE h.session = ?1 AND h.ordinal < ?2 AND h.ordinal >= ?4 AND h.visible = 1 AND h.superseded_rev IS NULL
      ORDER BY h.ordinal ASC LIMIT ?3";
 

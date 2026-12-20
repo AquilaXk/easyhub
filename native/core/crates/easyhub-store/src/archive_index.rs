@@ -53,8 +53,8 @@ const KEPT_ENTRY_SQL: &str = "SELECT EXISTS (SELECT 1 FROM message_rows WHERE se
 
 /// Batched form of [`KEPT_ENTRY_SQL`] for one compaction across all distinct page `iid`s.
 /// Drives from `json_each` via `CROSS JOIN` so SQLite seeks `message_rows_iid(session, iid, ordinal)`
-/// per page id instead of scanning all rows of the session.
-pub(crate) const KEPT_ENTRIES_BATCH_SQL: &str = "SELECT DISTINCT m.iid
+/// per page id without a temp B-tree (callers deduplicate `query_iids` and collect into a `HashSet`).
+pub(crate) const KEPT_ENTRIES_BATCH_SQL: &str = "SELECT m.iid
      FROM json_each(?2) j
      CROSS JOIN message_rows m INDEXED BY message_rows_iid
        ON m.session = ?1 AND m.iid = j.value AND m.ordinal = ?3

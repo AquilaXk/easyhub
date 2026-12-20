@@ -5589,20 +5589,19 @@ fn batched_history_page_queries_use_selective_indexes() {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     conn.execute_batch(crate::schema::sql::INDEX_DDL).unwrap();
     conn.execute_batch(crate::sqlite::WITHHELD_DDL).unwrap();
-    for (name, sql, expected_fragment, allow_temp) in [
-        ("PAGE_LIVE_SQL", crate::sqlite::PAGE_LIVE_SQL, "USING PRIMARY KEY (session=? AND ordinal<?)", false),
-        ("PAGE_AFTER_LIVE_SQL", crate::sqlite::PAGE_AFTER_LIVE_SQL, "USING PRIMARY KEY (session=? AND ordinal>? AND ordinal<?)", false),
-        ("HAS_COMPACTION_AFTER_SQL", crate::sqlite::HAS_COMPACTION_AFTER_SQL, "USING PRIMARY KEY (session=? AND ordinal>? AND ordinal<?)", false),
-        ("KEPT_BATCH_SQL", crate::sqlite::KEPT_BATCH_SQL, "USING INDEX message_rows_iid (session=? AND iid=? AND ordinal>? AND ordinal<?)", true),
+    for (name, sql, expected_fragment) in [
+        ("PAGE_LIVE_SQL", crate::sqlite::PAGE_LIVE_SQL, "USING PRIMARY KEY (session=? AND ordinal<?)"),
+        ("PAGE_AFTER_LIVE_SQL", crate::sqlite::PAGE_AFTER_LIVE_SQL, "USING PRIMARY KEY (session=? AND ordinal>? AND ordinal<?)"),
+        ("HAS_COMPACTION_AFTER_SQL", crate::sqlite::HAS_COMPACTION_AFTER_SQL, "USING PRIMARY KEY (session=? AND ordinal>? AND ordinal<?)"),
+        ("KEPT_BATCH_SQL", crate::sqlite::KEPT_BATCH_SQL, "USING INDEX message_rows_iid (session=? AND iid=? AND ordinal>? AND ordinal<?)"),
         (
             "MODEL_SWITCHES_RANGE_SQL",
             crate::sqlite::MODEL_SWITCHES_RANGE_SQL,
             "USING INDEX model_switches_anchor (session=? AND anchor_ordinal>? AND anchor_ordinal<?)",
-            false,
         ),
-        ("ROW_AMENDS_BATCH_SQL", crate::sqlite::ROW_AMENDS_BATCH_SQL, "USING INDEX amends_target (session=? AND target_ordinal=? AND ordinal<?)", false),
-        ("KEPT_ENTRIES_BATCH_SQL", crate::archive_index::KEPT_ENTRIES_BATCH_SQL, "COVERING INDEX message_rows_iid (session=? AND iid=? AND ordinal=?)", true),
-        ("COMPACTION_DROPPED_BATCH_SQL", crate::archive_index::COMPACTION_DROPPED_BATCH_SQL, "USING PRIMARY KEY (session=? AND kind=? AND id=?)", false),
+        ("ROW_AMENDS_BATCH_SQL", crate::sqlite::ROW_AMENDS_BATCH_SQL, "USING INDEX amends_target (session=? AND target_ordinal=? AND ordinal<?)"),
+        ("KEPT_ENTRIES_BATCH_SQL", crate::archive_index::KEPT_ENTRIES_BATCH_SQL, "COVERING INDEX message_rows_iid (session=? AND iid=? AND ordinal=?)"),
+        ("COMPACTION_DROPPED_BATCH_SQL", crate::archive_index::COMPACTION_DROPPED_BATCH_SQL, "USING PRIMARY KEY (session=? AND kind=? AND id=?)"),
     ] {
         let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         let args: Vec<rusqlite::types::Value> = (0..stmt.parameter_count()).map(|_| rusqlite::types::Value::Integer(1)).collect();
@@ -5612,7 +5611,7 @@ fn batched_history_page_queries_use_selective_indexes() {
             plan.iter().all(|step| !step.starts_with("SCAN ") || step.contains("VIRTUAL TABLE INDEX") || step == "SCAN CONSTANT ROW"),
             "{name} must not full-scan tables: {plan:?}"
         );
-        assert!(allow_temp || !plan.iter().any(|step| step.contains("TEMP B-TREE")), "{name} must not use TEMP B-TREE: {plan:?}");
+        assert!(!plan.iter().any(|step| step.contains("TEMP B-TREE")), "{name} must not use TEMP B-TREE: {plan:?}");
     }
     // PAGE_LIVE_SQL has no correlated subquery on amends.
     let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {}", crate::sqlite::PAGE_LIVE_SQL)).unwrap();
@@ -5662,15 +5661,16 @@ async fn batched_history_page_preserves_exact_rows_and_cuts_query_count() {
     let m3 = reply("m3", "t1");
     let a1 = rec(json!({"k":"amend","iid":"m1","refs":[],"body":{"inline":{"role":"assistant","content":"m1-v2"}}}));
     let a2 = rec(json!({"k":"amend","iid":"m1","refs":[],"body":{"inline":{"role":"assistant","content":"m1-v3"}}}));
+    let a_m3 = rec(json!({"k":"amend","iid":"m3","refs":[],"body":{"inline":{"role":"assistant","content":"m3-v2"}}}));
     let comp_nothing = rec(json!({
         "k":"compacted","cid":"c_nothing","dropped_count":0,
         "replacement":{"inline":[{"iid":"m1","body":{"role":"assistant","content":"m1-v3"}}]}
     }));
     let comp_ids = rec(json!({
         "k":"compacted","cid":"c_ids","dropped":{"messageIds":["m1"],"callIds":["c1"]},
-        "replacement":{"inline":[{"iid":"m3","body":{"role":"assistant","content":"m3"}}]}
+        "replacement":{"inline":[{"iid":"m3","body":{"role":"assistant","content":"m3-v2"}}]}
     }));
-    let (base, at) = env.commit(base, vec![m1, m2, m3, a1, a2, comp_nothing, comp_ids]).await;
+    let (base, at) = env.commit(base, vec![m1, m2, m3, a1, a2, a_m3, comp_nothing, comp_ids]).await;
     let sw_base = rec(json!({"k":"model_switch","anchor":{"iid":"m1","ordinal":at[0]},"entry":{"inline":{"provider":"p1","modelId":"mod1","at":10}}}));
     let a3_post = rec(json!({"k":"amend","iid":"m1","refs":[],"body":{"inline":{"role":"assistant","content":"m1-post-fork"}}}));
     let (_base, at2) = env.commit(base, vec![sw_base, a3_post]).await;
@@ -5716,10 +5716,75 @@ async fn batched_history_page_preserves_exact_rows_and_cuts_query_count() {
     let row_m3 = desc_rows.iter().find(|r| r.iid == "m3").unwrap();
     assert!(!row_m3.archived, "m3 kept by both c_ids and c_all");
     assert_eq!(row_m3.kept.len(), 1, "m3 kept in base c_ids");
+    assert_eq!(row_m3.amends.len(), 1, "batched ROW_AMENDS_BATCH_SQL must return m3's amend alongside m1's");
+    assert_eq!(row_m3.amend.unwrap().0.ordinal, at[5]);
 
     let row_f1 = desc_rows.iter().find(|r| r.iid == "f1").unwrap();
     assert!(!row_f1.archived, "f1 kept by c_all");
     assert_eq!(row_f1.kept.len(), 1);
+
+    // 3. Unit pages with interleaved compaction boundaries match exactly in both directions.
+    let (unit_desc, _) = easyhub_rt::testing::tokens()
+        .interactive_io
+        .submit(&CancellationToken::new(), {
+            let store = env.store.clone();
+            let lin = fork_lineage.clone();
+            move |l| store.unit_page_on_lane(l, &lin, None, None, 20, true).unwrap()
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let (unit_asc, _) = easyhub_rt::testing::tokens()
+        .interactive_io
+        .submit(&CancellationToken::new(), {
+            let store = env.store.clone();
+            let lin = fork_lineage.clone();
+            move |l| store.unit_page_after_on_lane(l, &lin, None, None, 20, true).unwrap()
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let mut rev_unit_asc = unit_asc.clone();
+    rev_unit_asc.reverse();
+    assert_eq!(unit_desc, rev_unit_asc, "batched unit pages with boundaries must match in desc and asc order");
+    assert!(unit_desc.iter().any(|u| matches!(u, UnitRow::Boundary(_))), "unit page must include compaction boundaries");
+
+    // 4. Live non-fork page (PAGE_LIVE_SQL / PAGE_AFTER_LIVE_SQL) after rewind fallback on two amended rows.
+    let live = env.create("live_rewound", None).await;
+    let (live, lat) = env
+        .commit(
+            live,
+            vec![
+                reply("l1", "t1"),
+                reply("l2", "t1"),
+                rec(json!({"k":"amend","iid":"l1","refs":[],"body":{"inline":{"role":"assistant","content":"l1-v2"}}})),
+                rec(json!({"k":"amend","iid":"l2","refs":[],"body":{"inline":{"role":"assistant","content":"l2-v2"}}})),
+                rec(json!({"k":"amend","iid":"l1","refs":[],"body":{"inline":{"role":"assistant","content":"l1-v3"}}})),
+            ],
+        )
+        .await;
+    let (_live, _) = env.commit(live, vec![rec(json!({"k":"rewind","to_ordinal":lat[4],"reason":"rewind"}))]).await;
+    let live_lineage = lineage(&[("live_rewound", None)]);
+    let (live_desc, _) = env.store.history_page(live_lineage.clone(), None, None, 10).await.unwrap();
+    let (live_asc, _) = easyhub_rt::testing::tokens()
+        .interactive_io
+        .submit(&CancellationToken::new(), {
+            let store = env.store.clone();
+            let lin = live_lineage.clone();
+            move |l| store.history_page_after_on_lane(l, &lin, None, None, 10).unwrap()
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let mut rev_live_asc = live_asc.clone();
+    rev_live_asc.reverse();
+    assert_eq!(live_desc, rev_live_asc);
+    let l1 = live_desc.iter().find(|r| r.iid == "l1").unwrap();
+    let l2 = live_desc.iter().find(|r| r.iid == "l2").unwrap();
+    assert_eq!(l1.amend.unwrap().0.ordinal, lat[2], "PAGE_LIVE_SQL must read rewound fallback amend_ordinal");
+    assert_eq!(l1.amends.len(), 1);
+    assert_eq!(l2.amend.unwrap().0.ordinal, lat[3], "second amended row read via ROW_AMENDS_BATCH_SQL");
+    assert_eq!(l2.amends.len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -10,6 +10,8 @@ use easyhub_core_config::workflow::ids::truthy;
 use easyhub_core_ports::ports::setup_actions::CallerScope;
 use easyhub_core_session::session::SessionDirectory;
 use easyhub_core_session::session::thread_list::ListOverlay;
+use easyhub_core_session::session::thread_list::PageOverlay;
+use easyhub_core_session::session::thread_list::RowOverlay;
 use easyhub_js::slice_utf16;
 use easyhub_js::utf16_len;
 use easyhub_js::value_to_string;
@@ -726,8 +728,12 @@ impl StoreListing {
 
     /// `withRuntimeActivity`: the live `working` / `agentWorking` of a stored row.
     fn listed(&self, lead: LeadRow) -> ListedRow {
+        let id = easyhub_core_api::ids::ThreadId::from(string_of(&lead.row, "id").as_str());
+        Self::listed_with(lead, self.overlay.of(&id))
+    }
+
+    fn listed_with(lead: LeadRow, live: RowOverlay) -> ListedRow {
         let mut row = lead.row;
-        let live = self.overlay.of(&easyhub_core_api::ids::ThreadId::from(string_of(&row, "id").as_str()));
         if live.working == Some(true) {
             row.insert("working".into(), json!(true));
         }
@@ -748,7 +754,18 @@ impl SessionListing for StoreListing {
         let after = decode_catalog_cursor(cursor).map_err(|error| error.to_string())?;
         let page = self.store.lead_page(after, LeadFilter::default(), limit).await.map_err(|error| error.to_string())?;
         let next_cursor = if page.more { page.rows.last().map(|last| encode_catalog_cursor(&last.row)) } else { None };
-        Ok(ListingPage { rows: page.rows.into_iter().map(|lead| self.listed(lead)).collect(), next_cursor })
+        let overlay = PageOverlay::new(self.overlay.as_ref());
+        Ok(ListingPage {
+            rows: page
+                .rows
+                .into_iter()
+                .map(|lead| {
+                    let id = easyhub_core_api::ids::ThreadId::from(string_of(&lead.row, "id").as_str());
+                    Self::listed_with(lead, overlay.of(&id))
+                })
+                .collect(),
+            next_cursor,
+        })
     }
 
     async fn row(&self, id: &str) -> Result<Option<ListedRow>, String> {

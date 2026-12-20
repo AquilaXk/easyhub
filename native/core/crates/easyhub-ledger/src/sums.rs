@@ -282,7 +282,7 @@ pub fn session_usage_sql() -> &'static str {
                 FROM mine m JOIN usage_routes r ON r.id=m.route
                 WHERE json_extract(r.signature,'$[4]')<>'{NO_USAGE_COST_SOURCE}'
             )
-            SELECT a.* FROM attributed a JOIN (
+            SELECT a.* FROM attributed a CROSS JOIN (
                 SELECT day,provider,model,MIN(rank) AS rank FROM daily
                 WHERE day IN (SELECT DISTINCT day FROM attributed)
                 GROUP BY day,provider,model
@@ -602,6 +602,9 @@ mod tests {
             usage_plan.iter().all(|s| !s.contains("day>? AND day<?") && !s.starts_with("SCAN daily")),
             "session_usage_sql must not range/full-scan daily: {usage_plan:?}"
         );
+        let scan_a = usage_plan.iter().position(|s| s == "SCAN a").expect("SCAN a");
+        let search_b = usage_plan.iter().position(|s| s.starts_with("SEARCH b ")).expect("SEARCH b");
+        assert!(scan_a < search_b, "CROSS JOIN must keep attributed (a) as outer loop before b: {usage_plan:?}");
 
         // 2. Scaling checks: 5 vs 500 unrelated days / key revisions must cost constant VM steps.
         let sids = vec!["target".to_owned()];
@@ -627,5 +630,15 @@ mod tests {
         // 3. Empty / unknown session works cleanly without touching daily.
         let empty = read_session_usage(&conn_l, &["nobody".to_owned()], &[]).unwrap();
         assert_eq!(empty["turns"], serde_json::json!(0));
+
+        // 4. After ANALYZE with many routes sharing few (provider, model) pairs, CROSS JOIN keeps
+        // `a` as outer loop and preserves exact bit-for-bit float sums.
+        conn_l.execute_batch("ANALYZE").unwrap();
+        let analyzed_plan = explain(&conn_l, session_usage_sql(), 2);
+        let scan_a_post = analyzed_plan.iter().position(|s| s == "SCAN a").expect("SCAN a after ANALYZE");
+        let search_b_post = analyzed_plan.iter().position(|s| s.starts_with("SEARCH b ")).expect("SEARCH b after ANALYZE");
+        assert!(scan_a_post < search_b_post, "ANALYZE must not flip join order: {analyzed_plan:?}");
+        let post_analyze = read_session_usage(&conn_l, &sids, &oids).unwrap();
+        assert_eq!(easyhub_js::json_stringify(&post_analyze), easyhub_js::json_stringify(&use_l));
     }
 }

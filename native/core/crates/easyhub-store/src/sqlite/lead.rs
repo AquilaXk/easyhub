@@ -227,9 +227,11 @@ impl SqliteStore {
         let sessions = sessions.to_vec();
         let archive = self.archive_snapshot();
         self.read(need, move |c| {
-            let ids_json = serde_json::to_string(&sessions).expect("strings serialize");
+            let mut seen = std::collections::HashSet::with_capacity(sessions.len());
+            let unique: Vec<&str> = sessions.iter().map(String::as_str).filter(|id| seen.insert(*id)).collect();
+            let ids_json = serde_json::to_string(&unique).expect("strings serialize");
             let mut stmt = c.prepare_cached(LEAD_ROWS_SQL)?;
-            let mut by_id = std::collections::HashMap::with_capacity(sessions.len());
+            let mut by_id = std::collections::HashMap::with_capacity(unique.len());
             let mut rows = stmt.query([ids_json])?;
             while let Some(r) = rows.next()? {
                 let id: String = r.get(0)?;
