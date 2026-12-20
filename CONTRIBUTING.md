@@ -39,7 +39,10 @@ release coverage rules.
 1. **Check toolchains.**
    - Node.js `^22.19.0 || >=24.0.0` (matched across every package's `engines.node`).
    - Rust via `rustup`: the repo root [`rust-toolchain.toml`](rust-toolchain.toml)
-     pins channel `1.99.1` with `clippy` and `rustfmt`.
+     pins channel `1.99.1` with `clippy` and `rustfmt`. Ensure `rustup`'s shim
+     directory (`/opt/homebrew/opt/rustup/bin` or `$HOME/.cargo/bin`) precedes
+     `/opt/homebrew/bin` on `PATH` so Homebrew `rustc` does not shadow the
+     pinned toolchain (see [docs/development.md](docs/development.md#local-rust-edit-compile-debug-workflow)).
    - `cargo-nextest` (`cargo install cargo-nextest`; CI pins `0.9.151`).
    - Bun (`1.4.4`) if you edit `docs-site/`.
 2. **Install multi-package dependencies.**
@@ -54,14 +57,18 @@ release coverage rules.
    `npm ci --prefer-offline --no-audit --no-fund` in parallel with
    `ONNXRUNTIME_NODE_INSTALL=skip` across the root package, `apps/desktop`,
    `packages/protocol-client`, `apps/mobile`, and `apps/relay`.
-3. **Run TypeScript, lint, and formatting checks.**
+3. **Run TypeScript, generated-code, lint, and formatting checks.**
    ```sh
    npm run typecheck:packages     # protocol-client, protocol, workflows
    npm run typecheck              # packages + apps/desktop + apps/mobile
+   npm run check:generated        # generated-code and drift checks (method args, brand assets, i18n, client inputs, core-src)
    npm run lint:changed           # Biome lint + format on changed files (matches CI)
    npm run lint                   # Biome lint (full repo)
    npm run format:check           # Biome format verification (full repo)
    ```
+   Root `dprint.json` (Markdown) and `.taplo.toml` (TOML) are owned by
+   EasyHub's built-in `tidy` tool (see [docs/code-tidy.md](docs/code-tidy.md))
+   and are not wired into npm scripts or CI.
 4. **Run Rust checks and nextest profiles (when touching `native/`).**
    ```sh
    npm run check:rustfmt          # cargo fmt --all -- --check across all 8 native/*/Cargo.lock workspaces + scripts/rust-core/tree-helper
@@ -143,8 +150,9 @@ npm run docs:check
 ```
 
 `npm run gate:local` mirrors the `release-gate.yml` Node and desktop legs
-(changelog locale check, root fast/slow, desktop fast/slow, desktop build, and
-`typecheck:packages`). For visible changes, attach before/after screenshots or
+(changelog locale check, root fast/slow, desktop fast/slow, desktop build,
+`typecheck:packages`, and unreviewed-skip parity via `scripts/ci/check-skips.mjs`
+on Linux/macOS). For visible changes, attach before/after screenshots or
 a short recording.
 
 ## Security

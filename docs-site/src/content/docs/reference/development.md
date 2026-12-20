@@ -100,10 +100,17 @@ npm run lint                    # Biome lint check (full repo)
 npm run lint:changed            # Biome lint + format check on changed files (matches CI)
 npm run format:check            # Biome formatting check (full repo)
 npm run format                  # Biome format in place
+npm run check:generated         # generated-code and drift checks (method args, brand assets, i18n, client inputs, core-src)
 npm run check:rustfmt           # CI-parity cargo fmt --all -- --check across all 9 Rust workspaces
 npm run lint:rust               # CI-parity core-lint (clippy-dispatch.rs + clippy-graph.mjs)
-npm run gate:local              # local pre-push check mirroring release-gate Node/desktop lanes
+npm run gate:local              # local pre-push check mirroring release-gate Node/desktop lanes + skip parity
 ```
+
+Formatting ownership: Biome (`biome.json`) covers JavaScript, TypeScript, JSON,
+CSS, and YAML via the npm scripts above and CI; `rustfmt` (`npm run check:rustfmt`)
+covers Rust; and the root `dprint.json` (Markdown) and `.taplo.toml` (TOML)
+configs are owned by EasyHub's built-in `tidy` tool (see
+[Code tidy](/guides/code-tidy/)) rather than npm scripts or CI.
 
 For desktop development, run `npm run setup` above, then:
 
@@ -131,6 +138,26 @@ lanes; live checks need their corresponding built artifacts or services. See
 [testing practices](/reference/testing/) for details.
 
 ### Local Rust edit-compile-debug workflow
+
+#### Toolchain `PATH` precedence (`rustup` vs Homebrew `rustc`)
+
+Always run Cargo and `rustc` through `rustup`'s shims so builds honor the
+channel pinned in `rust-toolchain.toml` (`1.99.1`). If Homebrew's standalone
+`rust` formula is installed alongside `rustup`, `/opt/homebrew/bin/rustc` can
+shadow `rustup` and compile with an unpinned toolchain version without warning.
+Put `rustup`'s shim directory ahead of `/opt/homebrew/bin` in your shell
+profile:
+
+```bash
+# Homebrew rustup (macOS Apple Silicon; use /usr/local/opt/rustup/bin on Intel)
+export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+# Official rustup installer (macOS/Linux)
+export PATH="$HOME/.cargo/bin:$PATH"
+
+which rustc && rustc -V   # should resolve via rustup and print 1.99.1
+```
+
+#### Incremental builds, debug info, and fast linkers
 
 `native/core/Cargo.toml` sets `[profile.dev]` to `debug = false` and
 `incremental = false` so parallel CI and shared-machine builds stay within disk
@@ -162,6 +189,22 @@ the tracked `native/core/.cargo/config.toml` or commit a root
 [profile.dev]
 incremental = true
 debug = "line-tables-only"
+```
+
+For faster linking of large workspace test and daemon binaries:
+
+- **Windows (`x86_64-pc-windows-msvc`):** `native/core/.cargo/config.toml`
+  already selects `rust-lld` automatically.
+- **macOS:** Apple's default `ld-prime` linker is already fast and requires no
+  extra configuration.
+- **Linux (`x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu`):** install
+  `mold` or `lld` (`clang` + `lld` / `mold`) and enable it in your user-level
+  `~/.cargo/config.toml` so tracked manifests stay portable:
+
+```toml
+[target.x86_64-unknown-linux-gnu]
+linker = "clang"
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]   # or -fuse-ld=lld
 ```
 
 When working across multiple git worktrees, point `CARGO_TARGET_DIR` at one

@@ -1,3 +1,6 @@
+# TOML formatting rules consumed by EasyHub's built-in `tidy` tool (see docs/code-tidy.md
+# and docs/development.md). Not wired into npm scripts or CI; `dprint.json` owns Markdown
+# formatting under `tidy` in the same way.
 exclude = [
     "native/core/vendor/**",
     "benchmarks/terminal-bench-2.1/**",
