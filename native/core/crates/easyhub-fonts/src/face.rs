@@ -288,7 +288,7 @@ fn best_name(face: &FontRef<'_>, id: u16) -> Option<String> {
         if !is_unicode {
             continue;
         }
-        let units: Vec<u16> = name.chunks_exact(2).map(|pair| u16::from_be_bytes([pair[0], pair[1]])).collect();
+        let units: Vec<u16> = name.as_chunks::<2>().0.iter().map(|pair| u16::from_be_bytes(*pair)).collect();
         let Ok(text) = String::from_utf16(&units) else { continue };
         match platform {
             3 if language == 0x409 => windows_english = windows_english.or(Some(text)),

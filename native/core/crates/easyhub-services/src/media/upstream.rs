@@ -450,7 +450,7 @@ pub fn usage_limit_from_response(status: u16, text: &str, headers: &Headers<'_>)
 }
 
 fn format_reset_at(seconds: i64) -> String {
-    let at = Timestamp::from_second(seconds).unwrap_or_else(|_| Timestamp::UNIX_EPOCH);
+    let at = Timestamp::from_second(seconds).unwrap_or(Timestamp::UNIX_EPOCH);
     format!("{} UTC", at.strftime("%Y-%m-%d %H:%M"))
 }
 
@@ -459,7 +459,7 @@ pub fn usage_limit_error(label: &str, limit: &UsageLimit) -> (LaneError, Option<
     static IMAGE: LazyLock<Regex> = LazyLock::new(|| rx(r"(?i)image"));
     let what = if IMAGE.is_match(&limit.limit_id) { "image generation usage limit reached" } else { "usage limit reached" };
     let when = limit.resets_at.map_or_else(|| "try again after the usage window resets".to_owned(), |at| format!("resets {}", format_reset_at(at)));
-    let resets = limit.resets_at.map(|at| Timestamp::from_second(at).unwrap_or_else(|_| Timestamp::UNIX_EPOCH).strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
+    let resets = limit.resets_at.map(|at| Timestamp::from_second(at).unwrap_or(Timestamp::UNIX_EPOCH).strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string());
     (media_error(format!("{label}: {what} — {when}"), "MEDIA_USAGE_LIMIT", 429), resets)
 }
 
