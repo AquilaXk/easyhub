@@ -339,10 +339,12 @@ jobs:
           if grep -Eq "$RUSTFMT_RE" /tmp/changed; then echo "rustfmt=true" >> "$GITHUB_OUTPUT"; else echo "rustfmt=false" >> "$GITHUB_OUTPUT"; fi
 
       # Which crates of the Rust core a change can affect, and the build and test
-      # legs that follow (scripts/ci/core-select.mjs, with its own test). A push
-      # and a pull request get the changed crates and everything that depends on
-      # them; the full gate gets every crate. The metadata read is
-      # `cargo metadata --no-deps`: no compilation; Cargo may populate its registry index.
+      # legs that follow (scripts/ci/core-select.mjs, with its own test). A pull
+      # request gets the changed crates and everything that depends on them on
+      # Linux; the push tier gets the full Linux workspace plus representative
+      # macOS/Windows compile-lint and Windows core-real; the full gate gets every
+      # crate on all three systems. The metadata read is `cargo metadata --no-deps`:
+      # no compilation; Cargo may populate its registry index.
       - name: Read the repository Rust toolchain
         id: rust-pin
         if: steps.paths.outputs.release_commit != 'true'
@@ -2283,8 +2285,8 @@ jobs:
   # compiles anything; Windows does both in one job (core-tests-windows). The systems are the ones the product ships on and runs natively
   # here: Linux x64, macOS arm64 and Windows x64 (Linux arm64 and macOS x64 are built, not
   # tested natively, by easyhubd-build.yml: the code that depends on the architecture is seven
-  # files). A push and a pull request get the crates the change can affect (scripts/ci/core-select.mjs);
-  # the full gate gets every crate.
+  # files). A pull request gets the crates the change can affect (scripts/ci/core-select.mjs);
+  # the push tier builds the whole workspace on Linux, and the full gate gets every crate on all three systems.
   #
   # Compiled third-party dependencies (the part that costs: 941 packages built with optimisation)
   # come from actions/cache, keyed by system, toolchain and exactly the files that decide them
@@ -3670,8 +3672,8 @@ jobs:
 
   # Clippy of the daemon, which composes the core (the command the merge check runs). It is a check build: it shares nothing
   # with the test build but the build scripts, so it runs beside it on its own dependency cache, not after it on the same
-  # runner. Linux and Windows run here in Wave 1 (Linux on pull requests, both in the full gate); macOS runs in
-  # `core-lint-macos` after `runtime-macos` so Wave 1 stays at <=2 hosted macos-15 jobs.
+  # runner. Linux and Windows run here in Wave 1 (Linux on pull requests, both on push tier and in the full gate); macOS runs in
+  # `core-lint-macos` after `runtime-macos` so Wave 1 stays at <=2 hosted macos-15 jobs (1 on push tier).
   #
   # It is also the plain stable compile of what the archive builds compiled: those compile the workspace crates through
   # rustc-threads (-Zthreads, with RUSTC_BOOTSTRAP for that compiler), which would accept a `#![feature]`; here the same
@@ -4229,8 +4231,9 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$CHANGES" == success ]]
-          # A full run (every event but a pull request) requires every job to have succeeded: a skipped job is a missing leg, whatever
-          # selected it. Only a pull request, which runs the lanes its change can affect, may skip a job it did not select.
+          # A full run (daily schedule, workflow_call, or manual full_gate=true) requires every job to have succeeded: a skipped job
+          # is a missing leg, whatever selected it. A pull request (changed-path selection) and a push tier run (Ubuntu full +
+          # macOS/Windows representative jobs) may skip jobs they did not select.
           gate() {
             if [[ "$FULL" == true || "$2" == true ]]; then
               [[ "$3" == success ]] || { echo "$1 was selected and ended $3" >&2; return 1; }

@@ -1750,7 +1750,7 @@
         "commands": [
           "node scripts/ci/coverage/cli.mjs reconcile --root . --manifest coverage/manifest.json --evidence evidence --rust-lists rust-lists --sha \"$EXPECTED_SHA\" --run-id \"$GITHUB_RUN_ID\" --attempt \"$GITHUB_RUN_ATTEMPT\" --repository \"$GITHUB_REPOSITORY\" --workflow \"$GITHUB_WORKFLOW_REF\""
         ],
-        "digest": "f9987eec3d1297785ede7519db32ce6997bd705f414c00866d617904dcedad11"
+        "digest": "20bc6652a56f1c41c92a6cfb7a34d41394a5ef2f674047230ae4070528cd257a"
       },
       "release.yml#prepared-runtime-join": {
         "if": "",
