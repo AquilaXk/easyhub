@@ -105,7 +105,7 @@ pub struct Recovered {
 /// Markdown code-fence / inline-code state across chunks: a tag inside code is a documentation example.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Fence {
-    fence_char: Option<char>,
+    fence_char: Option<u8>,
     fence_len: usize,
     inline_len: usize,
     at_line_start: bool,
@@ -122,44 +122,45 @@ impl Fence {
         self.fence_char.is_some() || self.inline_len > 0
     }
 
-    /// `advanceFenceState`.
+    /// `advanceFenceState`. All delimiter tokens are 7-bit ASCII, so scanning UTF-8 bytes directly
+    /// is exact (continuation/leading non-ASCII bytes can never collide with ASCII delimiters).
     fn advance(mut self, text: &str) -> Self {
-        let chars: Vec<char> = text.chars().collect();
+        let bytes = text.as_bytes();
         let mut i = 0;
-        while i < chars.len() {
-            let ch = chars[i];
-            if ch == '`' || ch == '~' {
-                let mut j = i;
-                while j < chars.len() && chars[j] == ch {
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'`' || b == b'~' {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j] == b {
                     j += 1;
                 }
                 let run = j - i;
                 if let Some(fence) = self.fence_char {
-                    if ch == fence && self.at_line_start && run >= self.fence_len {
+                    if b == fence && self.at_line_start && run >= self.fence_len {
                         self.fence_char = None;
                         self.fence_len = 0;
                     }
                 } else if self.inline_len > 0 {
-                    if ch == '`' && run == self.inline_len {
+                    if b == b'`' && run == self.inline_len {
                         self.inline_len = 0;
                     }
                 } else if self.at_line_start && run >= 3 {
-                    self.fence_char = Some(ch);
+                    self.fence_char = Some(b);
                     self.fence_len = run;
-                } else if ch == '`' {
+                } else if b == b'`' {
                     self.inline_len = run;
                 }
                 self.at_line_start = false;
                 i = j;
                 continue;
             }
-            if ch == '\n' {
+            if b == b'\n' {
                 self.at_line_start = true;
                 self.inline_len = 0;
                 i += 1;
                 continue;
             }
-            if self.at_line_start && (ch == ' ' || ch == '\t') {
+            if self.at_line_start && (b == b' ' || b == b'\t') {
                 i += 1;
                 continue;
             }
@@ -171,22 +172,26 @@ impl Fence {
 }
 
 fn first_sentinel(s: &str, harmony: bool) -> Option<usize> {
-    let mut at = SENTINEL.find(s).map(|m| m.start());
-    let harmonic = if harmony { HARMONY_SENTINEL.find(s).map(|m| m.start()) } else { None };
+    let first_lt = s.as_bytes().iter().position(|&b| b == b'<')?;
+    let tail = &s[first_lt..];
+    let mut at = SENTINEL.find(tail).map(|m| m.start());
+    let harmonic = if harmony { HARMONY_SENTINEL.find(tail).map(|m| m.start()) } else { None };
     if let Some(h) = harmonic
         && at.is_none_or(|i| h < i)
     {
         at = Some(h);
     }
-    at
+    at.map(|rel| first_lt + rel)
+}
+
+fn matches_opener_prefix(tail: &[u8], opener: &str) -> bool {
+    let opener = opener.as_bytes();
+    tail.len() <= opener.len() && opener[..tail.len()].eq_ignore_ascii_case(tail)
 }
 
 fn is_opener_prefix(tail: &str, harmony: bool) -> bool {
-    if !tail.is_ascii() {
-        return false;
-    }
-    let t = tail.to_ascii_lowercase();
-    OPENERS.iter().any(|o| o.starts_with(&t)) || (harmony && HARMONY_OPENERS.iter().any(|o| o.starts_with(&t)))
+    let bytes = tail.as_bytes();
+    OPENERS.iter().any(|o| matches_opener_prefix(bytes, o)) || (harmony && HARMONY_OPENERS.iter().any(|o| matches_opener_prefix(bytes, o)))
 }
 
 /// `partialTailIndex`: where the tail of `s` could be the start of a sentinel still arriving.
@@ -202,7 +207,13 @@ fn partial_tail(s: &str, harmony: bool) -> usize {
         }
         start = i;
     }
-    s[start..].char_indices().map(|(i, _)| start + i).find(|&i| is_opener_prefix(&s[i..], harmony)).unwrap_or(s.len())
+    s.as_bytes()[start..]
+        .iter()
+        .enumerate()
+        .filter(|&(_, &b)| b == b'<')
+        .map(|(i, _)| start + i)
+        .find(|&i| is_opener_prefix(&s[i..], harmony))
+        .unwrap_or(s.len())
 }
 
 /// `coerceValue`: JSON-looking scalars and objects parse; anything else is the raw string.
@@ -292,6 +303,9 @@ pub struct Scan {
 
 /// `scanLeakedToolCalls`.
 pub fn scan(buffer: &str, is_known: &dyn Fn(&str) -> bool, last: bool, harmony: bool, fence: Fence) -> Scan {
+    if !buffer.as_bytes().contains(&b'<') {
+        return Scan { emit: buffer.to_owned(), calls: Vec::new(), rest: String::new(), fence: fence.advance(buffer) };
+    }
     let mut emit = String::new();
     let mut calls = Vec::new();
     let mut fence = fence;
@@ -361,6 +375,10 @@ impl LeakGuard {
     /// Visible text safe to forward now and the calls recovered from the window.
     pub fn push(&mut self, delta: &str, last: bool) -> (String, Vec<Recovered>) {
         if !self.enabled() {
+            return (delta.to_owned(), Vec::new());
+        }
+        if self.buffer.is_empty() && !delta.as_bytes().contains(&b'<') {
+            self.fence = self.fence.advance(delta);
             return (delta.to_owned(), Vec::new());
         }
         self.buffer.push_str(delta);
@@ -556,6 +574,111 @@ mod tests {
     fn the_window_is_the_longest_listed_opener() {
         assert_eq!(openers().map(str::len).max(), Some(LONGEST_OPENER));
         assert!(openers().all(|opener| opener.is_ascii()), "the window counts bytes as UTF-16 units only while the openers are ASCII");
+        assert!(openers().all(|opener| opener.starts_with('<')), "fast paths assume every opener begins with '<'");
+    }
+
+    fn advance_fence_chars(mut fence: Fence, text: &str) -> Fence {
+        let chars: Vec<char> = text.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let ch = chars[i];
+            if ch == '`' || ch == '~' {
+                let mut j = i;
+                while j < chars.len() && chars[j] == ch {
+                    j += 1;
+                }
+                let run = j - i;
+                if let Some(open) = fence.fence_char {
+                    if ch as u32 == u32::from(open) && fence.at_line_start && run >= fence.fence_len {
+                        fence.fence_char = None;
+                        fence.fence_len = 0;
+                    }
+                } else if fence.inline_len > 0 {
+                    if ch == '`' && run == fence.inline_len {
+                        fence.inline_len = 0;
+                    }
+                } else if fence.at_line_start && run >= 3 {
+                    fence.fence_char = Some(ch as u8);
+                    fence.fence_len = run;
+                } else if ch == '`' {
+                    fence.inline_len = run;
+                }
+                fence.at_line_start = false;
+                i = j;
+                continue;
+            }
+            if ch == '\n' {
+                fence.at_line_start = true;
+                fence.inline_len = 0;
+                i += 1;
+                continue;
+            }
+            if fence.at_line_start && (ch == ' ' || ch == '\t') {
+                i += 1;
+                continue;
+            }
+            fence.at_line_start = false;
+            i += 1;
+        }
+        fence
+    }
+
+    #[test]
+    fn byte_slice_fence_advance_matches_char_reference_across_utf8_and_splits() {
+        let samples = [
+            "",
+            "plain text with é, 日本語, and 😀",
+            "  \t```rust\nlet x = `inline`;\n~~~\n  ````\nafter",
+            "inline ``code ` still `` out\n`unclosed\nnext line",
+            "~~~\ninside tilde ```\n~~\n~~~~\noutside",
+            "é```not a fence\n\t ```\ninside 😀\n\t```\noutside",
+        ];
+        for sample in samples {
+            let mut f_fast = Fence::default();
+            let mut f_ref = Fence::default();
+            assert_eq!(f_fast.advance(sample), advance_fence_chars(f_ref, sample), "{sample:?}");
+            // Split at every UTF-8 char boundary and verify state matches step by step.
+            for (idx, _) in sample.char_indices() {
+                f_fast = Fence::default().advance(&sample[..idx]).advance(&sample[idx..]);
+                f_ref = advance_fence_chars(advance_fence_chars(Fence::default(), &sample[..idx]), &sample[idx..]);
+                assert_eq!(f_fast, f_ref, "split at {idx} of {sample:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn opener_prefix_matches_ascii_case_insensitively_without_false_positives() {
+        assert!(is_opener_prefix("", false));
+        assert!(is_opener_prefix("<", false));
+        assert!(is_opener_prefix("<FuNcTiOn_CaLlS", false));
+        assert!(is_opener_prefix("<INVOKE", false));
+        assert!(!is_opener_prefix("<function_calls!", false));
+        assert!(!is_opener_prefix("é", false));
+        assert!(!is_opener_prefix("<funé", false));
+        assert!(!is_opener_prefix("<|STA", false));
+        assert!(is_opener_prefix("<|STA", true));
+        assert!(is_opener_prefix("<|CHANNEL|>", true));
+        assert!(!is_opener_prefix("<|CHANNEL|>x", true));
+    }
+
+    #[test]
+    fn no_angle_bracket_fast_path_preserves_fence_state_across_streaming_deltas() {
+        let call = r#"<invoke name="read"><parameter name="path">a.txt</parameter></invoke>"#;
+        let known: HashSet<String> = ["read".to_owned()].into_iter().collect();
+        let mut guard = LeakGuard::new(known.clone(), false);
+        // Opening fence arrives in deltas with no '<' bytes.
+        assert_eq!(guard.push("Example:\n", false), ("Example:\n".to_owned(), vec![]));
+        assert_eq!(guard.push("```xml\n", false), ("```xml\n".to_owned(), vec![]));
+        // Leaked call inside the fence stays visible text.
+        assert_eq!(guard.push(call, false), (call.to_owned(), vec![]));
+        // Closing fence also has no '<' bytes.
+        assert_eq!(guard.push("\n```\n", false), ("\n```\n".to_owned(), vec![]));
+        // Call after the closed fence is recovered.
+        let (emit, calls) = guard.push(call, false);
+        assert_eq!(emit, "");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read");
+        assert_eq!(guard.flush(), (String::new(), vec![]));
     }
 
     /// Every opener, cut at every length, after text of every width around the window (a multi-byte character, an astral one, a `<`
