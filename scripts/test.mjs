@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { glob } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { beginReceipt, childrenOf, finishReceipt } from './ci/receipt.mjs';
@@ -286,8 +287,19 @@ async function run(options) {
   }
   // The root package loads TypeScript through tsx; apps/desktop passes its own loader, apps/relay has none.
   const rootPackage = resolve(fileURLToPath(new URL('..', import.meta.url)));
-  const rootLoader =
-    resolve(process.cwd()) === rootPackage ? ['--import', new URL('./test-tsx.mjs', import.meta.url).href] : [];
+  const isRootRun = resolve(process.cwd()) === rootPackage;
+  if (isRootRun) {
+    try {
+      createRequire(import.meta.url).resolve('tsx/package.json');
+    } catch {
+      console.error(
+        '[test] Root dependencies are not installed (cannot resolve "tsx"). Run "npm run setup" (or "npm ci") first.'
+      );
+      process.exitCode = 1;
+      return;
+    }
+  }
+  const rootLoader = isRootRun ? ['--import', new URL('./test-tsx.mjs', import.meta.url).href] : [];
   await runNodeTests(
     [
       ...rootLoader,
