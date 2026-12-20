@@ -229,65 +229,187 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Byte index immediately after the matching `close` for the first `open` in `text`, ignoring string literals.
-fn balanced_end(text: &str, open: char, close: char) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (i, c) in text.char_indices() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
+fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// If `text[i..]` starts with a raw string literal (`r"..."`, `r#"..."#`, `br"..."`, `cr"..."`),
+/// returns the byte index immediately after its closing delimiter (or `text.len()` if unterminated).
+fn raw_string_end(text: &str, i: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if i > 0 && is_ident_continue(bytes[i - 1]) {
+        return None;
+    }
+    let r_pos = match bytes.get(i).copied() {
+        Some(b'r') => i,
+        Some(b'b' | b'c') if bytes.get(i + 1) == Some(&b'r') => i + 1,
+        _ => return None,
+    };
+    let mut j = r_pos + 1;
+    while bytes.get(j) == Some(&b'#') {
+        j += 1;
+    }
+    let hashes = j - (r_pos + 1);
+    if bytes.get(j) != Some(&b'"') {
+        return None;
+    }
+    j += 1;
+    while j < bytes.len() {
+        if bytes[j] == b'"' && bytes[j + 1..].len() >= hashes && bytes[j + 1..j + 1 + hashes].iter().all(|&b| b == b'#') {
+            return Some(j + 1 + hashes);
+        }
+        j += 1;
+    }
+    Some(bytes.len())
+}
+
+/// If `text[i..]` starts with a `//` line comment or nested `/* ... */` block comment,
+/// returns the byte index immediately after it (leaving `\n` unconsumed for line comments).
+fn skip_comment(text: &str, i: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(i) != Some(&b'/') {
+        return None;
+    }
+    match bytes.get(i + 1).copied() {
+        Some(b'/') => {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j] != b'\n' {
+                j += 1;
             }
+            Some(j)
+        }
+        Some(b'*') => {
+            let mut j = i + 2;
+            let mut depth = 1usize;
+            while j < bytes.len() && depth > 0 {
+                if bytes[j] == b'/' && bytes.get(j + 1) == Some(&b'*') {
+                    depth += 1;
+                    j += 2;
+                } else if bytes[j] == b'*' && bytes.get(j + 1) == Some(&b'/') {
+                    depth -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            Some(j)
+        }
+        _ => None,
+    }
+}
+
+/// If `text[i..]` starts with a Rust string, raw string, or character literal,
+/// returns the byte index immediately after it. Lifetimes (`'a`) return `None`.
+fn skip_literal(text: &str, i: usize) -> Option<usize> {
+    if let Some(end) = raw_string_end(text, i) {
+        return Some(end);
+    }
+    let bytes = text.as_bytes();
+    match bytes.get(i).copied() {
+        Some(b'"') => {
+            let mut j = i + 1;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'\\' => {
+                        j += 1;
+                        if j < bytes.len() {
+                            j += text[j..].chars().next().map_or(1, char::len_utf8);
+                        }
+                    }
+                    b'"' => return Some(j + 1),
+                    _ => j += 1,
+                }
+            }
+            Some(bytes.len())
+        }
+        Some(b'\'') => {
+            let next = bytes.get(i + 1).copied()?;
+            if next == b'\\' {
+                let mut j = i + 2;
+                if j < bytes.len() {
+                    j += text[j..].chars().next().map_or(1, char::len_utf8);
+                }
+                while j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                return (bytes.get(j) == Some(&b'\'')).then_some(j + 1);
+            }
+            let ch = text[i + 1..].chars().next()?;
+            let after = i + 1 + ch.len_utf8();
+            (ch != '\'' && ch != '\n' && bytes.get(after) == Some(&b'\'')).then_some(after + 1)
+        }
+        _ => None,
+    }
+}
+
+fn skip_comment_or_literal(text: &str, i: usize) -> Option<usize> {
+    skip_comment(text, i).or_else(|| skip_literal(text, i))
+}
+
+fn skip_trivia(text: &str, mut i: usize) -> usize {
+    let bytes = text.as_bytes();
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if let Some(next) = skip_comment(text, i) {
+            i = next;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// Byte index immediately after the matching `close` for the first `open` in `text`,
+/// skipping comments, string/raw-string literals, and character literals.
+fn balanced_end(text: &str, open: u8, close: u8) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii() {
+            i += 1;
             continue;
         }
-        if c == '"' {
-            in_string = true;
-        } else if c == open {
+        if let Some(next) = skip_comment_or_literal(text, i) {
+            i = next;
+            continue;
+        }
+        if bytes[i] == open {
             depth += 1;
-        } else if c == close {
+        } else if bytes[i] == close {
             depth = depth.checked_sub(1)?;
             if depth == 0 {
-                return Some(i + c.len_utf8());
+                return Some(i + 1);
             }
         }
+        i += 1;
     }
     None
 }
 
-/// Strips any leading outer attributes (`#[...]`) on the same line, returning the remaining item text.
-fn strip_inline_attrs(mut text: &str) -> &str {
+/// The item an attribute applies to: scans forward from `after`, skipping whitespace, comments,
+/// and any outer `#[...]` attributes (inline or multi-line), then returns the first line of the item.
+fn item_after(text: &str, after: usize) -> String {
+    let bytes = text.as_bytes();
+    let mut i = after;
     loop {
-        text = text.trim_start();
-        if !text.starts_with("#[") {
-            return text;
+        i = skip_trivia(text, i);
+        if bytes.get(i) == Some(&b'#') {
+            let j = skip_trivia(text, i + 1);
+            if bytes.get(j) == Some(&b'[') {
+                if let Some(off) = balanced_end(&text[j..], b'[', b']') {
+                    i = j + off;
+                    continue;
+                }
+                return String::new();
+            }
         }
-        let Some(end) = balanced_end(&text[1..], '[', ']') else {
-            return "";
-        };
-        text = &text[1 + end..];
+        break;
     }
-}
-
-/// The item an attribute applies to: any non-attribute, non-comment remainder on the same line,
-/// or otherwise the next line that is not itself an attribute or a comment.
-fn item_after(lines: &[&str], at: usize, same_line_tail: &str) -> String {
-    let tail = strip_inline_attrs(same_line_tail).trim();
-    if !tail.is_empty() && !tail.starts_with("//") {
-        return tail.to_owned();
-    }
-    lines
-        .get(at + 1..)
-        .unwrap_or_default()
-        .iter()
-        .map(|line| line.trim())
-        .find(|line| !line.is_empty() && !line.starts_with("#[") && !line.starts_with("//"))
-        .unwrap_or_default()
-        .to_owned()
+    let rest = &text[i..];
+    let line_end = rest.find('\n').unwrap_or(rest.len());
+    rest[..line_end].trim().to_owned()
 }
 
 fn is_test_module(item: &str) -> bool {
@@ -297,9 +419,120 @@ fn is_test_module(item: &str) -> bool {
     ["tests", "test", "golden", "goldens"].iter().any(|end| name.ends_with(end))
 }
 
-/// A site on one line, as rustfmt writes a short one: a predicate split over lines reads the same as one that is not.
-fn one_line(site: &str) -> String {
-    site.split_whitespace().collect::<Vec<_>>().join(" ").replace("( ", "(").replace(", )", ")").replace(" )", ")")
+/// Normalizes a `cfg`, `cfg_attr`, or `cfg!` site onto one line: strips comments outside literals,
+/// keeps string/char literals verbatim, collapses whitespace, and drops trailing commas before closing delimiters.
+fn normalize_site(site: &str) -> String {
+    let bytes = site.as_bytes();
+    let mut out = String::with_capacity(site.len());
+    let mut pending_space = false;
+    let flush_space = |out: &mut String, pending: &mut bool| {
+        if *pending && !out.is_empty() && !matches!(out.as_bytes().last(), Some(b'(' | b'[' | b'{' | b'#' | b'!')) {
+            out.push(' ');
+        }
+        *pending = false;
+    };
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii() {
+            flush_space(&mut out, &mut pending_space);
+            let ch = site[i..].chars().next().expect("valid utf-8");
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if bytes[i].is_ascii_whitespace() {
+            pending_space = true;
+            i += 1;
+            continue;
+        }
+        if let Some(next) = skip_comment(site, i) {
+            pending_space = true;
+            i = next;
+            continue;
+        }
+        if let Some(next) = skip_literal(site, i) {
+            flush_space(&mut out, &mut pending_space);
+            out.push_str(&site[i..next]);
+            i = next;
+            continue;
+        }
+        let b = bytes[i];
+        if matches!(b, b')' | b']' | b'}') {
+            if out.ends_with(',') {
+                out.pop();
+            }
+            pending_space = false;
+            out.push(b as char);
+        } else if b == b',' {
+            out.push(',');
+            pending_space = true;
+        } else if matches!(b, b'[' | b'(' | b'{' | b'!') {
+            pending_space = false;
+            out.push(b as char);
+        } else if b == b'=' {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push('=');
+            pending_space = true;
+        } else {
+            flush_space(&mut out, &mut pending_space);
+            out.push(b as char);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Replaces string/raw-string/char literals with spaces so words inside literals do not match as `cfg` identifiers.
+fn strip_literals(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii() {
+            let ch = text[i..].chars().next().expect("valid utf-8");
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if let Some(next) = skip_literal(text, i) {
+            out.push(' ');
+            i = next;
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+/// True when the interior of `#[...]` or `#![...]` starts with a `cfg(...)` or `cfg_attr(...)` attribute path.
+fn is_cfg_attr_head(text: &str, mut i: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut last_ident;
+    loop {
+        i = skip_trivia(text, i);
+        if bytes.get(i) == Some(&b':') && bytes.get(i + 1) == Some(&b':') {
+            i += 2;
+            i = skip_trivia(text, i);
+        }
+        let start = i;
+        while i < bytes.len() && is_ident_continue(bytes[i]) {
+            i += 1;
+        }
+        if i == start {
+            return false;
+        }
+        last_ident = &text[start..i];
+        i = skip_trivia(text, i);
+        if bytes.get(i) == Some(&b':') && bytes.get(i + 1) == Some(&b':') {
+            i += 2;
+            continue;
+        }
+        break;
+    }
+    matches!(last_ident, "cfg" | "cfg_attr") && bytes.get(i) == Some(&b'(')
 }
 
 /// True only when `site` is `#[cfg_attr(not(test), allow(..))]` (or `#![...]`) with no extra attributes.
@@ -313,33 +546,69 @@ fn is_lint_only_cfg_attr(site: &str) -> bool {
     let Some(args) = inner.strip_prefix("allow") else {
         return false;
     };
-    args.starts_with('(') && balanced_end(args, '(', ')') == Some(args.len())
+    args.starts_with('(') && balanced_end(args, b'(', b')') == Some(args.len())
+}
+
+fn push_if_bare_test_site(text: &str, begin: usize, end: usize, out: &mut Vec<(usize, String, String)>) {
+    let site = normalize_site(&text[begin..end]);
+    let unwrapped = site.replace(r#"any(test, feature = "test-support")"#, "");
+    let without_literals = strip_literals(&unwrapped);
+    let names_test = without_literals.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|word| word == "test");
+    if names_test && !is_lint_only_cfg_attr(&site) {
+        let line = text[..end].matches('\n').count();
+        let item = item_after(text, end);
+        out.push((line, site, item));
+    }
 }
 
 /// The `cfg`, `cfg_attr` and `cfg!` sites of a file that name `test` outside `any(test, feature = "test-support")`,
 /// each with the index of the line it ends on, its normalized text, and the item it applies to.
 fn bare_sites_with_items(text: &str) -> Vec<(usize, String, String)> {
-    let lines: Vec<&str> = text.lines().collect();
+    let bytes = text.as_bytes();
     let mut out = Vec::new();
-    for start in ["#[cfg(", "#![cfg(", "#[cfg_attr(", "#![cfg_attr(", "cfg!("] {
-        let mut from = 0;
-        while let Some(at) = text[from..].find(start) {
-            let begin = from + at;
-            let end = begin + balanced_end(&text[begin..], '(', ')').unwrap_or(text.len() - begin);
-            // An attribute ends at its closing bracket.
-            let end = if text[end..].starts_with(']') { end + 1 } else { end };
-            let site = one_line(&text[begin..end]);
-            let unwrapped = site.replace(r#"any(test, feature = "test-support")"#, "");
-            let names_test = unwrapped.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-' || c == '"')).any(|word| word == "test");
-            if names_test && !is_lint_only_cfg_attr(&site) {
-                let line = text[..end].matches('\n').count();
-                let line_end = text[end..].find('\n').map_or(text.len(), |off| end + off);
-                let tail = text[end..line_end].trim_end_matches('\r');
-                let item = item_after(&lines, line, tail);
-                out.push((line, site, item));
-            }
-            from = end;
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii() {
+            i += 1;
+            continue;
         }
+        if let Some(next) = skip_comment_or_literal(text, i) {
+            i = next;
+            continue;
+        }
+        if bytes[i] == b'#' {
+            let mut j = skip_trivia(text, i + 1);
+            if bytes.get(j) == Some(&b'!') {
+                j = skip_trivia(text, j + 1);
+            }
+            if bytes.get(j) == Some(&b'[') && is_cfg_attr_head(text, j + 1) {
+                let end = j + balanced_end(&text[j..], b'[', b']').unwrap_or(bytes.len() - j);
+                push_if_bare_test_site(text, i, end, &mut out);
+                i = end;
+                continue;
+            }
+        } else if bytes[i] == b'c'
+            && (i == 0 || !is_ident_continue(bytes[i - 1]))
+            && text[i..].starts_with("cfg")
+            && !bytes.get(i + 3).is_some_and(|b| is_ident_continue(*b))
+        {
+            let j = skip_trivia(text, i + 3);
+            if bytes.get(j) == Some(&b'!') {
+                let k = skip_trivia(text, j + 1);
+                if let Some((open, close)) = match bytes.get(k).copied() {
+                    Some(b'(') => Some((b'(', b')')),
+                    Some(b'[') => Some((b'[', b']')),
+                    Some(b'{') => Some((b'{', b'}')),
+                    _ => None,
+                } {
+                    let end = k + balanced_end(&text[k..], open, close).unwrap_or(bytes.len() - k);
+                    push_if_bare_test_site(text, i, end, &mut out);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
     }
     out
 }
@@ -401,6 +670,57 @@ fn cfg_attr_with_non_allow_attribute_is_flagged() {
     assert_eq!(bare_sites(extra_attr), vec![(0, "#[cfg_attr(not(test), allow(dead_code), inline(never))]".to_owned())]);
     let extra_path = "#[cfg_attr(not(test), allow(dead_code), path = \"prod.rs\")]\nmod x;\n";
     assert_eq!(bare_sites(extra_path), vec![(0, "#[cfg_attr(not(test), allow(dead_code), path = \"prod.rs\")]".to_owned())]);
+}
+
+#[test]
+fn subsequent_line_inline_and_multiline_attrs_are_not_masked() {
+    let next_line_inline = "#[cfg(test)]\n#[allow(dead_code)] fn helper() {}\nmod tests {}\n";
+    assert_eq!(non_test_mod_bare_sites(next_line_inline), vec![(0, "#[cfg(test)]".to_owned(), "fn helper() {}".to_owned())]);
+
+    let multiline_doc_bypass = "#[cfg(test)]\n#[doc = \"\nmod tests {}\n\"]\nfn helper() {}\n";
+    assert_eq!(non_test_mod_bare_sites(multiline_doc_bypass), vec![(0, "#[cfg(test)]".to_owned(), "fn helper() {}".to_owned())]);
+
+    let multiline_allow_on_tests = "#[cfg(test)]\n#[allow(\n    dead_code,\n    unused_imports,\n)]\nmod tests {}\n";
+    assert_eq!(non_test_mod_bare_sites(multiline_allow_on_tests), vec![]);
+
+    let char_literal_in_attr = "#[cfg(test)] #[attr(']')] fn helper() {}\nmod tests {}\n";
+    assert_eq!(non_test_mod_bare_sites(char_literal_in_attr), vec![(0, "#[cfg(test)]".to_owned(), "fn helper() {}".to_owned())]);
+}
+
+#[test]
+fn comments_raw_strings_and_literals_do_not_bypass_or_falsely_flag() {
+    let line_comment_paren = "#[cfg(\n    // note (1)\n    test\n)]\nfn helper() {}\n";
+    assert_eq!(bare_sites(line_comment_paren), vec![(3, "#[cfg(test)]".to_owned())]);
+
+    let block_comment_paren = "#[cfg(\n    /* note (1) */\n    test\n)]\nfn helper() {}\n";
+    assert_eq!(bare_sites(block_comment_paren), vec![(3, "#[cfg(test)]".to_owned())]);
+
+    let raw_string_reason = "#[cfg_attr(not(test), allow(dead_code, reason = r#\"example \" ) \"#))]\nfn ok() {}\n";
+    assert_eq!(bare_sites(raw_string_reason), vec![]);
+
+    let raw_string_trailing_backslash = "#[cfg_attr(not(test), allow(dead_code, reason = r\"trailing \\\"))]\n#[cfg_attr(test, inline(never))]\nfn leak() {}\n";
+    assert_eq!(bare_sites(raw_string_trailing_backslash), vec![(1, "#[cfg_attr(test, inline(never))]".to_owned())]);
+
+    let trailing_comma_allow = "#[cfg_attr(not(test), allow(dead_code),)]\nfn ok() {}\n";
+    assert_eq!(bare_sites(trailing_comma_allow), vec![]);
+
+    let word_in_string = "#[cfg_attr(unix, doc = \"mentions test in string\")]\nfn ok() {}\n";
+    assert_eq!(bare_sites(word_in_string), vec![]);
+
+    let commented_and_quoted = "// #[cfg(test)]\nconst S: &str = \"#[cfg(test)]\";\n";
+    assert_eq!(bare_sites(commented_and_quoted), vec![]);
+}
+
+#[test]
+fn spaced_attrs_paths_and_alt_cfg_macro_delimiters_are_flagged() {
+    let spaced_attr = "#[ cfg ( test ) ]\nfn helper() {}\n";
+    assert_eq!(non_test_mod_bare_sites(spaced_attr), vec![(0, "#[cfg(test)]".to_owned(), "fn helper() {}".to_owned())]);
+
+    let qualified_attr = "#[core::cfg(test)]\nfn helper() {}\n";
+    assert_eq!(non_test_mod_bare_sites(qualified_attr), vec![(0, "#[core::cfg(test)]".to_owned(), "fn helper() {}".to_owned())]);
+
+    let alt_macros = "let a = cfg![test];\nlet b = cfg!{test};\nlet c = cfg! ( test );\nlet d = cfg![any(test, feature = \"test-support\")];\n";
+    assert_eq!(bare_sites(alt_macros), vec![(0, "cfg![test]".to_owned()), (1, "cfg!{test}".to_owned()), (2, "cfg!(test)".to_owned())]);
 }
 
 #[test]
