@@ -382,9 +382,6 @@ impl LeakGuard {
             return (delta.to_owned(), Vec::new());
         }
         self.buffer.push_str(delta);
-        if self.buffer.is_empty() && !last {
-            return (String::new(), Vec::new());
-        }
         let known = &self.known;
         let scanned = scan(&self.buffer, &|name: &str| known.contains(name), last, self.harmony, self.fence);
         self.buffer = scanned.rest;
@@ -675,6 +672,23 @@ mod tests {
         assert_eq!(guard.push("\n```\n", false), ("\n```\n".to_owned(), vec![]));
         // Call after the closed fence is recovered.
         let (emit, calls) = guard.push(call, false);
+        assert_eq!(emit, "");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read");
+        assert_eq!(guard.flush(), (String::new(), vec![]));
+
+        // Inline backtick and tilde fences + held partial opener followed by a no-'<' continuation delta.
+        let mut guard = LeakGuard::new(known.clone(), true);
+        assert_eq!(guard.push("use `", false), ("use `".to_owned(), vec![]));
+        assert_eq!(guard.push(call, false), (call.to_owned(), vec![]));
+        assert_eq!(guard.push("` then\n~~~\n", false), ("` then\n~~~\n".to_owned(), vec![]));
+        let harmony_call = r#"<|channel|>commentary to=functions.read<|message|>{"path":"b.txt"}<|call|>"#;
+        assert_eq!(guard.push(harmony_call, false), (harmony_call.to_owned(), vec![]));
+        assert_eq!(guard.push("\n~~~\n", false), ("\n~~~\n".to_owned(), vec![]));
+        // Partial opener buffered, then invalidated by a no-'<' delta (must NOT hit the empty-buffer fast path).
+        assert_eq!(guard.push("<inv", false), (String::new(), vec![]));
+        assert_eq!(guard.push("alid text ", false), ("<invalid text ".to_owned(), vec![]));
+        let (emit, calls) = guard.push(harmony_call, false);
         assert_eq!(emit, "");
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "read");

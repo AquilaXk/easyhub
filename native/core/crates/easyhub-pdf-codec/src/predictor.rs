@@ -136,6 +136,7 @@ fn paeth_pred(left: u8, up: u8, up_left: u8) -> u8 {
 /// Decodes horizontal prefix-sum (`row[i] = row[i - N].wrapping_add(raw[i])`) with `N`-byte
 /// pixel stride in registers so LLVM eliminates bounds checks and store-to-load stalls.
 fn decode_sub_n<const N: usize>(raw: &[u8], row: &mut [u8]) {
+    debug_assert_eq!(raw.len(), row.len());
     let mut acc = [0u8; N];
     let (r_chunks, r_rem) = raw.as_chunks::<N>();
     let (d_chunks, d_rem) = row.as_chunks_mut::<N>();
@@ -169,6 +170,8 @@ fn decode_sub(raw: &[u8], row: &mut [u8], step: usize) {
 }
 
 fn decode_avg_n<const N: usize>(raw: &[u8], prev: &[u8], row: &mut [u8]) {
+    debug_assert_eq!(raw.len(), prev.len());
+    debug_assert_eq!(raw.len(), row.len());
     let mut left = [0u8; N];
     let (r_chunks, r_rem) = raw.as_chunks::<N>();
     let (p_chunks, p_rem) = prev.as_chunks::<N>();
@@ -188,6 +191,8 @@ fn decode_avg_n<const N: usize>(raw: &[u8], prev: &[u8], row: &mut [u8]) {
 }
 
 fn decode_paeth_n<const N: usize>(raw: &[u8], prev: &[u8], row: &mut [u8]) {
+    debug_assert_eq!(raw.len(), prev.len());
+    debug_assert_eq!(raw.len(), row.len());
     let mut left = [0u8; N];
     let mut up_left = [0u8; N];
     let (r_chunks, r_rem) = raw.as_chunks::<N>();
@@ -445,8 +450,39 @@ mod tests {
                             i += 2;
                         }
                     } else {
-                        let mut comp = Vec::new();
-                        tiff_row(raw, &mut row, colors, bits, columns, row_bytes, &mut comp);
+                        let sh = |x: i32, shift: i64| x.wrapping_shr(shift as u32);
+                        let shl = |x: i32, shift: i64| x.wrapping_shl(shift as u32);
+                        let mut comp = vec![0u8; colors_n.saturating_add(1).min(1 << 16)];
+                        let bit_mask = shl(1, bits).wrapping_sub(1);
+                        let (mut inbuf, mut outbuf) = (0i32, 0i32);
+                        let (mut inbits, mut outbits) = (0i64, 0i64);
+                        let mut j = 0usize;
+                        let mut k = 0usize;
+                        'columns: for _ in 0..columns {
+                            for slot in comp.iter_mut().take(colors_n) {
+                                if inbits < bits {
+                                    inbuf = shl(inbuf, 8) | i32::from(raw_at(j).unwrap_or(0));
+                                    j += 1;
+                                    inbits += 8;
+                                }
+                                *slot = (i32::from(*slot).wrapping_add(sh(inbuf, inbits - bits)) & bit_mask) as u8;
+                                inbits -= bits;
+                                outbuf = shl(outbuf, bits) | i32::from(*slot);
+                                outbits += bits;
+                                if outbits >= 8 {
+                                    put(&mut row, k, (sh(outbuf, outbits - 8) & 0xff) as u8);
+                                    k += 1;
+                                    outbits -= 8;
+                                }
+                            }
+                            if k >= n {
+                                break 'columns;
+                            }
+                        }
+                        if outbits > 0 {
+                            let value = shl(outbuf, 8 - outbits).wrapping_add(inbuf & shl(1, 8 - outbits).wrapping_sub(1));
+                            put(&mut row, k, value as u8);
+                        }
                     }
                 }
                 Some(filter) => {
@@ -517,7 +553,7 @@ mod tests {
 
     #[test]
     fn truncated_png_rows_match_reference_for_every_filter_on_first_and_subsequent_rows() {
-        for colors in [1, 2, 3, 4, 5] {
+        for colors in [1, 2, 3, 4, 5, 6] {
             let params = PredictorParams { predictor: 15, colors, bits_per_component: 8, columns: 4 };
             let row_bytes = (colors * 4) as usize;
             let row0: Vec<u8> = (0..row_bytes).map(|i| ((i * 19 + 7) & 0xff) as u8).collect();
@@ -549,12 +585,15 @@ mod tests {
     fn truncated_tiff_rows_and_limits_match_reference_across_bit_depths() {
         let cases = [
             PredictorParams { predictor: 2, colors: 1, bits_per_component: 1, columns: 40 },
+            PredictorParams { predictor: 2, colors: 3, bits_per_component: 1, columns: 11 },
+            PredictorParams { predictor: 2, colors: 3, bits_per_component: 2, columns: 9 },
+            PredictorParams { predictor: 2, colors: 3, bits_per_component: 4, columns: 7 },
             PredictorParams { predictor: 2, colors: 1, bits_per_component: 8, columns: 9 },
             PredictorParams { predictor: 2, colors: 3, bits_per_component: 8, columns: 5 },
             PredictorParams { predictor: 2, colors: 4, bits_per_component: 8, columns: 4 },
-            PredictorParams { predictor: 2, colors: 5, bits_per_component: 8, columns: 3 },
+            PredictorParams { predictor: 2, colors: 6, bits_per_component: 8, columns: 3 },
+            PredictorParams { predictor: 2, colors: 3, bits_per_component: 12, columns: 4 },
             PredictorParams { predictor: 2, colors: 3, bits_per_component: 16, columns: 4 },
-            PredictorParams { predictor: 2, colors: 3, bits_per_component: 4, columns: 7 },
         ];
         // Include odd bytes with LSB 1 so 1-bit TIFF tests `inbuf = 0x80` carry into truncated tail.
         let payload: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(29).wrapping_add(1)).collect();
@@ -574,5 +613,22 @@ mod tests {
         assert!(matches!(decode(&[0, 1], &huge, 3), Err(CodecError::ResourceLimit { limit: 3 })));
         // Trailing lone filter byte with no payload bytes produces empty output without error.
         assert_eq!(decode(&[99], &huge, 16), Ok(Vec::new()));
+        // Zero and negative parameters fall back to defaults identically to reference_decode.
+        let defaulted = PredictorParams { predictor: 15, colors: -3, bits_per_component: 0, columns: -10 };
+        let sample = [1u8, 10, 2, 20, 4, 30];
+        assert_eq!(decode(&sample, &defaulted, usize::MAX), reference_decode(&sample, &defaulted, usize::MAX));
+        // Extreme saturating i64::MAX layout values fail closed under small limits without overflow or OOM.
+        for extreme in [
+            PredictorParams { predictor: 15, colors: i64::MAX, bits_per_component: 8, columns: 1 },
+            PredictorParams { predictor: 15, colors: 1, bits_per_component: i64::MAX, columns: 1 },
+            PredictorParams { predictor: 2, colors: 1, bits_per_component: 8, columns: i64::MAX },
+            PredictorParams { predictor: 2, colors: 1, bits_per_component: 16, columns: i64::MAX },
+            PredictorParams { predictor: 2, colors: 1, bits_per_component: 2, columns: i64::MAX },
+            PredictorParams { predictor: 2, colors: i64::MAX, bits_per_component: 16, columns: 1 },
+        ] {
+            let input = [1u8, 11, 22, 33, 44];
+            assert_eq!(decode(&input, &extreme, 16), Err(CodecError::ResourceLimit { limit: 16 }), "extreme={extreme:?}");
+            assert_eq!(decode(&[], &extreme, 0), Ok(Vec::new()), "empty extreme={extreme:?}");
+        }
     }
 }

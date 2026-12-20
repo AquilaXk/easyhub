@@ -93,10 +93,8 @@ impl CmykConverter {
         let mut scratch = if inverted { Vec::with_capacity(cmyk.len().min(chunk_in)) } else { Vec::new() };
         for (source, target) in cmyk.chunks(chunk_in).zip(rgb.chunks_mut(chunk_out)) {
             let inks = if inverted {
-                scratch.resize(source.len(), 0);
-                for (dst, &ink) in scratch.iter_mut().zip(source) {
-                    *dst = 255 - ink;
-                }
+                scratch.clear();
+                scratch.extend(source.iter().map(|&ink| 255 - ink));
                 scratch.as_slice()
             } else {
                 source

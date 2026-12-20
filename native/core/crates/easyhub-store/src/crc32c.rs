@@ -161,5 +161,11 @@ mod tests {
                 assert_eq!(crc32c(slice), !update_sw(!0, slice), "align={align}, len={len}");
             }
         }
+        for seed in [0u32, 0x1234_5678, 0xdead_beef, u32::MAX] {
+            for len in 0..=64 {
+                let slice = &buf[3..3 + len];
+                assert_eq!(update(seed, slice), update_sw(seed, slice), "seed={seed:#x}, len={len}");
+            }
+        }
     }
 }
