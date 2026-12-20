@@ -414,7 +414,9 @@ fn covering_group(buf: &[u8], written: usize, at: usize, buf_is_file_start: bool
     let mut end = at;
     while end > floor {
         let start = line_start(buf, end, buf_is_file_start)?;
-        if let Some((ordinal, marker)) = frame_at(&buf[start..end]).and_then(|(ordinal, payload)| Some((ordinal, parse_group_marker(payload).ok()??)))
+        let line = &buf[start..end];
+        if is_marker_line(line)
+            && let Some((ordinal, marker)) = frame_at(line).and_then(|(ordinal, payload)| Some((ordinal, parse_group_marker(payload).ok()??)))
             && marker.bytes <= GROUP_IN_PLACE_MAX
         {
             let extent = end as u64 + marker.bytes;
@@ -425,6 +427,10 @@ fn covering_group(buf: &[u8], written: usize, at: usize, buf_is_file_start: bool
         end = start;
     }
     None
+}
+
+fn is_marker_line(line: &[u8]) -> bool {
+    line.len() == FRAME_OVERHEAD + GROUP_MARKER_LEN && line[HEADER_LEN..line.len() - 1].starts_with(GROUP_MARKER)
 }
 
 /// The ordinal and payload of `line` when it is a frame on its own.
@@ -441,8 +447,12 @@ fn frame_at(line: &[u8]) -> Option<(u64, &[u8])> {
 }
 
 fn anchor_at(line: &[u8], start: usize) -> Option<Anchor> {
+    if line.len() < FRAME_OVERHEAD || !is_anchor(&line[HEADER_LEN..line.len() - 1]) {
+        return None;
+    }
     let (ordinal, payload) = frame_at(line)?;
-    is_anchor(payload).then_some(Anchor { start, ordinal })
+    debug_assert!(is_anchor(payload));
+    Some(Anchor { start, ordinal })
 }
 
 #[cfg(test)]
@@ -554,6 +564,33 @@ mod tests {
         let late = huge.len();
         huge.extend(frame(4, CHECKPOINT));
         assert_eq!(reverse_scan(&huge, true), Reverse::Found(Anchor { start: late, ordinal: 4 }));
+    }
+
+    #[test]
+    fn reverse_scan_prefix_filter_handles_short_non_anchor_and_malformed_marker_lines() {
+        let mut buf = frame(0, br#"{"k":"session","v":2}"#);
+        // Short lines below FRAME_OVERHEAD, empty lines, and a 142-byte non-marker frame.
+        buf.extend_from_slice(b"\nshort\n");
+        let same_len_item = format!(r#"{{"k":"item","p":"{}"}}"#, "a".repeat(GROUP_MARKER_LEN - 19));
+        assert_eq!(same_len_item.len(), GROUP_MARKER_LEN);
+        buf.extend(frame(1, same_len_item.as_bytes()));
+        // A frame whose payload starts with `#group ` but has the wrong length.
+        buf.extend(frame(2, b"#group short"));
+        // A damaged checkpoint line with valid prefix and flipped header CRC.
+        let mut bad_cp = frame(3, CHECKPOINT);
+        bad_cp[HCRC_AT] = if bad_cp[HCRC_AT] == b'0' { b'1' } else { b'0' };
+        buf.extend_from_slice(&bad_cp);
+        // A damaged marker line with valid length and `#group ` prefix.
+        let members = [frame(4, ITEM), frame(5, ITEM)].concat();
+        let mut bad_marker = frame(4, &group_marker(2, &members));
+        bad_marker[CRC_AT] = if bad_marker[CRC_AT] == b'0' { b'1' } else { b'0' };
+        buf.extend_from_slice(&bad_marker);
+        let good_cp = buf.len();
+        buf.extend(frame(6, CHECKPOINT));
+        // Trailing non-anchor frames after the newest valid checkpoint.
+        buf.extend(frame(7, ITEM));
+        assert_eq!(reverse_scan(&buf, true), Reverse::Found(Anchor { start: good_cp, ordinal: 6 }));
+        assert_eq!(reverse_scan(&buf[..good_cp], true), Reverse::Found(Anchor { start: 0, ordinal: 0 }));
     }
 
     /// The incremental check takes the members in any pieces and gives the same verdict as whole.
