@@ -1736,6 +1736,10 @@ test('release-gate.yml: PR runs Linux incremental, push runs Ubuntu full plus ma
     core.env.FULL,
     "${{ (inputs.ref != '' && steps.proof.outputs.proven != 'true') || steps.paths.outputs.full == 'true' }}"
   );
+  assert.equal(
+    core.env.EASYHUBD_WINDOWS,
+    "${{ ((inputs.ref != '' && steps.proof.outputs.proven != 'true') || steps.paths.outputs.full == 'true' || github.event_name == 'pull_request') && (steps.paths.outputs.desktop_tests == 'true' || steps.paths.outputs.desktop_computer == 'true') }}"
+  );
   // full gate runs --all; proved release commit runs --shipped; non-PR tiered push/dispatch runs --push-tier
   assert.match(core.run, /if \[\[ "\$FULL" == true \]\]; then\s+args\+=\(--all\)/);
   assert.match(core.run, /elif \[\[ "\$SHIPPED" == true \]\]; then[\s\S]*?args\+=\(--shipped\)/);
@@ -1976,6 +1980,19 @@ test('release-gate.yml: tier selection separates full gate, push tier, and PR re
   // Push tier touching a Windows-only crate still selects that crate immediately.
   const pushWinFlags = selected(['native/easyhub-window/src/lib.rs'], { eventName: 'push', fullGate: false });
   assert.ok(pushWinFlags.includes('window') && !pushWinFlags.includes('secure_desktop'));
+
+  // Manual workflow_dispatch with full_gate=false runs push tier (Linux-only computer-backend/spawn);
+  // with no PUSH_BASE diff, diff-based Windows-only crates fail-safe to selected.
+  const dispatchPushOutputs = {};
+  const dispatchPushFlags = selected(['docs/notes.md', 'native/easyhub-window/src/lib.rs'], {
+    eventName: 'workflow_dispatch',
+    fullGate: false,
+    outputsOut: dispatchPushOutputs,
+  });
+  assert.equal(dispatchPushOutputs.full, 'false');
+  assert.ok(dispatchPushFlags.includes('runtime') && dispatchPushFlags.includes('window'));
+  assert.deepEqual(JSON.parse(dispatchPushOutputs.computer_backend_matrix), { include: [{ runner: 'ubuntu-22.04' }] });
+  assert.deepEqual(JSON.parse(dispatchPushOutputs.spawn_matrix), { include: [{ runner: 'ubuntu-22.04' }] });
 
   // Full 3-OS gate (schedule / workflow_dispatch full_gate / workflow_call) selects every lane and both Linux+Windows matrices.
   const fullOutputs = {};
@@ -2426,7 +2443,7 @@ test('macOS arm64 waves in release-gate.yml and release.yml are paced against ho
   ]);
   assert.deepEqual(needsOf(gate.jobs['core-tests-macos']), ['changes', 'core-build-macos']);
   assert.deepEqual(needsOf(gate.jobs['core-pg-macos']), ['changes', 'core-build-macos']);
-  // Verify exact set of macOS-capable jobs in release-gate.yml (9 total acquisitions on hosted macos-15)
+  // Verify exact set of macOS-capable jobs in release-gate.yml (8 total acquisitions on hosted macos-15)
   const macJobs = Object.entries(gate.jobs)
     .filter(([, job]) => {
       const runsOn = String(job['runs-on'] ?? '');

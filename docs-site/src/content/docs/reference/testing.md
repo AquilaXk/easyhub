@@ -467,8 +467,8 @@ consumes it (the test runs the selection over a table of paths).
   (`-Zthreads=4` through `scripts/ci/rustc-threads.rs`, the test archive only), and `core-lint` compiles the same selection on
   plain stable. A build of part of the workspace unifies the features of fewer crates, so on its own it would compile some
   crates otherwise than the whole: `easyhub-protocol` and `easyhub-app-protocol` without `codegen`, `easyhub-imaging` without
-  `test-support`, `easyhub-cli` with optional dependencies the whole leaves off. So `changes` resolves a push's or a pull
-  request's selection once (`scripts/ci/core-align.mjs`), and the archive and `core-lint` both take that result: it compares
+  `test-support`, `easyhub-cli` with optional dependencies the whole leaves off. So `changes` resolves a pull
+  request's partial selection once (`scripts/ci/core-align.mjs`), and the archive and `core-lint` both take that result: it compares
   `cargo tree` of the selection with `cargo tree --workspace`, each crate in each of its roles (built for the host, as a build
   dependency or proc macro, or for the target), selects with its features each workspace crate it resolves otherwise (no list:
   the rounds find them; such a crate is compiled without its tests being run) and repeats until the selection resolves as the
@@ -546,13 +546,12 @@ consumes it (the test runs the selection over a table of paths).
   `release.yml` `core-smoke` boots and the npm packages ship. Separately, `core-real-dev`
   waits on `easyhubd-linux` and `core-real` via `needs:` (taking the Linux `tree-helper` artifact via `EASYHUB_TREE_HELPER`, with
   no second Rust install/build and no runner sitting idle polling) and smokes the development `easyhubd` on Linux for
-  non-PR runs. `core-real` runs on a push or in the full gate whenever the core or `scripts/rust-core` and its neighbours changed (everything, in
-  the full gate). On a pull request it runs only when `scripts/rust-core`, `benchmarks/token-lang`, the harness's Rust-core suites, the
+  non-PR runs. `core-real` runs on every push (Linux and Windows) and in every full gate (Linux, macOS, and Windows). On a pull request it runs only when `scripts/rust-core`, `benchmarks/token-lang`, the harness's Rust-core suites, the
   toolchain pin, the core's `Cargo.toml`/`Cargo.lock` or the workflow changed, and then it skips the release build and the boot.
 - **Node.** `runtime` (the root default lane, sharded by `scripts/ci/node-shards.mjs`), `runtime-slow` and `runtime-macos`
   (the fast macOS runner: root default lane without `scripts/ci/**` as slot `root`, plus macOS `easyhub-computer` as slot
   `computer` and `easyhub-spawn` as slot `spawn`)
-  for the root tree; `desktop`, `desktop-tests` (three shards plus Windows) and `desktop-slow`; `relay`, `relay-rust`,
+  for the root tree; `desktop`, `desktop-tests` (three Linux shards), `desktop-computer` (Windows, on PRs and full gates) and `desktop-slow`; `relay`, `relay-rust`,
   `packages`, and the standalone native crates (`patch`, `graph`, `spawn`, `window`,
   `secure-desktop`, `computer-backend`).
 - **Guards.** See "What each layer guarantees" below. `--build` in the `core-build-*` jobs, `easyhubd` and `core-lint` fails a Rust build that has

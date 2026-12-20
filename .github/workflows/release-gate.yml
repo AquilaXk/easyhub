@@ -83,7 +83,7 @@ env:
 #      +--> runtime, computer-backend (linux, windows), desktop*, relay*, spawn (linux, windows), packages, patch, graph, ... (independent)
 #
 # Hosted macOS pacing: GitHub's hosted macos-15 pool faces ARM64 capacity constraints with a
-# ~15-minute unacquired cancellation timeout, so a full run uses 9 macOS runner
+# ~15-minute unacquired cancellation timeout, so a full run uses 8 macOS runner
 # acquisitions across 4 waves (Wave 1: runtime-macos + core-real; Wave 2: core-lint-macos
 # beside core-real; Wave 3: core-build-macos alone; Wave 4: 3 core-tests-macos legs +
 # core-pg-macos — peak 2 concurrent in Waves 1-2, 1 in Wave 3, 4 in Wave 4).
@@ -409,11 +409,12 @@ jobs:
           echo "own machines online: ${online:-none}" >&2
           args+=(--own-machines "$online")
           node scripts/ci/core-select.mjs "${args[@]}" | tee -a "$GITHUB_OUTPUT"
-      # A partial selection (a push's or a pull request's crates) is resolved here, once, against the whole build: each round of
+      # A partial selection (a pull request's crates) is resolved here, once, against the whole build: each round of
       # scripts/ci/core-align.mjs selects the workspace crates the last tree resolved otherwise, in either role (built for the host
       # or the target), with the features the whole gives them, until none is left; a round that changes nothing fails (a
       # third-party difference, the workspace hack's to close), so there is at most one round per workspace crate. Every job that
-      # compiles the selection takes this result: core-build's archive and core-lint's plain stable compile. A whole one passes.
+      # compiles the selection takes this result: core-build's archive and core-lint's plain stable compile. A whole one (push tier
+      # or full gate) passes through directly.
       - name: Resolve the selection against the whole build
         id: align
         if: steps.paths.outputs.release_commit != 'true' && steps.core.outputs.core_build == 'true'
@@ -2291,14 +2292,14 @@ jobs:
   # Compiled third-party dependencies (the part that costs: 941 packages built with optimisation)
   # come from actions/cache, keyed by system, toolchain and exactly the files that decide them
   # (Cargo.lock, the manifests with their features, the cargo config, the toolchain file). Only a
-  # build of every crate on main (a push that reaches all) saves core-deps-*, and only after the workspace's own crates, the test binaries and the
+  # build of every crate on main (every push and full-gate run for Linux; full-gate runs for macOS and Windows) saves core-deps-*, and only after the workspace's own crates, the test binaries and the
   # build state are removed from it (scripts/ci/prune-core-target.mjs): an entry is the size of the
   # dependencies, one per system, and a pull request reads the main entry without writing one.
   #
   # One build job per system, and test jobs per system that need only that build: the legs of a system start when its own
   # archive is uploaded, not when the slowest system's is (run 44943772315: Linux's archive was ready at 19.5 minutes,
   # Windows' at 27.1, and every leg waited for macOS's at 28.4). The jobs of a kind share their steps (YAML anchors). The
-  # archive is one build of the whole selection on one runner, never one build per leg. A partial selection (a push's or a pull
+  # archive is one build of the whole selection on one runner, never one build per leg. A partial selection (a pull
   # request's crates) is the one `changes` resolved (scripts/ci/core-align.mjs: widened by the workspace crates and features its
   # tree resolves otherwise than the whole build's), the same one core-lint compiles on plain stable. cargo runs as many jobs as the runner has cores (four on the hosted
   # Linux and Windows runners, three on macOS); the `CARGO_BUILD_JOBS: 3` the Rust jobs carried came with the first Unix job
@@ -2422,7 +2423,7 @@ jobs:
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
-      # Only a build of every crate writes the entry: a push's selection compiles the dependencies of its crates alone, and an
+      # Only a build of every crate writes the entry: a partial selection (a pull request) compiles the dependencies of its crates alone, and an
       # entry of those would be an exact hit that every later build compiles the rest after.
       - name: Keep only the third-party dependencies in the cache
         if: runner.environment == 'github-hosted' && github.ref == 'refs/heads/main' && inputs.gate != 'release' && steps.deps.outputs.cache-hit != 'true' && needs.changes.outputs.core_scope == 'all'
@@ -3848,8 +3849,10 @@ jobs:
   # The helper starts every cargo and easyhubd child of these scripts and ends its whole tree, whatever
   # exits first; it has a Windows implementation of its own (a job object), tested on Windows.
   # The lanes of k1-lanes.mjs that stood in for Node suites are tests of the core's crates now and run in core-tests.
-  # The shipped (release) easyhubd is built and booted on a push to main and on a manual run only: a pull request
-  # that changes scripts/rust-core (core_scripts) runs the helper's builds and tests (the pure parts of k1-lanes.mjs are tested here, in the process-tree step; core-tests checks its filters),
+  # The shipped (release) easyhubd is built and booted in a full gate (daily schedule, manual full_gate, or a gate call)
+  # only; a push to main runs the helper and harness suites here (Linux and Windows) and smokes the dev daemon in
+  # `core-real-dev`. A pull request that changes scripts/rust-core (core_scripts) runs the helper's builds and tests
+  # (the pure parts of k1-lanes.mjs are tested here, in the process-tree step; core-tests checks its filters),
   # and one that changes only the core does not run this job at all (easyhubd-build.yml builds the release at a release).
   core-real:
     name: core-real (${{ matrix.os }})
