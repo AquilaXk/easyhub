@@ -201,37 +201,91 @@ enum Axis {
     Y,
 }
 
-/// Builds the output of one axis: `taps` names, for an output index, the input lines it reads and their integer
-/// weights; `finish` turns the weighted sum into the stored value.
-fn map_axis(src: &Plane, axis: Axis, out_len: usize, mut taps: impl FnMut(usize) -> Vec<(usize, i64)>, finish: impl Fn(i64) -> i32) -> Plane {
+/// Flat CSR-style tap table for one resampling axis: avoids per-index `Vec` allocations.
+struct TapTable {
+    offsets: Vec<usize>,
+    entries: Vec<(usize, i32)>,
+}
+
+impl TapTable {
+    fn build(out_len: usize, cap_per_out: usize, mut fill: impl FnMut(usize, &mut Vec<(usize, i32)>)) -> Self {
+        let mut offsets = Vec::with_capacity(out_len + 1);
+        let mut entries = Vec::with_capacity(out_len.saturating_mul(cap_per_out));
+        offsets.push(0);
+        for o in 0..out_len {
+            fill(o, &mut entries);
+            offsets.push(entries.len());
+        }
+        Self { offsets, entries }
+    }
+
+    #[inline(always)]
+    fn of(&self, o: usize) -> &[(usize, i32)] {
+        &self.entries[self.offsets[o]..self.offsets[o + 1]]
+    }
+}
+
+/// Builds the output of one axis using row-major cache-friendly traversal over a flat [`TapTable`].
+fn map_axis(src: &Plane, axis: Axis, out_len: usize, table: &TapTable, finish: impl Fn(i32) -> i32) -> Plane {
     let (width, height) = match axis {
         Axis::X => (out_len, src.height),
         Axis::Y => (src.width, out_len),
     };
     let mut data = vec![0i32; width * height * 4];
-    for o in 0..out_len {
-        let line = taps(o);
-        match axis {
-            Axis::Y => {
-                for x in 0..width {
-                    for c in 0..4 {
-                        let mut sum = 0i64;
-                        for &(k, w) in &line {
-                            sum += w * i64::from(src.data[(k * src.width + x) * 4 + c]);
-                        }
-                        data[(o * width + x) * 4 + c] = finish(sum);
+    match axis {
+        Axis::Y => {
+            let row_stride = width * 4;
+            let mut row_acc = vec![[0i32; 4]; width];
+            for o in 0..out_len {
+                let taps = table.of(o);
+                if let Some((&(k0, w0), rest)) = taps.split_first() {
+                    let src_row = src.data[k0 * row_stride..(k0 + 1) * row_stride].as_chunks::<4>().0;
+                    for (acc, px) in row_acc.iter_mut().zip(src_row) {
+                        acc[0] = w0 * px[0];
+                        acc[1] = w0 * px[1];
+                        acc[2] = w0 * px[2];
+                        acc[3] = w0 * px[3];
                     }
+                    for &(k, w) in rest {
+                        let src_row = src.data[k * row_stride..(k + 1) * row_stride].as_chunks::<4>().0;
+                        for (acc, px) in row_acc.iter_mut().zip(src_row) {
+                            acc[0] += w * px[0];
+                            acc[1] += w * px[1];
+                            acc[2] += w * px[2];
+                            acc[3] += w * px[3];
+                        }
+                    }
+                } else {
+                    row_acc.fill([0; 4]);
+                }
+                let dst_row = data[o * row_stride..(o + 1) * row_stride].as_chunks_mut::<4>().0;
+                for (dst, acc) in dst_row.iter_mut().zip(&row_acc) {
+                    dst[0] = finish(acc[0]);
+                    dst[1] = finish(acc[1]);
+                    dst[2] = finish(acc[2]);
+                    dst[3] = finish(acc[3]);
                 }
             }
-            Axis::X => {
-                for y in 0..height {
-                    for c in 0..4 {
-                        let mut sum = 0i64;
-                        for &(k, w) in &line {
-                            sum += w * i64::from(src.data[(y * src.width + k) * 4 + c]);
-                        }
-                        data[(y * width + o) * 4 + c] = finish(sum);
+        }
+        Axis::X => {
+            let src_stride = src.width * 4;
+            let dst_stride = width * 4;
+            for y in 0..height {
+                let src_row = src.data[y * src_stride..(y + 1) * src_stride].as_chunks::<4>().0;
+                let dst_row = data[y * dst_stride..(y + 1) * dst_stride].as_chunks_mut::<4>().0;
+                for (o, dst) in dst_row.iter_mut().enumerate() {
+                    let mut acc = [0i32; 4];
+                    for &(k, w) in table.of(o) {
+                        let px = src_row[k];
+                        acc[0] += w * px[0];
+                        acc[1] += w * px[1];
+                        acc[2] += w * px[2];
+                        acc[3] += w * px[3];
                     }
+                    dst[0] = finish(acc[0]);
+                    dst[1] = finish(acc[1]);
+                    dst[2] = finish(acc[2]);
+                    dst[3] = finish(acc[3]);
                 }
             }
         }
@@ -243,16 +297,63 @@ fn clip_byte(value: i64) -> i32 {
     value.clamp(0, 255) as i32
 }
 
+#[inline(always)]
+fn clip_byte_i32(value: i32) -> i32 {
+    value.clamp(0, 255)
+}
+
 /// The fraction of a source position, on libvips's grid of 1/64.
 fn phase(fraction: f64) -> f64 {
     (fraction * PHASES + 0.5).floor() / PHASES
 }
 
+// WHY: `255 * 4_000_000 = 1.02e9 < i32::MAX / 2`, guaranteeing `i32` box-shrink sums never overflow.
+const SHRINK_I32_MAX_FACTOR: usize = 4_000_000;
+
 /// libvips's integer shrink: the mean of `factor` neighbours (the last line repeated to fill a short box), rounded.
 fn shrink(src: &Plane, axis: Axis, factor: usize) -> Plane {
     let n = src.len(axis);
     let out = n.div_ceil(factor);
-    map_axis(src, axis, out, |o| (0..factor).map(|i| ((o * factor + i).min(n - 1), 1)).collect(), |sum| ((sum + (factor as i64) / 2) / factor as i64) as i32)
+    let table = TapTable::build(out, factor, |o, entries| {
+        for i in 0..factor {
+            entries.push(((o * factor + i).min(n - 1), 1));
+        }
+    });
+    if factor <= SHRINK_I32_MAX_FACTOR {
+        let factor_i32 = factor as i32;
+        let half = factor_i32 / 2;
+        return map_axis(src, axis, out, &table, |sum| (sum + half) / factor_i32);
+    }
+    // Overflow-safe fallback for extreme 1D shrink factors above `SHRINK_I32_MAX_FACTOR`.
+    let (width, height) = match axis {
+        Axis::X => (out, src.height),
+        Axis::Y => (src.width, out),
+    };
+    let mut data = vec![0i32; width * height * 4];
+    let factor_i64 = factor as i64;
+    let half = factor_i64 / 2;
+    for o in 0..out {
+        let taps = table.of(o);
+        match axis {
+            Axis::Y => {
+                for x in 0..width {
+                    for c in 0..4 {
+                        let sum: i64 = taps.iter().map(|&(k, _)| i64::from(src.data[(k * src.width + x) * 4 + c])).sum();
+                        data[(o * width + x) * 4 + c] = ((sum + half) / factor_i64) as i32;
+                    }
+                }
+            }
+            Axis::X => {
+                for y in 0..height {
+                    for c in 0..4 {
+                        let sum: i64 = taps.iter().map(|&(k, _)| i64::from(src.data[(y * src.width + k) * 4 + c])).sum();
+                        data[(y * width + o) * 4 + c] = ((sum + half) / factor_i64) as i32;
+                    }
+                }
+            }
+        }
+    }
+    Plane { width, height, data }
 }
 
 /// libvips's reduce of one axis by `shrink` (at least 1) with `kernel`: the source position of an output sample is
@@ -263,28 +364,33 @@ fn reduce(src: &Plane, axis: Axis, out_len: usize, shrink: f64, kernel: Kernel) 
     let offset = (n as f64 - out_len as f64 * shrink) / 2.0;
     let last = n as i64 - 1;
     let scale = (1i64 << WEIGHT_BITS) as f64;
-    map_axis(
-        src,
-        axis,
-        out_len,
-        |o| {
-            if kernel == Kernel::Nearest {
-                // The nearest kernel takes the sample the output centre falls in.
-                let at = ((o as f64 + 0.5) * shrink + offset).floor() as i64;
-                return vec![(at.clamp(0, last) as usize, 1i64 << WEIGHT_BITS)];
-            }
-            let position = (o as f64 + 0.5) * shrink - 0.5 + offset;
-            let base = position.floor();
-            let fraction = phase(position - base);
-            let reach = kernel.support() * shrink;
-            let first = (fraction - reach).ceil() as i64;
-            let end = (fraction + reach).floor() as i64;
-            let weights: Vec<(i64, f64)> = (first..=end).map(|k| (k, kernel.weight((k as f64 - fraction) / shrink))).collect();
-            let sum: f64 = weights.iter().map(|(_, w)| w).sum();
-            weights.into_iter().map(|(k, w)| (((base as i64 + k).clamp(0, last)) as usize, (w / sum * scale).trunc() as i64)).collect()
-        },
-        |sum| clip_byte((sum + (1i64 << (WEIGHT_BITS - 1))) >> WEIGHT_BITS),
-    )
+    let reach = kernel.support() * shrink;
+    let cap_per_out = if kernel == Kernel::Nearest { 1 } else { (2.0 * reach).ceil() as usize + 2 };
+    let mut weights: Vec<(i64, f64)> = Vec::with_capacity(cap_per_out);
+    let table = TapTable::build(out_len, cap_per_out, |o, entries| {
+        if kernel == Kernel::Nearest {
+            // The nearest kernel takes the sample the output centre falls in.
+            let at = ((o as f64 + 0.5) * shrink + offset).floor() as i64;
+            entries.push((at.clamp(0, last) as usize, 1i32 << WEIGHT_BITS));
+            return;
+        }
+        let position = (o as f64 + 0.5) * shrink - 0.5 + offset;
+        let base = position.floor();
+        let fraction = phase(position - base);
+        let first = (fraction - reach).ceil() as i64;
+        let end = (fraction + reach).floor() as i64;
+        weights.clear();
+        let mut sum = 0.0;
+        for k in first..=end {
+            let w = kernel.weight((k as f64 - fraction) / shrink);
+            weights.push((k, w));
+            sum += w;
+        }
+        for &(k, w) in &weights {
+            entries.push((((base as i64 + k).clamp(0, last)) as usize, (w / sum * scale).trunc() as i32));
+        }
+    });
+    map_axis(src, axis, out_len, &table, |sum| clip_byte_i32((sum + (1i32 << (WEIGHT_BITS - 1))) >> WEIGHT_BITS))
 }
 
 /// Where libvips's affine reads for output sample `o` when it enlarges by 1 / `inverse`: the x positions are a running
@@ -309,7 +415,10 @@ fn enlarge_positions(len: usize, inverse: f64, axis: Axis) -> Vec<f64> {
 fn enlarge_nearest(src: &Plane, axis: Axis, out_len: usize, inverse: f64) -> Plane {
     let last = src.len(axis) as i64 - 1;
     let positions = enlarge_positions(out_len, inverse, axis);
-    map_axis(src, axis, out_len, |o| vec![(positions[o].floor().clamp(0.0, last as f64) as usize, 1)], |sum| sum as i32)
+    let table = TapTable::build(out_len, 1, |o, entries| {
+        entries.push((positions[o].floor().clamp(0.0, last as f64) as usize, 1));
+    });
+    map_axis(src, axis, out_len, &table, |sum| sum)
 }
 
 /// The enlarging pass of one axis with libvips's bicubic (Catmull-Rom) interpolator; an intermediate may overshoot,
@@ -318,18 +427,15 @@ fn enlarge_cubic(src: &Plane, axis: Axis, out_len: usize, inverse: f64) -> Plane
     let last = src.len(axis) as i64 - 1;
     let positions = enlarge_positions(out_len, inverse, axis);
     let scale = (1i64 << WEIGHT_BITS) as f64;
-    map_axis(
-        src,
-        axis,
-        out_len,
-        |o| {
-            let position = positions[o] - 0.5;
-            let base = position.floor();
-            let fraction = phase(position - base);
-            (-1..=2i64).map(|t| (((base as i64 + t).clamp(0, last)) as usize, (Kernel::Cubic.weight(t as f64 - fraction) * scale).trunc() as i64)).collect()
-        },
-        |sum| ((sum + (1i64 << (WEIGHT_BITS - 1))) >> WEIGHT_BITS) as i32,
-    )
+    let table = TapTable::build(out_len, 4, |o, entries| {
+        let position = positions[o] - 0.5;
+        let base = position.floor();
+        let fraction = phase(position - base);
+        for t in -1..=2i64 {
+            entries.push((((base as i64 + t).clamp(0, last)) as usize, (Kernel::Cubic.weight(t as f64 - fraction) * scale).trunc() as i32));
+        }
+    });
+    map_axis(src, axis, out_len, &table, |sum| (sum + (1i32 << (WEIGHT_BITS - 1))) >> WEIGHT_BITS)
 }
 
 /// The enlarging pass with libvips's bilinear interpolator: both axes at once, the fractions in 12 bits, one rounding.
@@ -423,38 +529,65 @@ fn resample(image: &Image, width: u32, height: u32, x_factor: f64, y_factor: f64
     Image::from_rgba(width, height, colour_channels(image.channels()), unpremultiplied_bytes(&plane, alpha))
 }
 
+// WHY: 256-entry exact `i / 255.0` LUT eliminates per-pixel float division in premultiplication with zero ULP drift.
+static U8_TO_F32: [f32; 256] = {
+    let mut lut = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        lut[i] = i as f32 / 255.0;
+        i += 1;
+    }
+    lut
+};
+
+// WHY: 256-entry exact `255.0 / i` LUT (0.0 at 0) eliminates per-pixel float division in unpremultiplication with zero ULP drift.
+static INV_ALPHA_F32: [f32; 256] = {
+    let mut lut = [0.0f32; 256];
+    let mut i = 1;
+    while i < 256 {
+        lut[i] = 255.0f32 / i as f32;
+        i += 1;
+    }
+    lut
+};
+
 fn premultiplied_plane(image: &Image) -> Plane {
     let alpha = image.has_alpha();
-    let mut plane = Plane { width: image.width() as usize, height: image.height() as usize, data: Vec::with_capacity(image.rgba().len()) };
-    for pixel in image.rgba().chunks_exact(4) {
-        if alpha {
-            let factor = f32::from(pixel[3]) / 255.0;
-            plane.data.extend_from_slice(&[
+    let mut data = Vec::with_capacity(image.rgba().len());
+    if alpha {
+        for pixel in image.rgba().as_chunks::<4>().0 {
+            let factor = U8_TO_F32[usize::from(pixel[3])];
+            data.extend_from_slice(&[
                 (f32::from(pixel[0]) * factor) as i32,
                 (f32::from(pixel[1]) * factor) as i32,
                 (f32::from(pixel[2]) * factor) as i32,
                 i32::from(pixel[3]),
             ]);
-        } else {
-            plane.data.extend(pixel.iter().map(|b| i32::from(*b)));
+        }
+    } else {
+        for &byte in image.rgba() {
+            data.push(i32::from(byte));
         }
     }
-    plane
+    Plane { width: image.width() as usize, height: image.height() as usize, data }
 }
 
 fn unpremultiplied_bytes(plane: &Plane, alpha: bool) -> Vec<u8> {
     let mut data = Vec::with_capacity(plane.data.len());
-    for pixel in plane.data.chunks_exact(4) {
-        let alpha_value = pixel[3].clamp(0, 255);
-        if alpha {
-            let gain = if alpha_value > 0 { 255.0f32 / alpha_value as f32 } else { 0.0 };
-            for c in &pixel[..3] {
-                data.push(((*c).clamp(0, 255) as f32 * gain).clamp(0.0, 255.0) as u8);
-            }
-            data.push(alpha_value as u8);
-        } else {
-            data.extend(pixel[..3].iter().map(|c| (*c).clamp(0, 255) as u8));
-            data.push(255);
+    if alpha {
+        for pixel in plane.data.as_chunks::<4>().0 {
+            let alpha_value = pixel[3].clamp(0, 255) as usize;
+            let gain = INV_ALPHA_F32[alpha_value];
+            data.extend_from_slice(&[
+                (pixel[0].clamp(0, 255) as f32 * gain).clamp(0.0, 255.0) as u8,
+                (pixel[1].clamp(0, 255) as f32 * gain).clamp(0.0, 255.0) as u8,
+                (pixel[2].clamp(0, 255) as f32 * gain).clamp(0.0, 255.0) as u8,
+                alpha_value as u8,
+            ]);
+        }
+    } else {
+        for pixel in plane.data.as_chunks::<4>().0 {
+            data.extend_from_slice(&[pixel[0].clamp(0, 255) as u8, pixel[1].clamp(0, 255) as u8, pixel[2].clamp(0, 255) as u8, 255]);
         }
     }
     data
@@ -953,5 +1086,87 @@ mod tests {
         let image = Image::from_raw(8, 6, 4, &bytes).unwrap();
         let cut = trim(&image, 0.0).unwrap();
         assert_eq!((cut.left, cut.top, cut.image.width(), cut.image.height()), (3, 2, 3, 3));
+    }
+
+    #[test]
+    fn row_major_map_axis_and_alpha_luts_match_scalar_i64_reference_bit_for_bit() {
+        fn ref_map_axis(src: &Plane, axis: Axis, out_len: usize, table: &TapTable, finish: impl Fn(i64) -> i32) -> Plane {
+            let (width, height) = match axis {
+                Axis::X => (out_len, src.height),
+                Axis::Y => (src.width, out_len),
+            };
+            let mut data = vec![0i32; width * height * 4];
+            for o in 0..out_len {
+                for &(k, w) in table.of(o) {
+                    let _ = (k, w);
+                }
+                match axis {
+                    Axis::Y => {
+                        for x in 0..width {
+                            for c in 0..4 {
+                                let sum: i64 = table.of(o).iter().map(|&(k, w)| i64::from(w) * i64::from(src.data[(k * src.width + x) * 4 + c])).sum();
+                                data[(o * width + x) * 4 + c] = finish(sum);
+                            }
+                        }
+                    }
+                    Axis::X => {
+                        for y in 0..height {
+                            for c in 0..4 {
+                                let sum: i64 = table.of(o).iter().map(|&(k, w)| i64::from(w) * i64::from(src.data[(y * src.width + k) * 4 + c])).sum();
+                                data[(y * width + o) * 4 + c] = finish(sum);
+                            }
+                        }
+                    }
+                }
+            }
+            Plane { width, height, data }
+        }
+
+        // Verify exact bit-identity of both alpha LUTs across all 256 values.
+        for a in 0..=255u8 {
+            assert_eq!(U8_TO_F32[usize::from(a)].to_bits(), (f32::from(a) / 255.0).to_bits(), "U8_TO_F32[{a}]");
+            let expected_inv = if a > 0 { 255.0f32 / f32::from(a) } else { 0.0 };
+            assert_eq!(INV_ALPHA_F32[usize::from(a)].to_bits(), expected_inv.to_bits(), "INV_ALPHA_F32[{a}]");
+        }
+
+        // Verify map_axis bit-exact parity on both axes with negative + positive 12-bit weights (Lanczos/cubic overshoot).
+        let (w, h) = (19usize, 13usize);
+        let mut raw = Vec::with_capacity(w * h * 4);
+        let mut seed = 0x9E37_79B9u32;
+        for _ in 0..(w * h * 4) {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            raw.push((seed >> 24) as i32 - 30);
+        }
+        let src = Plane { width: w, height: h, data: raw };
+        for (axis, out_len) in [(Axis::X, 11usize), (Axis::Y, 7usize), (Axis::X, 29usize), (Axis::Y, 21usize)] {
+            let src_len = src.len(axis);
+            let table = TapTable::build(out_len, 6, |o, entries| {
+                for t in -2..=3i64 {
+                    let k = (o as i64 + t).clamp(0, src_len as i64 - 1) as usize;
+                    let w = match t {
+                        -2 | 3 => -312,
+                        -1 | 2 => 812,
+                        _ => 1548,
+                    };
+                    entries.push((k, w));
+                }
+            });
+            let got = map_axis(&src, axis, out_len, &table, |s| clip_byte_i32((s + (1 << (WEIGHT_BITS - 1))) >> WEIGHT_BITS));
+            let want = ref_map_axis(&src, axis, out_len, &table, |s| clip_byte((s + (1i64 << (WEIGHT_BITS - 1))) >> WEIGHT_BITS));
+            assert_eq!((got.width, got.height, got.data), (want.width, want.height, want.data));
+        }
+
+        // Verify edge dimensions (1x1, odd sizes) across all kernels with alpha.
+        let mut rgba = Vec::with_capacity(17 * 11 * 4);
+        for i in 0..(17 * 11) {
+            rgba.extend_from_slice(&[((i * 13) % 256) as u8, ((i * 29) % 256) as u8, ((i * 47) % 256) as u8, if i % 5 == 0 { 0 } else { (i % 256) as u8 }]);
+        }
+        let img = Image::from_raw(17, 11, 4, &rgba).unwrap();
+        for kernel in [Kernel::Nearest, Kernel::Linear, Kernel::Cubic, Kernel::Mitchell, Kernel::Lanczos2, Kernel::Lanczos3] {
+            for (ow, oh) in [(1, 1), (5, 3), (33, 21)] {
+                let out = resize_exact(&img, ow, oh, kernel);
+                assert_eq!((out.width(), out.height(), out.channels()), (ow, oh, 4));
+            }
+        }
     }
 }
