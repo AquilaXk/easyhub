@@ -5151,6 +5151,22 @@ fn history_and_rewind_amend_subqueries_seek_amends_target_index() {
         );
         assert!(plan.iter().all(|step| !step.starts_with("SCAN") && !step.contains("TEMP B-TREE")), "{name}: {plan:?}");
     }
+    // Runtime check on REWIND_AMEND_FALLBACK_SQL: rewinding past the newest amend falls back
+    // `history.amend_ordinal` to the newest surviving amend, and to NULL when all amends are superseded.
+    conn.execute_batch(
+        "INSERT INTO history (session, ordinal, iid, turn, form, model, visible, file_no, frame_offset, frame_len, amend_ordinal, superseded_rev)
+         VALUES ('s', 1, 'i1', NULL, 0, 1, 1, 0, 0, 10, 8, NULL);
+         INSERT INTO amends (session, ordinal, target_ordinal, file_no, frame_offset, frame_len, superseded_rev)
+         VALUES ('s', 4, 1, 0, 10, 10, NULL), ('s', 8, 1, 0, 20, 10, 9);",
+    )
+    .unwrap();
+    conn.execute(crate::sqlite::REWIND_AMEND_FALLBACK_SQL, rusqlite::params!["s", 6_i64, 10_i64]).unwrap();
+    let fallback: Option<i64> = conn.query_row("SELECT amend_ordinal FROM history WHERE session = 's' AND ordinal = 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(fallback, Some(4), "rewind fallback must select the newest surviving amend");
+    conn.execute("UPDATE amends SET superseded_rev = 10 WHERE session = 's' AND ordinal = 4", []).unwrap();
+    conn.execute(crate::sqlite::REWIND_AMEND_FALLBACK_SQL, rusqlite::params!["s", 2_i64, 10_i64]).unwrap();
+    let cleared: Option<i64> = conn.query_row("SELECT amend_ordinal FROM history WHERE session = 's' AND ordinal = 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(cleared, None, "rewind fallback must clear amend_ordinal when no live amend remains");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5203,6 +5219,14 @@ fn cursor_pagination_queries_push_activity_bound_into_btree_seek() {
         assert!(plan.iter().any(|step| step.contains(index) && step.contains("activity<")), "{name} must seek {index} by activity bound: {plan:?}");
         assert!(plan.iter().all(|step| !step.starts_with("SCAN") && !step.contains("TEMP B-TREE")), "{name}: {plan:?}");
     }
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {}", crate::sqlite::SEARCH_SHORT_ARCHIVED_SQL)).unwrap();
+    let args: Vec<rusqlite::types::Value> = (0..stmt.parameter_count()).map(|_| rusqlite::types::Value::Integer(1)).collect();
+    let plan: Vec<String> = stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3)).unwrap().collect::<Result<_, _>>().unwrap();
+    assert!(
+        plan.iter().any(|step| step.contains("sessions_search_order") && step.contains("archived=?")),
+        "SEARCH_SHORT_ARCHIVED_SQL must seek sessions_search_order by archived=?: {plan:?}"
+    );
+    assert!(plan.iter().all(|step| !step.starts_with("SCAN") && !step.contains("TEMP B-TREE")), "SEARCH_SHORT_ARCHIVED_SQL: {plan:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5297,6 +5321,52 @@ async fn cursor_pagination_handles_activity_ties_archived_boundary_and_constant_
     let archived_start = seen_search.iter().position(|(_, a)| *a).unwrap();
     assert_eq!(archived_start, 400);
     assert!(seen_search[archived_start..].iter().all(|(_, a)| *a), "archived rows must all follow unarchived rows");
+
+    // 3b. Exact unarchived-tail boundary: cursor on the last unarchived row returns archived rows directly.
+    let (last_unarchived_id, _) = &seen_search[archived_start - 1];
+    let exact_boundary_cursor = crate::sqlite::SearchCursor {
+        archived: false,
+        activity: 20.0, // sess_0001 is the oldest unarchived row (i=1, activity=20)
+        id_key: crate::schema::sql::session_id_key(last_unarchived_id),
+    };
+    let boundary_page = env.store.search("ab", 10, Some(exact_boundary_cursor.clone())).await.unwrap();
+    let boundary_ids: Vec<String> =
+        boundary_page.iter().map(|raw| serde_json::from_str::<serde_json::Value>(raw).unwrap()["id"].as_str().unwrap().to_owned()).collect();
+    let expected_first_archived: Vec<String> = seen_search[archived_start..archived_start + 10].iter().map(|(id, _)| id.clone()).collect();
+    assert_eq!(boundary_ids, expected_first_archived, "cursor at exact end of unarchived rows must start at first archived row");
+
+    // 3c. Trigram search ("item", len >= 3) paginates identically across ties and archived boundary.
+    let mut seen_trigram = Vec::new();
+    let mut tc = None;
+    loop {
+        let page = env.store.search("item", 120, tc).await.unwrap();
+        if page.is_empty() {
+            break;
+        }
+        for raw in &page {
+            let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let id = v["id"].as_str().unwrap().to_owned();
+            let is_archived = archived_ids.contains(&id);
+            seen_trigram.push((id, is_archived));
+        }
+        if page.len() < 120 {
+            break;
+        }
+        let last: serde_json::Value = serde_json::from_str(page.last().unwrap()).unwrap();
+        let last_id = last["id"].as_str().unwrap();
+        tc = Some(crate::sqlite::SearchCursor {
+            archived: archived_ids.contains(last_id),
+            activity: last["updatedAt"].as_f64().unwrap_or(0.0),
+            id_key: crate::schema::sql::session_id_key(last_id),
+        });
+    }
+    assert_eq!(seen_trigram, seen_search, "trigram search cursor pagination must match short search order");
+
+    // 3d. limit == 0 returns empty across empty, short, and trigram queries (including cursor forms).
+    assert!(env.store.search("", 0, None).await.unwrap().is_empty());
+    assert!(env.store.search("ab", 0, Some(exact_boundary_cursor.clone())).await.unwrap().is_empty());
+    assert!(env.store.search("item", 0, Some(exact_boundary_cursor)).await.unwrap().is_empty());
+
     // Empty query with an unarchived cursor returns remaining recent unarchived rows; with an archived cursor returns empty.
     let empty_first = env.store.search("", 4, None).await.unwrap();
     assert_eq!(empty_first.len(), 4);
@@ -5319,23 +5389,81 @@ async fn cursor_pagination_handles_activity_ties_archived_boundary_and_constant_
     assert!(!empty_second.iter().any(|r| empty_first.contains(r)), "second empty-query page must not repeat rows");
     assert!(env.store.search("", 10, Some(crate::sqlite::SearchCursor { archived: true, activity: 999999.0, id_key: vec![] })).await.unwrap().is_empty());
 
-    // 4. Deep cursor seek costs O(page) VM steps, not O(offset) — compare page at rank 5 vs rank 550.
+    // 4. Deep cursor seek costs O(page) VM steps, not O(offset) — verify across SCAN_AFTER_SQL,
+    // LIST_AFTER_SQL, SEARCH_EMPTY_AFTER_SQL, and SEARCH_SHORT_AFTER_PARTITION_SQL.
     let conn = rusqlite::Connection::open(env.data.join(INDEX_FILE)).unwrap();
-    let measure_cursor = |activity: f64, id: &str| -> u64 {
-        let l = [LineageLevel { session: "cursor_bench".into(), end: None }];
+    let l = [LineageLevel { session: "cursor_bench".into(), end: None }];
+    let measure = |run: &dyn Fn(&rusqlite::Connection) -> usize| -> u64 {
         crate::read_count::take_steps("cursor_bench");
-        let n = crate::sqlite::counted(&conn, &l, |c| {
-            c.prepare_cached(crate::sqlite::lead::SCAN_AFTER_SQL)
-                .unwrap()
-                .query_map(rusqlite::params![activity, id, 25_i64], |r| r.get::<_, String>(2))
-                .unwrap()
-                .count()
-        });
+        let n = crate::sqlite::counted(&conn, &l, run);
         assert_eq!(n, 25);
         crate::read_count::take_steps("cursor_bench")
     };
-    let near_top = measure_cursor(5950.0, "sess_0595");
-    let near_bottom = measure_cursor(450.0, "sess_0045");
-    let ratio = near_bottom as f64 / near_top.max(1) as f64;
-    assert!(ratio < 1.5, "deep cursor page scanned earlier rows: top={near_top} steps, bottom={near_bottom} steps (ratio={ratio:.2}x)");
+    let top_scan = measure(&|c| {
+        c.prepare_cached(crate::sqlite::lead::SCAN_AFTER_SQL)
+            .unwrap()
+            .query_map(rusqlite::params![5950.0, "sess_0595", 25_i64], |r| r.get::<_, String>(2))
+            .unwrap()
+            .count()
+    });
+    let bot_scan = measure(&|c| {
+        c.prepare_cached(crate::sqlite::lead::SCAN_AFTER_SQL)
+            .unwrap()
+            .query_map(rusqlite::params![450.0, "sess_0045", 25_i64], |r| r.get::<_, String>(2))
+            .unwrap()
+            .count()
+    });
+    let top_list = measure(&|c| {
+        c.prepare_cached(crate::sqlite::listing::LIST_AFTER_SQL)
+            .unwrap()
+            .query_map(rusqlite::params![true, 5950.0, "sess_0595", 25_i64], |r| r.get::<_, String>(0))
+            .unwrap()
+            .count()
+    });
+    let bot_list = measure(&|c| {
+        c.prepare_cached(crate::sqlite::listing::LIST_AFTER_SQL)
+            .unwrap()
+            .query_map(rusqlite::params![true, 450.0, "sess_0045", 25_i64], |r| r.get::<_, String>(0))
+            .unwrap()
+            .count()
+    });
+    let top_key = crate::schema::sql::session_id_key("sess_0595");
+    let bot_key = crate::schema::sql::session_id_key("sess_0045");
+    let top_empty = measure(&|c| {
+        c.prepare_cached(crate::sqlite::SEARCH_EMPTY_AFTER_SQL)
+            .unwrap()
+            .query_map(rusqlite::params![25_i64, 5950.0, top_key.as_slice()], |r| r.get::<_, String>(0))
+            .unwrap()
+            .count()
+    });
+    let bot_empty = measure(&|c| {
+        c.prepare_cached(crate::sqlite::SEARCH_EMPTY_AFTER_SQL)
+            .unwrap()
+            .query_map(rusqlite::params![25_i64, 450.0, bot_key.as_slice()], |r| r.get::<_, String>(0))
+            .unwrap()
+            .count()
+    });
+    let top_short = measure(&|c| {
+        c.prepare_cached(crate::sqlite::SEARCH_SHORT_AFTER_PARTITION_SQL)
+            .unwrap()
+            .query_map(rusqlite::params!["ab", 25_i64, false, 5950.0, top_key.as_slice()], |r| r.get::<_, String>(0))
+            .unwrap()
+            .count()
+    });
+    let bot_short = measure(&|c| {
+        c.prepare_cached(crate::sqlite::SEARCH_SHORT_AFTER_PARTITION_SQL)
+            .unwrap()
+            .query_map(rusqlite::params!["ab", 25_i64, false, 450.0, bot_key.as_slice()], |r| r.get::<_, String>(0))
+            .unwrap()
+            .count()
+    });
+    for (name, top, bot) in [
+        ("SCAN_AFTER_SQL", top_scan, bot_scan),
+        ("LIST_AFTER_SQL", top_list, bot_list),
+        ("SEARCH_EMPTY_AFTER_SQL", top_empty, bot_empty),
+        ("SEARCH_SHORT_AFTER_PARTITION_SQL", top_short, bot_short),
+    ] {
+        let ratio = bot as f64 / top.max(1) as f64;
+        assert!(ratio < 1.5, "{name} deep cursor scanned earlier rows: top={top} steps, bottom={bot} steps (ratio={ratio:.2}x)");
+    }
 }

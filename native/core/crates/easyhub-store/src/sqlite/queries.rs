@@ -232,11 +232,15 @@ pub(crate) const SEARCH_TRIGRAM_AFTER_SQL: &str = "SELECT s.summary, 0 FROM sess
      ORDER BY s.archived, s.activity DESC, s.id_key LIMIT ?2";
 
 pub(crate) fn search_on(c: &Connection, query: &str, limit: usize, after: Option<&SearchCursor>) -> Result<Vec<String>, DbError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let needle = fold(query.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{FEFF}'));
     let map = |r: &rusqlite::Row<'_>| {
         let summary: String = r.get(0)?;
         Ok(if r.get::<_, bool>(1)? { withheld::blank_summary(&summary) } else { summary })
     };
+    let cap_all = i64::try_from(limit).unwrap_or(i64::MAX);
     match needle.chars().count() {
         0 => {
             let cap = limit.min(RECENT_SESSION_ROWS) as i64;
@@ -249,10 +253,10 @@ pub(crate) fn search_on(c: &Connection, query: &str, limit: usize, after: Option
             }
         }
         1 | 2 => match after {
-            None => Ok(c.prepare_cached(SEARCH_SHORT_FIRST_SQL)?.query_map(params![needle, limit as i64], map)?.collect::<Result<_, _>>()?),
+            None => Ok(c.prepare_cached(SEARCH_SHORT_FIRST_SQL)?.query_map(params![needle, cap_all], map)?.collect::<Result<_, _>>()?),
             Some(a) if a.archived => Ok(c
                 .prepare_cached(SEARCH_SHORT_AFTER_PARTITION_SQL)?
-                .query_map(params![needle, limit as i64, true, a.activity, a.id_key.as_slice()], map)?
+                .query_map(params![needle, cap_all, true, a.activity, a.id_key.as_slice()], map)?
                 .collect::<Result<_, _>>()?),
             Some(a) => {
                 // One read snapshot across the unarchived tail and archived head so no session is
@@ -261,10 +265,10 @@ pub(crate) fn search_on(c: &Connection, query: &str, limit: usize, after: Option
                 let tx: &Connection = own.as_deref().unwrap_or(c);
                 let mut rows: Vec<String> = tx
                     .prepare_cached(SEARCH_SHORT_AFTER_PARTITION_SQL)?
-                    .query_map(params![&needle, limit as i64, false, a.activity, a.id_key.as_slice()], map)?
+                    .query_map(params![&needle, cap_all, false, a.activity, a.id_key.as_slice()], map)?
                     .collect::<Result<_, _>>()?;
                 if rows.len() < limit {
-                    let rem = (limit - rows.len()) as i64;
+                    let rem = i64::try_from(limit - rows.len()).unwrap_or(i64::MAX);
                     rows.extend(tx.prepare_cached(SEARCH_SHORT_ARCHIVED_SQL)?.query_map(params![&needle, rem], map)?.collect::<Result<Vec<_>, _>>()?);
                 }
                 Ok(rows)
@@ -273,10 +277,10 @@ pub(crate) fn search_on(c: &Connection, query: &str, limit: usize, after: Option
         _ => {
             let arg = format!("\"{}\"", needle.replace('"', "\"\""));
             match after {
-                None => Ok(c.prepare_cached(SEARCH_TRIGRAM_FIRST_SQL)?.query_map(params![arg, limit as i64], map)?.collect::<Result<_, _>>()?),
+                None => Ok(c.prepare_cached(SEARCH_TRIGRAM_FIRST_SQL)?.query_map(params![arg, cap_all], map)?.collect::<Result<_, _>>()?),
                 Some(a) => Ok(c
                     .prepare_cached(SEARCH_TRIGRAM_AFTER_SQL)?
-                    .query_map(params![arg, limit as i64, a.archived, a.activity, a.id_key.as_slice()], map)?
+                    .query_map(params![arg, cap_all, a.archived, a.activity, a.id_key.as_slice()], map)?
                     .collect::<Result<_, _>>()?),
             }
         }

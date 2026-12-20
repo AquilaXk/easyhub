@@ -113,21 +113,73 @@ fn purge_size(chunk: usize) {
 fn every_purge_statement_is_index_backed_with_no_table_scan() {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(INDEX_DDL).unwrap();
-    let check = |label: &str, sql: &str| {
+    let explain = |sql: &str| -> Vec<String> {
         let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         let args: Vec<rusqlite::types::Value> = (0..stmt.parameter_count()).map(|_| rusqlite::types::Value::Integer(1)).collect();
-        let plan: Vec<String> = stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3)).unwrap().collect::<Result<_, _>>().unwrap();
+        stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3)).unwrap().collect::<Result<_, _>>().unwrap()
+    };
+    let check = |label: &str, sql: &str, must_contain: &[&str]| {
+        let plan = explain(sql);
         assert!(plan.iter().all(|step| !step.starts_with("SCAN") && !step.contains("TEMP B-TREE")), "{label} must not full-scan or temp-sort: {plan:?}");
-        assert!(plan.iter().any(|step| step.contains("SEARCH") && step.contains("session=?")), "{label} must seek by session: {plan:?}");
+        assert!(
+            plan.iter().any(|step| step.contains("SEARCH") && must_contain.iter().all(|needle| step.contains(needle))),
+            "{label} must seek by {must_contain:?}: {plan:?}"
+        );
     };
     for entry in PURGE_TABLES {
         match entry.delete {
-            PurgeDelete::SessionOnly(sql) | PurgeDelete::SessionAndOne(sql) => check(entry.table, sql),
-            PurgeDelete::CompositeTwo { select, delete } | PurgeDelete::CompositeThree { select, delete } => {
-                check(&format!("{} select", entry.table), select);
-                check(&format!("{} delete", entry.table), delete);
+            PurgeDelete::SessionOnly(sql) | PurgeDelete::SessionAndOne(sql) => check(entry.table, sql, &["session=?"]),
+            PurgeDelete::CompositeTwo { select, delete } => {
+                check(&format!("{} select", entry.table), select, &["session=?"]);
+                check(&format!("{} delete", entry.table), delete, &["USING PRIMARY KEY", "session=?", "alias=?", "ordinal=?"]);
+            }
+            PurgeDelete::CompositeThree { select, delete } => {
+                check(&format!("{} select", entry.table), select, &["session=?"]);
+                let key_needles: &[&str] = match entry.table {
+                    "compaction_dropped" => &["USING PRIMARY KEY", "session=?", "kind=?", "id=?", "ordinal=?"],
+                    "message_rows" => &["USING PRIMARY KEY", "session=?", "ordinal=?", "idx=?", "ver=?"],
+                    other => panic!("unexpected CompositeThree table: {other}"),
+                };
+                check(&format!("{} delete", entry.table), delete, key_needles);
             }
         }
+    }
+}
+
+#[test]
+fn purge_slice_handles_zero_and_unit_budgets_across_all_delete_shapes() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(INDEX_DDL).unwrap();
+    conn.execute_batch(
+        "INSERT INTO sessions (id, dirty, status, deleted, log_id, newest_file_no, projected_file_no,
+             projected_offset, projected_ordinal, history_rev, row_count, visible_count, activity,
+             closed, archived, id_key, title_fold, id_fold, summary)
+         VALUES ('t', 0, 'ok', 1, '', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, x'74', '', 't', '{}');
+         INSERT INTO offload_refs (source, session) VALUES ('s1', 't');
+         INSERT INTO offload_known (session, ordinal, rules) VALUES ('t', 1, 1);
+         INSERT INTO offload_marks (session, source, boot) VALUES ('t', 's1', 'b1');
+         INSERT INTO history_alias (session, alias, ordinal) VALUES ('t', 'a1', 1);
+         INSERT INTO compaction_dropped (session, kind, id, ordinal) VALUES ('t', 0, 'd1', 1);
+         INSERT INTO message_rows (session, ordinal, idx, ver, file_no, frame_offset, frame_len, iid, counted, real, incoming, place, preview, line, routine, live, superseded_rev)
+         VALUES ('t', 1, 0, 1, 0, 0, 10, 'i1', 1, 1, 0, 1, '', '', 'null', 1, NULL);
+         INSERT INTO fork_edges (base, child) VALUES ('base', 't');",
+    )
+    .unwrap();
+    assert_eq!(rows_of(&conn, "t"), 8);
+
+    // Budget 0 deletes nothing and reports not done.
+    let tx = conn.transaction().unwrap();
+    assert!(!purge_slice(&tx, "t", false, 0).unwrap());
+    tx.commit().unwrap();
+    assert_eq!(rows_of(&conn, "t"), 8);
+
+    // Budget 1 removes exactly one row per slice across all 4 PurgeDelete shapes, fork_edges, and sessions.
+    for remaining in (1..=8).rev() {
+        let tx = conn.transaction().unwrap();
+        let done = purge_slice(&tx, "t", false, 1).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(rows_of(&conn, "t"), remaining - 1);
+        assert_eq!(done, remaining == 1);
     }
 }
 

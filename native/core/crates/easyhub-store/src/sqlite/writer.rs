@@ -433,12 +433,13 @@ pub(super) fn purge_slice(tx: &Transaction<'_>, session: &str, keep_edge: bool, 
         return Ok(false);
     }
     for entry in PURGE_TABLES {
+        let limit = i64::try_from(budget).unwrap_or(i64::MAX);
         let deleted = match entry.delete {
             PurgeDelete::SessionOnly(sql) => tx.prepare_cached(sql)?.execute([session])?,
-            PurgeDelete::SessionAndOne(sql) => tx.prepare_cached(sql)?.execute(params![session, budget as i64])?,
+            PurgeDelete::SessionAndOne(sql) => tx.prepare_cached(sql)?.execute(params![session, limit])?,
             PurgeDelete::CompositeTwo { select, delete } => {
                 let keys: Vec<(rusqlite::types::Value, rusqlite::types::Value)> =
-                    tx.prepare_cached(select)?.query_map(params![session, budget as i64], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+                    tx.prepare_cached(select)?.query_map(params![session, limit], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
                 let mut del = tx.prepare_cached(delete)?;
                 let mut removed = 0;
                 for (k1, k2) in keys {
@@ -447,10 +448,8 @@ pub(super) fn purge_slice(tx: &Transaction<'_>, session: &str, keep_edge: bool, 
                 removed
             }
             PurgeDelete::CompositeThree { select, delete } => {
-                let keys: Vec<(rusqlite::types::Value, rusqlite::types::Value, rusqlite::types::Value)> = tx
-                    .prepare_cached(select)?
-                    .query_map(params![session, budget as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                    .collect::<Result<_, _>>()?;
+                let keys: Vec<(rusqlite::types::Value, rusqlite::types::Value, rusqlite::types::Value)> =
+                    tx.prepare_cached(select)?.query_map(params![session, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
                 let mut del = tx.prepare_cached(delete)?;
                 let mut removed = 0;
                 for (k1, k2, k3) in keys {
