@@ -3,7 +3,7 @@
 // runs nothing), with its temp root pointed at a private directory.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { copyFile, mkdir, mkdtemp, readdir, rm, utimes, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -81,9 +81,11 @@ function runGate(root, tempRoot) {
       windowsHide: true,
     });
     let stdout = '';
+    let stderr = '';
     child.stdout.on('data', (chunk) => (stdout += chunk));
+    child.stderr.on('data', (chunk) => (stderr += chunk));
     child.on('error', reject);
-    child.on('close', (code) => resolve({ code, stdout }));
+    child.on('close', (code) => resolve({ code, stdout, stderr }));
   });
 }
 
@@ -125,4 +127,79 @@ test('concurrent gate runs keep separate log dirs, and a start sweeps only stale
     (await readdir(tempRoot)).filter((name) => name.startsWith('easyhub-gate-')).sort(),
     ['easyhub-gate-local-fresh', ...logDirs.map((dir) => dir.split(/[\\/]/).at(-1))].sort()
   );
+});
+
+test('missing node_modules fails fast with an actionable setup hint before starting shards', async (t) => {
+  const root = await stubbedCheckout(t);
+  const tempRoot = await mkdtemp(join(tmpdir(), 'easyhub-gate-local-deps-'));
+  t.after(() => rm(tempRoot, { recursive: true, force: true }));
+  await writeFile(
+    join(root, 'package.json'),
+    JSON.stringify({
+      devDependencies: { tsx: '^4.0.0' },
+      scripts: {
+        'typecheck:packages': 'node -e 0',
+        test: 'node scripts/test.mjs',
+        'test:slow': 'node scripts/test.mjs --lane slow',
+      },
+    })
+  );
+  const run = await runGate(root, tempRoot);
+  assert.equal(run.code, 1);
+  assert.match(run.stderr, /missing installed dependencies \(node_modules\)/);
+  assert.match(run.stderr, /npm run setup/);
+  assert.equal(run.stdout, '');
+});
+
+test('desktop pretest runs before test shards and stops the gate when it fails', async (t) => {
+  const root = await stubbedCheckout(t);
+  const tempRoot = await mkdtemp(join(tmpdir(), 'easyhub-gate-local-pretest-'));
+  t.after(() => rm(tempRoot, { recursive: true, force: true }));
+  const marker = join(root, 'pretest-ran.txt');
+  await mkdir(join(root, 'apps', 'desktop', 'scripts'), { recursive: true });
+  await writeFile(
+    join(root, 'apps', 'desktop', 'scripts', 'stub-pretest.mjs'),
+    `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, 'ok');\n`
+  );
+  await writeFile(
+    join(root, 'apps', 'desktop', 'package.json'),
+    JSON.stringify({
+      scripts: {
+        pretest: 'node scripts/stub-pretest.mjs',
+        build: 'node -e 0',
+        test: 'node ../../scripts/test.mjs',
+        'test:slow': 'node ../../scripts/test.mjs --lane slow',
+      },
+    })
+  );
+  const okRun = await runGate(root, tempRoot);
+  assert.equal(okRun.code, 0, okRun.stderr);
+  assert.equal(await readFile(marker, 'utf8'), 'ok');
+
+  await writeFile(join(root, 'apps', 'desktop', 'scripts', 'stub-pretest.mjs'), 'process.exit(1);\n');
+  const failRun = await runGate(root, tempRoot);
+  assert.equal(failRun.code, 1);
+  assert.match(failRun.stderr, /pre-check failed: \(apps\/desktop\) node scripts\/stub-pretest\.mjs/);
+  assert.equal(failRun.stdout, '');
+});
+
+test('a failed command unit prints its log tail inline in the summary', async (t) => {
+  const root = await stubbedCheckout(t);
+  const tempRoot = await mkdtemp(join(tmpdir(), 'easyhub-gate-local-cmdfail-'));
+  t.after(() => rm(tempRoot, { recursive: true, force: true }));
+  await writeFile(
+    join(root, 'package.json'),
+    JSON.stringify({
+      scripts: {
+        'typecheck:packages':
+          'node -e "console.error(\'src/example.ts(1,1): error TS2322: bad type\'); process.exit(2)"',
+        test: 'node scripts/test.mjs',
+        'test:slow': 'node scripts/test.mjs --lane slow',
+      },
+    })
+  );
+  const run = await runGate(root, tempRoot);
+  assert.equal(run.code, 1);
+  assert.match(run.stdout, /^FAIL {2}packages\b/m);
+  assert.match(run.stdout, /error TS2322: bad type/);
 });

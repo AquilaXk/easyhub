@@ -42,5 +42,8 @@ test('a module that is not built is a fatal error naming the file, raised at the
     check() {},
   };
   assert.match(nativeModulePath(spec), /easyhub_no_such/);
-  assert.throws(() => loadNativeModule(spec), /easyhub_no_such\.node could not be loaded from .*easyhub_no_such/);
+  assert.throws(
+    () => loadNativeModule(spec),
+    /easyhub_no_such\.node could not be loaded from .*easyhub_no_such.*build-test-native\.mjs/
+  );
 });

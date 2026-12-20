@@ -1,19 +1,20 @@
 #!/usr/bin/env node
 // Local pre-push check. Mirrors the test legs of .github/workflows/release-gate.yml
-// (jobs: runtime, runtime-slow, desktop, desktop-tests fast/slow).
+// (jobs: runtime, runtime-slow, desktop, desktop-tests fast/slow, packages).
 // It MUST be updated together with that workflow whenever those commands change.
-// Up front it runs the released-section changelog check the desktop fast lane
-// asserts (changelog-locales.test.mjs; Deploy's plan adds the Unreleased
-// section) and stops if it fails. Everything else runs from one shared pool of
-// workers (scripts/lib/gate-scheduler.mjs): every test lane is cut into shards
-// of its own files (each run with the lane's own npm script command), and the
-// desktop build is a unit of the same pool.
+// Up front it verifies workspace dependencies, runs the released-section changelog
+// check (changelog-locales.test.mjs), the tracked machine-paths check, and
+// apps/desktop's pretest hook (build-test-native.mjs, since shards invoke
+// scripts/test.mjs directly without npm's pretest lifecycle), stopping if any fails.
+// Everything else runs from one shared pool of workers (scripts/lib/gate-scheduler.mjs):
+// every test lane is cut into shards of its own files (each run with the lane's own
+// npm script command), and the desktop build / package typecheck are units of the same pool.
 // The whole run is at below-normal priority so the desktop stays responsive.
 // Not covered locally: runtime-macos, computer-backend (cargo + Linux X11),
 // desktop-tests `computer` lane (windows-latest, src/main/computer/ only),
 // relay (`npm run test:relay`), mobile (`npm run test:mobile`), docs-site
-// (`npm run docs:check`), graph (cargo test), patch (cargo test of the
-// checked-out engine), mobile-scripts (Python unittest). The gate's path
+// (`npm run docs:check`), graph, patch, spawn, window, secure-desktop,
+// mobile-scripts (Python unittest), and Rust core-* jobs. The gate's path
 // filtering is not applied: every check and leg always runs. Run `npm run setup`
 // (or `npm ci` in root, apps/desktop, and packages/protocol-client) first.
 // Usage: npm run gate:local [-- --test-concurrency=<workers>]
@@ -42,9 +43,60 @@ const budget = gateTestBudget(process.argv.slice(2));
 // Inherited by every process the gate starts (Windows and POSIX alike).
 os.setPriority(os.constants.priority.PRIORITY_BELOW_NORMAL);
 
-if (spawnSync(process.execPath, ['scripts/check-changelog-locales.mjs'], { cwd: root, stdio: 'inherit' }).status !== 0) {
+function readPackageJson(dir) {
+  return JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+}
+
+function hasDeclaredDeps(pkg) {
+  return Object.keys(pkg.dependencies ?? {}).length > 0 || Object.keys(pkg.devDependencies ?? {}).length > 0;
+}
+
+const missingDeps = ['.', 'apps/desktop', 'packages/protocol-client'].filter((rel) => {
+  const dir = path.join(root, rel);
+  if (!fs.existsSync(path.join(dir, 'package.json'))) return false;
+  return hasDeclaredDeps(readPackageJson(dir)) && !fs.existsSync(path.join(dir, 'node_modules'));
+});
+if (missingDeps.length > 0) {
+  const labels = missingDeps.map((rel) => (rel === '.' ? 'node_modules' : `${rel}/node_modules`));
+  console.error(
+    `[gate:local] missing installed dependencies (${labels.join(', ')}). Run "npm run setup" (or "npm ci" in each package) first.`
+  );
+  process.exit(1);
+}
+
+if (
+  spawnSync(process.execPath, ['scripts/check-changelog-locales.mjs'], { cwd: root, stdio: 'inherit' }).status !== 0
+) {
   console.error('[gate:local] pre-check failed: node scripts/check-changelog-locales.mjs');
   process.exit(1);
+}
+
+const commonDir = spawnSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+  cwd: root,
+  encoding: 'utf8',
+});
+
+if (commonDir.status === 0 && fs.existsSync(path.join(root, 'scripts/check-machine-paths.mjs'))) {
+  if (spawnSync(process.execPath, ['scripts/check-machine-paths.mjs'], { cwd: root, stdio: 'inherit' }).status !== 0) {
+    console.error('[gate:local] pre-check failed: node scripts/check-machine-paths.mjs');
+    process.exit(1);
+  }
+}
+
+// Desktop shards invoke scripts/test.mjs directly without npm, bypassing npm's
+// pretest lifecycle hook (build-test-native.mjs). Run it once up front so the
+// main-process native module is built and up to date before any desktop shard starts.
+const desktopDir = path.join(root, 'apps/desktop');
+const desktopPretest = readPackageJson(desktopDir).scripts?.pretest;
+if (desktopPretest) {
+  const [program, ...args] = desktopPretest.split(/\s+/);
+  if (program !== 'node') {
+    throw new Error(`apps/desktop/package.json "pretest" must be a node command: ${desktopPretest}`);
+  }
+  if (spawnSync(process.execPath, args, { cwd: desktopDir, stdio: 'inherit' }).status !== 0) {
+    console.error(`[gate:local] pre-check failed: (apps/desktop) ${desktopPretest}`);
+    process.exit(1);
+  }
 }
 
 const LOG_PREFIX = 'easyhub-gate-local-';
@@ -53,10 +105,6 @@ pruneStaleTempDirs([LOG_PREFIX, RESOURCE_PREFIX]);
 const logDir = fs.mkdtempSync(path.join(os.tmpdir(), LOG_PREFIX));
 const resourceDir = fs.mkdtempSync(path.join(os.tmpdir(), RESOURCE_PREFIX));
 
-const commonDir = spawnSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
-  cwd: root,
-  encoding: 'utf8',
-});
 const historyPath = commonDir.status === 0 ? path.join(commonDir.stdout.trim(), 'easyhub-gate-timings.json') : null;
 if (!historyPath) console.warn(`[gate:local] warning: no git common dir, timings not kept: ${commonDir.stderr}`);
 const history = historyPath ? readTimingHistory(historyPath) : {};
@@ -225,6 +273,7 @@ try {
   if (saveError) console.warn(`[gate:local] warning: timings not saved (${saveError.message})`);
 }
 
+const COMMAND_TAIL_LINES = 20;
 console.log('\n=== gate:local summary ===');
 for (const name of laneNames) {
   const laneUnits = units.filter((unit) => unit.lane === name);
@@ -236,18 +285,18 @@ for (const name of laneNames) {
     `${status}  ${name}  ${(span / 1000).toFixed(1)}s (${(work / 1000).toFixed(1)}s worker time, ${ran.length}/${laneUnits.length} units)  ${laneLog(name)}`
   );
   if (status !== 'FAIL') continue;
-  const lines = fs
-    .readFileSync(laneLog(name), 'utf8')
-    .split(/\r?\n/)
-    .filter((l) => /\[failure-summary\] (?:RUN FAILED|HUNG|FAILED|FLAKY)/.test(l));
-  for (const l of lines) console.log(`    ${l}`);
+  const rawLines = fs.readFileSync(laneLog(name), 'utf8').split(/\r?\n/);
+  const summaryLines = rawLines.filter((l) => /\[failure-summary\] (?:RUN FAILED|HUNG|FAILED|FLAKY)/.test(l));
+  const detailLines =
+    summaryLines.length > 0 ? summaryLines : rawLines.filter((l) => l.trim().length > 0).slice(-COMMAND_TAIL_LINES);
+  for (const l of detailLines) console.log(`    ${l}`);
 }
 if (notStarted.length)
   console.log(
     `Stopped after a failed ${units.find((u) => u.stopOnFail && u.ok === false).lane} check: ${notStarted.length} unit(s) not run`
   );
 console.log(
-  'Not covered locally: runtime-macos, computer-backend, desktop-tests computer lane (Windows-only), relay, graph, patch, mobile-scripts'
+  'Not covered locally: runtime-macos, computer-backend, desktop-tests computer lane (Windows-only), relay, mobile, docs-site, graph, patch, spawn, window, secure-desktop, mobile-scripts, Rust core-*'
 );
 console.log(`Total: ${((Date.now() - started) / 1000).toFixed(1)}s`);
 process.exit(units.every((unit) => unit.ok) ? 0 : 1);
