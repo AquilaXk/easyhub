@@ -226,9 +226,9 @@ pub fn build_sums_step(conn: &mut Connection, budget: i64) -> Result<bool> {
     Ok(applied == Applied::Done(true))
 }
 
-/// Sessions named by value, plus every session recorded as run for one of `owners`,
-/// transitively.
-const MEMBERS: &str = "WITH RECURSIVE owned(id) AS (
+/// SQL for [`read_usage_token`]: drives `usage_key_revisions` PK seeks from the group's distinct
+/// `(day, provider, model)` keys instead of scanning `usage_key_revisions`.
+pub const USAGE_TOKEN_SQL: &str = "WITH RECURSIVE owned(id) AS (
         SELECT o.session FROM usage_session_owners o JOIN usage_sessions s ON s.id=o.owner
         WHERE s.value IN (SELECT value FROM json_each(?1))
         UNION
@@ -236,26 +236,69 @@ const MEMBERS: &str = "WITH RECURSIVE owned(id) AS (
     ), members AS (
         SELECT id FROM usage_sessions WHERE value IN (SELECT value FROM json_each(?2))
         UNION SELECT id FROM owned
-    )";
+    )
+    SELECT (SELECT rev FROM usage_membership_revision),
+        (SELECT COUNT(*) FROM members),
+        (SELECT COALESCE(SUM(rev),0) FROM usage_session_revisions WHERE session IN (SELECT id FROM members)),
+        (SELECT COALESCE(SUM(k.rev),0) FROM (
+            SELECT DISTINCT d.day AS day,
+                json_extract(r.signature,'$[0]') AS provider,
+                json_extract(r.signature,'$[1]') AS model
+            FROM usage_session_days d
+            JOIN usage_routes r ON r.id = d.route
+            WHERE d.session IN (SELECT id FROM members)
+        ) keys CROSS JOIN usage_key_revisions k
+        ON k.day = keys.day AND k.provider = keys.provider AND k.model = keys.model)";
+
+/// SQL for [`read_session_usage`]: materializes the session's attributed `(day, route)` rows and
+/// bounds the `daily` best-rank lookup to the session's active days only.
+pub fn session_usage_sql() -> &'static str {
+    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            // Keep `mine` -> `attributed` row ordering so float sums preserve exact parity.
+            "WITH RECURSIVE owned(id) AS (
+                SELECT o.session FROM usage_session_owners o JOIN usage_sessions s ON s.id=o.owner
+                WHERE s.value IN (SELECT value FROM json_each(?1))
+                UNION
+                SELECT o.session FROM usage_session_owners o JOIN owned ON o.owner=owned.id
+            ), mine AS (
+                SELECT day,route,SUM(turns) AS turns,SUM(input) AS input,SUM(output) AS output,
+                    SUM(cache_read) AS cache_read,SUM(cache_write) AS cache_write,
+                    SUM(cost_usd) AS cost_usd,SUM(duration_ms) AS duration_ms,
+                    SUM(speed_output) AS speed_output,SUM(speed_ms) AS speed_ms
+                FROM usage_session_days WHERE session IN (
+                    SELECT id FROM usage_sessions WHERE value IN (SELECT value FROM json_each(?2))
+                    UNION SELECT id FROM owned)
+                GROUP BY day,route
+            ), attributed AS MATERIALIZED (
+                SELECT {day} AS day,
+                    json_extract(r.signature,'$[0]') AS provider,
+                    json_extract(r.signature,'$[1]') AS model,
+                    json_extract(r.signature,'$[4]') AS cost_source,
+                    json_extract(r.signature,'$[7]') AS rank,
+                    COALESCE(json_extract(json_extract(r.signature,'$[5]'),'$.inputTokensKnown'),1)=0 AS unmeasured,
+                    m.turns,m.input,m.output,m.cache_read,m.cache_write,m.cost_usd,m.duration_ms,
+                    m.speed_output,m.speed_ms
+                FROM mine m JOIN usage_routes r ON r.id=m.route
+                WHERE json_extract(r.signature,'$[4]')<>'{NO_USAGE_COST_SOURCE}'
+            )
+            SELECT a.* FROM attributed a JOIN (
+                SELECT day,provider,model,MIN(rank) AS rank FROM daily
+                WHERE day IN (SELECT DISTINCT day FROM attributed)
+                GROUP BY day,provider,model
+            ) b USING(day,provider,model,rank)",
+            day = day_text_sql("m"),
+        )
+    });
+    &SQL
+}
 
 /// The token of a group of sessions: it changes whenever a number [`read_session_usage`]
 /// would return for the group can have changed, and not otherwise.
 pub(crate) fn read_usage_token(conn: &Connection, session_ids: &[String], owner_ids: &[String]) -> Result<String> {
-    let sql = format!(
-        "{MEMBERS}
-        SELECT (SELECT rev FROM usage_membership_revision),
-            (SELECT COUNT(*) FROM members),
-            (SELECT COALESCE(SUM(rev),0) FROM usage_session_revisions WHERE session IN (SELECT id FROM members)),
-            (SELECT COALESCE(SUM(k.rev),0) FROM usage_key_revisions k WHERE EXISTS (
-                SELECT 1 FROM usage_session_days d JOIN usage_routes r ON r.id = d.route
-                WHERE d.session IN (SELECT id FROM members) AND d.day = k.day
-                    AND json_extract(r.signature,'$[0]') = k.provider
-                    AND json_extract(r.signature,'$[1]') = k.model))"
-    );
-    let (membership, members, sessions, keys): (i64, i64, i64, i64) =
-        conn.query_row(&sql, params![serde_json::to_string(owner_ids)?, serde_json::to_string(session_ids)?], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?;
+    let (membership, members, sessions, keys): (i64, i64, i64, i64) = conn
+        .prepare_cached(USAGE_TOKEN_SQL)?
+        .query_row(params![serde_json::to_string(owner_ids)?, serde_json::to_string(session_ids)?], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
     Ok(format!("{membership}.{members}.{sessions}.{keys}"))
 }
 
@@ -266,41 +309,8 @@ pub(crate) fn read_session_usage(conn: &Connection, session_ids: &[String], owne
     if !sums_complete(conn)? {
         return Err(LedgerError::SumsBuilding);
     }
-    let sql = format!(
-        // The statement keeps the Node ledger's shape: float sums are order-sensitive, and the
-        // planner orders rows by the statement it is given.
-        "WITH RECURSIVE owned(id) AS (
-                SELECT o.session FROM usage_session_owners o JOIN usage_sessions s ON s.id=o.owner
-                WHERE s.value IN (SELECT value FROM json_each(?))
-                UNION
-                SELECT o.session FROM usage_session_owners o JOIN owned ON o.owner=owned.id
-            ), mine AS (
-                SELECT day,route,SUM(turns) AS turns,SUM(input) AS input,SUM(output) AS output,
-                    SUM(cache_read) AS cache_read,SUM(cache_write) AS cache_write,
-                    SUM(cost_usd) AS cost_usd,SUM(duration_ms) AS duration_ms,
-                    SUM(speed_output) AS speed_output,SUM(speed_ms) AS speed_ms
-                FROM usage_session_days WHERE session IN (
-                    SELECT id FROM usage_sessions WHERE value IN (SELECT value FROM json_each(?))
-                    UNION SELECT id FROM owned)
-                GROUP BY day,route
-            ), attributed AS (
-            SELECT {day} AS day,
-                json_extract(r.signature,'$[0]') AS provider,
-                json_extract(r.signature,'$[1]') AS model,
-                json_extract(r.signature,'$[4]') AS cost_source,
-                json_extract(r.signature,'$[7]') AS rank,
-                COALESCE(json_extract(json_extract(r.signature,'$[5]'),'$.inputTokensKnown'),1)=0 AS unmeasured,
-                m.turns,m.input,m.output,m.cache_read,m.cache_write,m.cost_usd,m.duration_ms,
-                m.speed_output,m.speed_ms
-            FROM mine m JOIN usage_routes r ON r.id=m.route
-            WHERE json_extract(r.signature,'$[4]')<>'{NO_USAGE_COST_SOURCE}'
-        )
-        SELECT a.* FROM attributed a JOIN ({best}) b USING(day,provider,model,rank)",
-        day = day_text_sql("m"),
-        best = crate::rollup::BEST_SQL,
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query(params![serde_json::to_string(owner_ids)?, serde_json::to_string(session_ids)?, "0000-01-01", "9999-12-31",])?;
+    let mut stmt = conn.prepare_cached(session_usage_sql())?;
+    let mut rows = stmt.query(params![serde_json::to_string(owner_ids)?, serde_json::to_string(session_ids)?])?;
     let mut total = Bucket::new();
     let (mut speed_output, mut speed_ms) = (0.0, 0.0);
     while let Some(row) = rows.next()? {
@@ -468,5 +478,154 @@ mod tests {
         let snapshot = aggregate_batch(&conn, 0, 1).unwrap();
         build_sums_step(&mut conn, 1).unwrap();
         assert_eq!(apply_in_tx(&mut conn, &snapshot, &[]), Applied::Stale);
+    }
+
+    fn count_vm_steps<T>(conn: &Connection, f: impl FnOnce() -> T) -> (T, u64) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        unsafe extern "C" fn step(ctx: *mut std::ffi::c_void) -> std::ffi::c_int {
+            // SAFETY: ctx points to AtomicU64 that outlives the handler registration.
+            unsafe { &*ctx.cast::<AtomicU64>() }.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        let steps = AtomicU64::new(0);
+        // SAFETY: conn is open and exclusively used on this thread; handler is cleared immediately after `f`.
+        unsafe {
+            rusqlite::ffi::sqlite3_progress_handler(conn.handle(), 1, Some(step), std::ptr::from_ref(&steps).cast_mut().cast());
+        }
+        let out = f();
+        // SAFETY: deregistering the progress handler.
+        unsafe {
+            rusqlite::ffi::sqlite3_progress_handler(conn.handle(), 0, None, std::ptr::null_mut());
+        }
+        (out, steps.load(Ordering::Relaxed))
+    }
+
+    fn explain(conn: &Connection, sql: &str, params_count: usize) -> Vec<String> {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let nulls: Vec<&dyn rusqlite::ToSql> = (0..params_count).map(|_| &rusqlite::types::Null as &dyn rusqlite::ToSql).collect();
+        stmt.query_map(nulls.as_slice(), |r| r.get::<_, String>(3)).unwrap().collect::<std::result::Result<_, _>>().unwrap()
+    }
+
+    #[test]
+    fn usage_token_and_session_usage_avoid_full_scans_and_preserve_parity() {
+        let make_db = |unrelated_days: usize| -> (tempfile::TempDir, Connection) {
+            let dir = tempfile::tempdir().unwrap();
+            let mut conn = Connection::open(dir.path().join("ledger.sqlite")).unwrap();
+            prepare(&mut conn).unwrap();
+            let mut recs = Vec::new();
+            // Target session on two non-contiguous days with two routes sharing (day, provider, model)
+            // plus an owned child session and a higher-rank (shadowed) daily entry.
+            recs.push(
+                serde_json::from_value::<UsageRecord>(serde_json::json!({
+                    "id": format!("{:064x}", 1), "ts": 1000, "day": "2026-01-10", "provider": "p",
+                    "model": "m", "kind": "api", "sessionId": "target", "sourceType": "user",
+                    "input": 100, "output": 20, "cacheRead": 5, "cacheWrite": 2, "costUsd": 0.1,
+                    "costSource": "catalog", "origin": "live", "durationMs": 50
+                }))
+                .unwrap(),
+            );
+            recs.push(
+                serde_json::from_value::<UsageRecord>(serde_json::json!({
+                    "id": format!("{:064x}", 2), "ts": 2000, "day": "2026-01-10", "provider": "p",
+                    "model": "m", "kind": "subscription", "sessionId": "target", "sourceType": "lead",
+                    "input": 40, "output": 10, "cacheRead": 1, "cacheWrite": 0, "costUsd": 0.2,
+                    "costSource": "catalog", "origin": "live", "durationMs": 25
+                }))
+                .unwrap(),
+            );
+            recs.push(
+                serde_json::from_value::<UsageRecord>(serde_json::json!({
+                    "id": format!("{:064x}", 3), "ts": 3000, "day": "2026-06-15", "provider": "p",
+                    "model": "m", "kind": "api", "sessionId": "child", "ownerSessionId": "target",
+                    "sourceType": "agent", "input": 30, "output": 15, "cacheRead": 0, "cacheWrite": 0,
+                    "costUsd": 0.3, "costSource": "catalog", "origin": "live", "durationMs": 30
+                }))
+                .unwrap(),
+            );
+            // Shadowed rank 1 record on 2026-01-10 (origin: gateway -> rank 1 > live rank 0).
+            recs.push(
+                serde_json::from_value::<UsageRecord>(serde_json::json!({
+                    "id": format!("{:064x}", 4), "ts": 4000, "day": "2026-01-10", "provider": "p",
+                    "model": "m", "kind": "api", "sessionId": "target", "sourceType": "user",
+                    "input": 999, "output": 999, "cacheRead": 0, "cacheWrite": 0, "costUsd": 99.0,
+                    "costSource": "catalog", "origin": "gateway", "durationMs": 999
+                }))
+                .unwrap(),
+            );
+            append_batch(&mut conn, &recs).unwrap();
+            // Seed key revision for target's key plus `unrelated_days` unrelated daily & key_revision rows.
+            conn.execute("INSERT OR REPLACE INTO usage_key_revisions VALUES (20260110, 'p', 'm', 7)", []).unwrap();
+            let tx = conn.transaction().unwrap();
+            {
+                let mut ins_k = tx.prepare("INSERT OR REPLACE INTO usage_key_revisions VALUES (?1, 'other_p', 'other_m', 3)").unwrap();
+                let mut ins_d = tx
+                    .prepare(
+                        "INSERT OR REPLACE INTO daily (day,rank,provider,model,kind,cost_source,conversation,turns,input,output,cache_read,cache_write,cost_usd,duration_ms,imported)
+                         VALUES (?1, 0, 'other_p', 'other_m', 'api', 'catalog', 1, 1, 1, 1, 0, 0, 0.01, 10, 0)",
+                    )
+                    .unwrap();
+                for i in 0..unrelated_days {
+                    let year = 2020 + (i / 360);
+                    let rem = i % 360;
+                    let month = 1 + (rem / 30);
+                    let day = 1 + (rem % 30);
+                    let day_int = (year * 10000 + month * 100 + day) as i64;
+                    let day_str = format!("{year:04}-{month:02}-{day:02}");
+                    ins_k.execute([day_int]).unwrap();
+                    ins_d.execute([day_str]).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+            (dir, conn)
+        };
+
+        let (_dir_s, conn_s) = make_db(5);
+        let (_dir_l, conn_l) = make_db(500);
+
+        // 1. EXPLAIN QUERY PLAN checks.
+        let tok_plan = explain(&conn_l, USAGE_TOKEN_SQL, 2);
+        assert!(
+            tok_plan.iter().any(|s| s.contains("SEARCH k USING PRIMARY KEY (day=? AND provider=? AND model=?)")),
+            "USAGE_TOKEN_SQL must PK-seek usage_key_revisions: {tok_plan:?}"
+        );
+        assert!(
+            tok_plan.iter().all(|s| s != "SCAN k" && !s.starts_with("SCAN k ") && !s.contains("SCAN usage_key_revisions")),
+            "USAGE_TOKEN_SQL must not scan k: {tok_plan:?}"
+        );
+
+        let usage_plan = explain(&conn_l, session_usage_sql(), 2);
+        assert!(
+            usage_plan.iter().any(|s| s.contains("SEARCH daily USING COVERING INDEX") && s.contains("day=?")),
+            "session_usage_sql must bound daily by day=?: {usage_plan:?}"
+        );
+        assert!(
+            usage_plan.iter().all(|s| !s.contains("day>? AND day<?") && !s.starts_with("SCAN daily")),
+            "session_usage_sql must not range/full-scan daily: {usage_plan:?}"
+        );
+
+        // 2. Scaling checks: 5 vs 500 unrelated days / key revisions must cost constant VM steps.
+        let sids = vec!["target".to_owned()];
+        let oids = vec!["target".to_owned()];
+        let (tok_s, tok_steps_s) = count_vm_steps(&conn_s, || read_usage_token(&conn_s, &sids, &oids).unwrap());
+        let (tok_l, tok_steps_l) = count_vm_steps(&conn_l, || read_usage_token(&conn_l, &sids, &oids).unwrap());
+        assert_eq!(tok_s, tok_l);
+        // Key revision on 2026-01-10 (7) is counted ONCE despite two routes sharing (20260110, 'p', 'm'),
+        // plus 1 from 2026-06-15 daily insert trigger = 8 (never 15).
+        assert!(tok_l.ends_with(".8"), "key rev must be summed once per distinct (day,provider,model): {tok_l}");
+        let tok_ratio = tok_steps_l as f64 / tok_steps_s.max(1) as f64;
+        assert!(tok_ratio < 1.5, "read_usage_token scaled with unrelated key_revisions: {tok_steps_s} vs {tok_steps_l} ({tok_ratio:.2}x)");
+
+        let (use_s, use_steps_s) = count_vm_steps(&conn_s, || read_session_usage(&conn_s, &sids, &oids).unwrap());
+        let (use_l, use_steps_l) = count_vm_steps(&conn_l, || read_session_usage(&conn_l, &sids, &oids).unwrap());
+        assert_eq!(easyhub_js::json_stringify(&use_s), easyhub_js::json_stringify(&use_l));
+        assert_eq!(use_l["turns"], serde_json::json!(3), "shadowed rank-1 trace row excluded");
+        assert_eq!(use_l["input"], serde_json::json!(170));
+        assert_eq!(use_l["costUsd"].as_f64().unwrap(), 0.1 + 0.2 + 0.3);
+        let use_ratio = use_steps_l as f64 / use_steps_s.max(1) as f64;
+        assert!(use_ratio < 1.5, "read_session_usage scaled with unrelated daily rows: {use_steps_s} vs {use_steps_l} ({use_ratio:.2}x)");
+
+        // 3. Empty / unknown session works cleanly without touching daily.
+        let empty = read_session_usage(&conn_l, &["nobody".to_owned()], &[]).unwrap();
+        assert_eq!(empty["turns"], serde_json::json!(0));
     }
 }

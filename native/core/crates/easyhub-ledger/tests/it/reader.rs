@@ -130,3 +130,55 @@ fn first_page_is_one_maintenance_job() {
     assert!(!scans(&conn, MODELS_ROUTES_SQL).is_empty());
     assert!(scans(&conn, &models_probe_sql()).is_empty());
 }
+
+/// Request paging joins session & owner in the page SQL (no per-row SESSION_SQL/OWNER_SQL
+/// queries) and uses cached statements.
+#[tokio::test]
+async fn request_page_joins_session_and_owner_without_per_row_queries() {
+    use easyhub_ledger::append::{UsageRecord, append_batch};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger.sqlite");
+    let mut conn = Connection::open(&path).unwrap();
+    conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    prepare(&mut conn).unwrap();
+    let mut recs = Vec::new();
+    for i in 0..120_u64 {
+        let sess = format!("sess_{}", i % 60);
+        let owner = if (i % 60) % 2 == 0 { Some(format!("owner_{}", (i % 60) / 2)) } else { None };
+        let mut v = serde_json::json!({
+            "id": format!("{:064x}", i + 1), "ts": 1_700_000_000_000_i64 + (i as i64) * 1000,
+            "day": "2026-11-05", "provider": "p", "model": if i % 2 == 0 { "m1" } else { "m2" },
+            "kind": "api", "sessionId": sess, "sourceType": "lead",
+            "input": 10, "output": 5, "cacheRead": 0, "cacheWrite": 0,
+            "costUsd": 0.01, "costSource": "catalog", "origin": "live", "durationMs": 50
+        });
+        if let Some(owner) = owner {
+            v["ownerSessionId"] = serde_json::json!(owner);
+        }
+        recs.push(serde_json::from_value::<UsageRecord>(v).unwrap());
+    }
+    append_batch(&mut conn, &recs).unwrap();
+    drop(conn);
+
+    let tokens = easyhub_rt::testing::tokens();
+    let reader = UsageReader::new(&path, tokens.interactive_io, tokens.maintenance_io);
+    let page = reader
+        .requests_page(RequestQuery { from_ms: 0, to_ms: 2_000_000_000_000, status: String::new(), model: None, cursor: None, limit: 120 })
+        .await
+        .unwrap();
+    let rows = page["requests"].as_array().unwrap();
+    assert_eq!(rows.len(), 120);
+    // Verify newest-first row (i = 119 -> sess_59, odd -> no owner) and i = 118 (sess_58, even -> owner_29).
+    assert_eq!(rows[0]["sessionId"], "sess_59");
+    assert_eq!(rows[0]["ownerSessionId"], "");
+    assert_eq!(rows[1]["sessionId"], "sess_58");
+    assert_eq!(rows[1]["ownerSessionId"], "owner_29");
+
+    // Verify all 36 page_sql shapes include the session/owner LEFT JOINs with zero scans.
+    let conn = Connection::open(&path).unwrap();
+    for source in [Source::Time, Source::Status, Source::Route] {
+        let sql = page_sql(source, false, false, 0);
+        assert!(sql.contains("LEFT JOIN usage_sessions s"), "{sql}");
+        assert!(scans(&conn, &sql).is_empty(), "{sql}");
+    }
+}

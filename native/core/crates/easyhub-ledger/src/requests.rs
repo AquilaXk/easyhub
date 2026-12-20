@@ -26,7 +26,8 @@ const NOT_ABANDONED: &str = "NOT (substr(e.id,1,1)=X'01' AND instr(e.id, CAST(':
 const COLUMNS: &str = "e.id,e.ts,e.route,e.session,e.input,e.output,e.cache_read,e.cache_write,e.cost_usd,e.duration_ms,
     r.requested_model,r.status,r.attempts,r.elapsed_ms,
     (SELECT f.ttft_ms FROM usage_request_first_output f WHERE f.id=e.id) AS first_output_ms,
-    (SELECT p.provider FROM usage_request_requested_provider p WHERE p.id=e.id) AS requested_provider";
+    (SELECT p.provider FROM usage_request_requested_provider p WHERE p.id=e.id) AS requested_provider,
+    s.value,os.value";
 const COMPLETED: &str = "(r.status IS NULL OR r.status='completed')";
 const LISTED: &str = "(r.status IS NULL OR r.status<>'cancelled')";
 
@@ -80,7 +81,6 @@ struct Row {
     id: Vec<u8>,
     ts: i64,
     route: i64,
-    session: i64,
     input: f64,
     output: f64,
     cache_read: f64,
@@ -93,14 +93,19 @@ struct Row {
     elapsed_ms: Option<f64>,
     first_output_ms: Option<f64>,
     requested_provider: Option<String>,
+    session_id: Option<String>,
+    owner_session_id: Option<String>,
 }
+
+const SESSION_JOINS: &str =
+    "LEFT JOIN usage_sessions s ON s.id=e.session LEFT JOIN usage_session_owners o ON o.session=e.session LEFT JOIN usage_sessions os ON os.id=o.owner";
 
 pub fn page_sql(source: Source, cursor: bool, completed: bool, routes: usize) -> String {
     let alias = if source == Source::Status { "r" } else { "e" };
     let from = match source {
-        Source::Status => "usage_requests r INDEXED BY usage_requests_status_time CROSS JOIN usage_events e ON e.id=r.id".to_string(),
+        Source::Status => format!("usage_requests r INDEXED BY usage_requests_status_time CROSS JOIN usage_events e ON e.id=r.id {SESSION_JOINS}"),
         _ => format!(
-            "usage_events e INDEXED BY {} LEFT JOIN usage_requests r ON r.id=e.id",
+            "usage_events e INDEXED BY {} LEFT JOIN usage_requests r ON r.id=e.id {SESSION_JOINS}",
             if source == Source::Route { "usage_events_route_time" } else { "usage_events_time" }
         ),
     };
@@ -127,13 +132,12 @@ pub fn page_sql(source: Source, cursor: bool, completed: bool, routes: usize) ->
 }
 
 fn run_page(conn: &Connection, sql: &str, params: Vec<Sql>) -> Result<Vec<Row>> {
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare_cached(sql)?;
     let rows = stmt.query_map(params_from_iter(params), |row| {
         Ok(Row {
             id: row.get(0)?,
             ts: row.get(1)?,
             route: row.get(2)?,
-            session: row.get(3)?,
             input: row.get(4)?,
             output: row.get(5)?,
             cache_read: row.get(6)?,
@@ -146,6 +150,8 @@ fn run_page(conn: &Connection, sql: &str, params: Vec<Sql>) -> Result<Vec<Row>> 
             elapsed_ms: row.get(13)?,
             first_output_ms: row.get(14)?,
             requested_provider: row.get(15)?,
+            session_id: row.get(16)?,
+            owner_session_id: row.get(17)?,
         })
     })?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -196,9 +202,9 @@ impl RequestQuery {
 /// of each (a route whose requests are all abandoned or cancelled is skipped row by row), so
 /// its cost grows with the ledger: the reader runs it on the maintenance lane.
 pub(crate) fn read_request_models(conn: &Connection, from_ms: i64, to_ms: i64) -> Result<Value> {
-    let mut probe = conn.prepare(&models_probe_sql())?;
+    let mut probe = conn.prepare_cached(&models_probe_sql())?;
     let mut found: Vec<String> = Vec::new();
-    let mut routes = conn.prepare(MODELS_ROUTES_SQL)?;
+    let mut routes = conn.prepare_cached(MODELS_ROUTES_SQL)?;
     let list: Vec<(i64, Option<String>)> = routes.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?;
     for (id, model) in list {
         let Some(model) = model.filter(|m| !m.is_empty()) else {
@@ -241,7 +247,7 @@ fn fetch_request_page(conn: &Connection, query: &RequestQuery) -> Result<(Vec<Ro
         range.push(Sql::Blob(c.id.clone()));
     }
     let model_routes: Option<Vec<i64>> = match query.model.as_deref().filter(|m| !m.is_empty()) {
-        Some(model) => Some(conn.prepare(MODEL_ROUTES_SQL)?.query_map([model], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?),
+        Some(model) => Some(conn.prepare_cached(MODEL_ROUTES_SQL)?.query_map([model], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?),
         None => None,
     };
     let has_cursor = cursor.is_some();
@@ -296,8 +302,6 @@ fn request_value(conn: &Connection, row: &Row, route_cache: &mut BTreeMap<i64, R
         slot.insert(info);
     }
     let route = &route_cache[&row.route];
-    let session: Option<String> = conn.prepare_cached(SESSION_SQL)?.query_row([row.session], |r| r.get(0)).optional()?;
-    let owner: Option<String> = conn.prepare_cached(OWNER_SQL)?.query_row([row.session], |r| r.get(0)).optional()?;
     let non_empty = |v: &Option<String>| v.clone().filter(|s| !s.is_empty());
     let duration = if row.duration_ms != 0.0 { row.duration_ms } else { row.elapsed_ms.unwrap_or(0.0) };
     let mut out = Map::new();
@@ -310,8 +314,8 @@ fn request_value(conn: &Connection, row: &Row, route_cache: &mut BTreeMap<i64, R
     out.insert("kind".into(), Value::from(route.kind.as_str()));
     out.insert("sourceType".into(), Value::from(route.source_type.as_str()));
     out.insert("costSource".into(), Value::from(route.cost_source.as_str()));
-    out.insert("sessionId".into(), text(session));
-    out.insert("ownerSessionId".into(), text(owner));
+    out.insert("sessionId".into(), text(row.session_id.clone()));
+    out.insert("ownerSessionId".into(), text(row.owner_session_id.clone()));
     // Accounting uses zero placeholders. The request log must not turn them into readings.
     let has_usage = route.cost_source != NO_USAGE_COST_SOURCE;
     let output_known = has_usage && !route.output_unknown;
@@ -328,4 +332,68 @@ fn request_value(conn: &Connection, row: &Row, route_cache: &mut BTreeMap<i64, R
     out.insert("attempts".into(), Value::from(row.attempts.filter(|a| *a != 0).unwrap_or(1)));
     out.insert("status".into(), Value::from(non_empty(&row.status).unwrap_or_else(|| "completed".to_string())));
     Ok(Value::Object(out))
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test fixture: temporary ledger files")]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::append::{UsageRecord, append_batch};
+    use crate::schema::prepare;
+
+    #[test]
+    fn read_request_rows_executes_no_per_row_session_or_owner_queries() {
+        unsafe extern "C" fn count_stmt(_t: u32, ctx: *mut std::ffi::c_void, _p: *mut std::ffi::c_void, _x: *mut std::ffi::c_void) -> std::ffi::c_int {
+            // SAFETY: ctx points to an AtomicUsize outliving the trace registration.
+            unsafe { &*ctx.cast::<AtomicUsize>() }.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = Connection::open(dir.path().join("ledger.sqlite")).unwrap();
+        prepare(&mut conn).unwrap();
+        let mut recs = Vec::new();
+        for i in 0..120_u64 {
+            let sess = format!("sess_{}", i % 60);
+            let mut v = serde_json::json!({
+                "id": format!("{:064x}", i + 1), "ts": 1_700_000_000_000_i64 + (i as i64) * 1000,
+                "day": "2026-11-05", "provider": "p", "model": if i % 2 == 0 { "m1" } else { "m2" },
+                "kind": "api", "sessionId": sess, "sourceType": "lead",
+                "input": 10, "output": 5, "cacheRead": 0, "cacheWrite": 0,
+                "costUsd": 0.01, "costSource": "catalog", "origin": "live", "durationMs": 50
+            });
+            if (i % 60) % 2 == 0 {
+                v["ownerSessionId"] = serde_json::json!(format!("owner_{}", (i % 60) / 2));
+            }
+            recs.push(serde_json::from_value::<UsageRecord>(v).unwrap());
+        }
+        append_batch(&mut conn, &recs).unwrap();
+
+        let stmt_count = AtomicUsize::new(0);
+        // SAFETY: conn is exclusively owned on this thread and trace is cleared before stmt_count drops.
+        unsafe {
+            rusqlite::ffi::sqlite3_trace_v2(
+                conn.handle(),
+                rusqlite::ffi::SQLITE_TRACE_STMT,
+                Some(count_stmt),
+                std::ptr::from_ref(&stmt_count).cast_mut().cast(),
+            );
+        }
+        let query = RequestQuery { from_ms: 0, to_ms: 2_000_000_000_000, status: String::new(), model: None, cursor: None, limit: 120 };
+        let page = read_request_rows(&conn, &query).unwrap();
+        let stmts = stmt_count.load(Ordering::Relaxed);
+        // SAFETY: deregistering trace handler.
+        unsafe {
+            rusqlite::ffi::sqlite3_trace_v2(conn.handle(), 0, None, std::ptr::null_mut());
+        }
+        let rows = page["requests"].as_array().unwrap();
+        assert_eq!(rows.len(), 120);
+        assert_eq!(rows[0]["sessionId"], "sess_59");
+        assert_eq!(rows[0]["ownerSessionId"], "");
+        assert_eq!(rows[1]["sessionId"], "sess_58");
+        assert_eq!(rows[1]["ownerSessionId"], "owner_29");
+        // 1 page query + 2 route cache misses = 3 statements (down from 1 + 2 + 240 = 243).
+        assert_eq!(stmts, 3, "expected 3 statements (1 page + 2 routes), got {stmts}");
+    }
 }
