@@ -1,4 +1,4 @@
-import { FORBIDDEN_PROPERTY_KEYS } from './limits.js';
+import { FORBIDDEN_PROPERTY_KEYS } from './limits.ts';
 
 export type WorkflowErrorCode =
   | 'LIMIT_EXCEEDED'
@@ -97,12 +97,7 @@ export function createSafeRecord<T>(): Record<string, T> {
  * Recursively clones a JSON-compatible value into null-prototype objects while rejecting
  * prototype-pollution keys and exceeding depth/node limits.
  */
-export function sanitizeValue(
-  value: unknown,
-  context: string,
-  maxDepth = 32,
-  maxNodes = 4_096
-): unknown {
+export function sanitizeValue(value: unknown, context: string, maxDepth = 32, maxNodes = 4_096): unknown {
   let nodes = 0;
 
   function visit(current: unknown, depth: number): unknown {
@@ -113,11 +108,7 @@ export function sanitizeValue(
     if (nodes > maxNodes) {
       throw new WorkflowError('LIMIT_EXCEEDED', `${context} exceeds max node count (${maxNodes})`);
     }
-    if (
-      current === null ||
-      typeof current === 'boolean' ||
-      typeof current === 'string'
-    ) {
+    if (current === null || typeof current === 'boolean' || typeof current === 'string') {
       return current;
     }
     if (typeof current === 'number') {

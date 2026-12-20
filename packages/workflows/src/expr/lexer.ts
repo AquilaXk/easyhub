@@ -1,6 +1,6 @@
-import { WorkflowError } from '../ir.js';
-import { MAX_EXPR_BYTES, MAX_EXPR_TOKENS, utf8ByteLength } from '../limits.js';
-import type { Token, TokenKind } from './ast.js';
+import { WorkflowError } from '../ir.ts';
+import { MAX_EXPR_BYTES, MAX_EXPR_TOKENS, utf8ByteLength } from '../limits.ts';
+import type { Token, TokenKind } from './ast.ts';
 
 function isIdentStartCode(c: number): boolean {
   return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;

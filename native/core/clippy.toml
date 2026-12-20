@@ -1,4 +1,5 @@
-# RL §13 bans. Owner: WP-RT; WP-INTEGRATE owns the workspace wiring.
+# Workspace runtime bans: keep blocking I/O and wall-clock timers off Tokio async workers
+# (see native/core/Cargo.toml and CONTRIBUTING.md for the runtime crate layout).
 #
 # Clippy reads the clippy.toml nearest the crate and does not merge, so a crate that is the sanctioned
 # home of a banned item carries its own clippy.toml restating every other ban here (easyhub-fsio for
@@ -67,7 +68,7 @@ disallowed-methods = [
   { path = "tokio::fs::File::create", allow-invalid = true, reason = "tokio::fs hides a blocking pool; run file I/O as a lane job (easyhub-rt)" },
   { path = "tokio::fs::OpenOptions::open", allow-invalid = true, reason = "tokio::fs hides a blocking pool; run file I/O as a lane job (easyhub-rt)" },
 
-  # Remaining std::fs entry points (RL §13 bans `std::fs::*`): free functions, File and
+  # Remaining std::fs entry points (workspace bans `std::fs::*` outside easyhub-fsio): free functions, File and
   # OpenOptions/DirBuilder/DirEntry methods, and the Path methods that touch the disk.
   { path = "std::fs::hard_link", reason = "blocking file I/O; run it as a lane job (easyhub-rt)" },
   { path = "std::fs::read_link", reason = "blocking file I/O; run it as a lane job (easyhub-rt)" },

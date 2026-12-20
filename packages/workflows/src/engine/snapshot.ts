@@ -1,4 +1,4 @@
-import { assertSafePropertyKey, createSafeRecord, sanitizeValue, WorkflowError, type WorkflowIR } from '../ir.js';
+import { assertSafePropertyKey, createSafeRecord, sanitizeValue, WorkflowError, type WorkflowIR } from '../ir.ts';
 import {
   MAX_DURATION_MS,
   MAX_HISTORY_ENTRIES,
@@ -7,9 +7,9 @@ import {
   MAX_STATES,
   MAX_STEP_LOOPS,
   utf8ByteLength,
-} from '../limits.js';
-import { isPlainObject, validateSubjectKey, validateTimestamp } from './helpers.js';
-import type { MutableInstance, TransitionRecord, WorkflowEngineSnapshot, WorkflowInstanceSnapshot } from './types.js';
+} from '../limits.ts';
+import { isPlainObject, validateSubjectKey, validateTimestamp } from './helpers.ts';
+import type { MutableInstance, TransitionRecord, WorkflowEngineSnapshot, WorkflowInstanceSnapshot } from './types.ts';
 
 const VALID_STATUSES: ReadonlySet<string> = new Set([
   'running',

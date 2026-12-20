@@ -1,7 +1,7 @@
-import { assertSafePropertyKey, WorkflowError } from '../ir.js';
-import { MAX_EXPR_DEPTH } from '../limits.js';
-import { BUILTIN_FUNCTIONS, type ExprNode, type ExprUnaryOp, type Token } from './ast.js';
-import { tokenizeExpr } from './lexer.js';
+import { assertSafePropertyKey, WorkflowError } from '../ir.ts';
+import { MAX_EXPR_DEPTH } from '../limits.ts';
+import { BUILTIN_FUNCTIONS, type ExprNode, type ExprUnaryOp, type Token } from './ast.ts';
+import { tokenizeExpr } from './lexer.ts';
 
 class ExprParser {
   private readonly tokens: readonly Token[];

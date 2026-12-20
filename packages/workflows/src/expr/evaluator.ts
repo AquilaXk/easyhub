@@ -1,7 +1,7 @@
-import { assertNever, assertSafePropertyKey, WorkflowError } from '../ir.js';
-import { MAX_EXPR_DEPTH, MAX_TEMPLATE_OUTPUT_BYTES, utf8ByteLength } from '../limits.js';
-import { createEvalBudget, type EvalBudget, type ExprNode, type ExprUnaryOp } from './ast.js';
-import { parseExpr } from './parser.js';
+import { assertNever, assertSafePropertyKey, WorkflowError } from '../ir.ts';
+import { MAX_EXPR_DEPTH, MAX_TEMPLATE_OUTPUT_BYTES, utf8ByteLength } from '../limits.ts';
+import { createEvalBudget, type EvalBudget, type ExprNode, type ExprUnaryOp } from './ast.ts';
+import { parseExpr } from './parser.ts';
 
 function consumeStep(budget: EvalBudget): void {
   budget.steps += 1;

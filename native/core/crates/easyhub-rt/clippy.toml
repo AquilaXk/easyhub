@@ -54,7 +54,7 @@ disallowed-methods = [
   { path = "tokio::fs::File::create", allow-invalid = true, reason = "tokio::fs hides a blocking pool; run file I/O as a lane job (easyhub-rt)" },
   { path = "tokio::fs::OpenOptions::open", allow-invalid = true, reason = "tokio::fs hides a blocking pool; run file I/O as a lane job (easyhub-rt)" },
 
-  # Remaining std::fs entry points (RL §13 bans `std::fs::*`): free functions, File and
+  # Remaining std::fs entry points (workspace bans `std::fs::*` outside easyhub-fsio): free functions, File and
   # OpenOptions/DirBuilder/DirEntry methods, and the Path methods that touch the disk.
   { path = "std::fs::hard_link", reason = "blocking file I/O; run it as a lane job (easyhub-rt)" },
   { path = "std::fs::read_link", reason = "blocking file I/O; run it as a lane job (easyhub-rt)" },

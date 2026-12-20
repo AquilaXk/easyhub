@@ -7,8 +7,8 @@ import {
   type TransitionDef,
   WorkflowError,
   type WorkflowIR,
-} from './ir.js';
-import { validateWorkflow } from './validator.js';
+} from './ir.ts';
+import { validateWorkflow } from './validator.ts';
 
 export interface ActionStateInput {
   readonly action: string;

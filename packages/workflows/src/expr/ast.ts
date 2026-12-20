@@ -1,5 +1,5 @@
-import { WorkflowError } from '../ir.js';
-import { MAX_EVAL_STEPS } from '../limits.js';
+import { WorkflowError } from '../ir.ts';
+import { MAX_EVAL_STEPS } from '../limits.ts';
 
 export type ExprUnaryOp = '!' | '-';
 export type ExprBinaryOp = '||' | '&&' | '==' | '!=' | '<' | '<=' | '>' | '>=' | '+' | '-' | '*' | '/' | '%';

@@ -19,7 +19,7 @@ export {
   MAX_YAML_DEPTH,
   MAX_YAML_NODES,
   utf8ByteLength,
-} from './limits.js';
+} from './limits.ts';
 
 export {
   assertSafePropertyKey,
@@ -36,7 +36,7 @@ export {
   type WaitEventState,
   type WorkflowErrorCode,
   type WorkflowIR,
-} from './ir.js';
+} from './ir.ts';
 
 export {
   createEvalBudget,
@@ -50,11 +50,11 @@ export {
   type ExprBinaryOp,
   type ExprNode,
   type ExprUnaryOp,
-} from './expr.js';
+} from './expr.ts';
 
-export { validateWorkflow } from './validator.js';
+export { validateWorkflow } from './validator.ts';
 
-export { parseWorkflow, parseWorkflowJson, parseWorkflowYaml } from './parser.js';
+export { parseWorkflow, parseWorkflowJson, parseWorkflowYaml } from './parser.ts';
 
 export {
   workflow,
@@ -63,7 +63,7 @@ export {
   type BranchStateInput,
   type DelayStateInput,
   type WaitEventStateInput,
-} from './dsl.js';
+} from './dsl.ts';
 
 export {
   deserializeSnapshot,
@@ -76,4 +76,4 @@ export {
   type WorkflowEngineSnapshot,
   type WorkflowEvent,
   type WorkflowInstanceSnapshot,
-} from './engine.js';
+} from './engine.ts';

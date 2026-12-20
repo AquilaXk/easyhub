@@ -1,7 +1,7 @@
-import { createEvalBudget } from './expr.js';
-import { assertNever, createSafeRecord, sanitizeValue, type StateNode, WorkflowError, type WorkflowIR } from './ir.js';
-import { MAX_DURATION_MS, MAX_HISTORY_ENTRIES, MAX_SNAPSHOT_INSTANCES, MAX_TRANSITIONS_PER_TICK } from './limits.js';
-import { validateWorkflow } from './validator.js';
+import { createEvalBudget } from './expr.ts';
+import { assertNever, createSafeRecord, sanitizeValue, type StateNode, WorkflowError, type WorkflowIR } from './ir.ts';
+import { MAX_DURATION_MS, MAX_HISTORY_ENTRIES, MAX_SNAPSHOT_INSTANCES, MAX_TRANSITIONS_PER_TICK } from './limits.ts';
+import { validateWorkflow } from './validator.ts';
 import {
   applyAssign,
   buildScope,
@@ -13,8 +13,8 @@ import {
   toSnapshot,
   validateSubjectKey,
   validateTimestamp,
-} from './engine/helpers.js';
-import { deserializeSnapshot, restoreInstanceFromSnapshot, serializeSnapshot } from './engine/snapshot.js';
+} from './engine/helpers.ts';
+import { deserializeSnapshot, restoreInstanceFromSnapshot, serializeSnapshot } from './engine/snapshot.ts';
 import type {
   ActionHandler,
   ActionInvocation,
@@ -24,7 +24,7 @@ import type {
   WorkflowEngineSnapshot,
   WorkflowEvent,
   WorkflowInstanceSnapshot,
-} from './engine/types.js';
+} from './engine/types.ts';
 
 export type {
   ActionHandler,

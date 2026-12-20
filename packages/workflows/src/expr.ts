@@ -4,8 +4,8 @@ export {
   type ExprBinaryOp,
   type ExprNode,
   type ExprUnaryOp,
-} from './expr/ast.js';
-export { evaluateExpr, evaluateExprAst } from './expr/evaluator.js';
-export { tokenizeExpr } from './expr/lexer.js';
-export { parseExpr } from './expr/parser.js';
-export { renderTemplate, validateTemplate } from './expr/template.js';
+} from './expr/ast.ts';
+export { evaluateExpr, evaluateExprAst } from './expr/evaluator.ts';
+export { tokenizeExpr } from './expr/lexer.ts';
+export { parseExpr } from './expr/parser.ts';
+export { renderTemplate, validateTemplate } from './expr/template.ts';

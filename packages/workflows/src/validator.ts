@@ -1,4 +1,4 @@
-import { parseExpr, validateTemplate } from './expr.js';
+import { parseExpr, validateTemplate } from './expr.ts';
 import {
   assertNever,
   assertSafePropertyKey,
@@ -7,7 +7,7 @@ import {
   type TransitionDef,
   WorkflowError,
   type WorkflowIR,
-} from './ir.js';
+} from './ir.ts';
 import {
   MAX_DURATION_MS,
   MAX_STATE_ID_BYTES,
@@ -17,7 +17,7 @@ import {
   MAX_YAML_DEPTH,
   MAX_YAML_NODES,
   utf8ByteLength,
-} from './limits.js';
+} from './limits.ts';
 
 const IDENT_PATTERN = /^[A-Za-z0-9._:-]+$/;
 
@@ -50,12 +50,7 @@ function validateDuration(durationMs: number, label: string): void {
 
 function validateMaxLoops(maxLoops: number | undefined, stateId: string): boolean {
   if (maxLoops === undefined) return false;
-  if (
-    typeof maxLoops !== 'number' ||
-    !Number.isInteger(maxLoops) ||
-    maxLoops < 1 ||
-    maxLoops > MAX_STEP_LOOPS
-  ) {
+  if (typeof maxLoops !== 'number' || !Number.isInteger(maxLoops) || maxLoops < 1 || maxLoops > MAX_STEP_LOOPS) {
     throw new WorkflowError(
       'VALIDATION_ERROR',
       `State "${stateId}" maxLoops must be an integer in 1..=${MAX_STEP_LOOPS} (got ${String(maxLoops)})`
@@ -116,10 +111,7 @@ function validateTransitions(
   return targets;
 }
 
-function validateActionParams(
-  params: Readonly<Record<string, unknown>> | undefined,
-  stateId: string
-): void {
+function validateActionParams(params: Readonly<Record<string, unknown>> | undefined, stateId: string): void {
   if (params === undefined) return;
   if (params === null || typeof params !== 'object' || Array.isArray(params)) {
     throw new WorkflowError('VALIDATION_ERROR', `State "${stateId}".params must be an object`);
@@ -309,8 +301,7 @@ export function validateWorkflow(ir: WorkflowIR): WorkflowIR {
 
   for (const key of stateIds) {
     const node = ir.states[key];
-    const hasLoopBound =
-      node.kind === 'terminal' ? false : validateMaxLoops(node.maxLoops, node.id);
+    const hasLoopBound = node.kind === 'terminal' ? false : validateMaxLoops(node.maxLoops, node.id);
     if (hasLoopBound) {
       boundedStates.add(key);
     }

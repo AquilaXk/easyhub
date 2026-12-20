@@ -1,5 +1,5 @@
-# EasyHub Rust core workspace. Owner: WP-INTEGRATE (WORK-PACKAGES §1 rule 3).
-# Crate list and layering: SPEC §3.2. Edition 2024, one [[bin]] `easyhubd` in `easyhub-cli`.
+# EasyHub Rust core workspace (see CONTRIBUTING.md for the crate architecture map).
+# Layered internal crates, edition 2024, with the primary `easyhubd` binary in `easyhub-cli`.
 #
 # The existing native tools (native/easyhub-spawn, -patch, -graph, -computer,
 # -secure-desktop) are NOT members: each is a standalone edition-2024 package with its
@@ -129,7 +129,8 @@ version = "0.1.0" # == root package.json version; scripts/check-release-version.
 edition = "2024"
 publish = false
 
-# RL §13 bans (WP-RT): the ban list is in clippy.toml. A crate that owns a banned item (easyhub-fsio,
+# Workspace clippy bans (blocking I/O and wall-clock timers): the full ban list lives in
+# native/core/clippy.toml. A crate that owns a banned item (easyhub-fsio,
 # easyhub-testkit) carries a crate-local clippy.toml; other crates route through easyhub-fsio, no #[allow].
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -209,7 +210,7 @@ opt-level = 3
 debug-assertions = false
 
 [workspace.dependencies]
-# Internal crates (layering: SPEC §3.2; protocol/api crates at the bottom).
+# Internal crates (layered bottom-up from protocol/api crates; see CONTRIBUTING.md).
 easyhub-protocol = { path = "crates/easyhub-protocol" }
 easyhub-app-protocol = { path = "crates/easyhub-app-protocol" }
 easyhub-core-api = { path = "crates/easyhub-core-api" }
@@ -221,11 +222,11 @@ easyhub-js = { path = "crates/easyhub-js" }
 easyhub-browser-policy = { path = "crates/easyhub-browser-policy" }
 easyhub-browser-engine = { path = "crates/easyhub-browser-engine" }
 easyhub-trace = { path = "crates/easyhub-trace" }
-# The patch engine Node runs, linked as a library (WP-TOOLS-FS apply_patch). Default features off:
+# The patch engine Node runs, linked as a library (apply_patch tool). Default features off:
 # the Windows version resource belongs to the standalone helper executable, not to the core.
 easyhub-patch = { path = "crates/easyhub-patch", default-features = false }
-# The process manager, PTY and terminal tabs (WP-PROC), the resident search engine (WP-GRAPH-GIT) and the secure-desktop
-# bridge (WP-COMPUTER): the core's builds of native/easyhub-{spawn,graph,secure-desktop} (see `exclude` above).
+# The process manager, PTY and terminal tabs, the resident search engine, and the secure-desktop
+# bridge: the core's builds of native/easyhub-{spawn,graph,secure-desktop} (see `exclude` above).
 easyhub-spawn = { path = "crates/easyhub-spawn" }
 easyhub-graph = { path = "crates/easyhub-graph" }
 easyhub-secure-desktop = { path = "crates/easyhub-secure-desktop" }
@@ -306,7 +307,7 @@ easyhub-relay = { path = "crates/easyhub-relay" }
 
 # External crates. Versions match codex-rs/Cargo.toml wherever Codex uses the same crate;
 # the few not in Codex are marked. Declared once here, referenced with `workspace = true`.
-aes-gcm = "0.10.3" # not in Codex (WP-REMOTE: relay E2EE, media frames, RFC 8291 payloads)
+aes-gcm = "0.10.3" # relay E2EE, media frames, RFC 8291 payloads
 anyhow = "1"
 arc-swap = "1.9.0"
 async-trait = "0.1.92" # not in Codex
@@ -336,23 +337,23 @@ futures = { version = "0.3", default-features = false }
 gix = { version = "0.90.0", default-features = false, features = ["sha1"] }
 globset = "0.4"
 nucleo-matcher = "0.3.1" # find: the fuzzy path ranking easyhub-graph's search server uses (same version)
-hkdf = "0.12.4" # not in Codex (WP-REMOTE)
-jsonschema = { version = "0.60", default-features = false } # not in Codex (WP-AI-COMPAT: tool input schema acceptance, 2020-12 meta-schema + $ref resolution)
-x25519-dalek = { version = "3", features = ["static_secrets"] } # not in Codex (WP-AI-COMPAT: MiMo login payload key agreement)
+hkdf = "0.12.4" # relay E2EE key derivation
+jsonschema = { version = "0.60", default-features = false } # tool input schema acceptance, 2020-12 meta-schema + $ref resolution
+x25519-dalek = { version = "3", features = ["static_secrets"] } # login payload key agreement
 hmac = "0.12.1"
 http = "1.3.1"
 http-body-util = "0.1.5"
 hyper = { version = "1.12", default-features = false, features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
 ignore = "0.4.23"
-grep = "0.3.2" # not in Codex: ripgrep's library crates, as Node's resident search server uses them (WP-WS FileService::search_text)
+grep = "0.3.2" # ripgrep library crates for workspace FileService::search_text
 hashbrown = "0.17" # not in Codex: id-keyed lookup tables of the code graph (already in the tree through indexmap)
 indexmap = "2.12.0"
 insta = "1.46.3"
 libc = "0.2.182"
 notify = "8.2.0"
 once_cell = "1.20.2"
-p256 = { version = "0.14.0", default-features = false, features = ["ecdh", "std"] } # not in Codex (WP-REMOTE)
+p256 = { version = "0.14.0", default-features = false, features = ["ecdh", "std"] } # relay ECDH key agreement
 pretty_assertions = "1.4.1"
 rand = "0.9"
 rquickjs = { version = "0.15.0", default-features = false, features = ["std"] }
@@ -361,13 +362,13 @@ harfrust = "=0.16.2"
 tiny-skia = "=0.11.4"
 unicode-script = "0.5"
 unicode-bidi = "0.3"
-rayon = "1" # not in Codex; WP-GRAPH-GIT parallel graph parse (same major as easyhub-graph)
+rayon = "1" # parallel graph parse (same major as easyhub-graph)
 pulldown-cmark = { version = "0.13", default-features = false }
 rcgen = "0.14" # dev only: throwaway TLS certificates for fake-server tests
 regex = "1.12.3"
 ring = "0.17.14" # RS256 signing of the Vertex AI service-account JWT (already in the rustls graph)
-trash = "5.2" # not in Codex: OS recycle bin for projectFs/trash (WP-WS), as Node's shell.trashItem
-regress = "0.10" # not in Codex: ECMAScript-syntax regex engine for user-facing text search (WP-WS)
+trash = "5.2" # OS recycle bin for projectFs/trash, matching Electron shell.trashItem
+regress = "0.10" # ECMAScript-syntax regex engine for user-facing text search
 reqwest = { version = "0.12", default-features = false, features = ["charset", "cookies", "http2", "macos-system-configuration", "rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 rusqlite = { version = "0.41.1", features = ["bundled"] } # not in Codex (it uses sqlx)
 rustls = { version = "0.23.46", default-features = false }
@@ -380,7 +381,7 @@ serde_yaml = "0.9.34"
 serial_test = "3.2.0"
 sha1 = "0.10" # not in Codex (1.4.5 message-id seeds and dev log standing are SHA-1)
 sha2 = "0.10"
-icu_collator = "2" # ICU collation for `localeCompare` parity (tools/toolsStatus ordering, WP-TOOLS-ORCH)
+icu_collator = "2" # ICU collation for `localeCompare` parity (tools/toolsStatus ordering)
 icu_locale_core = "2"
 sys-locale = "0.3" # the process's default locale, as Node's ICU resolves it
 socket2 = { version = "0.6", features = ["all"] } # not in Codex's pins list; already in the tokio/hyper graph
@@ -408,7 +409,7 @@ tracing = "0.1.44"
 tracing-subscriber = "0.3.22"
 ts-rs = "11"
 tungstenite = { version = "0.27.0", features = ["deflate"] }
-same-file = "1" # WP-SVC-MISC: import opens the file it verified
+same-file = "1" # import verifies it opens the exact file checked
 url = "2"
 uuid = "1"
 webpki-roots = "1.0.11"
@@ -416,10 +417,10 @@ which = "8"
 windows-sys = "0.61.2"
 wiremock = "0.6"
 zstd = "0.13"
-zip = { version = "9", default-features = false, features = ["deflate"] } # WP-SVC-MISC: tidy engine archives
+zip = { version = "9", default-features = false, features = ["deflate"] } # tidy engine archives
 oem_cp = { version = "2", default-features = false, features = ["alloc"] } # CP437 entry names of ZIPs without the UTF-8 flag, as zip 2 decoded them
 zeroize = "1" # s2b-scaffold: easyhub-ssh (1.9.1 already in the lock and the workspace-hack)
-# WP-WEBRTC: sans-I/O WebRTC stack and its async layer (same release, pinned together), libvpx
+# Remote WebRTC: sans-I/O WebRTC stack and its async layer (same release, pinned together), libvpx
 # VP8 encoder (prebuilt static libvpx, checksum-verified at build), pure-Rust JPEG decoder.
 webrtc = "=0.21.1" # not in Codex
 rtc = "=0.21.1" # not in Codex; protocol core under `webrtc`

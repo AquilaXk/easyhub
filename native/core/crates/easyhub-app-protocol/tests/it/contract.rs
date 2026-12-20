@@ -1,5 +1,6 @@
-//! Contract gates: protocol.md §14.1 (schema/TS golden + table-driven method
-//! rows), §14.2 (envelope), DS-ALL-1 and DS-DUP-1 (DS §14, §16).
+//! Protocol contract gates: JSON Schema and TypeScript goldens (`schema/`, `packages/protocol/src/`),
+//! table-driven method rows, JSON-RPC envelope round-trip/error codes, and `DesktopService` inventory
+//! completeness and duplicate-target checks (`easyhub_app_protocol::inventory`).
 
 #![allow(clippy::disallowed_methods, reason = "test setup: reads goldens and writes its own sample files on the test thread")]
 
@@ -52,7 +53,7 @@ fn resolve<'a>(schema: &'a Value, definitions: &'a Value) -> &'a Value {
     }
 }
 
-/// §14.1 table-driven: every row has params/result types, scope, class,
+/// Table-driven method contract: every row has params/result types, scope, class,
 /// mutation and an op-scope derivation; mutation rows require `opId`,
 /// non-mutation rows do not carry it.
 #[test]
@@ -251,7 +252,7 @@ fn transcript_row_facts_round_trip() {
     }
 }
 
-/// The shipped defaults satisfy their own P §6.5 startup invariants, and a
+/// The shipped defaults satisfy their startup limit invariants, and a
 /// default-size `blob/put` chunk, base64-encoded, fits an inbound frame.
 #[test]
 fn default_limits_pass_their_own_check() {
@@ -263,7 +264,7 @@ fn default_limits_pass_their_own_check() {
     assert_eq!(limits.max_blob_put_chunk_bytes % 3, 0);
 }
 
-/// §14.2: the parity envelope vectors round-trip with identical shape.
+/// Envelope contract: the parity envelope vectors round-trip with identical shape.
 #[test]
 fn envelope_round_trips_codex_vectors() {
     let vectors = [
@@ -281,7 +282,7 @@ fn envelope_round_trips_codex_vectors() {
     assert!(serde_json::from_value::<JsonRpcMessage>(json!({"id": 1, "result": 1, "jsonrpc": "2.0"})).is_ok());
 }
 
-/// §14.2: unknown method → -32601; oversized frame → 1009; bad JSON → 1007.
+/// Envelope error contract: unknown method → -32601; oversized frame → 1009; bad JSON → 1007.
 #[test]
 fn envelope_failure_codes() {
     let request = JsonRpcRequest { id: RequestId::Integer(1), method: "no/such".into(), params: None, trace: None, lone_surrogates: Vec::new() };
@@ -531,7 +532,7 @@ fn every_string_field_is_classed_once_and_free_text_is_listed_free() {
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
-/// §14.3, wire half: the handshake refusals are `-32600` with their `reason`
+/// Wire handshake contract: the handshake refusals are `-32600` with their `reason`
 /// data, a version refusal closes with 4002, and `initialize` is a method row.
 #[test]
 fn handshake_refusals_on_the_wire() {
@@ -555,7 +556,7 @@ fn handshake_refusals_on_the_wire() {
     assert!(CLIENT_METHODS.iter().any(|s| s.method == "initialize"));
 }
 
-/// WP-CLIENT-TS / WP-CONFIG / WP-PHONE contract changes, as they travel.
+/// client-TS / config / mobile contract changes, as they travel.
 #[test]
 fn product_state_shapes_on_the_wire() {
     use easyhub_app_protocol::ServerNotification;
@@ -748,7 +749,7 @@ fn an_initialize_reply_must_state_the_upload_window() {
     assert!(serde_json::from_value::<easyhub_app_protocol::limits::Limits>(limits).is_err());
 }
 
-/// §14.1: the generated JSON Schema and TS equal the checked-in goldens.
+/// Golden parity: the generated JSON Schema (`schema/`) and TS (`packages/protocol/src/`) equal the checked-in goldens.
 /// `EASYHUB_UPDATE_PROTOCOL_GOLDEN=1` rewrites them.
 #[test]
 fn schema_and_typescript_goldens_match() {

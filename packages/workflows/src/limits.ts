@@ -35,11 +35,7 @@ export const MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024;
 // WHY: bounds durable instances accepted per snapshot during in-memory or serialized restoration.
 export const MAX_SNAPSHOT_INSTANCES = 1_024;
 
-export const FORBIDDEN_PROPERTY_KEYS: ReadonlySet<string> = new Set([
-  '__proto__',
-  'constructor',
-  'prototype',
-]);
+export const FORBIDDEN_PROPERTY_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 
 /**
  * Computes exact UTF-8 byte length in pure ES2022 without Node/DOM globals.

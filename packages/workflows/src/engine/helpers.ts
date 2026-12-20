@@ -1,7 +1,7 @@
-import { type EvalBudget, evaluateExpr, renderTemplate } from '../expr.js';
-import { assertSafePropertyKey, createSafeRecord, sanitizeValue, type TransitionDef, WorkflowError } from '../ir.js';
-import { MAX_SUBJECT_KEY_BYTES, utf8ByteLength } from '../limits.js';
-import type { InstanceStatus, MutableInstance, WorkflowEvent, WorkflowInstanceSnapshot } from './types.js';
+import { type EvalBudget, evaluateExpr, renderTemplate } from '../expr.ts';
+import { assertSafePropertyKey, createSafeRecord, sanitizeValue, type TransitionDef, WorkflowError } from '../ir.ts';
+import { MAX_SUBJECT_KEY_BYTES, utf8ByteLength } from '../limits.ts';
+import type { InstanceStatus, MutableInstance, WorkflowEvent, WorkflowInstanceSnapshot } from './types.ts';
 
 export function validateSubjectKey(subjectKey: string): void {
   if (typeof subjectKey !== 'string' || subjectKey.length === 0) {

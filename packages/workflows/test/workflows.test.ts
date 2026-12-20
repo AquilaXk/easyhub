@@ -28,7 +28,7 @@ import {
   WorkflowEngine,
   WorkflowError,
   type ExprNode,
-} from '../src/index.js';
+} from '../src/index.ts';
 
 function assertWorkflowError(fn: () => unknown, expectedCode: WorkflowError['code']): void {
   assert.throws(fn, (err: unknown) => {
@@ -147,10 +147,7 @@ test('3-color DFS enforces bounded cycles and catches unbounded shortcut cycles'
   assertWorkflowError(() => {
     workflow('shortcut-cycle')
       .branch('A', {
-        transitions: [
-          { target: 'B', when: 'ctx.flag == true' },
-          { target: 'C' },
-        ],
+        transitions: [{ target: 'B', when: 'ctx.flag == true' }, { target: 'C' }],
       })
       .branch('B', { maxLoops: 2, transitions: [{ target: 'C' }] })
       .branch('C', { transitions: [{ target: 'A' }] })
@@ -257,10 +254,7 @@ test('enforces byte, token, depth, state, transition, duration, and template out
 
   // MAX_TEMPLATE_OUTPUT_BYTES (64 KiB)
   const bigStr = 'x'.repeat(20_000);
-  assertWorkflowError(
-    () => renderTemplate('{{ a }}{{ a }}{{ a }}{{ a }}', { a: bigStr }),
-    'LIMIT_EXCEEDED'
-  );
+  assertWorkflowError(() => renderTemplate('{{ a }}{{ a }}{{ a }}{{ a }}', { a: bigStr }), 'LIMIT_EXCEEDED');
   assert.equal(MAX_TEMPLATE_OUTPUT_BYTES, 64 * 1024);
 
   // MAX_YAML_BYTES (256 KiB)
@@ -280,10 +274,7 @@ test('enforces byte, token, depth, state, transition, duration, and template out
   // MAX_TRANSITIONS_PER_STATE (32)
   const tooManyTransitions = Array.from({ length: MAX_TRANSITIONS_PER_STATE + 1 }, () => ({ target: 'done' }));
   assertWorkflowError(() => {
-    workflow('fanout')
-      .branch('start', { transitions: tooManyTransitions })
-      .terminal('done', 'completed')
-      .build();
+    workflow('fanout').branch('start', { transitions: tooManyTransitions }).terminal('done', 'completed').build();
   }, 'LIMIT_EXCEEDED');
 
   // MAX_DURATION_MS (365 days)
@@ -348,11 +339,7 @@ test('durable engine executes subject-keyed workflows and survives snapshot seri
   });
 
   // release:1 receives approval -> enters 10s delay -> completes on tick.
-  const afterEvent = await restored.sendEvent(
-    'release:1',
-    { name: 'signoff', payload: { ok: true, by: 'qa' } },
-    5_000
-  );
+  const afterEvent = await restored.sendEvent('release:1', { name: 'signoff', payload: { ok: true, by: 'qa' } }, 5_000);
   assert.equal(afterEvent.status, 'waiting_delay');
   assert.equal(afterEvent.wakeAtMs, 15_000);
   assert.equal(afterEvent.context.approver, 'qa');
@@ -463,10 +450,7 @@ states:
   const step1 = ir.states.step1;
   assert.equal(step1.kind, 'action');
   assert.deepEqual(step1.params?.flowObj, Object.assign(Object.create(null), { a: 1, b: 2 }));
-  assert.deepEqual(step1.params?.matrix, [
-    [1, 2],
-    [3],
-  ]);
+  assert.deepEqual(step1.params?.matrix, [[1, 2], [3]]);
   assert.equal(step1.transitions[0].target, 'done');
 
   // Empty element inside flow sequence fails closed.
@@ -699,15 +683,9 @@ test('async actionHandler races: cancel before resolve/reject, concurrent tick g
     history: [],
   });
 
-  const tooManyInstances = Array.from({ length: MAX_SNAPSHOT_INSTANCES + 1 }, (_, i) =>
-    makeCompletedSnap(`s:${i}`)
-  );
+  const tooManyInstances = Array.from({ length: MAX_SNAPSHOT_INSTANCES + 1 }, (_, i) => makeCompletedSnap(`s:${i}`));
   assertWorkflowError(
-    () =>
-      WorkflowEngine.restore(
-        { schemaVersion: 1, instances: tooManyInstances },
-        { workflows: [ir] }
-      ),
+    () => WorkflowEngine.restore({ schemaVersion: 1, instances: tooManyInstances }, { workflows: [ir] }),
     'LIMIT_EXCEEDED'
   );
 

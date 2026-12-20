@@ -1,8 +1,8 @@
-import { WorkflowError } from '../ir.js';
-import { MAX_TEMPLATE_OUTPUT_BYTES, utf8ByteLength } from '../limits.js';
-import { createEvalBudget, type EvalBudget } from './ast.js';
-import { evaluateExpr } from './evaluator.js';
-import { parseExpr } from './parser.js';
+import { WorkflowError } from '../ir.ts';
+import { MAX_TEMPLATE_OUTPUT_BYTES, utf8ByteLength } from '../limits.ts';
+import { createEvalBudget, type EvalBudget } from './ast.ts';
+import { evaluateExpr } from './evaluator.ts';
+import { parseExpr } from './parser.ts';
 
 function stringifyTemplateValue(value: unknown): string {
   if (value === null || value === undefined) return '';

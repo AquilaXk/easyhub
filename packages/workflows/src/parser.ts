@@ -7,9 +7,9 @@ import {
   type TransitionDef,
   WorkflowError,
   type WorkflowIR,
-} from './ir.js';
-import { MAX_YAML_BYTES, MAX_YAML_DEPTH, MAX_YAML_NODES, utf8ByteLength } from './limits.js';
-import { validateWorkflow } from './validator.js';
+} from './ir.ts';
+import { MAX_YAML_BYTES, MAX_YAML_DEPTH, MAX_YAML_NODES, utf8ByteLength } from './limits.ts';
+import { validateWorkflow } from './validator.ts';
 
 interface YamlLine {
   readonly lineNo: number;
@@ -152,10 +152,7 @@ function parseQuotedString(raw: string, lineNo: number): string {
 
 function rejectAnchorOrAlias(raw: string, lineNo: number): void {
   if (raw.startsWith('&') || raw.startsWith('*')) {
-    throw new WorkflowError(
-      'PARSE_ERROR',
-      `YAML anchors and aliases are forbidden (line ${lineNo})`
-    );
+    throw new WorkflowError('PARSE_ERROR', `YAML anchors and aliases are forbidden (line ${lineNo})`);
   }
 }
 
@@ -236,11 +233,17 @@ class BoundedYamlParser {
 
   private bumpNode(depth: number, lineNo: number): void {
     if (depth > MAX_YAML_DEPTH) {
-      throw new WorkflowError('LIMIT_EXCEEDED', `YAML nesting exceeds MAX_YAML_DEPTH (${MAX_YAML_DEPTH}) at line ${lineNo}`);
+      throw new WorkflowError(
+        'LIMIT_EXCEEDED',
+        `YAML nesting exceeds MAX_YAML_DEPTH (${MAX_YAML_DEPTH}) at line ${lineNo}`
+      );
     }
     this.nodes += 1;
     if (this.nodes > MAX_YAML_NODES) {
-      throw new WorkflowError('LIMIT_EXCEEDED', `YAML node count exceeds MAX_YAML_NODES (${MAX_YAML_NODES}) at line ${lineNo}`);
+      throw new WorkflowError(
+        'LIMIT_EXCEEDED',
+        `YAML node count exceeds MAX_YAML_NODES (${MAX_YAML_NODES}) at line ${lineNo}`
+      );
     }
   }
 
@@ -272,9 +275,7 @@ class BoundedYamlParser {
       }
       const inner = trimmed.slice(1, -1).trim();
       if (inner.length === 0) return [];
-      return splitFlowElements(inner, lineNo).map((item) =>
-        this.parseScalarOrFlow(item, depth + 1, lineNo)
-      );
+      return splitFlowElements(inner, lineNo).map((item) => this.parseScalarOrFlow(item, depth + 1, lineNo));
     }
     if (trimmed.startsWith('{')) {
       if (!trimmed.endsWith('}')) {
@@ -310,10 +311,7 @@ class BoundedYamlParser {
 
   private parseMappingKey(rawKey: string, lineNo: number): string {
     rejectAnchorOrAlias(rawKey, lineNo);
-    const key =
-      rawKey.startsWith('"') || rawKey.startsWith("'")
-        ? parseQuotedString(rawKey, lineNo)
-        : rawKey;
+    const key = rawKey.startsWith('"') || rawKey.startsWith("'") ? parseQuotedString(rawKey, lineNo) : rawKey;
     if (key.length === 0) {
       throw new WorkflowError('PARSE_ERROR', `Empty mapping key on line ${lineNo}`);
     }
@@ -405,11 +403,7 @@ class BoundedYamlParser {
     return obj;
   }
 
-  private parseMappingEntriesInto(
-    obj: Record<string, unknown>,
-    indent: number,
-    depth: number
-  ): void {
+  private parseMappingEntriesInto(obj: Record<string, unknown>, indent: number, depth: number): void {
     while (this.pos < this.lines.length) {
       const line = this.lines[this.pos];
       if (line.indent < indent) break;
@@ -434,12 +428,7 @@ class BoundedYamlParser {
     }
   }
 
-  private parseMappingValue(
-    rawVal: string,
-    parentIndent: number,
-    depth: number,
-    lineNo: number
-  ): unknown {
+  private parseMappingValue(rawVal: string, parentIndent: number, depth: number, lineNo: number): unknown {
     if (rawVal.length > 0) {
       return this.parseScalarOrFlow(rawVal, depth, lineNo);
     }
@@ -519,8 +508,7 @@ function parseStateNode(id: string, raw: unknown): StateNode {
   switch (kind) {
     case 'action': {
       const action = asString(rec.action, `states.${id}.action`);
-      const params =
-        rec.params !== undefined ? asRecord(rec.params, `states.${id}.params`) : undefined;
+      const params = rec.params !== undefined ? asRecord(rec.params, `states.${id}.params`) : undefined;
       const assign = parseAssignRecord(rec.assign, `states.${id}.assign`);
       const transitions = parseTransitionsList(rec.transitions, `states.${id}.transitions`);
       return { kind: 'action', id, action, params, assign, maxLoops, transitions };
@@ -594,7 +582,10 @@ export function parseWorkflowJson(source: string): WorkflowIR {
   try {
     parsed = JSON.parse(source);
   } catch (err) {
-    throw new WorkflowError('PARSE_ERROR', `Invalid workflow JSON: ${err instanceof Error ? err.message : String(err)}`);
+    throw new WorkflowError(
+      'PARSE_ERROR',
+      `Invalid workflow JSON: ${err instanceof Error ? err.message : String(err)}`
+    );
   }
   const sanitized = sanitizeValue(parsed, 'workflow JSON', MAX_YAML_DEPTH, MAX_YAML_NODES);
   return rawObjectToWorkflowIR(sanitized);
