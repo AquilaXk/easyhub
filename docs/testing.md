@@ -496,7 +496,7 @@ consumes it (the test runs the selection over a table of paths).
   (`release-gate-wiring.slow.test.mjs` pins both). `core-lint` runs on Linux for a pull request and on Linux and Windows in
   push-tier and full runs, while `core-lint-macos` runs in Wave 2 after `runtime-macos` so Wave 1 stays at at most two concurrent hosted
   `macos-15` jobs in full runs (and one in push-tier runs); the format check (`rustfmt`) runs inside `changes` before downstream jobs fan out (selected by the files it
-  formats on a pull request and run in every full run, stopping the gate early on a format failure). The source inventory runs on
+  formats on pull requests and pushes, and run in every full run, stopping the gate early on a format failure). The source inventory runs on
   every run; the reconciliation against it only in the full gate. A pull request selects against its base, both sides of a
   rename. Core-real builds the shipping profile in every full run.
   The legs of `core-tests-linux` and `core-tests-macos` need their system's archive alone: they
@@ -520,8 +520,8 @@ consumes it (the test runs the selection over a table of paths).
   instead of reaching a provider, the ACP agents are off (`EASYHUB_FEATURE_ACP_AGENTS=0`), so a daemon runs no agent CLI
   of the host's, and the daemon has no memory runtime (`EASYHUB_DAEMON_SKIP_MEMORY=1`), so a turn downloads no PostgreSQL
   runtime. A pull
-  request and a push archive the changed crates and their reverse dependencies (the whole workspace for a core input outside
-  the crates); the full gate archives the whole workspace. Only a build of every crate on main writes the dependency cache. The
+  request archives the changed crates and their reverse dependencies (the whole workspace for a core input outside
+  the crates); the push tier archives the whole workspace on Linux, and the full gate archives it on all three systems. Only a build of every crate on main writes the dependency cache. The
   doctests (`cargo test --doc` of `easyhub-core-api` and `easyhub-image-egress`, `run-doctest.mjs`) are `core-doctests`, leg
   `linux/core-doctests/1of1`, beside the build on its dependency cache. The development `easyhubd`, the release `easyhubd` of
   `core-real` and the relay of `relay-rust` are kept in a store (`actions/cache`) keyed by their inputs (`core-select.mjs`
@@ -539,7 +539,7 @@ consumes it (the test runs the selection over a table of paths).
   `RUSTC_BOOTSTRAP` or `-Z` flags, failing after the pass if any `clippy-driver` unit emitted a warning. The `rustfmt` step in `changes` checks the whole workspace (`cargo fmt --all -- --check` for `native/core` and for each
   standalone tool under `native/` that has a `Cargo.lock`, configured by `native/rustfmt.toml`; `native/core/vendor` and the
   generated tables marked `#[rustfmt::skip]` are left alone) before downstream jobs start. `core-real` starts directly from `changes` (never waiting on `easyhubd-linux`), builds the process-tree helper and
-  runs its suites and the harness suites, and on Linux and macOS in a full gate (manual `full_gate` or a gate call)
+  runs its suites and the harness suites, and on Linux and macOS in a full gate (daily schedule, manual `full_gate`, or a gate call)
   also builds (or on a `release` call downloads from `release.yml` `easyhubd`) and boots the shipping `easyhubd` — the same binary
   `release.yml` `core-smoke` boots and the npm packages ship. Separately, `core-real-dev`
   waits on `easyhubd-linux` and `core-real` via `needs:` (taking the Linux `tree-helper` artifact via `EASYHUB_TREE_HELPER`, with

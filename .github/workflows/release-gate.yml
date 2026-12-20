@@ -54,7 +54,7 @@ on:
 permissions:
   contents: read
 
-# A pull request and a push supersede their own earlier runs; a manual run and a call are never cancelled by another run, whatever
+# A pull request and a push supersede their own earlier runs; a scheduled run, manual run, and call are never cancelled by another run, whatever
 # ref the caller is on.
 concurrency:
   group: ${{ github.event_name == 'pull_request' && format('release-gate-pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && format('release-gate-{0}', github.ref) || format('release-gate-run-{0}', github.run_id) }}
@@ -164,8 +164,8 @@ jobs:
       core_macos: ${{ steps.core.outputs.core_macos || 'false' }}
       core_windows: ${{ steps.core.outputs.core_windows || 'false' }}
       core_lint_macos: ${{ steps.core.outputs.core_lint_macos || 'false' }}
-      computer_backend_matrix: ${{ steps.paths.outputs.computer_backend_matrix || '{"runner":[]}' }}
-      spawn_matrix: ${{ steps.paths.outputs.spawn_matrix || '{"runner":[]}' }}
+      computer_backend_matrix: ${{ steps.paths.outputs.computer_backend_matrix || '{"include":[]}' }}
+      spawn_matrix: ${{ steps.paths.outputs.spawn_matrix || '{"include":[]}' }}
       build_matrix_linux: ${{ steps.core.outputs.build_matrix_linux || '{"include":[]}' }}
       core_real_matrix: ${{ steps.core.outputs.core_real_matrix || '{"include":[]}' }}
       # Where the macOS jobs outside the core's matrices run: the project's own Mac while it is on, a hosted runner otherwise
@@ -207,7 +207,7 @@ jobs:
         env:
           PROVEN: ${{ steps.proof.outputs.proven }}
           EVENT_NAME: ${{ github.event_name }}
-          FULL_GATE: ${{ (inputs.ref != '' && steps.proof.outputs.proven != 'true') || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full_gate) }}
+          FULL_GATE: ${{ (inputs.ref != '' && steps.proof.outputs.proven != 'true') || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full_gate == true) }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PUSH_BASE: ${{ github.event.before }}
           HEAD_MESSAGE: ${{ github.event.head_commit.message }}
@@ -220,8 +220,8 @@ jobs:
             {
               echo "release_commit=true"
               echo "full=false"
-              echo 'computer_backend_matrix={"runner":[]}'
-              echo 'spawn_matrix={"runner":[]}'
+              echo 'computer_backend_matrix={"include":[]}'
+              echo 'spawn_matrix={"include":[]}'
               for name in computer core_scripts desktop desktop_computer desktop_css_only desktop_tests graph mobile packages patch relay runtime rustfmt secure_desktop spawn window; do
                 echo "${name}=false"
               done
@@ -232,8 +232,8 @@ jobs:
             echo "The base of this release commit passed the full gate: no lane is selected."
             {
               echo "full=false"
-              echo 'computer_backend_matrix={"runner":[]}'
-              echo 'spawn_matrix={"runner":[]}'
+              echo 'computer_backend_matrix={"include":[]}'
+              echo 'spawn_matrix={"include":[]}'
               for name in computer core_scripts desktop desktop_computer desktop_css_only desktop_tests graph mobile packages patch relay runtime rustfmt secure_desktop spawn window; do
                 echo "${name}=false"
               done
@@ -326,11 +326,11 @@ jobs:
           flag spawn "$SPAWN_RE"
           flag core_scripts "$CORE_SCRIPTS_RE"
           if [[ "$FULL_GATE" == true || "$EVENT_NAME" == pull_request ]]; then
-            echo 'computer_backend_matrix={"runner":["ubuntu-22.04","windows-2022"]}' >> "$GITHUB_OUTPUT"
-            echo 'spawn_matrix={"runner":["ubuntu-22.04","windows-2022"]}' >> "$GITHUB_OUTPUT"
+            echo 'computer_backend_matrix={"include":[{"runner":"ubuntu-22.04"},{"runner":"windows-2022"}]}' >> "$GITHUB_OUTPUT"
+            echo 'spawn_matrix={"include":[{"runner":"ubuntu-22.04"},{"runner":"windows-2022"}]}' >> "$GITHUB_OUTPUT"
           else
-            echo 'computer_backend_matrix={"runner":["ubuntu-22.04"]}' >> "$GITHUB_OUTPUT"
-            echo 'spawn_matrix={"runner":["ubuntu-22.04"]}' >> "$GITHUB_OUTPUT"
+            echo 'computer_backend_matrix={"include":[{"runner":"ubuntu-22.04"}]}' >> "$GITHUB_OUTPUT"
+            echo 'spawn_matrix={"include":[{"runner":"ubuntu-22.04"}]}' >> "$GITHUB_OUTPUT"
           fi
           # What the format check formats or is configured by: every Rust source and manifest under native/ (the core, each
           # standalone tool), the tree helper's workspace, the rustfmt the toolchain pins. Unlike
@@ -3860,7 +3860,7 @@ jobs:
       actions: read
     strategy:
       fail-fast: false
-      # Linux on an ordinary run, the three systems in the full gate (core-select.mjs `core_real_matrix`).
+      # Linux on pull requests, Linux and Windows on push tier, all three systems in the full gate (core-select.mjs `core_real_matrix`).
       matrix: ${{ fromJSON(needs.changes.outputs.core_real_matrix) }}
     runs-on: ${{ matrix.runner }}
     defaults:

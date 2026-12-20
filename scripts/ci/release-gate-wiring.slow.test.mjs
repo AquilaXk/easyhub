@@ -1946,11 +1946,21 @@ test('release-gate.yml: the core builds compile the workspace crates with the pa
 test('release-gate.yml: tier selection separates full gate, push tier, and PR rename selection', () => {
   const paths = stepsOf(gate.jobs.changes).find((step) => step.id === 'paths');
   assert.deepEqual(gate.jobs.changes.permissions, { contents: 'read', actions: 'read' });
-  // a release commit whose base passed the full gate selects no lane, whatever it changed
-  assert.deepEqual(selected(['native/core/Cargo.toml', 'package.json'], { eventName: 'push', proven: 'true' }), []);
+  // a release commit whose base passed the full gate selects no lane, whatever it changed, and emits valid empty include matrices
+  const provenOutputs = {};
+  assert.deepEqual(
+    selected(['native/core/Cargo.toml', 'package.json'], {
+      eventName: 'push',
+      proven: 'true',
+      outputsOut: provenOutputs,
+    }),
+    []
+  );
+  assert.deepEqual(JSON.parse(provenOutputs.computer_backend_matrix), { include: [] });
+  assert.deepEqual(JSON.parse(provenOutputs.spawn_matrix), { include: [] });
   assert.equal(
     paths.env.FULL_GATE,
-    "${{ (inputs.ref != '' && steps.proof.outputs.proven != 'true') || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full_gate) }}"
+    "${{ (inputs.ref != '' && steps.proof.outputs.proven != 'true') || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full_gate == true) }}"
   );
   assert.match(paths.run, /if \[\[ "\$FULL_GATE" == true \]\]; then echo "full=true" >> "\$GITHUB_OUTPUT"/);
 
@@ -1960,8 +1970,8 @@ test('release-gate.yml: tier selection separates full gate, push tier, and PR re
   assert.equal(pushOutputs.full, 'false');
   assert.ok(pushFlags.includes('runtime') && pushFlags.includes('desktop') && pushFlags.includes('desktop_tests'));
   assert.ok(!pushFlags.includes('secure_desktop') && !pushFlags.includes('window'));
-  assert.deepEqual(JSON.parse(pushOutputs.computer_backend_matrix).runner, ['ubuntu-22.04']);
-  assert.deepEqual(JSON.parse(pushOutputs.spawn_matrix).runner, ['ubuntu-22.04']);
+  assert.deepEqual(JSON.parse(pushOutputs.computer_backend_matrix), { include: [{ runner: 'ubuntu-22.04' }] });
+  assert.deepEqual(JSON.parse(pushOutputs.spawn_matrix), { include: [{ runner: 'ubuntu-22.04' }] });
 
   // Push tier touching a Windows-only crate still selects that crate immediately.
   const pushWinFlags = selected(['native/easyhub-window/src/lib.rs'], { eventName: 'push', fullGate: false });
@@ -1972,8 +1982,12 @@ test('release-gate.yml: tier selection separates full gate, push tier, and PR re
   const fullFlags = selected(['docs/notes.md'], { eventName: 'schedule', fullGate: true, outputsOut: fullOutputs });
   assert.equal(fullOutputs.full, 'true');
   assert.ok(fullFlags.includes('secure_desktop') && fullFlags.includes('window'));
-  assert.deepEqual(JSON.parse(fullOutputs.computer_backend_matrix).runner, ['ubuntu-22.04', 'windows-2022']);
-  assert.deepEqual(JSON.parse(fullOutputs.spawn_matrix).runner, ['ubuntu-22.04', 'windows-2022']);
+  assert.deepEqual(JSON.parse(fullOutputs.computer_backend_matrix), {
+    include: [{ runner: 'ubuntu-22.04' }, { runner: 'windows-2022' }],
+  });
+  assert.deepEqual(JSON.parse(fullOutputs.spawn_matrix), {
+    include: [{ runner: 'ubuntu-22.04' }, { runner: 'windows-2022' }],
+  });
 
   const changed = [];
   selected([], {

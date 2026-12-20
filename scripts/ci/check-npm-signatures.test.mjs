@@ -12,17 +12,25 @@ test('status 0 passes signature audit', () => {
 });
 
 test('upstream EMISSINGSIGNATUREKEY downgrades to non-blocking warning', () => {
-  const stderr = [
+  const withKey = [
     'npm error code EMISSINGSIGNATUREKEY',
     'npm error example-pkg@1.0.0 has a registry signature with keyid: SHA256:abc123 but no corresponding public key can be found',
   ].join('\n');
-  const result = classifySignatureAudit({ status: 1, stdout: '', stderr });
+  const result = classifySignatureAudit({ status: 1, stdout: '', stderr: withKey });
   assert.equal(result.outcome, 'warn');
   assert.match(result.reason, /EMISSINGSIGNATUREKEY/);
   assert.match(result.reason, /SHA256:abc123/);
+
+  const withoutKey = [
+    'npm error code EMISSINGSIGNATUREKEY',
+    'npm error example-pkg@1.0.0 has attestations but no corresponding public key(s) can be found',
+  ].join('\n');
+  const noKeyResult = classifySignatureAudit({ status: 1, stdout: '', stderr: withoutKey });
+  assert.equal(noKeyResult.outcome, 'warn');
+  assert.match(noKeyResult.reason, /EMISSINGSIGNATUREKEY\)$/);
 });
 
-test('tampered signatures, invalid attestations, and missing signatures fail closed', () => {
+test('tampered signatures, invalid attestations, ANSI-colored failures, and missing signatures fail closed', () => {
   for (const sample of [
     {
       stdout: '1 package has an invalid registry signature:\nfoo@1.0.0\nSomeone might have tampered with this package!',
@@ -30,10 +38,34 @@ test('tampered signatures, invalid attestations, and missing signatures fail clo
     },
     { stdout: '', stderr: 'npm error code EINTEGRITYSIGNATURE' },
     { stdout: '', stderr: 'npm error code EATTESTATIONVERIFY' },
+    { stdout: '', stderr: 'npm error code EATTESTATIONSUBJECT' },
+    { stdout: '', stderr: 'npm error code EEXPIREDSIGNATUREKEY' },
+    { stdout: '', stderr: 'npm error code EMANIFESTMISMATCH' },
+    { stdout: '', stderr: 'npm error code EINTEGRITY' },
     { stdout: '1 package has an invalid attestation:\nfoo@1.0.0', stderr: '' },
     { stdout: '2 packages have missing registry signatures but the registry is providing signing keys:', stderr: '' },
-    // Mixed error: genuine invalid signature beside EMISSINGSIGNATUREKEY still fails closed.
+    // Mixed error: genuine invalid signature or pacote security error beside EMISSINGSIGNATUREKEY still fails closed.
     { stdout: '1 package has an invalid registry signature', stderr: 'npm error code EMISSINGSIGNATUREKEY' },
+    {
+      stdout: '1 package has an \x1b[91minvalid\x1b[39m registry signature:',
+      stderr: 'npm error code EMISSINGSIGNATUREKEY',
+    },
+    {
+      stdout: '1 package has a \x1b[91mmissing\x1b[39m registry signature but the registry is providing signing keys:',
+      stderr: 'npm error code EMISSINGSIGNATUREKEY',
+    },
+    {
+      stdout: '',
+      stderr: 'npm error code EEXPIREDSIGNATUREKEY\nnpm error code EMISSINGSIGNATUREKEY',
+    },
+    {
+      stdout: '',
+      stderr: 'npm error code EATTESTATIONSUBJECT\nnpm error code EMISSINGSIGNATUREKEY',
+    },
+    // Signal termination fails closed even if stderr mentioned EMISSINGSIGNATUREKEY.
+    { status: null, signal: 'SIGKILL', stdout: '', stderr: 'npm error code EMISSINGSIGNATUREKEY' },
+    // Bare EMISSINGSIGNATUREKEY in stdout alone without npm stderr error fails closed.
+    { stdout: 'EMISSINGSIGNATUREKEY', stderr: '' },
   ]) {
     const result = classifySignatureAudit({ status: 1, ...sample });
     assert.equal(result.outcome, 'fail', JSON.stringify(sample));
