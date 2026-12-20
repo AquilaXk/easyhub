@@ -440,26 +440,41 @@ impl Codec {
     /// Translates every complete server frame of `raw` into `out`; a violation is returned with the frames before it
     /// already translated.
     pub fn inbound(&mut self, raw: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<(), Fault> {
-        loop {
-            if raw.len() >= 2 {
-                self.admit(raw[0], raw[1])?;
+        let mut consumed = 0usize;
+        let result = loop {
+            let slice = &raw[consumed..];
+            if slice.len() >= 2
+                && let Err(err) = self.admit(slice[0], slice[1])
+            {
+                break Err(err);
             }
-            self.refuse_declared_overflow(raw)?;
-            let Some(head) = parse(raw, MAX_PAYLOAD)? else { break };
-            let whole = &raw[..head.total()];
-            let payload = &raw[head.header..head.total()];
+            if let Err(err) = self.refuse_declared_overflow(slice) {
+                break Err(err);
+            }
+            let head = match parse(slice, MAX_PAYLOAD) {
+                Ok(Some(head)) => head,
+                Ok(None) => break Ok(()),
+                Err(err) => break Err(err),
+            };
+            let whole = &slice[..head.total()];
+            let payload = &slice[head.header..head.total()];
             if head.opcode() >= 8 {
                 if head.opcode() == 8 {
-                    check_close(payload)?;
+                    if let Err(err) = check_close(payload) {
+                        break Err(err);
+                    }
                     self.close_received = true;
                 }
                 out.extend_from_slice(whole);
-            } else {
-                self.data_frame(&head, payload, whole, out)?;
+            } else if let Err(err) = self.data_frame(&head, payload, whole, out) {
+                break Err(err);
             }
-            raw.drain(..head.total());
+            consumed += head.total();
+        };
+        if consumed > 0 {
+            raw.drain(..consumed);
         }
-        Ok(())
+        result
     }
 
     /// `haveLength`: the message so far plus this frame's declared payload, judged before the payload arrives.
@@ -524,26 +539,39 @@ impl Codec {
     pub fn outbound(&mut self, raw: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<(), Fault> {
         // Outbound frames are not bounded by ws's inbound maxPayload. Without the extension they pass unchanged; they
         // are still read, for the close frame.
-        while let Some(head) = parse(raw, usize::MAX)? {
+        let mut consumed = 0usize;
+        let result = loop {
+            let slice = &raw[consumed..];
+            let head = match parse(slice, usize::MAX) {
+                Ok(Some(head)) => head,
+                Ok(None) => break Ok(()),
+                Err(err) => break Err(err),
+            };
             if head.opcode() == 8 {
                 self.close_sent = true;
             }
             let single = self.negotiated && head.fin() && (head.opcode() == 1 || head.opcode() == 2) && head.first & 0x70 == 0 && head.masked;
             let small = self.extension.client_no_context_takeover && head.payload < THRESHOLD;
             if single && !small {
-                let key: [u8; 4] = raw[head.header - 4..head.header].try_into().expect("four bytes");
-                let plain: Vec<u8> = raw[head.header..head.total()].iter().enumerate().map(|(i, b)| b ^ key[i % 4]).collect();
-                let packed = deflate(&mut self.encoder, &plain)?;
+                let key: [u8; 4] = slice[head.header - 4..head.header].try_into().expect("four bytes");
+                let plain: Vec<u8> = slice[head.header..head.total()].iter().enumerate().map(|(i, b)| b ^ key[i % 4]).collect();
+                let packed = match deflate(&mut self.encoder, &plain) {
+                    Ok(packed) => packed,
+                    Err(err) => break Err(err),
+                };
                 if self.extension.client_no_context_takeover {
                     self.encoder.reset();
                 }
                 frame(head.first | 0x40, Some(key), &packed, out);
             } else {
-                out.extend_from_slice(&raw[..head.total()]);
+                out.extend_from_slice(&slice[..head.total()]);
             }
-            raw.drain(..head.total());
+            consumed += head.total();
+        };
+        if consumed > 0 {
+            raw.drain(..consumed);
         }
-        Ok(())
+        result
     }
 }
 
@@ -874,17 +902,82 @@ mod tests {
             let n = easyhub_rt::time::timeout(WITHIN, far.read(&mut chunk)).await.expect("the stuck send goes on once the far side reads").unwrap();
             assert!(n > 0, "the client closed");
             raw.extend_from_slice(&chunk[..n]);
-            while let Some(head) = parse(&raw, usize::MAX).unwrap() {
-                let key: [u8; 4] = raw[head.header - 4..head.header].try_into().unwrap();
-                let body: Vec<u8> = raw[head.header..head.total()].iter().enumerate().map(|(i, b)| b ^ key[i % 4]).collect();
+            let mut consumed = 0usize;
+            while let Some(head) = parse(&raw[consumed..], usize::MAX).unwrap() {
+                let slice = &raw[consumed..];
+                let key: [u8; 4] = slice[head.header - 4..head.header].try_into().unwrap();
+                let body: Vec<u8> = slice[head.header..head.total()].iter().enumerate().map(|(i, b)| b ^ key[i % 4]).collect();
                 assert_eq!(head.first, 0xc1, "compressed and final");
                 let mut plain = Vec::new();
                 inflate(&mut decoder, &[&body[..], &TAIL].concat(), &mut plain, usize::MAX).unwrap();
                 read_back.push(String::from_utf8(plain).unwrap());
-                raw.drain(..head.total());
+                consumed += head.total();
+            }
+            if consumed > 0 {
+                raw.drain(..consumed);
             }
         }
         easyhub_rt::time::timeout(WITHIN, sender).await.expect("the sender ends within 20 s").unwrap();
         assert_eq!(read_back, client_messages);
+    }
+
+    #[test]
+    fn multi_frame_single_chunk_drains_once_and_preserves_unconsumed_bytes_on_error_and_partial() {
+        // Multi-frame single chunk with trailing partial frame.
+        let mut codec = Codec::plain();
+        let mut raw = Vec::new();
+        for i in 0..64 {
+            frame(0x81, None, format!("msg-{i}").as_bytes(), &mut raw);
+        }
+        let mut partial = Vec::new();
+        frame(0x81, None, b"incomplete", &mut partial);
+        raw.extend_from_slice(&partial[..4]);
+
+        let mut out = Vec::new();
+        codec.inbound(&mut raw, &mut out).expect("valid frames decode");
+        assert_eq!(raw, &partial[..4], "partial trailing frame stays intact");
+
+        // Feed rest of partial frame plus an invalid frame (masked server frame): prior frame is drained and emitted.
+        raw.extend_from_slice(&partial[4..]);
+        let bad_offset = raw.len();
+        frame(0x81, Some([1, 2, 3, 4]), b"bad", &mut raw);
+        let bad_bytes = raw[bad_offset..].to_vec();
+
+        let err = codec.inbound(&mut raw, &mut out).expect_err("masked server frame must fail");
+        assert_eq!(err.code, 1002);
+        assert_eq!(err.ws_code, "WS_ERR_UNEXPECTED_MASK");
+        assert_eq!(raw, bad_bytes, "already-translated frame was drained before returning error");
+
+        // Outbound multi-frame single chunk with trailing partial frame.
+        let mut out_codec = Codec::plain();
+        let mut out_raw = Vec::new();
+        for i in 0..64 {
+            frame(0x81, Some([1, 2, 3, 4]), format!("out-{i}").as_bytes(), &mut out_raw);
+        }
+        let expected_out = out_raw.clone();
+        let mut out_partial = Vec::new();
+        frame(0x81, Some([5, 6, 7, 8]), b"tail", &mut out_partial);
+        out_raw.extend_from_slice(&out_partial[..3]);
+
+        let mut emitted = Vec::new();
+        out_codec.outbound(&mut out_raw, &mut emitted).expect("outbound frames pass");
+        assert_eq!(emitted, expected_out);
+        assert_eq!(out_raw, &out_partial[..3], "outbound partial trailing frame stays intact");
+
+        // Outbound mid-chunk error: valid frames before a 64-bit length > 2^53 - 1 are emitted and drained,
+        // leaving the offending frame at the front of `out_raw`.
+        out_raw.extend_from_slice(&out_partial[3..]);
+        let bad_out_offset = out_raw.len();
+        out_raw.push(0x81);
+        out_raw.push(0x80 | 127);
+        out_raw.extend_from_slice(&(MAX_DECLARED + 1).to_be_bytes());
+        let bad_out_bytes = out_raw[bad_out_offset..].to_vec();
+
+        emitted.clear();
+        let out_err = out_codec.outbound(&mut out_raw, &mut emitted).expect_err("oversized 64-bit length must fail");
+        assert_eq!(out_err.code, 1009);
+        assert_eq!(out_err.ws_code, "WS_ERR_UNSUPPORTED_DATA_PAYLOAD_LENGTH");
+        assert_eq!(emitted, out_partial, "preceding valid outbound frame emitted before error");
+        assert_eq!(out_raw, bad_out_bytes, "preceding valid outbound frame drained while offending frame stays intact");
     }
 }

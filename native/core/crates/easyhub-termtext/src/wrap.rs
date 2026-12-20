@@ -14,7 +14,7 @@
 //! argument, which is what the twin tests use to run both settings in one process.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use unicode_normalization::UnicodeNormalization;
 use unicode_segmentation::UnicodeSegmentation;
@@ -935,29 +935,85 @@ pub fn wrap_text_fractional(text: &str, max_width: f64, mode: WrapMode) -> Strin
     enforce_display_width(wrapped, floor, Enforce::Reflow, wide)
 }
 
+/// Wrapped text together with per-row soft-wrap flags (for wrapping modes `Wrap` and `Hard`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrappedText {
+    pub text: String,
+    /// `soft_wrap[row]` is `true` when `row` continues the previous row because of wrapping rather than an explicit
+    /// line break. Empty for truncating modes.
+    pub soft_wrap: Vec<bool>,
+}
+
+/// Ink's `wrapText(text, maxWidth, wrapType)` under the display-width policy `wide` (no cache), computing both the
+/// wrapped text and each row's soft-wrap flag in a single pass.
+pub fn wrap_text_with_soft_wraps_policy(text: &str, max_width: usize, mode: WrapMode, wide: bool) -> WrappedText {
+    let word_wrap = match mode {
+        WrapMode::Wrap => true,
+        WrapMode::Hard => false,
+        WrapMode::TruncateEnd | WrapMode::TruncateMiddle | WrapMode::TruncateStart => {
+            return WrappedText { text: wrap_text_with(text, max_width, mode, wide), soft_wrap: Vec::new() };
+        }
+    };
+    let options = WrapOptions { trim: false, hard: true, word_wrap };
+    let normalized = normalize_text(text).replace("\r\n", "\n");
+    let per_logical: Vec<String> = normalized.split('\n').map(|line| exec(&expand_tabs(line), max_width, max_width as f64, options)).collect();
+    let joined = per_logical.join("\n");
+    if !wide || !has_problem_glyph(&strip_ansi(&joined)) {
+        let mut soft_wrap = Vec::with_capacity(per_logical.len());
+        for wrapped_line in &per_logical {
+            let rows = wrapped_line.bytes().filter(|&b| b == b'\n').count() + 1;
+            soft_wrap.push(false);
+            soft_wrap.resize(soft_wrap.len() + rows - 1, true);
+        }
+        return WrappedText { text: joined, soft_wrap };
+    }
+    let mut out = String::with_capacity(joined.len());
+    let mut soft_wrap = Vec::with_capacity(per_logical.len());
+    for wrapped_line in &per_logical {
+        let mut first = true;
+        for sub in wrapped_line.split('\n') {
+            for reflowed in reflow_to_display_width(sub, max_width, wide) {
+                if !soft_wrap.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&reflowed);
+                soft_wrap.push(!first);
+                first = false;
+            }
+        }
+    }
+    WrappedText { text: out, soft_wrap }
+}
+
 /// Entries after which a cache is emptied: the Node caches are unbounded, a long session must not be.
 const CACHE_LIMIT: usize = 4096;
 
-type WrapCache = Mutex<HashMap<(String, usize, WrapMode), String>>;
+type WrapCache = Mutex<HashMap<(String, usize, WrapMode), Arc<WrappedText>>>;
 
 fn wrap_cache() -> &'static WrapCache {
     static CACHE: OnceLock<WrapCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Ink's `wrapText(text, maxWidth, wrapType)` under the policy of this process, cached by text, width and mode.
-pub fn wrap_text(text: &str, max_width: usize, mode: WrapMode) -> String {
+/// Ink's `wrapText(text, maxWidth, wrapType)` together with per-row soft-wrap flags under the policy of this process,
+/// cached by text, width and mode (shared with [`wrap_text`]).
+pub fn wrap_text_with_soft_wraps(text: &str, max_width: usize, mode: WrapMode) -> Arc<WrappedText> {
     let key = (text.to_owned(), max_width, mode);
-    if let Some(hit) = wrap_cache().lock().unwrap_or_else(PoisonError::into_inner).get(&key).filter(|hit| !hit.is_empty()) {
-        return hit.clone();
+    if let Some(hit) = wrap_cache().lock().unwrap_or_else(PoisonError::into_inner).get(&key).filter(|hit| !hit.text.is_empty()) {
+        return Arc::clone(hit);
     }
-    let wrapped = wrap_text_with(text, max_width, mode, process_policy());
+    let wrapped = Arc::new(wrap_text_with_soft_wraps_policy(text, max_width, mode, process_policy()));
     let mut cache = wrap_cache().lock().unwrap_or_else(PoisonError::into_inner);
     if cache.len() >= CACHE_LIMIT {
         cache.clear();
     }
-    cache.insert(key, wrapped.clone());
+    cache.insert(key, Arc::clone(&wrapped));
     wrapped
+}
+
+/// Ink's `wrapText(text, maxWidth, wrapType)` under the policy of this process, cached by text, width and mode.
+pub fn wrap_text(text: &str, max_width: usize, mode: WrapMode) -> String {
+    wrap_text_with_soft_wraps(text, max_width, mode).text.clone()
 }
 
 /// The size of a text: the widest line in cells and the number of lines.
@@ -1330,5 +1386,36 @@ mod tests {
     fn caches_return_what_was_computed() {
         assert_eq!(wrap_text("abc def", 3, WrapMode::Wrap), wrap_text("abc def", 3, WrapMode::Wrap));
         assert_eq!(measure_text("abc"), measure_text("abc"));
+    }
+
+    #[test]
+    fn single_pass_soft_wraps_match_wrap_text_with_and_mark_continuations() {
+        let cases = [
+            ("aaaa bbbb cccc\ndd", 9, WrapMode::Wrap, false, vec![false, true, false]),
+            ("abcdef\ngh", 3, WrapMode::Hard, false, vec![false, true, false]),
+            ("①②③④\nplain", 5, WrapMode::Wrap, true, vec![false, true, false]),
+            ("①②③④\r\n\r\nplain line wraps", 5, WrapMode::Wrap, true, vec![false, true, false, false, true, true, true]),
+            ("①②③④\r\n\r\nplain line wraps", 5, WrapMode::Wrap, false, vec![false, false, false, true, true, true]),
+            ("\x1b[31m①②③④\x1b[0m\r\nabcdef", 5, WrapMode::Hard, true, vec![false, true, false, true]),
+            ("\x1b[31m→→→→\x1b[0m\r\nabcdef", 4, WrapMode::Hard, true, vec![false, false, true]),
+            ("line1\n\nline2 wraps here", 6, WrapMode::Wrap, false, vec![false, false, false, true, true]),
+            ("0123456789", 5, WrapMode::TruncateEnd, false, vec![]),
+        ];
+        for (input, width, mode, wide, expected_soft) in cases {
+            let single = wrap_text_with_soft_wraps_policy(input, width, mode, wide);
+            let reference = wrap_text_with(input, width, mode, wide);
+            assert_eq!(single.text, reference, "text mismatch for {input:?} ({mode:?}, wide={wide})");
+            assert_eq!(single.soft_wrap, expected_soft, "soft_wrap mismatch for {input:?} ({mode:?}, wide={wide})");
+            if matches!(mode, WrapMode::Wrap | WrapMode::Hard) {
+                assert_eq!(single.soft_wrap.len(), single.text.split('\n').count());
+            }
+        }
+        // Boundary width = 0 still matches wrap_text_with and keeps soft_wrap aligned with row count.
+        for (input, mode, wide) in [("", WrapMode::Wrap, false), ("abc\n①②", WrapMode::Wrap, true), ("abc\ndef", WrapMode::Hard, false)] {
+            let single = wrap_text_with_soft_wraps_policy(input, 0, mode, wide);
+            let reference = wrap_text_with(input, 0, mode, wide);
+            assert_eq!(single.text, reference);
+            assert_eq!(single.soft_wrap.len(), single.text.split('\n').count());
+        }
     }
 }

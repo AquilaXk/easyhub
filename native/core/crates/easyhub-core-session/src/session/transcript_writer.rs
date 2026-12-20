@@ -12,6 +12,8 @@
 //! each file operation a durability-lane job; a failure is logged and never fails the turn.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -59,6 +61,33 @@ fn conversation_text(content: &Value) -> String {
     }
 }
 
+/// Bounded set of purged session ids, evicting the oldest purged id past [`MAX_WRITERS`].
+#[derive(Default)]
+struct PurgedSet {
+    order: VecDeque<String>,
+    set: HashSet<String>,
+}
+
+impl PurgedSet {
+    fn contains(&self, session: &str) -> bool {
+        self.set.contains(session)
+    }
+
+    fn insert(&mut self, session: &str) {
+        if !self.set.insert(session.to_owned())
+            && let Some(pos) = self.order.iter().position(|id| id == session)
+        {
+            self.order.remove(pos);
+        }
+        self.order.push_back(session.to_owned());
+        while self.order.len() > MAX_WRITERS {
+            if let Some(evicted) = self.order.pop_front() {
+                self.set.remove(&evicted);
+            }
+        }
+    }
+}
+
 /// What the writers and the purge and redaction entry points share.
 struct Shared {
     projects: PathBuf,
@@ -68,7 +97,7 @@ struct Shared {
     /// read position stays on the same line.
     ingest: std::sync::OnceLock<Arc<dyn super::purge::IngestOffsets>>,
     /// Deleted sessions (`purgedSessions`): their writers write nothing more, ids are never reused.
-    purged: Mutex<Vec<String>>,
+    purged: Mutex<PurgedSet>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -77,7 +106,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl Shared {
     fn is_purged(&self, session: &str) -> bool {
-        lock(&self.purged).iter().any(|id| id == session)
+        lock(&self.purged).contains(session)
     }
 
     /// Every transcript of `session` rewritten with its sensitive values replaced, line for line.
@@ -701,7 +730,108 @@ mod tests {
         retire.await;
         assert_eq!((r.files.writers_held(), r.files.draining_held()), (0, 0));
     }
+
+    #[test]
+    fn purged_set_evicts_oldest_and_refreshes_repurged_entries() {
+        let mut purged = PurgedSet::default();
+        for i in 0..MAX_WRITERS {
+            purged.insert(&format!("s{i}"));
+        }
+        // Re-purging s0 refreshes it to newest so s1 becomes the eviction victim.
+        purged.insert("s0");
+        purged.insert("overflow");
+        assert!(purged.contains("s0"));
+        assert!(!purged.contains("s1"));
+        assert!(purged.contains("overflow"));
+        assert_eq!(purged.set.len(), MAX_WRITERS);
+    }
+
+    #[test]
+    fn writer_store_evicts_oldest_live_entry_and_skips_stale_removals() {
+        let sensitive = Arc::new(SensitiveStore::default());
+        let make = |id: u64, session: &str| {
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let (_done_tx, done) = watch::channel(true);
+            WriterEntry {
+                id,
+                session: session.to_owned(),
+                made_for: format!("{session}\u{0}/w"),
+                files: Vec::new(),
+                tx,
+                done,
+                _marks: sensitive.on_marked(session, |_| {}),
+            }
+        };
+        let mut store = WriterStore::default();
+        for i in 0..MAX_WRITERS {
+            assert!(store.insert(make(i as u64 + 1, &format!("s{i}"))).is_none());
+        }
+        // Remove s0 and s1 (leaving stale entries at front of order) and re-insert s1 with a newer id.
+        assert!(store.remove("s0").is_some());
+        assert!(store.remove("s1").is_some());
+        assert!(store.insert(make(10_000, "s1")).is_none());
+        assert!(store.insert(make(10_001, "fill")).is_none());
+        // Next insert exceeds MAX_WRITERS: stale s0 and old s1 are skipped, so s2 is evicted.
+        let evicted = store.insert(make(10_002, "overflow")).expect("oldest live entry evicted");
+        assert_eq!(evicted.session, "s2");
+        assert_eq!(store.len(), MAX_WRITERS);
+        assert!(store.entries.contains_key("s1"));
+        assert!(store.entries.contains_key("overflow"));
+        // Repeated remove+reinsert past 2 * MAX_WRITERS compacts stale order entries.
+        for step in 0..=MAX_WRITERS {
+            assert!(store.remove("s1").is_some());
+            assert!(store.insert(make(20_000 + step as u64, "s1")).is_none());
+        }
+        assert!(store.order.len() <= MAX_WRITERS * 2);
+        assert_eq!(store.len(), MAX_WRITERS);
+    }
 }
+
+/// Bounded map of active writers per session with FIFO eviction past [`MAX_WRITERS`].
+#[derive(Default)]
+struct WriterStore {
+    entries: HashMap<String, WriterEntry>,
+    order: VecDeque<(u64, String)>,
+}
+
+impl WriterStore {
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn live_tx(&self, thread: &str) -> Option<mpsc::UnboundedSender<Op>> {
+        self.entries.get(thread).filter(|entry| !entry.tx.is_closed()).map(|entry| entry.tx.clone())
+    }
+
+    fn turn_tx(&self, thread: &str, key: &str) -> Option<mpsc::UnboundedSender<Op>> {
+        self.entries.get(thread).filter(|entry| entry.made_for == key && !entry.tx.is_closed()).map(|entry| entry.tx.clone())
+    }
+
+    fn remove(&mut self, thread: &str) -> Option<WriterEntry> {
+        self.entries.remove(thread)
+    }
+
+    fn insert(&mut self, entry: WriterEntry) -> Option<WriterEntry> {
+        let id = entry.id;
+        let session = entry.session.clone();
+        let replaced = self.entries.insert(session.clone(), entry);
+        debug_assert!(replaced.is_none(), "existing writer for session must be removed before insert");
+        self.order.push_back((id, session));
+        if self.order.len() > MAX_WRITERS * 2 {
+            self.order.retain(|(oid, s)| self.entries.get(s).is_some_and(|e| e.id == *oid));
+        }
+        if self.entries.len() > MAX_WRITERS {
+            while let Some((oid, s)) = self.order.pop_front() {
+                if self.entries.get(&s).is_some_and(|e| e.id == oid) {
+                    return self.entries.remove(&s);
+                }
+            }
+        }
+        None
+    }
+}
+
 /// The transcripts of the process's sessions.
 pub struct TranscriptFiles {
     lane: DurabilityIo,
@@ -709,7 +839,7 @@ pub struct TranscriptFiles {
     shared: Arc<Shared>,
     next_id: AtomicU64,
     /// Each session's writer, the session+cwd it was made for and its mark subscription, oldest first.
-    writers: Mutex<Vec<WriterEntry>>,
+    writers: Mutex<WriterStore>,
     /// Retired or superseded writers still draining queued ops; each task removes its own entry on exit.
     draining: Arc<Mutex<HashMap<String, Vec<Draining>>>>,
 }
@@ -754,7 +884,7 @@ impl TranscriptFiles {
     /// Resolves once the files are rewritten. A marked value calls this by itself; a caller that
     /// must not acknowledge the mark before the files are clean awaits it.
     pub async fn redact_session(&self, thread: &str, cwds: &[String]) {
-        let live = lock(&self.writers).iter().find(|entry| entry.session == thread && !entry.tx.is_closed()).map(|entry| entry.tx.clone());
+        let live = lock(&self.writers).live_tx(thread);
         if let Some(tx) = live {
             let (done, rx) = oneshot::channel();
             if tx.send(Op::Redact(Some(done))).is_ok() && rx.await.is_ok() {
@@ -810,11 +940,9 @@ impl TranscriptFiles {
     /// a fresh writer serialized after any still-draining writer.
     pub async fn retire(&self, thread: &str) {
         let (stopped, mut wait) = {
-            let mut writers = lock(&self.writers);
-            let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *writers).into_iter().partition(|entry| entry.session == thread);
-            *writers = kept;
+            let gone = lock(&self.writers).remove(thread);
             let mut draining = lock(&self.draining);
-            for entry in &gone {
+            if let Some(entry) = &gone {
                 Self::track_draining_locked(&mut draining, entry);
             }
             let wait: Vec<watch::Receiver<bool>> = draining.get(thread).map(|entries| entries.iter().map(|d| d.done.clone()).collect()).unwrap_or_default();
@@ -841,31 +969,22 @@ impl TranscriptFiles {
     /// for it again. Resolves once a write already running has ended; returns the paths the
     /// writers used, for the caller to remove.
     pub async fn purge(&self, thread: &str) -> Vec<PathBuf> {
-        {
-            let mut purged = lock(&self.shared.purged);
-            purged.retain(|id| id != thread);
-            purged.push(thread.to_owned());
-            if purged.len() > MAX_WRITERS {
-                purged.remove(0);
-            }
-        }
+        lock(&self.shared.purged).insert(thread);
         let (stopped, draining_entries) = {
-            let mut writers = lock(&self.writers);
-            let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *writers).into_iter().partition(|entry| entry.session == thread);
-            *writers = kept;
+            let gone = lock(&self.writers).remove(thread);
             let draining = lock(&self.draining);
             let draining_entries: Vec<(Vec<PathBuf>, mpsc::WeakUnboundedSender<Op>, watch::Receiver<bool>)> =
                 draining.get(thread).map(|entries| entries.iter().map(|d| (d.files.clone(), d.tx.clone(), d.done.clone())).collect()).unwrap_or_default();
             (gone, draining_entries)
         };
-        for entry in &stopped {
+        if let Some(entry) = &stopped {
             let (done, rx) = oneshot::channel();
             if entry.tx.send(Op::Flushed(done)).is_ok() {
                 let _ = rx.await;
             }
         }
         let mut paths: Vec<PathBuf> = Vec::new();
-        for entry in stopped {
+        if let Some(entry) = stopped {
             for path in entry.files {
                 if !paths.contains(&path) {
                     paths.push(path);
@@ -908,14 +1027,12 @@ impl TranscriptFiles {
         let key = format!("{thread}\u{0}{cwd}");
         let (tx, dropped_old) = {
             let mut writers = lock(&self.writers);
-            let found = writers.iter().position(|entry| entry.session == thread && entry.made_for == key && !entry.tx.is_closed());
-            match found {
-                Some(at) => (writers[at].tx.clone(), Vec::new()),
+            match writers.turn_tx(thread, &key) {
+                Some(tx) => (tx, Vec::new()),
                 None => {
-                    let (old, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *writers).into_iter().partition(|entry| entry.session == thread);
-                    *writers = kept;
+                    let old = writers.remove(thread);
                     let mut draining = lock(&self.draining);
-                    for entry in &old {
+                    if let Some(entry) = &old {
                         Self::track_draining_locked(&mut draining, entry);
                     }
                     let prev: Vec<watch::Receiver<bool>> =
@@ -945,10 +1062,11 @@ impl TranscriptFiles {
                     let marks = self.shared.sensitive.on_marked(thread, move |_| {
                         let _ = marked.send(Op::Redact(None));
                     });
-                    writers.push(WriterEntry { id, session: thread.to_owned(), made_for: key, files, tx: tx.clone(), done, _marks: marks });
-                    let mut dropped = old;
-                    if writers.len() > MAX_WRITERS {
-                        let evicted = writers.remove(0);
+                    let mut dropped = Vec::new();
+                    dropped.extend(old);
+                    if let Some(evicted) =
+                        writers.insert(WriterEntry { id, session: thread.to_owned(), made_for: key, files, tx: tx.clone(), done, _marks: marks })
+                    {
                         Self::track_draining_locked(&mut draining, &evicted);
                         dropped.push(evicted);
                     }

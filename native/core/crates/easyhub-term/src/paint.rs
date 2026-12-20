@@ -11,7 +11,7 @@
 use easyhub_termtext::ansi::{AnsiToken, tokenize};
 use easyhub_termtext::display_width;
 use easyhub_termtext::grapheme::graphemes_with_widths;
-use easyhub_termtext::wrap::{WrapMode, wrap_text};
+use easyhub_termtext::wrap::{WrapMode, wrap_text, wrap_text_with_soft_wraps};
 
 use crate::frame::{Grid, Rect, Style, apply_sgr, parse_hyperlink};
 
@@ -48,21 +48,29 @@ pub struct Painter<'g> {
     clip: Rect,
 }
 
-/// Which of the `total` rows `wrap_text` made of `text` continue the row above because the text wrapped there, not because
-/// the text had a line break (the soft rows of Ink's `output.js`). Only the wrapping modes make them; a count that does not
-/// agree with the wrapped text marks nothing.
-fn soft_wrapped_rows(text: &str, max_width: usize, mode: TextWrap, total: usize) -> Vec<bool> {
-    if !matches!(mode, TextWrap::Wrap | TextWrap::Hard) {
-        return Vec::new();
-    }
-    let mut flags = Vec::with_capacity(total);
-    for line in text.split('\n') {
-        let rows = wrap_text(line, max_width, mode).split('\n').count();
-        for row in 0..rows {
-            flags.push(row > 0);
+/// Applies SGR parameters parsed from `body` into a stack buffer for the common case (`<= 16` params),
+/// spilling to the heap only for unusually long parameter lists.
+fn apply_sgr_body(style: &mut Style, body: &str) {
+    let mut stack = [0u16; 16];
+    let mut len = 0usize;
+    let mut overflow: Option<Vec<u16>> = None;
+    for part in body.split([';', ':']) {
+        if let Ok(value) = part.parse::<u16>() {
+            if let Some(vec) = overflow.as_mut() {
+                vec.push(value);
+            } else if len < stack.len() {
+                stack[len] = value;
+                len += 1;
+            } else {
+                let mut vec = Vec::with_capacity(stack.len() * 2);
+                vec.extend_from_slice(&stack);
+                vec.push(value);
+                overflow = Some(vec);
+            }
         }
     }
-    if flags.len() == total { flags } else { Vec::new() }
+    let params = overflow.as_deref().unwrap_or(&stack[..len]);
+    apply_sgr(style, params);
 }
 
 impl<'g> Painter<'g> {
@@ -122,8 +130,9 @@ impl<'g> Painter<'g> {
         // Ink fits a text only when its widest line is wider than the box (`render-node-to-output.js`): a text that fits is
         // written as it is, a carriage return before a line break included.
         let fits = text.split('\n').map(display_width).max().unwrap_or(0) <= max_width;
-        let fitted = if fits { text.to_owned() } else { wrap_text(text, max_width, mode) };
-        let soft = if fits { Vec::new() } else { soft_wrapped_rows(text, max_width, mode, fitted.split('\n').count()) };
+        let wrapped = (!fits).then(|| wrap_text_with_soft_wraps(text, max_width, mode));
+        let fitted = wrapped.as_deref().map_or(text, |entry| entry.text.as_str());
+        let soft: &[bool] = wrapped.as_deref().map_or(&[], |entry| entry.soft_wrap.as_slice());
         let clip_rows = i32::from(self.clip.y)..i32::from(self.clip.y) + i32::from(self.clip.height);
         let mut rows = 0u16;
         for (offset, line) in fitted.split('\n').enumerate() {
@@ -157,8 +166,7 @@ impl<'g> Painter<'g> {
             match token {
                 AnsiToken::Escape(escape) => {
                     if let Some(body) = escape.strip_prefix("\x1b[").and_then(|rest| rest.strip_suffix('m')) {
-                        let params: Vec<u16> = body.split([';', ':']).filter_map(|part| part.parse().ok()).collect();
-                        apply_sgr(&mut style, &params);
+                        apply_sgr_body(&mut style, body);
                     } else if let Some(body) = escape.strip_prefix("\x1b]") {
                         let body = body.strip_suffix('\u{7}').or_else(|| body.strip_suffix("\x1b\\")).unwrap_or(body);
                         if let Some(url) = parse_hyperlink(body) {
@@ -342,5 +350,17 @@ mod tests {
         assert_eq!(grid.cell(24, 1).unwrap().text(), "1");
         assert_eq!(grid.cell(24, 1).unwrap().style, red());
         assert_eq!(grid.row_text(0).trim_end(), "");
+    }
+
+    #[test]
+    fn sgr_stack_buffer_handles_empty_common_and_overflow_parameter_lists() {
+        let mut grid = Grid::new(6, 1);
+        let mut painter = Painter::new(&mut grid);
+        // 18 SGR parameters (> 16 stack inline capacity) ending with RGB foreground + underline, then bare reset `\x1b[m`.
+        painter.line(0, 0, "\x1b[1;3;4;7;9;22;23;24;27;29;1;3;38;2;10;20;30;4ma\x1b[mb", Style::default());
+        let styled = grid.cell(0, 0).unwrap().style;
+        assert!(styled.bold && styled.italic && styled.underline && !styled.inverse && !styled.strikethrough);
+        assert_eq!(styled.fg, Color::Rgb(Rgb::new(10, 20, 30)));
+        assert_eq!(grid.cell(1, 0).unwrap().style, Style::default());
     }
 }

@@ -8,7 +8,7 @@
 //! `Xref` is therefore used by one thread at a time.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use crate::error::{Guard, PdfError, Result};
@@ -47,7 +47,7 @@ pub(crate) struct State {
     xref_sections_complete: bool,
     parsed_with_recovery: bool,
     pub(crate) top_dict: Option<Arc<Dict>>,
-    pub(crate) queue: Vec<i64>,
+    pub(crate) queue: VecDeque<i64>,
     pub(crate) generation_fallback: bool,
     trailer: Option<Arc<Dict>>,
     root: Option<Arc<Dict>>,
@@ -256,7 +256,7 @@ impl Xref {
             xref_sections_complete: true,
             parsed_with_recovery: false,
             top_dict: None,
-            queue: vec![start_xref],
+            queue: VecDeque::from([start_xref]),
             generation_fallback: false,
             trailer: None,
             root: None,
@@ -277,7 +277,7 @@ impl Xref {
     /// (`XRef.parse(true)`). A caller that finds an xref entry leading nowhere
     /// ([`crate::repair::triggers_rebuild`]) calls this.
     pub fn rebuild(&self) -> Result<()> {
-        self.state.borrow_mut().queue = vec![self.start_xref];
+        self.state.borrow_mut().queue = VecDeque::from([self.start_xref]);
         self.parse(true)
     }
 
@@ -625,12 +625,12 @@ impl Xref {
         let mut parsed: HashSet<i64> = HashSet::new();
         loop {
             self.opts.guard.tick()?;
-            let Some(start_xref) = self.state.borrow().queue.first().copied() else {
+            let Some(start_xref) = self.state.borrow().queue.front().copied() else {
                 break;
             };
             if !parsed.insert(start_xref) {
                 tracing::warn!("readXRef - skipping XRef table since it was already parsed.");
-                self.state.borrow_mut().queue.remove(0);
+                self.state.borrow_mut().queue.pop_front();
                 continue;
             }
             match self.read_section(start_xref) {
@@ -641,7 +641,7 @@ impl Xref {
                     tracing::debug!("(while reading XRef): {e}");
                 }
             }
-            self.state.borrow_mut().queue.remove(0);
+            self.state.borrow_mut().queue.pop_front();
         }
         if let Some(top) = self.state.borrow().top_dict.clone() {
             return Ok(Some(top));
@@ -662,7 +662,7 @@ impl Xref {
             if let Some(stm) = self.get(&dict, "XRefStm")?.as_int() {
                 let mut state = self.state.borrow_mut();
                 if state.xref_stms.insert(stm) {
-                    state.queue.push(stm);
+                    state.queue.push_back(stm);
                 }
             }
         } else if obj.as_int().is_some() {
@@ -685,10 +685,10 @@ impl Xref {
         self.state.borrow_mut().xref_section_offsets.insert(start_xref);
         // pdf.js also queues the number of a reference the fetch leaves (an object that holds only `N G R`).
         match self.get(&dict, "Prev")? {
-            Obj::Ref(r) => self.state.borrow_mut().queue.push(r.num),
+            Obj::Ref(r) => self.state.borrow_mut().queue.push_back(r.num),
             prev => {
                 if let Some(prev) = prev.as_int() {
-                    self.state.borrow_mut().queue.push(prev);
+                    self.state.borrow_mut().queue.push_back(prev);
                 }
             }
         }

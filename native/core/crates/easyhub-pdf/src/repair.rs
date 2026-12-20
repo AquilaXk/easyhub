@@ -171,7 +171,7 @@ impl Xref {
     pub(crate) fn index_objects(&self) -> Result<Arc<Dict>> {
         let (trailers, xref_stms) = self.scan_objects()?;
         for xref_stm in xref_stms {
-            self.state.borrow_mut().queue.push(xref_stm);
+            self.state.borrow_mut().queue.push_back(xref_stm);
             self.read_xref(true)?;
         }
         let (trailer_dicts, is_encrypted) = self.read_trailer_dicts(&trailers)?;

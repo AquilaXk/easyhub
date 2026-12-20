@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -159,9 +162,90 @@ impl CacheEntry {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct ScopeFiles {
+    entries: HashMap<String, (u64, Snapshot)>,
+    order: VecDeque<(u64, String)>,
+    next_seq: u64,
+}
+
+impl PartialEq for ScopeFiles {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries.len() == other.entries.len() && self.iter().eq(other.iter())
+    }
+}
+
+#[cfg(test)]
+impl PartialEq<ScopeFiles> for Vec<(String, Snapshot)> {
+    fn eq(&self, other: &ScopeFiles) -> bool {
+        self.len() == other.entries.len() && self.iter().map(|(p, s)| (p.as_str(), s)).eq(other.iter())
+    }
+}
+
+impl ScopeFiles {
+    fn from_entries(entries: Vec<(String, Snapshot)>) -> Self {
+        let mut out = Self::default();
+        for (path, snap) in entries {
+            out.push_entry(path, snap);
+        }
+        out
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn get(&self, path: &str) -> Option<&Snapshot> {
+        self.entries.get(path).map(|(_, snap)| snap)
+    }
+
+    fn push_entry(&mut self, path: String, snap: Snapshot) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.entries.insert(path.clone(), (seq, snap));
+        self.order.push_back((seq, path));
+    }
+
+    fn insert(&mut self, path: String, snap: Snapshot) {
+        self.push_entry(path, snap);
+        if self.order.len() > FILES_PER_SCOPE * 2 {
+            self.order.retain(|(oseq, key)| self.entries.get(key).is_some_and(|(live, _)| *live == *oseq));
+        }
+        while self.entries.len() > FILES_PER_SCOPE {
+            let Some((oseq, key)) = self.order.pop_front() else {
+                break;
+            };
+            if self.entries.get(&key).is_some_and(|(live, _)| *live == oseq) {
+                self.entries.remove(&key);
+            }
+        }
+    }
+
+    fn remove(&mut self, path: &str) -> bool {
+        let removed = self.entries.remove(path).is_some();
+        if self.entries.is_empty() {
+            self.order.clear();
+        }
+        removed
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&str, &Snapshot)> {
+        self.order.iter().filter_map(|(oseq, key)| {
+            let (live, snap) = self.entries.get(key)?;
+            (*live == *oseq).then_some((key.as_str(), snap))
+        })
+    }
+}
+
 struct Scope {
     key: String,
-    files: Vec<(String, Snapshot)>,
+    files: ScopeFiles,
+}
+
+impl Scope {
+    fn new(key: String, files: ScopeFiles) -> Self {
+        Self { key, files }
+    }
 }
 
 /// One unit of persistence, run on the durability lane and never under the state's mutex.
@@ -327,12 +411,12 @@ fn range_to_json(r: &LineRange) -> JsonValue {
     })
 }
 
-fn files_to_json(files: &[(String, Snapshot)]) -> Option<String> {
+fn files_to_json(files: &ScopeFiles) -> Option<String> {
     if files.is_empty() {
         return None;
     }
     let mut obj = serde_json::Map::new();
-    for (path, s) in files {
+    for (path, s) in files.iter() {
         let mut o = s.extra.clone();
         o.insert("mtimeMs".into(), number(s.version.mtime_ms));
         o.insert("size".into(), JsonValue::from(s.version.size));
@@ -357,7 +441,7 @@ fn files_to_json(files: &[(String, Snapshot)]) -> Option<String> {
         if let Some(v) = s.file_line_count {
             o.insert("fileLineCount".into(), JsonValue::from(v));
         }
-        obj.insert(path.clone(), JsonValue::Object(o));
+        obj.insert(path.to_owned(), JsonValue::Object(o));
     }
     serde_json::to_string(&JsonValue::Object(obj)).ok()
 }
@@ -846,7 +930,8 @@ impl FileVersion {
 }
 #[derive(Default)]
 struct Inner {
-    cache: Vec<CacheEntry>,
+    cache: VecDeque<CacheEntry>,
+    cache_keys: HashSet<String>,
     cache_bytes: usize,
     cache_expiry_armed: bool,
     cache_expiry_deadline: Option<tokio::time::Instant>,
@@ -857,7 +942,7 @@ struct Inner {
     timers: Vec<(String, u64)>,
     next_timer: u64,
     /// Persistence work in the order it was asked for, run one at a time on the durability lane.
-    outbox: std::collections::VecDeque<Job>,
+    outbox: VecDeque<Job>,
     draining: bool,
     /// Per session, the numbers ([`Shared::marks`]) of its changes no write has taken yet: the next flush or save of the
     /// session takes them all.
@@ -869,6 +954,20 @@ impl Inner {
             Some(at) => self.unwritten.swap_remove(at).1,
             None => Vec::new(),
         }
+    }
+
+    fn retain_cache(&mut self, mut keep: impl FnMut(&CacheEntry) -> bool) {
+        let mut bytes = 0usize;
+        self.cache.retain(|entry| {
+            let kept = keep(entry);
+            if kept {
+                bytes += entry.bytes;
+            } else {
+                self.cache_keys.remove(&entry.key);
+            }
+            kept
+        });
+        self.cache_bytes = bytes;
     }
 }
 struct Shared {
@@ -1017,7 +1116,7 @@ impl Shared {
             }
             None => {
                 inner.hydrated.push(scope.to_owned());
-                inner.scopes.push(Scope { key: scope.to_owned(), files: Vec::new() });
+                inner.scopes.push(Scope::new(scope.to_owned(), ScopeFiles::default()));
                 self.prune(inner, scope);
             }
         }
@@ -1093,11 +1192,11 @@ impl Shared {
                 let now_mono = tokio::time::Instant::now();
                 let target = {
                     let mut inner = shared.lock();
-                    inner.cache.retain(|e| !e.is_expired(now_ms, now_mono));
-                    inner.cache_bytes = inner.cache.iter().map(|e| e.bytes).sum();
+                    inner.retain_cache(|e| !e.is_expired(now_ms, now_mono));
                     match inner.cache.iter().map(|e| e.expires_at).min() {
                         None => {
                             inner.cache.shrink_to_fit();
+                            inner.cache_keys.shrink_to_fit();
                             inner.cache_expiry_armed = false;
                             inner.cache_expiry_deadline = None;
                             None
@@ -1187,8 +1286,8 @@ impl ReadState {
         }
         inner.hydrated.push(scope.to_owned());
         if inner.scopes.iter().all(|s| s.key != scope) {
-            let files = loaded.map(|text| files_from_json(&text)).unwrap_or_default();
-            inner.scopes.push(Scope { key: scope.to_owned(), files });
+            let files = loaded.map(|text| ScopeFiles::from_entries(files_from_json(&text))).unwrap_or_default();
+            inner.scopes.push(Scope::new(scope.to_owned(), files));
             self.shared.prune(&mut inner, scope);
         }
     }
@@ -1231,7 +1330,7 @@ impl ReadState {
         let path = canonical_key(path);
         let mut inner = self.shared.lock();
         let s = self.shared.touch(&mut inner, scope);
-        s.files.iter().find(|(p, _)| *p == path).map(|(_, snap)| snap.clone())
+        s.files.get(&path).cloned()
     }
 
     /// `recordReadSnapshot`.
@@ -1242,15 +1341,10 @@ impl ReadState {
         let path = path.as_str();
         {
             let mut inner = self.shared.lock();
-            let files = &mut self.shared.touch(&mut inner, scope).files;
-            let prior = files.iter().find(|(p, _)| p == path).map(|(_, s)| s.clone());
-            let next = next_snapshot(identity, &meta, prior.as_ref());
+            let s = self.shared.touch(&mut inner, scope);
+            let next = next_snapshot(identity, &meta, s.files.get(path));
             // The session keeps its newest file last; past the cap the oldest goes.
-            files.retain(|(p, _)| p != path);
-            files.push((path.to_owned(), next));
-            while files.len() > FILES_PER_SCOPE {
-                files.remove(0);
-            }
+            s.files.insert(path.to_owned(), next);
         }
         self.shared.schedule_persist(scope);
     }
@@ -1336,9 +1430,7 @@ impl ReadState {
             let mut inner = self.shared.lock();
             let mut touched = Vec::new();
             for s in &mut inner.scopes {
-                let before = s.files.len();
-                s.files.retain(|(p, _)| p != path);
-                if s.files.len() != before {
+                if s.files.remove(path) {
                     touched.push(s.key.clone());
                 }
             }
@@ -1368,11 +1460,7 @@ impl ReadState {
     /// The dropping half of [`invalidate`](Self::invalidate), for a caller whose invalidation was already announced.
     pub(super) fn drop_cached(&self, paths: &[&str]) {
         let mut inner = self.shared.lock();
-        let before = inner.cache.len();
-        inner.cache.retain(|e| !e.paths.iter().any(|p| paths.iter().any(|a| paths_overlap(p, a))));
-        if inner.cache.len() != before {
-            inner.cache_bytes = inner.cache.iter().map(|e| e.bytes).sum();
-        }
+        inner.retain_cache(|e| !e.paths.iter().any(|p| paths.iter().any(|a| paths_overlap(p, a))));
     }
 
     /// `cacheGetEntry`: a live entry, expiring those past 30 s.
@@ -1380,10 +1468,15 @@ impl ReadState {
         let now = (self.shared.clock)();
         let now_mono = tokio::time::Instant::now();
         let mut inner = self.shared.lock();
+        if !inner.cache_keys.contains(key) {
+            return None;
+        }
         let at = inner.cache.iter().position(|e| e.key == key)?;
         if inner.cache[at].is_expired(now, now_mono) {
-            let gone = inner.cache.remove(at);
-            inner.cache_bytes = inner.cache_bytes.saturating_sub(gone.bytes);
+            if let Some(gone) = inner.cache.remove(at) {
+                inner.cache_keys.remove(&gone.key);
+                inner.cache_bytes = inner.cache_bytes.saturating_sub(gone.bytes);
+            }
             return None;
         }
         Some(inner.cache[at].hit.clone())
@@ -1398,9 +1491,9 @@ impl ReadState {
         let now = (self.shared.clock)();
         let now_mono = tokio::time::Instant::now();
         let mut inner = self.shared.lock();
-        inner.cache.retain(|e| e.key != key && !e.is_expired(now, now_mono));
-        inner.cache_bytes = inner.cache.iter().map(|e| e.bytes).sum();
-        inner.cache.push(CacheEntry {
+        inner.retain_cache(|e| e.key != key && !e.is_expired(now, now_mono));
+        inner.cache_keys.insert(key.to_owned());
+        inner.cache.push_back(CacheEntry {
             key: key.to_owned(),
             ts: now,
             expires_at: now_mono + std::time::Duration::from_millis(CACHE_TTL_MS + 1),
@@ -1413,8 +1506,10 @@ impl ReadState {
             if inner.cache.len() < 2 || inner.cache[0].key == key {
                 break;
             }
-            let gone = inner.cache.remove(0);
-            inner.cache_bytes = inner.cache_bytes.saturating_sub(gone.bytes);
+            if let Some(gone) = inner.cache.pop_front() {
+                inner.cache_keys.remove(&gone.key);
+                inner.cache_bytes = inner.cache_bytes.saturating_sub(gone.bytes);
+            }
         }
         self.shared.arm_cache_expiry(&mut inner);
     }
@@ -1481,5 +1576,45 @@ mod cache_expiry_tests {
         let inner = state.shared.lock();
         assert!(inner.cache.is_empty(), "second entry must also expire without premature disarm");
         assert_eq!(inner.cache_bytes, 0);
+    }
+
+    #[test]
+    fn deque_eviction_preserves_lru_order_for_scope_files_and_cache_entries() {
+        let state = ReadState::with_clock(None, Arc::new(|| 1_000));
+        let ver = FileVersion { mtime_ms: 1.0, size: 10, ctime_ms: Some(1.0), ino: Some(1.0), dev: Some(1.0) };
+        for i in 0..FILES_PER_SCOPE {
+            state.record(Some("s"), &format!("/f/{i}"), Some(ver), SnapshotMeta::new("read"));
+        }
+        // Re-recording /f/0 moves it to newest so /f/1 is evicted when the cap is exceeded.
+        state.record(Some("s"), "/f/0", Some(ver), SnapshotMeta::new("read"));
+        state.record(Some("s"), "/f/extra", Some(ver), SnapshotMeta::new("read"));
+        assert!(state.snapshot(Some("s"), "/f/0").is_some());
+        assert!(state.snapshot(Some("s"), "/f/1").is_none());
+        assert!(state.snapshot(Some("s"), "/f/extra").is_some());
+        // Sweep /f/2 and repeatedly re-record /f/0 past 2 * FILES_PER_SCOPE to exercise stale-order compaction.
+        state.sweep_path("/f/2");
+        assert!(state.snapshot(Some("s"), "/f/2").is_none());
+        for _ in 0..=FILES_PER_SCOPE * 2 {
+            state.record(Some("s"), "/f/0", Some(ver), SnapshotMeta::new("read"));
+        }
+        {
+            let inner = state.shared.lock();
+            let scope = inner.scopes.iter().find(|s| s.key == "s").expect("scope s exists");
+            assert!(scope.files.order.len() <= FILES_PER_SCOPE * 2);
+            let ordered: Vec<&str> = scope.files.iter().map(|(p, _)| p).collect();
+            assert_eq!(ordered.first().copied(), Some("/f/3"));
+            assert_eq!(ordered.last().copied(), Some("/f/0"));
+        }
+
+        for i in 0..CACHE_MAX_ENTRIES {
+            state.cache_set(&format!("k{i}"), "v".to_owned(), &[&format!("/c/{i}")], None, "h".to_owned());
+        }
+        state.cache_set("k0", "v2".to_owned(), &["/c/0"], None, "h".to_owned());
+        state.cache_set("k_extra", "v".to_owned(), &["/c/extra"], None, "h".to_owned());
+        assert_eq!(state.cache_get("k0").map(|h| h.value), Some("v2".to_owned()));
+        assert!(state.cache_get("k1").is_none());
+        assert!(state.cache_get("k_extra").is_some());
+        let inner = state.shared.lock();
+        assert_eq!(inner.cache.len(), inner.cache_keys.len());
     }
 }

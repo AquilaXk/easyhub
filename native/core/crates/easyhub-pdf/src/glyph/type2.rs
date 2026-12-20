@@ -2,6 +2,8 @@
 //! charstring that pdf.js runs on every font it reads) and the Type 2 interpreter of `font_renderer.js`
 //! (`compileCharString`). Hints are ignored; `endchar` with four arguments (seac) draws the accent and the base.
 
+use std::collections::VecDeque;
+
 use super::truetype::{subarray, u8_at};
 use super::{CURVE_TO, CmapRange, Commands, FONT_IDENTITY_MATRIX, LINE_TO, MOVE_TO, Matrix, Result, error, lookup_cmap};
 
@@ -122,7 +124,7 @@ impl Type2Font {
         let Some(code) = self.glyph(id) else {
             return error("Cannot read properties of undefined (reading 'buffer')");
         };
-        Interpreter { font: self, cmap, cmds, glyph_id: id, stack: Vec::new(), x: 0.0, y: 0.0, stems: 0, first_point: None, depth: 0 }.run(code)
+        Interpreter { font: self, cmap, cmds, glyph_id: id, stack: VecDeque::new(), x: 0.0, y: 0.0, stems: 0, first_point: None, depth: 0 }.run(code)
     }
 }
 
@@ -913,7 +915,7 @@ struct Interpreter<'a> {
     cmap: &'a [CmapRange],
     cmds: &'a mut Commands,
     glyph_id: usize,
-    stack: Vec<f64>,
+    stack: VecDeque<f64>,
     x: f64,
     y: f64,
     stems: i64,
@@ -927,11 +929,11 @@ impl<'a> Interpreter<'a> {
     }
 
     fn shift(&mut self) -> f64 {
-        if self.stack.is_empty() { f64::NAN } else { self.stack.remove(0) }
+        self.stack.pop_front().unwrap_or(f64::NAN)
     }
 
     fn pop(&mut self) -> f64 {
-        self.stack.pop().unwrap_or(f64::NAN)
+        self.stack.pop_back().unwrap_or(f64::NAN)
     }
 
     fn move_to(&mut self, x: f64, y: f64) {
@@ -1255,7 +1257,7 @@ impl<'a> Interpreter<'a> {
         let (Some(&hi), Some(&lo)) = (code.get(*i), code.get(*i + 1)) else {
             return error("Offset is outside the bounds of the DataView");
         };
-        self.stack.push(f64::from(i16::from_be_bytes([hi, lo])));
+        self.stack.push_back(f64::from(i16::from_be_bytes([hi, lo])));
         *i += 2;
         Ok(())
     }
@@ -1265,20 +1267,20 @@ impl<'a> Interpreter<'a> {
             return error(format!("unknown operator: {v}"));
         }
         if v < 247 {
-            self.stack.push(f64::from(v) - 139.0);
+            self.stack.push_back(f64::from(v) - 139.0);
         } else if v < 251 {
             let next = code.get(*i).map_or(f64::NAN, |&b| f64::from(b));
             *i += 1;
-            self.stack.push((f64::from(v) - 247.0) * 256.0 + next + 108.0);
+            self.stack.push_back((f64::from(v) - 247.0) * 256.0 + next + 108.0);
         } else if v < 255 {
             let next = code.get(*i).map_or(f64::NAN, |&b| f64::from(b));
             *i += 1;
-            self.stack.push(-(f64::from(v) - 251.0) * 256.0 - next - 108.0);
+            self.stack.push_back(-(f64::from(v) - 251.0) * 256.0 - next - 108.0);
         } else {
             let Some(b) = code.get(*i..*i + 4) else {
                 return error("Offset is outside the bounds of the DataView");
             };
-            self.stack.push(f64::from(i32::from_be_bytes([b[0], b[1], b[2], b[3]])) / 65536.0);
+            self.stack.push_back(f64::from(i32::from_be_bytes([b[0], b[1], b[2], b[3]])) / 65536.0);
             *i += 4;
         }
         Ok(())
@@ -1300,7 +1302,7 @@ impl<'a> Interpreter<'a> {
             cmap: self.cmap,
             cmds: &mut *self.cmds,
             glyph_id,
-            stack: Vec::new(),
+            stack: VecDeque::new(),
             x: 0.0,
             y: 0.0,
             stems: 0,

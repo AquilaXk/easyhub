@@ -104,8 +104,8 @@ struct MultiRegex {
     /// does not compile (core.js would throw when it is built).
     regex: Option<Regex>,
     broken: bool,
-    /// `(group index of the rule's wrapper, rule index)`.
-    match_indexes: Vec<(usize, usize)>,
+    /// Maps capture slot (`group_index - 1`) to the owning rule index for wrapper groups, `None` for inner groups.
+    group_to_rule: Vec<Option<usize>>,
 }
 
 impl MultiRegex {
@@ -122,12 +122,13 @@ impl MultiRegex {
         let Some(found) = regex.find_from_utf16(text, last_index).next() else {
             return Ok(None);
         };
-        let Some(base) = (1..=found.captures.len()).find(|&g| found.group(g).is_some()) else {
+        let Some(slot) = found.captures.iter().position(Option::is_some) else {
             return Err(());
         };
-        let Some(&(_, rule_index)) = self.match_indexes.iter().find(|(group, _)| *group == base) else {
+        let Some(rule_index) = self.group_to_rule.get(slot).copied().flatten() else {
             return Err(());
         };
+        let base = slot + 1;
         let rule = &rules[rule_index];
         Ok(Some(LexMatch { index: found.start(), end: found.end(), kind: rule.kind, position: rule.position.get(), base, caps: found }))
     }
@@ -166,15 +167,13 @@ impl Matcher {
         if let Some(Some(built)) = self.multi.borrow().get(index) {
             return built.clone();
         }
-        let mut position = 0;
-        let mut match_at = 1;
-        let mut match_indexes = Vec::new();
+        let mut group_to_rule = Vec::new();
         let mut patterns: Vec<&str> = Vec::new();
-        for (rule_index, rule) in self.rules.iter().enumerate().skip(index) {
+        for (position, (rule_index, rule)) in self.rules.iter().enumerate().skip(index).enumerate() {
             rule.position.set(position);
-            position += 1;
-            match_indexes.push((match_at, rule_index));
-            match_at += count_groups(&rule.pattern) + 1;
+            let inner = count_groups(&rule.pattern);
+            group_to_rule.push(Some(rule_index));
+            group_to_rule.resize(group_to_rule.len() + inner, None);
             patterns.push(&rule.pattern);
         }
         let (regex, broken) = if patterns.is_empty() {
@@ -186,7 +185,7 @@ impl Matcher {
                 Err(_) => (None, true),
             }
         };
-        let built = Rc::new(MultiRegex { regex, broken, match_indexes });
+        let built = Rc::new(MultiRegex { regex, broken, group_to_rule });
         if let Some(slot) = self.multi.borrow_mut().get_mut(index) {
             *slot = Some(built.clone());
         }
@@ -226,25 +225,25 @@ fn is_line_terminator(c: char) -> bool {
 
 /// `countMatchGroups`: how many capture groups a pattern has.
 pub(crate) fn count_groups(source: &str) -> usize {
-    let chars: Vec<char> = source.chars().collect();
+    let bytes = source.as_bytes();
     let mut i = 0;
     let mut groups = 0;
-    while i < chars.len() {
-        match chars[i] {
-            '\\' => i += 2,
-            '[' => {
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'[' => {
                 i += 1;
-                while i < chars.len() && chars[i] != ']' {
-                    if chars[i] == '\\' {
+                while i < bytes.len() && bytes[i] != b']' {
+                    if bytes[i] == b'\\' {
                         i += 1;
                     }
                     i += 1;
                 }
                 i += 1;
             }
-            '(' => {
-                if chars.get(i + 1) == Some(&'?') {
-                    let named = chars.get(i + 2) == Some(&'<') && !matches!(chars.get(i + 3), Some(&'=') | Some(&'!'));
+            b'(' => {
+                if bytes.get(i + 1) == Some(&b'?') {
+                    let named = bytes.get(i + 2) == Some(&b'<') && !matches!(bytes.get(i + 3), Some(b'=' | b'!'));
                     if named {
                         groups += 1;
                     }
@@ -451,6 +450,7 @@ mod tests {
         assert_eq!(count_groups("a(b)(?:c)(?=d)(?<!e)(?<name>f)"), 2);
         assert_eq!(count_groups(r"\(x\)[(](y)"), 1);
         assert_eq!(count_groups(r"[^\]](a)"), 1);
+        assert_eq!(count_groups(r"\日[한\日\]](가)(?<id>나)"), 2);
         assert_eq!(count_groups(""), 0);
     }
 

@@ -147,10 +147,15 @@ async fn read_frames(
             Some(Ok(bytes)) => bytes,
             Some(Err(fault)) => return Err((fault_text(&fault), None)),
         };
+        let mut scan_start = if buffer.ends_with('\n') { buffer.len() - 1 } else { buffer.len() };
         buffer.push_str(&decoder.push(&chunk));
-        while let Some(cut) = buffer.find("\n\n") {
-            let frame: String = buffer.drain(..cut + 2).collect();
-            let data = frame[..cut].split('\n').filter_map(|line| line.strip_prefix("data:").map(easyhub_js::js_trim_start)).collect::<Vec<_>>().join("\n");
+        let mut consumed = 0usize;
+        while let Some(rel_cut) = buffer[scan_start..].find("\n\n") {
+            let cut = scan_start + rel_cut;
+            let frame = &buffer[consumed..cut];
+            consumed = cut + 2;
+            scan_start = consumed;
+            let data = frame.split('\n').filter_map(|line| line.strip_prefix("data:").map(easyhub_js::js_trim_start)).collect::<Vec<_>>().join("\n");
             if data.is_empty() {
                 continue;
             }
@@ -178,6 +183,9 @@ async fn read_frames(
                 _ => {}
             }
         }
+        if consumed > 0 {
+            buffer.drain(..consumed);
+        }
         on_chunk(*reported);
     }
 }
@@ -187,4 +195,47 @@ fn fault_text(fault: &TransportFault) -> String {
 }
 
 #[cfg(test)]
-mod tests {}
+mod tests {
+    use std::collections::VecDeque;
+
+    use async_trait::async_trait;
+
+    use super::*;
+
+    struct ChunkStream {
+        chunks: VecDeque<bytes::Bytes>,
+        drained: bool,
+    }
+
+    #[async_trait]
+    impl BodyStream for ChunkStream {
+        async fn next(&mut self) -> Option<Result<bytes::Bytes, TransportFault>> {
+            self.chunks.pop_front().map(Ok)
+        }
+
+        fn drain_on_drop(&mut self) {
+            self.drained = true;
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_frame_single_chunk_and_split_delimiter_report_all_usage_and_drain_on_stop() {
+        let mut first = String::new();
+        for _ in 0..32 {
+            first.push_str("data: {\"type\":\"ping\"}\n\n");
+        }
+        first.push_str("data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"cache_read_input_tokens\":10}}}\n");
+        let second = "\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":2,\"cache_creation_input_tokens\":3}}\n\ndata: {\"type\":\"content_block_start\"}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":99}}\n\n";
+        let mut body = ChunkStream { chunks: VecDeque::from([bytes::Bytes::from(first), bytes::Bytes::from_static(second.as_bytes())]), drained: false };
+        let mut usage_events = 0usize;
+        let mut chunk_events = 0usize;
+        let usage = read_cache_warm_stream(&mut body, &mut |_| usage_events += 1, &mut |_| chunk_events += 1).await.expect("warm stream succeeds");
+        assert!(body.drained);
+        assert_eq!(usage_events, 2);
+        assert_eq!(chunk_events, 1);
+        assert_eq!(usage.input, 5.0);
+        assert_eq!(usage.cached, 10.0);
+        assert_eq!(usage.cache_write, 3.0);
+        assert_eq!(usage.output, 2.0);
+    }
+}

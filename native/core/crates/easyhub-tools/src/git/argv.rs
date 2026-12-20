@@ -5,6 +5,7 @@
 
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use easyhub_protocol::JsonValue;
 use regex::Regex;
@@ -264,9 +265,16 @@ fn git_action_of<'a>(operation: &str, args: &'a [String]) -> &'a str {
     }
 }
 
-fn matches_re(pattern: &str, value: &str) -> bool {
-    Regex::new(pattern).is_ok_and(|re| re.is_match(value))
-}
+static CLEAN_DRY_RUN_FLAG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^-[^-]*n").expect("static pattern"));
+static TAG_WRITE_FLAG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:-[adfsumFe]|--(?:annotate|delete|force|sign|local-user(?:=.*)?|message(?:=.*)?|file(?:=.*)?|edit))$").expect("static pattern")
+});
+static BRANCH_WRITE_FLAG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:-[dDmMcCfu]|--(?:delete|move|copy|force|set-upstream-to(?:=.*)?|unset-upstream|edit-description|track|no-track|create-reflog))$")
+        .expect("static pattern")
+});
+static CONFIG_READ_FLAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^--(?:get|get-all|get-regexp|get-urlmatch|list|show-origin|show-scope)$").expect("static pattern"));
 
 pub(super) fn plan_is_read_only(operation: &str, args: &[String]) -> bool {
     if args.iter().any(|v| v == "--output" || v.starts_with("--output=")) {
@@ -284,7 +292,7 @@ pub(super) fn plan_is_read_only(operation: &str, args: &[String]) -> bool {
         "stash" => ["list", "show"].contains(&action),
         "worktree" | "sparse-checkout" => action == "list",
         "remote" => ["list", "get-url", "show"].contains(&action),
-        "clean" => args.iter().any(|v| v == "-n" || v == "--dry-run" || matches_re(r"^-[^-]*n", v)),
+        "clean" => args.iter().any(|v| v == "-n" || v == "--dry-run" || CLEAN_DRY_RUN_FLAG_RE.is_match(v)),
         "bundle" => ["list-heads", "verify"].contains(&action),
         "notes" => ["", "list", "show"].contains(&action),
         "replace" => args.is_empty() || args.iter().any(|v| v == "--list"),
@@ -303,12 +311,8 @@ pub(super) fn plan_is_read_only(operation: &str, args: &[String]) -> bool {
 }
 
 fn ref_listing_is_read_only(tag: bool, args: &[String]) -> bool {
-    let writes = if tag {
-        r"^(?:-[adfsumFe]|--(?:annotate|delete|force|sign|local-user(?:=.*)?|message(?:=.*)?|file(?:=.*)?|edit))$"
-    } else {
-        r"^(?:-[dDmMcCfu]|--(?:delete|move|copy|force|set-upstream-to(?:=.*)?|unset-upstream|edit-description|track|no-track|create-reflog))$"
-    };
-    if args.iter().any(|v| matches_re(writes, v)) {
+    let writes = if tag { &*TAG_WRITE_FLAG_RE } else { &*BRANCH_WRITE_FLAG_RE };
+    if args.iter().any(|v| writes.is_match(v)) {
         return false;
     }
     let list: &[&str] = if tag { &["--list", "-l"] } else { &["--list", "-l", "-a", "--all", "-r", "--remotes"] };
@@ -320,7 +324,7 @@ fn config_is_read_only(args: &[String]) -> bool {
     if args.iter().any(|v| MUTATION.contains(&v.as_str())) {
         return false;
     }
-    let read_flag = args.iter().any(|v| matches_re(r"^--(?:get|get-all|get-regexp|get-urlmatch|list|show-origin|show-scope)$", v));
+    let read_flag = args.iter().any(|v| CONFIG_READ_FLAG_RE.is_match(v));
     let positional: Vec<&String> = args.iter().filter(|v| !v.starts_with('-')).collect();
     let first = positional.first().map(|v| v.as_str());
     if ["set", "unset", "rename-section", "remove-section"].contains(&first.unwrap_or("\0")) {

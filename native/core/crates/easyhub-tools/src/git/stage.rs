@@ -3,6 +3,7 @@
 //! a patch of just the chosen runs and applies it to the index.
 
 use std::collections::HashSet;
+use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -12,6 +13,14 @@ use sha2::Digest;
 use sha2::Sha256;
 
 const SNAPSHOT_LIMIT: usize = 64;
+
+static DIFF_GIT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^diff --git (?:"(?:[^"\\]|\\.)*"|a/.*?) ("(?:[^"\\]|\\.)*"|b/.*)$"#).expect("static pattern"));
+static HUNK_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$").expect("static pattern"));
+static DIFF_META_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(deleted file mode |old mode |new mode |similarity index |rename from |rename to |copy from |copy to |GIT binary patch)")
+        .expect("static pattern")
+});
 
 pub(super) fn digest(value: &str) -> String {
     hex(&Sha256::digest(value.as_bytes()))
@@ -69,8 +78,7 @@ fn decode_path(path: &str) -> String {
 }
 
 fn display_path(diff_line: &str) -> String {
-    let re = Regex::new(r#"^diff --git (?:"(?:[^"\\]|\\.)*"|a/.*?) ("(?:[^"\\]|\\.)*"|b/.*)$"#).expect("static pattern");
-    re.captures(diff_line).map_or_else(|| diff_line.to_owned(), |m| decode_path(&m[1]))
+    DIFF_GIT_RE.captures(diff_line).map_or_else(|| diff_line.to_owned(), |m| decode_path(&m[1]))
 }
 
 struct Entry {
@@ -85,8 +93,7 @@ struct Hunk {
 }
 
 fn parse_hunk_header(line: &str) -> Option<Hunk> {
-    let re = Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$").expect("static pattern");
-    let m = re.captures(line)?;
+    let m = HUNK_HEADER_RE.captures(line)?;
     Some(Hunk { old_start: m[1].parse().ok()?, tail: m[5].to_owned(), entries: Vec::new() })
 }
 
@@ -116,8 +123,6 @@ fn finish_file(files: &mut Vec<File>, file: Option<File>) {
 }
 
 fn parse_files(raw: &str) -> Vec<File> {
-    let meta = Regex::new(r"^(deleted file mode |old mode |new mode |similarity index |rename from |rename to |copy from |copy to |GIT binary patch)")
-        .expect("static pattern");
     let mut files = Vec::new();
     if raw.is_empty() {
         return files;
@@ -173,7 +178,7 @@ fn parse_files(raw: &str) -> Vec<File> {
             f.new_line = line.to_owned();
         } else if line.starts_with("new file mode ") {
             f.kind = Some("new_file");
-        } else if meta.is_match(line) {
+        } else if DIFF_META_RE.is_match(line) {
             f.kind.get_or_insert("file");
         } else if line.starts_with("Binary files ") {
             f.blocked = true;

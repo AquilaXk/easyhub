@@ -2,6 +2,7 @@
 //! retry, the line/character caps with their markers, and the exit-signal outcomes.
 
 use std::path::Path;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use easyhub_rt::InLane;
@@ -28,6 +29,14 @@ const LOCK_RETRY_DELAYS_MS: [u64; 5] = [100, 200, 400, 800, 1600];
 const LOCK_WAIT_REPORT_MS: u64 = 1000;
 const DIFF_EXIT_SIGNAL_FLAGS: [&str; 3] = ["--exit-code", "--quiet", "--check"];
 const PATCH_OPERATIONS: [&str; 6] = ["diff", "diff-files", "diff-index", "diff-tree", "show", "log"];
+
+static LOCK_CONTENTION_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"Unable to create '[^'\n]*\.lock': File exists|could not lock config file [^\n]*: File exists").expect("static pattern"));
+static CRLF_WARNING_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^warning: in the working copy of .* (?:CRLF|LF) will be replaced[^\n]*(?:\n|$)").expect("static pattern"));
+static DIFF_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^diff --git ").expect("static pattern"));
+static AUTO_MERGING_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^Auto-merging .*(?:\r?\n|$)").expect("static pattern"));
+static DIFF_INDEX_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^index [0-9a-f,]+\.\.[0-9a-f]+(?: [0-7]+)?\r?(?:\n|$)").expect("static pattern"));
 
 pub(super) enum RunError {
     NotFound,
@@ -73,7 +82,7 @@ pub(super) struct Runner<'a> {
 }
 
 fn lock_contention(stderr: &str) -> bool {
-    Regex::new(r"Unable to create '[^'\n]*\.lock': File exists|could not lock config file [^\n]*: File exists").is_ok_and(|re| re.is_match(stderr))
+    LOCK_CONTENTION_RE.is_match(stderr)
 }
 
 /// Waiting is reported once it exceeds a second, so a slow answer is never mistaken for slow
@@ -178,12 +187,11 @@ pub(super) struct Rendered {
 }
 
 fn visible_stderr(value: &str) -> String {
-    Regex::new(r"(?m)^warning: in the working copy of .* (?:CRLF|LF) will be replaced[^\n]*(?:\n|$)")
-        .map_or_else(|_| value.to_owned(), |re| re.replace_all(value, "").into_owned())
+    CRLF_WARNING_RE.replace_all(value, "").into_owned()
 }
 
 fn has_diff_header(text: &str) -> bool {
-    Regex::new(r"(?m)^diff --git ").is_ok_and(|re| re.is_match(text))
+    DIFF_HEADER_RE.is_match(text)
 }
 
 fn binary_section_header(line: &str) -> Option<(&str, &str)> {
@@ -242,11 +250,10 @@ fn collapse_binary_patches(text: &str) -> String {
 
 fn present_stdout(plan: &Plan, stdout: &str) -> String {
     if plan.operation == "merge-tree" {
-        return Regex::new(r"(?m)^Auto-merging .*(?:\r?\n|$)").map_or_else(|_| stdout.to_owned(), |re| re.replace_all(stdout, "").into_owned());
+        return AUTO_MERGING_RE.replace_all(stdout, "").into_owned();
     }
     if PATCH_OPERATIONS.contains(&plan.operation.as_str()) && has_diff_header(stdout) {
-        let stripped = Regex::new(r"(?m)^index [0-9a-f,]+\.\.[0-9a-f]+(?: [0-7]+)?\r?(?:\n|$)")
-            .map_or_else(|_| stdout.to_owned(), |re| re.replace_all(stdout, "").into_owned());
+        let stripped = DIFF_INDEX_RE.replace_all(stdout, "");
         return collapse_binary_patches(&stripped);
     }
     stdout.to_owned()

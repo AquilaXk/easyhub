@@ -167,17 +167,38 @@ pub(crate) fn is_csi_final(ch: char) -> bool {
     ('\u{40}'..='\u{7e}').contains(&ch)
 }
 
-fn is_escape_final(ch: char) -> bool {
-    ('\u{30}'..='\u{7e}').contains(&ch)
+fn is_csi_parameter_byte(b: u8) -> bool {
+    (0x30..=0x3f).contains(&b)
 }
 
-fn is_c1_control(ch: char) -> bool {
-    ('\u{80}'..='\u{9f}').contains(&ch)
+fn is_intermediate_byte(b: u8) -> bool {
+    (0x20..=0x2f).contains(&b)
+}
+
+fn is_csi_final_byte(b: u8) -> bool {
+    (0x40..=0x7e).contains(&b)
+}
+
+fn is_escape_final_byte(b: u8) -> bool {
+    (0x30..=0x7e).contains(&b)
+}
+
+fn is_c1_tail_byte(b: u8) -> bool {
+    (0x80..=0x9f).contains(&b)
 }
 
 /// `hasAnsiControlCharacters(text)`: an ESC or a C1 control is present.
 pub fn has_ansi_control_characters(text: &str) -> bool {
-    text.chars().any(|ch| ch == ESC || is_c1_control(ch))
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1b || (b == 0xc2 && bytes.get(i + 1).is_some_and(|&next| is_c1_tail_byte(next))) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 struct CsiSequence {
@@ -187,41 +208,42 @@ struct CsiSequence {
     final_char: char,
 }
 
-fn collect(chars: &[char], from: usize, to: usize) -> String {
-    chars[from..to].iter().collect()
-}
-
-fn read_csi(chars: &[char], from: usize) -> Option<CsiSequence> {
+fn read_csi(text: &str, from: usize) -> Option<CsiSequence> {
+    let bytes = text.as_bytes();
     let mut at = from;
-    while chars.get(at).is_some_and(|&c| is_csi_parameter(c)) {
+    while bytes.get(at).is_some_and(|&b| is_csi_parameter_byte(b)) {
         at += 1;
     }
-    let parameters = collect(chars, from, at);
+    let parameters = text[from..at].to_owned();
     let intermediates_from = at;
-    while chars.get(at).is_some_and(|&c| is_intermediate(c)) {
+    while bytes.get(at).is_some_and(|&b| is_intermediate_byte(b)) {
         at += 1;
     }
-    let intermediates = collect(chars, intermediates_from, at);
-    let final_char = *chars.get(at).filter(|&&c| is_csi_final(c))?;
-    Some(CsiSequence { end: at + 1, parameters, intermediates, final_char })
+    let intermediates = text[intermediates_from..at].to_owned();
+    let final_byte = *bytes.get(at).filter(|&&b| is_csi_final_byte(b))?;
+    Some(CsiSequence { end: at + 1, parameters, intermediates, final_char: char::from(final_byte) })
 }
 
 /// The end of the control string whose payload starts at `from`: after BEL (when allowed), U+009C or `ESC \`.
 /// `ESC ESC` is an escaped ESC of the payload (tmux).
-fn find_terminator(chars: &[char], from: usize, allow_bell: bool) -> Option<usize> {
+fn find_terminator(text: &str, from: usize, allow_bell: bool) -> Option<usize> {
+    let bytes = text.as_bytes();
     let mut at = from;
-    while at < chars.len() {
-        let ch = chars[at];
-        if (allow_bell && ch == BEL) || ch == C1_ST {
+    while at < bytes.len() {
+        let b = bytes[at];
+        if allow_bell && b == 0x07 {
             return Some(at + 1);
         }
-        if ch == ESC {
-            match chars.get(at + 1) {
-                Some(&ESC) => {
+        if b == 0xc2 && bytes.get(at + 1) == Some(&0x9c) {
+            return Some(at + 2);
+        }
+        if b == 0x1b {
+            match bytes.get(at + 1) {
+                Some(&0x1b) => {
                     at += 2;
                     continue;
                 }
-                Some(&'\\') => return Some(at + 2),
+                Some(&b'\\') => return Some(at + 2),
                 _ => {}
             }
         }
@@ -231,46 +253,47 @@ fn find_terminator(chars: &[char], from: usize, allow_bell: bool) -> Option<usiz
 }
 
 /// `ESC`, intermediates, a final character: the end of the sequence.
-fn read_escape(chars: &[char], from: usize) -> Option<usize> {
+fn read_escape(text: &str, from: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
     let mut at = from;
-    while chars.get(at).is_some_and(|&c| is_intermediate(c)) {
+    while bytes.get(at).is_some_and(|&b| is_intermediate_byte(b)) {
         at += 1;
     }
-    chars.get(at).filter(|&&c| is_escape_final(c)).map(|_| at + 1)
+    bytes.get(at).filter(|&&b| is_escape_final_byte(b)).map(|_| at + 1)
 }
 
-fn control_string_of_escape(ch: char) -> Option<(InkTokenKind, bool)> {
-    match ch {
-        ']' => Some((InkTokenKind::Osc, true)),
-        'P' => Some((InkTokenKind::Dcs, false)),
-        '^' => Some((InkTokenKind::Pm, false)),
-        '_' => Some((InkTokenKind::Apc, false)),
-        'X' => Some((InkTokenKind::Sos, false)),
+fn control_string_of_escape(b: u8) -> Option<(InkTokenKind, bool)> {
+    match b {
+        b']' => Some((InkTokenKind::Osc, true)),
+        b'P' => Some((InkTokenKind::Dcs, false)),
+        b'^' => Some((InkTokenKind::Pm, false)),
+        b'_' => Some((InkTokenKind::Apc, false)),
+        b'X' => Some((InkTokenKind::Sos, false)),
         _ => None,
     }
 }
 
-fn control_string_of_c1(ch: char) -> Option<(InkTokenKind, bool)> {
-    match ch {
-        C1_OSC => Some((InkTokenKind::Osc, true)),
-        C1_DCS => Some((InkTokenKind::Dcs, false)),
-        C1_PM => Some((InkTokenKind::Pm, false)),
-        C1_APC => Some((InkTokenKind::Apc, false)),
-        C1_SOS => Some((InkTokenKind::Sos, false)),
+fn control_string_of_c1(tail: u8) -> Option<(InkTokenKind, bool)> {
+    match tail {
+        0x9d => Some((InkTokenKind::Osc, true)),
+        0x90 => Some((InkTokenKind::Dcs, false)),
+        0x9e => Some((InkTokenKind::Pm, false)),
+        0x9f => Some((InkTokenKind::Apc, false)),
+        0x98 => Some((InkTokenKind::Sos, false)),
         _ => None,
     }
 }
 
-fn push_text(tokens: &mut Vec<InkToken>, chars: &[char], from: usize, upto: usize) {
+fn push_text(tokens: &mut Vec<InkToken>, text: &str, from: usize, upto: usize) {
     if upto > from {
-        tokens.push(InkToken::plain(InkTokenKind::Text, collect(chars, from, upto)));
+        tokens.push(InkToken::plain(InkTokenKind::Text, text[from..upto].to_owned()));
     }
 }
 
 /// The text before a sequence that never ends, then the rest of the input as one `Invalid` token.
-fn push_invalid_rest(tokens: &mut Vec<InkToken>, chars: &[char], text_start: usize, at: usize) {
-    push_text(tokens, chars, text_start, at);
-    tokens.push(InkToken::plain(InkTokenKind::Invalid, collect(chars, at, chars.len())));
+fn push_invalid_rest(tokens: &mut Vec<InkToken>, text: &str, text_start: usize, at: usize) {
+    push_text(tokens, text, text_start, at);
+    tokens.push(InkToken::plain(InkTokenKind::Invalid, text[at..].to_owned()));
 }
 
 /// `tokenizeAnsi(text)` of the Ink fork. A text without ESC or C1 controls is one `Text` token. An incomplete
@@ -281,94 +304,97 @@ pub fn tokenize_ink(text: &str) -> Vec<InkToken> {
     if !has_ansi_control_characters(text) {
         return vec![InkToken::plain(InkTokenKind::Text, text.to_owned())];
     }
-    let chars: Vec<char> = text.chars().collect();
+    let bytes = text.as_bytes();
     let mut tokens = Vec::new();
     let mut text_start = 0;
     let mut at = 0;
-    while at < chars.len() {
-        let ch = chars[at];
-        if ch == ESC {
-            let Some(&following) = chars.get(at + 1) else {
-                push_invalid_rest(&mut tokens, &chars, text_start, at);
+    while at < bytes.len() {
+        let b = bytes[at];
+        if b == 0x1b {
+            let Some(&following) = bytes.get(at + 1) else {
+                push_invalid_rest(&mut tokens, text, text_start, at);
                 return tokens;
             };
-            if following == '[' {
-                let Some(csi) = read_csi(&chars, at + 2) else {
-                    push_invalid_rest(&mut tokens, &chars, text_start, at);
+            if following == b'[' {
+                let Some(csi) = read_csi(text, at + 2) else {
+                    push_invalid_rest(&mut tokens, text, text_start, at);
                     return tokens;
                 };
-                push_text(&mut tokens, &chars, text_start, at);
+                push_text(&mut tokens, text, text_start, at);
                 let end = csi.end;
-                tokens.push(InkToken::csi(collect(&chars, at, end), csi));
+                tokens.push(InkToken::csi(text[at..end].to_owned(), csi));
                 at = end;
                 text_start = at;
                 continue;
             }
             if let Some((kind, bell)) = control_string_of_escape(following) {
-                let Some(end) = find_terminator(&chars, at + 2, bell) else {
-                    push_invalid_rest(&mut tokens, &chars, text_start, at);
+                let Some(end) = find_terminator(text, at + 2, bell) else {
+                    push_invalid_rest(&mut tokens, text, text_start, at);
                     return tokens;
                 };
-                push_text(&mut tokens, &chars, text_start, at);
-                tokens.push(InkToken::plain(kind, collect(&chars, at, end)));
+                push_text(&mut tokens, text, text_start, at);
+                tokens.push(InkToken::plain(kind, text[at..end].to_owned()));
                 at = end;
                 text_start = at;
                 continue;
             }
-            match read_escape(&chars, at + 1) {
+            match read_escape(text, at + 1) {
                 None => {
-                    if is_intermediate(following) {
-                        push_invalid_rest(&mut tokens, &chars, text_start, at);
+                    if is_intermediate_byte(following) {
+                        push_invalid_rest(&mut tokens, text, text_start, at);
                         return tokens;
                     }
-                    push_text(&mut tokens, &chars, text_start, at);
+                    push_text(&mut tokens, text, text_start, at);
                     tokens.push(InkToken::plain(InkTokenKind::Esc, ESC.to_string()));
                     at += 1;
                     text_start = at;
                 }
                 Some(end) => {
-                    push_text(&mut tokens, &chars, text_start, at);
-                    tokens.push(InkToken::plain(InkTokenKind::Esc, collect(&chars, at, end)));
+                    push_text(&mut tokens, text, text_start, at);
+                    tokens.push(InkToken::plain(InkTokenKind::Esc, text[at..end].to_owned()));
                     at = end;
                     text_start = at;
                 }
             }
             continue;
         }
-        if ch == C1_CSI {
-            let Some(csi) = read_csi(&chars, at + 1) else {
-                push_invalid_rest(&mut tokens, &chars, text_start, at);
-                return tokens;
-            };
-            push_text(&mut tokens, &chars, text_start, at);
-            let end = csi.end;
-            tokens.push(InkToken::csi(collect(&chars, at, end), csi));
-            at = end;
-            text_start = at;
-            continue;
-        }
-        if let Some((kind, bell)) = control_string_of_c1(ch) {
-            let Some(end) = find_terminator(&chars, at + 1, bell) else {
-                push_invalid_rest(&mut tokens, &chars, text_start, at);
-                return tokens;
-            };
-            push_text(&mut tokens, &chars, text_start, at);
-            tokens.push(InkToken::plain(kind, collect(&chars, at, end)));
-            at = end;
-            text_start = at;
-            continue;
-        }
-        if is_c1_control(ch) {
-            push_text(&mut tokens, &chars, text_start, at);
-            let kind = if ch == C1_ST { InkTokenKind::St } else { InkTokenKind::C1 };
-            tokens.push(InkToken::plain(kind, ch.to_string()));
-            at += 1;
+        if b == 0xc2
+            && let Some(&next) = bytes.get(at + 1)
+            && is_c1_tail_byte(next)
+        {
+            if next == 0x9b {
+                let Some(csi) = read_csi(text, at + 2) else {
+                    push_invalid_rest(&mut tokens, text, text_start, at);
+                    return tokens;
+                };
+                push_text(&mut tokens, text, text_start, at);
+                let end = csi.end;
+                tokens.push(InkToken::csi(text[at..end].to_owned(), csi));
+                at = end;
+                text_start = at;
+                continue;
+            }
+            if let Some((kind, bell)) = control_string_of_c1(next) {
+                let Some(end) = find_terminator(text, at + 2, bell) else {
+                    push_invalid_rest(&mut tokens, text, text_start, at);
+                    return tokens;
+                };
+                push_text(&mut tokens, text, text_start, at);
+                tokens.push(InkToken::plain(kind, text[at..end].to_owned()));
+                at = end;
+                text_start = at;
+                continue;
+            }
+            push_text(&mut tokens, text, text_start, at);
+            let kind = if next == 0x9c { InkTokenKind::St } else { InkTokenKind::C1 };
+            tokens.push(InkToken::plain(kind, text[at..at + 2].to_owned()));
+            at += 2;
             text_start = at;
             continue;
         }
         at += 1;
     }
-    push_text(&mut tokens, &chars, text_start, chars.len());
+    push_text(&mut tokens, text, text_start, text.len());
     tokens
 }
 
@@ -469,39 +495,45 @@ fn is_intensity(code: &AnsiCode) -> bool {
     code.code == "\u{1b}[1m" || code.code == "\u{1b}[2m"
 }
 
-/// The index of the last char of the first OSC terminator at or after `from`: BEL, U+009C, or the `\` of `ESC \`.
-fn osc_terminator_index(chars: &[char], from: usize) -> Option<usize> {
+/// The byte offset past the first OSC terminator at or after `from`: BEL, U+009C, or `ESC \`.
+fn osc_terminator_end(rest: &str, from: usize) -> Option<usize> {
+    let bytes = rest.as_bytes();
     let mut at = from;
-    while at < chars.len() {
-        let ch = chars[at];
-        if ch == BEL || ch == C1_ST {
-            return Some(at);
-        }
-        if ch == ESC && chars.get(at + 1) == Some(&'\\') {
+    while at < bytes.len() {
+        let b = bytes[at];
+        if b == 0x07 {
             return Some(at + 1);
+        }
+        if b == 0xc2 && bytes.get(at + 1) == Some(&0x9c) {
+            return Some(at + 2);
+        }
+        if b == 0x1b && bytes.get(at + 1) == Some(&b'\\') {
+            return Some(at + 2);
         }
         at += 1;
     }
     None
 }
 
-/// `parseLinkCode`: `rest` starts at the escape; the code is `?]8;`, the parameters, `;`, the URL and a terminator.
-/// Only the three chars after the first are compared with the prefix.
-fn parse_link_code(rest: &[char]) -> Option<usize> {
-    if rest.get(1) != Some(&']') || rest.get(2) != Some(&'8') || rest.get(3) != Some(&';') {
+/// `parseLinkCode`: `rest` starts at the escape; `after_base` is the byte length of the introducer (`ESC` or U+009B).
+/// The code is `?]8;`, the parameters, `;`, the URL and a terminator.
+fn parse_link_code(rest: &str, after_base: usize) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    if bytes.get(after_base..after_base + 3) != Some(b"]8;") {
         return None;
     }
-    let params_end = rest.iter().enumerate().skip(4).find(|&(_, &c)| c == ';').map(|(at, _)| at)?;
-    osc_terminator_index(rest, params_end + 1).map(|last| last + 1)
+    let semi_rel = bytes[after_base + 3..].iter().position(|&b| b == b';')?;
+    osc_terminator_end(rest, after_base + 3 + semi_rel + 1)
 }
 
-/// `parseSGRSequence`: `ESC [`, digits and semicolons, `m`.
-fn parse_sgr_sequence(rest: &[char]) -> Option<usize> {
-    for (at, &ch) in rest.iter().enumerate().skip(2) {
-        if ch == 'm' {
+/// `parseSGRSequence`: introducer + `[`, digits and semicolons, `m`.
+fn parse_sgr_sequence(rest: &str, after_base: usize) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    for (at, &b) in bytes.iter().enumerate().skip(after_base + 1) {
+        if b == b'm' {
             return Some(at + 1);
         }
-        if ch != ';' && !ch.is_ascii_digit() {
+        if b != b';' && !b.is_ascii_digit() {
             return None;
         }
     }
@@ -509,11 +541,11 @@ fn parse_sgr_sequence(rest: &[char]) -> Option<usize> {
 }
 
 /// `splitCompoundSGRSequences(code)`: `ESC[1;3;31m` as `ESC[1m`, `ESC[3m`, `ESC[31m`; an extended colour stays whole.
-fn split_compound_sgr(code: &[char]) -> Vec<String> {
-    if !code.contains(&';') {
-        return vec![code.iter().collect()];
+fn split_compound_sgr(code: &str, inner_start: usize) -> Vec<String> {
+    if !code.as_bytes().contains(&b';') {
+        return vec![code.to_owned()];
     }
-    let inner: String = code[2..code.len() - 1].iter().collect();
+    let inner = &code[inner_start..code.len() - 1];
     let parts: Vec<&str> = inner.split(';').collect();
     let mut out = Vec::new();
     let mut at = 0;
@@ -544,36 +576,35 @@ fn is_fullwidth_grapheme(grapheme: &str, base: char) -> bool {
 /// `tokenize(str, endChar)`: ANSI codes and visible grapheme clusters; the walk stops once `end_char` cells are
 /// visible (the whole text when `None`).
 pub fn tokenize_styled(text: &str, end_char: Option<usize>) -> Vec<StyledToken> {
-    let chars: Vec<char> = text.chars().collect();
     let end_char = end_char.unwrap_or(usize::MAX);
     let mut out = Vec::new();
     let mut visible = 0usize;
     let mut code_end = 0usize;
-    let mut index = 0usize;
-    for segment in text.graphemes(true) {
-        let at = index;
-        index += segment.chars().count();
+    for (at, segment) in text.grapheme_indices(true) {
         if at < code_end {
             continue;
         }
-        let base = chars[at];
+        let Some(base) = segment.chars().next() else {
+            continue;
+        };
         if base == ESC || base == C1_CSI {
-            let rest = &chars[at..];
+            let after_base = base.len_utf8();
+            let rest = &text[at..];
             let mut length = None;
-            match chars.get(at + 1) {
-                Some(&']') => {
-                    if let Some(len) = parse_link_code(rest) {
-                        let code: String = rest[..len].iter().collect();
+            match rest.as_bytes().get(after_base) {
+                Some(&b']') => {
+                    if let Some(len) = parse_link_code(rest, after_base) {
+                        let code = rest[..len].to_owned();
                         out.push(StyledToken::Ansi(AnsiCode { end_code: end_code_of(&code), code }));
                         length = Some(len);
-                    } else if let Some(last) = osc_terminator_index(rest, 2) {
-                        out.push(StyledToken::Control(rest[..=last].iter().collect()));
-                        length = Some(last + 1);
+                    } else if let Some(len) = osc_terminator_end(rest, after_base + 1) {
+                        out.push(StyledToken::Control(rest[..len].to_owned()));
+                        length = Some(len);
                     }
                 }
-                Some(&'[') => {
-                    if let Some(len) = parse_sgr_sequence(rest) {
-                        for code in split_compound_sgr(&rest[..len]) {
+                Some(&b'[') => {
+                    if let Some(len) = parse_sgr_sequence(rest, after_base) {
+                        for code in split_compound_sgr(&rest[..len], after_base + 1) {
                             out.push(StyledToken::Ansi(AnsiCode { end_code: end_code_of(&code), code }));
                         }
                         length = Some(len);
@@ -854,5 +885,76 @@ mod tests {
         assert_eq!(js_trim_end(" a\u{2028}\u{3000}"), " a");
         // U+0085 is white space for Rust but not for String.prototype.trim.
         assert_eq!(js_trim_start("\u{85}a"), "\u{85}a");
+    }
+
+    #[test]
+    fn byte_scanned_ink_tokenizer_preserves_multibyte_c1_and_lone_esc_parity() {
+        // Lone ESC before multi-byte UTF-8 and C1 control strings carrying UTF-8 payloads.
+        let text = "한\x1b日\u{9b}31m가\u{9d}8;;https://ex/한\u{9c}나\u{90}dcs\x1b\\다";
+        let tokens = tokenize_ink(text);
+        let summary: Vec<(InkTokenKind, &str)> = tokens.iter().map(|t| (t.kind, t.value.as_str())).collect();
+        assert_eq!(
+            summary,
+            [
+                (InkTokenKind::Text, "한"),
+                (InkTokenKind::Esc, "\x1b"),
+                (InkTokenKind::Text, "日"),
+                (InkTokenKind::Csi, "\u{9b}31m"),
+                (InkTokenKind::Text, "가"),
+                (InkTokenKind::Osc, "\u{9d}8;;https://ex/한\u{9c}"),
+                (InkTokenKind::Text, "나"),
+                (InkTokenKind::Dcs, "\u{90}dcs\x1b\\"),
+                (InkTokenKind::Text, "다"),
+            ]
+        );
+        // Unterminated C1 CSI and lone ESC before C1 control.
+        assert_eq!(tokenize_ink("é\u{9b}31")[1].kind, InkTokenKind::Invalid);
+        assert_eq!(tokenize_ink("\u{9b}31한m")[0].kind, InkTokenKind::Invalid);
+        assert_eq!(tokenize_ink("\x1b 한")[0].kind, InkTokenKind::Invalid);
+        assert_eq!(tokenize_ink("\x1b]0;hi\x1b")[0].kind, InkTokenKind::Invalid);
+        assert_eq!(tokenize_ink("\u{9d}0;hi\x1b")[0].kind, InkTokenKind::Invalid);
+        let lone_before_c1 = tokenize_ink("a\x1b\u{85}b");
+        assert_eq!(
+            lone_before_c1.iter().map(|t| (t.kind, t.value.as_str())).collect::<Vec<_>>(),
+            [(InkTokenKind::Text, "a"), (InkTokenKind::Esc, "\x1b"), (InkTokenKind::C1, "\u{85}"), (InkTokenKind::Text, "b")]
+        );
+        // Escaped `ESC ESC \` inside DCS must not terminate; BEL must not terminate DCS; triple ESC + `\` terminates.
+        let escaped_dcs = tokenize_ink("\x1bPfoo\x1b\x1b\\mid\x07bar\x1b\x1b\x1b\\tail");
+        assert_eq!(
+            escaped_dcs.iter().map(|t| (t.kind, t.value.as_str())).collect::<Vec<_>>(),
+            [(InkTokenKind::Dcs, "\x1bPfoo\x1b\x1b\\mid\x07bar\x1b\x1b\x1b\\"), (InkTokenKind::Text, "tail")]
+        );
+        // BEL terminates OSC even after escaped `ESC ESC`.
+        let osc_bell = tokenize_ink("\x1b]0;a\x1b\x1b\x07end");
+        assert_eq!(
+            osc_bell.iter().map(|t| (t.kind, t.value.as_str())).collect::<Vec<_>>(),
+            [(InkTokenKind::Osc, "\x1b]0;a\x1b\x1b\x07"), (InkTokenKind::Text, "end")]
+        );
+    }
+
+    #[test]
+    fn byte_scanned_styled_tokenizer_handles_c1_csi_and_multibyte_links() {
+        let tokens = tokenize_styled("日\u{9b}[1;31m本\x1b]8;id=한;https://ex/가\u{9c}語\x1b]8;;\u{9c}", None);
+        assert!(matches!(&tokens[0], StyledToken::Char { value, full_width: true } if value == "日"));
+        assert!(matches!(&tokens[1], StyledToken::Ansi(c) if c.code == "\x1b[1m"));
+        assert!(matches!(&tokens[2], StyledToken::Ansi(c) if c.code == "\x1b[31m"));
+        assert!(matches!(&tokens[3], StyledToken::Char { value, full_width: true } if value == "本"));
+        assert!(matches!(&tokens[4], StyledToken::Ansi(c) if c.code == "\x1b]8;id=한;https://ex/가\u{9c}" && c.end_code == "\x1b]8;;\u{9c}"));
+        assert!(matches!(&tokens[5], StyledToken::Char { value, full_width: true } if value == "語"));
+        assert!(matches!(&tokens[6], StyledToken::Ansi(c) if c.code == "\x1b]8;;\u{9c}"));
+        // Single C1 CSI SGR (no semicolon), compound extended RGB, C1 CSI link with BEL, non-link OSC Control, and end_char cutoff.
+        let c1_tokens = tokenize_styled("\u{9b}[31m\u{9b}[1;38;2;1;2;3m\u{9b}]0;title\x1b\\\u{9b}]8;id=1;https://ex\x07日b", Some(2));
+        assert!(matches!(&c1_tokens[0], StyledToken::Ansi(c) if c.code == "\u{9b}[31m"));
+        assert!(matches!(&c1_tokens[1], StyledToken::Ansi(c) if c.code == "\x1b[1m"));
+        assert!(matches!(&c1_tokens[2], StyledToken::Ansi(c) if c.code == "\x1b[38;2;1;2;3m"));
+        assert!(matches!(&c1_tokens[3], StyledToken::Control(s) if s == "\u{9b}]0;title\x1b\\"));
+        assert!(matches!(&c1_tokens[4], StyledToken::Ansi(c) if c.code == "\u{9b}]8;id=1;https://ex\x07"));
+        assert!(matches!(&c1_tokens[5], StyledToken::Char { value, full_width: true } if value == "日"));
+        assert_eq!(c1_tokens.len(), 6, "end_char=2 stops after one full-width char");
+        // Truncated/malformed escape prefixes must not panic and stay literal characters.
+        for malformed in ["\x1b", "\x1b]", "\x1b]8;", "\x1b]8;;", "\u{9b}", "\u{9b}]", "\u{9b}[", "\u{9b}[31", "\x1b[31;Xb"] {
+            let parsed = tokenize_styled(malformed, None);
+            assert!(parsed.iter().all(|tok| matches!(tok, StyledToken::Char { .. })), "expected literal chars for {malformed:?}");
+        }
     }
 }

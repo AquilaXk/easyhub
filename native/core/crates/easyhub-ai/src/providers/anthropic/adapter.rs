@@ -169,12 +169,15 @@ impl WarmCacheEvidence {
         if self.ended {
             return;
         }
-        let mut start = self.pending.len().saturating_sub(1);
+        let mut scan_start = self.pending.len().saturating_sub(1);
         self.pending.extend_from_slice(chunk);
-        while let Some(end) = self.pending[start..].windows(2).position(|pair| pair == b"\n\n") {
-            let frame: Vec<_> = self.pending.drain(..start + end + 2).collect();
-            start = 0;
-            let text = String::from_utf8_lossy(&frame);
+        let mut consumed = 0usize;
+        while let Some(rel_end) = self.pending[scan_start..].windows(2).position(|pair| pair == b"\n\n") {
+            let frame_end = scan_start + rel_end + 2;
+            let frame = &self.pending[consumed..frame_end];
+            consumed = frame_end;
+            scan_start = frame_end;
+            let text = String::from_utf8_lossy(frame);
             let data = text.split('\n').filter_map(|line| line.strip_prefix("data:").map(easyhub_js::js_trim_start)).collect::<Vec<_>>().join("\n");
             let Ok(event) = serde_json::from_str::<Value>(&data) else { continue };
             let kind = event.get("type").and_then(Value::as_str);
@@ -205,6 +208,9 @@ impl WarmCacheEvidence {
             keep(&mut self.counters.created, usage, "cache_creation_input_tokens");
             keep(&mut self.counters.created_5m, cache, "ephemeral_5m_input_tokens");
             keep(&mut self.counters.created_1h, cache, "ephemeral_1h_input_tokens");
+        }
+        if consumed > 0 {
+            self.pending.drain(..consumed);
         }
     }
 }
@@ -909,6 +915,26 @@ mod idle_tests {
         evidence.feed(b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1,\"cache_read_input_tokens\":0,\"cache_creation\":{\"ephemeral_1h_input_tokens\":2}}}\n\n");
         evidence.feed(b"data: {\"type\":\"content_block_start\"}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"cache_creation_input_tokens\":2}}\n\n");
         assert_eq!(evidence.counters, Counters { read: Some(0), created: None, created_5m: None, created_1h: Some(2) });
+    }
+
+    #[test]
+    fn warm_cache_evidence_handles_multi_frame_single_chunk_and_trailing_partial() {
+        let mut evidence = WarmCacheEvidence::default();
+        let mut chunk = String::new();
+        for _ in 0..32 {
+            chunk.push_str("event: ping\ndata: {\"type\":\"ping\"}\n\n");
+        }
+        chunk.push_str("data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"cache_read_input_tokens\":12}}}\n\n");
+        chunk.push_str("data: {\"type\":\"message_delta\",\"usage\":{\"cache_creation_input_tokens\":7}}");
+        evidence.feed(chunk.as_bytes());
+        assert!(evidence.reported);
+        assert_eq!(evidence.counters, Counters { read: Some(12), created: None, created_5m: None, created_1h: None });
+        assert!(!evidence.pending.is_empty(), "partial trailing frame retained");
+
+        evidence.feed(b"\n\ndata: {\"type\":\"message_stop\"}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"cache_read_input_tokens\":99}}\n\n");
+        assert!(evidence.ended);
+        assert!(evidence.pending.is_empty());
+        assert_eq!(evidence.counters, Counters { read: Some(12), created: Some(7), created_5m: None, created_1h: None });
     }
 
     #[tokio::test]
