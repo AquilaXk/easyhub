@@ -49,6 +49,8 @@ easyhub-core-base = { workspace = true }
 easyhub-core-config = { workspace = true }
 easyhub-core-ports = { workspace = true }
 easyhub-secrets = { workspace = true }
+# The login shell read leads a session the core's warden ends with the core (`easyhub_spawn::warden`).
+easyhub-spawn = { workspace = true, features = ["core"] }
 easyhub-workspace-hack = { version = "0.1", path = "../easyhub-workspace-hack" }
 
 [features]
@@ -58,8 +60,6 @@ count-work = ["easyhub-ai/count-work"]
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
-# The login shell read leads a session the core's warden ends with the core (`easyhub_spawn::warden`).
-easyhub-spawn = { workspace = true, features = ["core"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
