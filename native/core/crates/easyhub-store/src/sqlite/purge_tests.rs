@@ -7,8 +7,8 @@ use super::*;
 /// included.
 fn rows_of(conn: &Connection, session: &str) -> usize {
     let mut total = 0;
-    for (table, _) in PURGE_TABLES {
-        let sql = format!("SELECT count(*) FROM {table} WHERE session = ?1");
+    for entry in PURGE_TABLES {
+        let sql = format!("SELECT count(*) FROM {} WHERE session = ?1", entry.table);
         total += conn.query_row(&sql, [session], |r| r.get::<_, i64>(0)).unwrap();
     }
     total += conn.query_row("SELECT count(*) FROM fork_edges WHERE child = ?1", [session], |r| r.get::<_, i64>(0)).unwrap();
@@ -107,4 +107,101 @@ fn purge_size(chunk: usize) {
         assert_eq!(rows_of(&w.conn, "c"), 0, "{indexed} rows");
         assert!(w.purges.is_empty());
     }
+}
+
+#[test]
+fn every_purge_statement_is_index_backed_with_no_table_scan() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(INDEX_DDL).unwrap();
+    let check = |label: &str, sql: &str| {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let args: Vec<rusqlite::types::Value> = (0..stmt.parameter_count()).map(|_| rusqlite::types::Value::Integer(1)).collect();
+        let plan: Vec<String> = stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3)).unwrap().collect::<Result<_, _>>().unwrap();
+        assert!(plan.iter().all(|step| !step.starts_with("SCAN") && !step.contains("TEMP B-TREE")), "{label} must not full-scan or temp-sort: {plan:?}");
+        assert!(plan.iter().any(|step| step.contains("SEARCH") && step.contains("session=?")), "{label} must seek by session: {plan:?}");
+    };
+    for entry in PURGE_TABLES {
+        match entry.delete {
+            PurgeDelete::SessionOnly(sql) | PurgeDelete::SessionAndOne(sql) => check(entry.table, sql),
+            PurgeDelete::CompositeTwo { select, delete } | PurgeDelete::CompositeThree { select, delete } => {
+                check(&format!("{} select", entry.table), select);
+                check(&format!("{} delete", entry.table), delete);
+            }
+        }
+    }
+}
+
+#[test]
+fn purge_slice_respects_budget_across_composite_pk_tables_and_scales_independently_of_other_sessions() {
+    let measure = |other_sessions: usize| -> u64 {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(INDEX_DDL).unwrap();
+        let tx = conn.transaction().unwrap();
+        for s in 0..=other_sessions {
+            let sid = if s == 0 { "target".to_owned() } else { format!("other_{s}") };
+            tx.execute(
+                "INSERT INTO sessions (id, dirty, status, deleted, log_id, newest_file_no, projected_file_no,
+                     projected_offset, projected_ordinal, history_rev, row_count, visible_count, activity,
+                     closed, archived, id_key, title_fold, id_fold, summary)
+                 VALUES (?1, 0, 'ok', 1, '', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, CAST(?1 AS BLOB), '', ?1, '{}')",
+                [&sid],
+            )
+            .unwrap();
+            for o in 0..40_i64 {
+                tx.execute(
+                    "INSERT INTO history (session, ordinal, iid, turn, form, model, visible, file_no, frame_offset, frame_len, amend_ordinal, superseded_rev)
+                     VALUES (?1, ?2, ?3, NULL, 0, 1, 1, 0, 0, 10, NULL, NULL)",
+                    params![&sid, o, format!("i{o}")],
+                )
+                .unwrap();
+                tx.execute("INSERT INTO history_alias (session, alias, ordinal) VALUES (?1, ?2, ?3)", params![&sid, format!("a{o}"), o]).unwrap();
+                tx.execute("INSERT INTO compaction_dropped (session, kind, id, ordinal) VALUES (?1, 0, ?2, ?3)", params![&sid, format!("d{o}"), o]).unwrap();
+                tx.execute(
+                    "INSERT INTO message_rows (session, ordinal, idx, ver, file_no, frame_offset, frame_len, iid, counted, real, incoming, place, preview, line, routine, live, superseded_rev)
+                     VALUES (?1, ?2, 0, ?2, 0, 0, 10, ?3, 1, 1, 0, 1, '', '', 'null', 1, NULL)",
+                    params![&sid, o, format!("i{o}")],
+                )
+                .unwrap();
+                tx.execute("INSERT INTO offload_refs (source, session) VALUES (?1, ?2)", params![format!("src_{o}"), &sid]).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+
+        // Purge `target` in small slices of 25 rows while counting SQLite VM steps via `counted`.
+        let lineage = [LineageLevel { session: "target".into(), end: None }];
+        crate::read_count::take_steps("target");
+        let mut slices = 0;
+        loop {
+            let before = rows_of(&conn, "target");
+            let done = counted(&conn, &lineage, |c| {
+                let tx = c.unchecked_transaction().unwrap();
+                let done = purge_slice(&tx, "target", false, 25).unwrap();
+                tx.commit().unwrap();
+                done
+            });
+            let deleted = before - rows_of(&conn, "target");
+            assert!(deleted <= 25, "slice deleted {deleted} > budget 25");
+            slices += 1;
+            if done {
+                break;
+            }
+            assert!(slices < 30, "purge did not converge");
+        }
+        assert_eq!(rows_of(&conn, "target"), 0);
+        // Verify other sessions' rows were untouched.
+        if other_sessions > 0 {
+            assert_eq!(rows_of(&conn, "other_1"), 40 * 5 + 1);
+        }
+        crate::read_count::take_steps("target")
+    };
+
+    let small_steps = measure(5);
+    let large_steps = measure(150);
+    let ratio = large_steps as f64 / small_steps.max(1) as f64;
+    assert!(
+        ratio < 1.5,
+        "purge_slice scaled with unrelated sessions' rows: 5 others={} steps, 150 others={} steps (ratio={ratio:.2}x)",
+        small_steps,
+        large_steps
+    );
 }

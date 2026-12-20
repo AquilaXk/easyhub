@@ -429,9 +429,37 @@ pub(super) fn whole_on(
 /// replay of the session's log) the fork edge stays, so the base it names is at no moment a session nothing forks from.
 pub(super) fn purge_slice(tx: &Transaction<'_>, session: &str, keep_edge: bool, rows: usize) -> rusqlite::Result<bool> {
     let mut budget = rows;
-    for (table, key) in PURGE_TABLES {
-        let sql = format!("DELETE FROM {table} WHERE ({key}) IN (SELECT {key} FROM {table} WHERE session = ?1 LIMIT ?2)");
-        budget -= tx.prepare_cached(&sql)?.execute(params![session, budget as i64])?;
+    if budget == 0 {
+        return Ok(false);
+    }
+    for entry in PURGE_TABLES {
+        let deleted = match entry.delete {
+            PurgeDelete::SessionOnly(sql) => tx.prepare_cached(sql)?.execute([session])?,
+            PurgeDelete::SessionAndOne(sql) => tx.prepare_cached(sql)?.execute(params![session, budget as i64])?,
+            PurgeDelete::CompositeTwo { select, delete } => {
+                let keys: Vec<(rusqlite::types::Value, rusqlite::types::Value)> =
+                    tx.prepare_cached(select)?.query_map(params![session, budget as i64], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+                let mut del = tx.prepare_cached(delete)?;
+                let mut removed = 0;
+                for (k1, k2) in keys {
+                    removed += del.execute(params![session, k1, k2])?;
+                }
+                removed
+            }
+            PurgeDelete::CompositeThree { select, delete } => {
+                let keys: Vec<(rusqlite::types::Value, rusqlite::types::Value, rusqlite::types::Value)> = tx
+                    .prepare_cached(select)?
+                    .query_map(params![session, budget as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<_, _>>()?;
+                let mut del = tx.prepare_cached(delete)?;
+                let mut removed = 0;
+                for (k1, k2, k3) in keys {
+                    removed += del.execute(params![session, k1, k2, k3])?;
+                }
+                removed
+            }
+        };
+        budget -= deleted;
         if budget == 0 {
             return Ok(false);
         }

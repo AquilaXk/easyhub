@@ -164,27 +164,101 @@ pub(super) const PURGEABLE_ALL_SQL: &str = "SELECT id FROM sessions s WHERE dele
     AND NOT EXISTS (SELECT 1 FROM fork_edges e WHERE e.base = s.id)
     AND NOT EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = s.id) LIMIT 1";
 
-/// The tables holding a session's rows, with their keys: a purge step deletes by key.
-pub(super) const PURGE_TABLES: [(&str, &str); 19] = [
-    ("offload_refs", "source, session"),
-    ("offload_known", "session"),
-    ("offload_marks", "session"),
-    ("archived_agents", "session, child"),
-    ("history", "session, ordinal"),
-    ("history_alias", "session, alias, ordinal"),
-    ("model_switches", "session, ordinal"),
-    ("amends", "session, ordinal"),
-    ("compactions", "session, ordinal"),
-    ("compaction_dropped", "session, kind, id, ordinal"),
-    ("message_rows", "session, ordinal, idx, ver"),
-    ("message_epochs", "session, start"),
-    ("message_views", "session, valid_from"),
-    ("turns", "session, rid"),
-    ("approvals", "session, aid"),
-    ("prompt_occurrences", "session, ordinal"),
-    ("prompt_history", "session, key"),
-    ("thread_ops", "session, op_id"),
-    ("submissions", "session, submission_id"),
+/// How `purge_slice` deletes up to `budget` rows of one session without scanning other sessions:
+/// - `SessionOnly`: `session` is the entire primary key (at most one row).
+/// - `SessionAndOne`: 2-column primary key (`(session, col)` or `(col, session)` indexed by `session`),
+///   using single-column `IN (SELECT ... LIMIT ?2)` so SQLite seeks directly by key instead of
+///   scanning the whole table for a row-value `(a, b) IN (...)`.
+/// - `CompositeTwo` / `CompositeThree`: 3- and 4-column primary keys where row-value `IN (...)`
+///   would scan the table; fetches at most `budget` key tuples by `session` and deletes each by
+///   exact primary key.
+#[derive(Clone, Copy)]
+pub(super) enum PurgeDelete {
+    SessionOnly(&'static str),
+    SessionAndOne(&'static str),
+    CompositeTwo { select: &'static str, delete: &'static str },
+    CompositeThree { select: &'static str, delete: &'static str },
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PurgeTable {
+    #[cfg(test)]
+    pub(super) table: &'static str,
+    pub(super) delete: PurgeDelete,
+}
+
+macro_rules! purge_one {
+    ($table:literal) => {
+        PurgeTable {
+            #[cfg(test)]
+            table: $table,
+            delete: PurgeDelete::SessionOnly(concat!("DELETE FROM ", $table, " WHERE session = ?1")),
+        }
+    };
+}
+
+macro_rules! purge_two {
+    ($table:literal, $col:literal) => {
+        PurgeTable {
+            #[cfg(test)]
+            table: $table,
+            delete: PurgeDelete::SessionAndOne(concat!(
+                "DELETE FROM ",
+                $table,
+                " WHERE session = ?1 AND ",
+                $col,
+                " IN (SELECT ",
+                $col,
+                " FROM ",
+                $table,
+                " WHERE session = ?1 LIMIT ?2)"
+            )),
+        }
+    };
+}
+
+/// The tables holding a session's rows, with their index-backed bounded delete statements.
+pub(super) const PURGE_TABLES: [PurgeTable; 19] = [
+    purge_two!("offload_refs", "source"),
+    purge_one!("offload_known"),
+    purge_one!("offload_marks"),
+    purge_two!("archived_agents", "child"),
+    purge_two!("history", "ordinal"),
+    PurgeTable {
+        #[cfg(test)]
+        table: "history_alias",
+        delete: PurgeDelete::CompositeTwo {
+            select: "SELECT alias, ordinal FROM history_alias WHERE session = ?1 LIMIT ?2",
+            delete: "DELETE FROM history_alias WHERE session = ?1 AND alias = ?2 AND ordinal = ?3",
+        },
+    },
+    purge_two!("model_switches", "ordinal"),
+    purge_two!("amends", "ordinal"),
+    purge_two!("compactions", "ordinal"),
+    PurgeTable {
+        #[cfg(test)]
+        table: "compaction_dropped",
+        delete: PurgeDelete::CompositeThree {
+            select: "SELECT kind, id, ordinal FROM compaction_dropped WHERE session = ?1 LIMIT ?2",
+            delete: "DELETE FROM compaction_dropped WHERE session = ?1 AND kind = ?2 AND id = ?3 AND ordinal = ?4",
+        },
+    },
+    PurgeTable {
+        #[cfg(test)]
+        table: "message_rows",
+        delete: PurgeDelete::CompositeThree {
+            select: "SELECT ordinal, idx, ver FROM message_rows WHERE session = ?1 LIMIT ?2",
+            delete: "DELETE FROM message_rows WHERE session = ?1 AND ordinal = ?2 AND idx = ?3 AND ver = ?4",
+        },
+    },
+    purge_two!("message_epochs", "start"),
+    purge_two!("message_views", "valid_from"),
+    purge_two!("turns", "rid"),
+    purge_two!("approvals", "aid"),
+    purge_two!("prompt_occurrences", "ordinal"),
+    purge_two!("prompt_history", "key"),
+    purge_two!("thread_ops", "op_id"),
+    purge_two!("submissions", "submission_id"),
 ];
 
 /// The folder of a deleted session, gone: the first log file first, so a rebuild never
