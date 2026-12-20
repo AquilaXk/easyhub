@@ -774,7 +774,7 @@ mod tests {
         // Next insert exceeds MAX_WRITERS: stale s0 and old s1 are skipped, so s2 is evicted.
         let evicted = store.insert(make(10_002, "overflow")).expect("oldest live entry evicted");
         assert_eq!(evicted.session, "s2");
-        assert_eq!(store.len(), MAX_WRITERS);
+        assert_eq!(store.entries.len(), MAX_WRITERS);
         assert!(store.entries.contains_key("s1"));
         assert!(store.entries.contains_key("overflow"));
         // Repeated remove+reinsert past 2 * MAX_WRITERS compacts stale order entries.
@@ -783,7 +783,7 @@ mod tests {
             assert!(store.insert(make(20_000 + step as u64, "s1")).is_none());
         }
         assert!(store.order.len() <= MAX_WRITERS * 2);
-        assert_eq!(store.len(), MAX_WRITERS);
+        assert_eq!(store.entries.len(), MAX_WRITERS);
     }
 }
 
@@ -795,11 +795,6 @@ struct WriterStore {
 }
 
 impl WriterStore {
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
     fn live_tx(&self, thread: &str) -> Option<mpsc::UnboundedSender<Op>> {
         self.entries.get(thread).filter(|entry| !entry.tx.is_closed()).map(|entry| entry.tx.clone())
     }
@@ -956,7 +951,7 @@ impl TranscriptFiles {
 
     #[cfg(test)]
     fn writers_held(&self) -> usize {
-        lock(&self.writers).len()
+        lock(&self.writers).entries.len()
     }
 
     #[cfg(test)]

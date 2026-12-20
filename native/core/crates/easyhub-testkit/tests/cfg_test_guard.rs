@@ -229,9 +229,60 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// The item an attribute applies to: the next line that is not itself an attribute or a comment.
-fn item_after(lines: &[&str], at: usize) -> String {
-    lines[at + 1..]
+/// Byte index immediately after the matching `close` for the first `open` in `text`, ignoring string literals.
+fn balanced_end(text: &str, open: char, close: char) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, c) in text.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if c == '"' {
+            in_string = true;
+        } else if c == open {
+            depth += 1;
+        } else if c == close {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(i + c.len_utf8());
+            }
+        }
+    }
+    None
+}
+
+/// Strips any leading outer attributes (`#[...]`) on the same line, returning the remaining item text.
+fn strip_inline_attrs(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        if !text.starts_with("#[") {
+            return text;
+        }
+        let Some(end) = balanced_end(&text[1..], '[', ']') else {
+            return "";
+        };
+        text = &text[1 + end..];
+    }
+}
+
+/// The item an attribute applies to: any non-attribute, non-comment remainder on the same line,
+/// or otherwise the next line that is not itself an attribute or a comment.
+fn item_after(lines: &[&str], at: usize, same_line_tail: &str) -> String {
+    let tail = strip_inline_attrs(same_line_tail).trim();
+    if !tail.is_empty() && !tail.starts_with("//") {
+        return tail.to_owned();
+    }
+    lines
+        .get(at + 1..)
+        .unwrap_or_default()
         .iter()
         .map(|line| line.trim())
         .find(|line| !line.is_empty() && !line.starts_with("#[") && !line.starts_with("//"))
@@ -251,43 +302,56 @@ fn one_line(site: &str) -> String {
     site.split_whitespace().collect::<Vec<_>>().join(" ").replace("( ", "(").replace(", )", ")").replace(" )", ")")
 }
 
+/// True only when `site` is `#[cfg_attr(not(test), allow(..))]` (or `#![...]`) with no extra attributes.
+fn is_lint_only_cfg_attr(site: &str) -> bool {
+    let Some(rest) = site.strip_prefix("#![cfg_attr(not(test), ").or_else(|| site.strip_prefix("#[cfg_attr(not(test), ")) else {
+        return false;
+    };
+    let Some(inner) = rest.strip_suffix(")]").map(str::trim) else {
+        return false;
+    };
+    let Some(args) = inner.strip_prefix("allow") else {
+        return false;
+    };
+    args.starts_with('(') && balanced_end(args, '(', ')') == Some(args.len())
+}
+
 /// The `cfg`, `cfg_attr` and `cfg!` sites of a file that name `test` outside `any(test, feature = "test-support")`,
-/// each with the index of the line it ends on.
-fn bare_sites(text: &str) -> Vec<(usize, String)> {
+/// each with the index of the line it ends on, its normalized text, and the item it applies to.
+fn bare_sites_with_items(text: &str) -> Vec<(usize, String, String)> {
+    let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
     for start in ["#[cfg(", "#![cfg(", "#[cfg_attr(", "#![cfg_attr(", "cfg!("] {
         let mut from = 0;
         while let Some(at) = text[from..].find(start) {
             let begin = from + at;
-            let mut depth = 0;
-            let mut end = text.len();
-            for (i, c) in text[begin..].char_indices() {
-                match c {
-                    '(' => depth += 1,
-                    ')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            end = begin + i + 1;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            let end = begin + balanced_end(&text[begin..], '(', ')').unwrap_or(text.len() - begin);
             // An attribute ends at its closing bracket.
             let end = if text[end..].starts_with(']') { end + 1 } else { end };
             let site = one_line(&text[begin..end]);
             let unwrapped = site.replace(r#"any(test, feature = "test-support")"#, "");
             let names_test = unwrapped.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-' || c == '"')).any(|word| word == "test");
-            // `cfg_attr(not(test), allow(..))` only silences lints of the test-support build.
-            let lint_only = site.starts_with("#![cfg_attr(not(test), allow(") || site.starts_with("#[cfg_attr(not(test), allow(");
-            if names_test && !lint_only {
-                out.push((text[..end].matches('\n').count(), site));
+            if names_test && !is_lint_only_cfg_attr(&site) {
+                let line = text[..end].matches('\n').count();
+                let line_end = text[end..].find('\n').map_or(text.len(), |off| end + off);
+                let tail = text[end..line_end].trim_end_matches('\r');
+                let item = item_after(&lines, line, tail);
+                out.push((line, site, item));
             }
             from = end;
         }
     }
     out
+}
+
+/// The `cfg`, `cfg_attr` and `cfg!` sites of a file that name `test` outside `any(test, feature = "test-support")`,
+/// each with the index of the line it ends on.
+fn bare_sites(text: &str) -> Vec<(usize, String)> {
+    bare_sites_with_items(text).into_iter().map(|(at, site, _)| (at, site)).collect()
+}
+
+fn non_test_mod_bare_sites(text: &str) -> Vec<(usize, String, String)> {
+    bare_sites_with_items(text).into_iter().filter(|(_, site, item)| !(site == "#[cfg(test)]" && is_test_module(item))).collect()
 }
 
 fn scan(dir: &Path, crates: &Path, found: &mut Vec<String>) {
@@ -302,12 +366,7 @@ fn scan(dir: &Path, crates: &Path, found: &mut Vec<String>) {
         }
         let text = easyhub_testkit::read_string(&path);
         let rel = path.strip_prefix(crates).expect("under the crates dir").to_string_lossy().replace('\\', "/");
-        let lines: Vec<&str> = text.lines().collect();
-        for (at, site) in bare_sites(&text) {
-            let item = item_after(&lines, at);
-            if site == "#[cfg(test)]" && is_test_module(&item) {
-                continue;
-            }
+        for (at, site, item) in non_test_mod_bare_sites(&text) {
             if ALLOWED.iter().any(|(file, allowed, _)| *file == rel && item.starts_with(allowed)) {
                 continue;
             }
@@ -322,6 +381,26 @@ fn a_predicate_split_over_lines_is_read_as_one() {
     assert_eq!(bare_sites(split), vec![(5, r#"#[cfg(any(test, feature = "crash-gates"))]"#.to_owned())]);
     let guarded = "#[cfg(\n    any(\n        test,\n        feature = \"test-support\",\n    )\n)]\nfn hook() {}\n";
     assert_eq!(bare_sites(guarded), vec![]);
+}
+
+#[test]
+fn same_line_item_before_test_module_is_not_masked() {
+    let src = "#[cfg(test)] fn helper() {}\nmod tests {}\n";
+    assert_eq!(non_test_mod_bare_sites(src), vec![(0, "#[cfg(test)]".to_owned(), "fn helper() {}".to_owned())]);
+    let with_attr = "#[cfg(test)] #[allow(dead_code)] fn helper() {}\nmod tests {}\n";
+    assert_eq!(non_test_mod_bare_sites(with_attr), vec![(0, "#[cfg(test)]".to_owned(), "fn helper() {}".to_owned())]);
+    let inline_mod = "#[cfg(test)] mod tests {}\n";
+    assert_eq!(non_test_mod_bare_sites(inline_mod), vec![]);
+}
+
+#[test]
+fn cfg_attr_with_non_allow_attribute_is_flagged() {
+    let lint_only = "#[cfg_attr(not(test), allow(dead_code, reason = \"used in unit tests ) paren\"))]\nfn helper() {}\n";
+    assert_eq!(bare_sites(lint_only), vec![]);
+    let extra_attr = "#[cfg_attr(not(test), allow(dead_code), inline(never))]\nfn helper() {}\n";
+    assert_eq!(bare_sites(extra_attr), vec![(0, "#[cfg_attr(not(test), allow(dead_code), inline(never))]".to_owned())]);
+    let extra_path = "#[cfg_attr(not(test), allow(dead_code), path = \"prod.rs\")]\nmod x;\n";
+    assert_eq!(bare_sites(extra_path), vec![(0, "#[cfg_attr(not(test), allow(dead_code), path = \"prod.rs\")]".to_owned())]);
 }
 
 #[test]
@@ -343,6 +422,9 @@ fn every_allowed_site_still_exists() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("the crates dir");
     for (file, item, _) in ALLOWED {
         let text = easyhub_testkit::read_string(crates.join(file));
-        assert!(text.contains(item), "{file}: `{item}` is gone; remove its entry");
+        assert!(
+            non_test_mod_bare_sites(&text).iter().any(|(_, _, found_item)| found_item.starts_with(item)),
+            "{file}: `{item}` no longer guards a bare `test` cfg; remove its entry"
+        );
     }
 }
