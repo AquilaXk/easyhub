@@ -17,17 +17,28 @@ pub struct I420Buf {
     pub v: Vec<u8>,
 }
 
-/// Where red, green and blue sit inside one source pixel.
-struct Layout {
-    bytes_per_pixel: usize,
-    r: usize,
-    g: usize,
-    b: usize,
+// WHY: Exact BT.601 limited-range luma LUT for grayscale (`66 + 129 + 25 = 220`); avoids per-pixel multiply/shift.
+static GRAY_TO_Y: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        lut[i] = (((220 * i + 128) >> 8) + 16) as u8;
+        i += 1;
+    }
+    lut
+};
+
+#[inline(always)]
+fn bt601_y(r: i32, g: i32, b: i32) -> u8 {
+    (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8
 }
 
-const BGR_X: Layout = Layout { bytes_per_pixel: 4, r: 2, g: 1, b: 0 };
-const RGB: Layout = Layout { bytes_per_pixel: 3, r: 0, g: 1, b: 2 };
-const GRAY: Layout = Layout { bytes_per_pixel: 1, r: 0, g: 0, b: 0 };
+#[inline(always)]
+fn bt601_uv(r: i32, g: i32, b: i32) -> (u8, u8) {
+    let u = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128) as u8;
+    let v = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128) as u8;
+    (u, v)
+}
 
 fn invalid(reason: impl Into<String>) -> MediaError {
     MediaError::InvalidFrame { reason: reason.into() }
@@ -47,11 +58,11 @@ impl I420Buf {
         match frame.format {
             PixelFormat::Bgra | PixelFormat::Bgrx => {
                 let stride = frame.stride as usize;
-                if stride < width * BGR_X.bytes_per_pixel {
+                if stride < width * 4 {
                     return Err(invalid("stride shorter than a row"));
                 }
                 self.check_len(frame)?;
-                self.convert_packed_into(&frame.data, stride, width, height, &BGR_X);
+                self.convert_packed_into::<4, 2, 1, 0>(&frame.data, stride, width, height);
             }
             PixelFormat::I420 => {
                 self.check_len(frame)?;
@@ -91,47 +102,116 @@ impl I420Buf {
         if width == 0 || height == 0 {
             return Err(invalid("jpeg: empty picture"));
         }
-        let layout = match info.pixel_format {
-            jpeg_decoder::PixelFormat::RGB24 => &RGB,
-            jpeg_decoder::PixelFormat::L8 => &GRAY,
+        match info.pixel_format {
+            jpeg_decoder::PixelFormat::RGB24 => self.convert_packed_into::<3, 0, 1, 2>(&pixels, width * 3, width, height),
+            jpeg_decoder::PixelFormat::L8 => self.convert_gray_into(&pixels, width, width, height),
             other => return Err(invalid(format!("jpeg pixel format {other:?}"))),
-        };
-        self.convert_packed_into(&pixels, width * layout.bytes_per_pixel, width, height, layout);
+        }
         Ok(())
     }
 
-    fn convert_packed_into(&mut self, src: &[u8], stride: usize, width: usize, height: usize, layout: &Layout) {
+    fn convert_gray_into(&mut self, src: &[u8], stride: usize, width: usize, height: usize) {
         self.resize(width, height);
-        let chroma_width = width.div_ceil(2);
-        let pixel = |x: usize, y: usize| -> (i32, i32, i32) {
-            let at = y * stride + x * layout.bytes_per_pixel;
-            (i32::from(src[at + layout.r]), i32::from(src[at + layout.g]), i32::from(src[at + layout.b]))
-        };
         for row in 0..height {
-            for col in 0..width {
-                let (r, g, b) = pixel(col, row);
-                self.y[row * width + col] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
+            let src_row = &src[row * stride..row * stride + width];
+            let y_row = &mut self.y[row * width..(row + 1) * width];
+            for (dst, &v) in y_row.iter_mut().zip(src_row) {
+                *dst = GRAY_TO_Y[usize::from(v)];
             }
         }
-        for crow in 0..height.div_ceil(2) {
-            for ccol in 0..chroma_width {
-                let (mut r, mut g, mut b, mut n) = (0, 0, 0, 0);
-                for dy in 0..2 {
-                    for dx in 0..2 {
-                        let (x, y) = (ccol * 2 + dx, crow * 2 + dy);
-                        if x < width && y < height {
-                            let (pr, pg, pb) = pixel(x, y);
-                            r += pr;
-                            g += pg;
-                            b += pb;
-                            n += 1;
-                        }
-                    }
-                }
-                let (r, g, b) = (r / n, g / n, b / n);
-                let at = crow * chroma_width + ccol;
-                self.u[at] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128) as u8;
-                self.v[at] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128) as u8;
+        // For grayscale (`r == g == b`), `-38 - 74 + 112 == 0` and `112 - 94 - 18 == 0`, so U and V are always 128.
+        self.u.fill(128);
+        self.v.fill(128);
+    }
+
+    /// Single-pass 2-row fused conversion: reads each source pixel once, eliminates interior
+    /// bounds checks and runtime divisions (`>> 2` == `/ 4` on non-negative sums `0..=1020`).
+    fn convert_packed_into<const BPP: usize, const R: usize, const G: usize, const B: usize>(
+        &mut self,
+        src: &[u8],
+        stride: usize,
+        width: usize,
+        height: usize,
+    ) {
+        self.resize(width, height);
+        let chroma_width = width.div_ceil(2);
+        let pairs_x = width / 2;
+        let pairs_y = height / 2;
+        let odd_x = (width & 1) != 0;
+        let row_bytes = width * BPP;
+        let pair_bytes = 2 * BPP;
+
+        for cy in 0..pairs_y {
+            let y0 = 2 * cy;
+            let src0 = &src[y0 * stride..y0 * stride + row_bytes];
+            let src1 = &src[(y0 + 1) * stride..(y0 + 1) * stride + row_bytes];
+            let (y_row0, y_row1) = self.y[y0 * width..(y0 + 2) * width].split_at_mut(width);
+            let u_row = &mut self.u[cy * chroma_width..(cy + 1) * chroma_width];
+            let v_row = &mut self.v[cy * chroma_width..(cy + 1) * chroma_width];
+
+            let p0_chunks = src0.chunks_exact(pair_bytes);
+            let p1_chunks = src1.chunks_exact(pair_bytes);
+            let y0_chunks = y_row0.as_chunks_mut::<2>().0;
+            let y1_chunks = y_row1.as_chunks_mut::<2>().0;
+
+            for (((p0, p1), (y0_out, y1_out)), (u_out, v_out)) in
+                p0_chunks.zip(p1_chunks).zip(y0_chunks.iter_mut().zip(y1_chunks.iter_mut())).zip(u_row.iter_mut().zip(v_row.iter_mut()))
+            {
+                let (r00, g00, b00) = (i32::from(p0[R]), i32::from(p0[G]), i32::from(p0[B]));
+                let (r01, g01, b01) = (i32::from(p0[BPP + R]), i32::from(p0[BPP + G]), i32::from(p0[BPP + B]));
+                let (r10, g10, b10) = (i32::from(p1[R]), i32::from(p1[G]), i32::from(p1[B]));
+                let (r11, g11, b11) = (i32::from(p1[BPP + R]), i32::from(p1[BPP + G]), i32::from(p1[BPP + B]));
+
+                y0_out[0] = bt601_y(r00, g00, b00);
+                y0_out[1] = bt601_y(r01, g01, b01);
+                y1_out[0] = bt601_y(r10, g10, b10);
+                y1_out[1] = bt601_y(r11, g11, b11);
+
+                let (u, v) = bt601_uv((r00 + r01 + r10 + r11) >> 2, (g00 + g01 + g10 + g11) >> 2, (b00 + b01 + b10 + b11) >> 2);
+                *u_out = u;
+                *v_out = v;
+            }
+
+            if odd_x {
+                let x = pairs_x * 2;
+                let off = x * BPP;
+                let (r0, g0, b0) = (i32::from(src0[off + R]), i32::from(src0[off + G]), i32::from(src0[off + B]));
+                let (r1, g1, b1) = (i32::from(src1[off + R]), i32::from(src1[off + G]), i32::from(src1[off + B]));
+                y_row0[x] = bt601_y(r0, g0, b0);
+                y_row1[x] = bt601_y(r1, g1, b1);
+                let (u, v) = bt601_uv((r0 + r1) >> 1, (g0 + g1) >> 1, (b0 + b1) >> 1);
+                u_row[pairs_x] = u;
+                v_row[pairs_x] = v;
+            }
+        }
+
+        if (height & 1) != 0 {
+            let y0 = pairs_y * 2;
+            let src0 = &src[y0 * stride..y0 * stride + row_bytes];
+            let y_row = &mut self.y[y0 * width..(y0 + 1) * width];
+            let u_row = &mut self.u[pairs_y * chroma_width..(pairs_y + 1) * chroma_width];
+            let v_row = &mut self.v[pairs_y * chroma_width..(pairs_y + 1) * chroma_width];
+
+            for ((p0, y_out), (u_out, v_out)) in
+                src0.chunks_exact(pair_bytes).zip(y_row.as_chunks_mut::<2>().0.iter_mut()).zip(u_row.iter_mut().zip(v_row.iter_mut()))
+            {
+                let (r0, g0, b0) = (i32::from(p0[R]), i32::from(p0[G]), i32::from(p0[B]));
+                let (r1, g1, b1) = (i32::from(p0[BPP + R]), i32::from(p0[BPP + G]), i32::from(p0[BPP + B]));
+                y_out[0] = bt601_y(r0, g0, b0);
+                y_out[1] = bt601_y(r1, g1, b1);
+                let (u, v) = bt601_uv((r0 + r1) >> 1, (g0 + g1) >> 1, (b0 + b1) >> 1);
+                *u_out = u;
+                *v_out = v;
+            }
+
+            if odd_x {
+                let x = pairs_x * 2;
+                let off = x * BPP;
+                let (r, g, b) = (i32::from(src0[off + R]), i32::from(src0[off + G]), i32::from(src0[off + B]));
+                y_row[x] = bt601_y(r, g, b);
+                let (u, v) = bt601_uv(r, g, b);
+                u_row[pairs_x] = u;
+                v_row[pairs_x] = v;
             }
         }
     }
@@ -188,5 +268,86 @@ mod tests {
         assert!(buf.fill(&frame(PixelFormat::Bgra, 4, 4, 8, vec![0; 64])).is_err());
         assert!(buf.fill(&frame(PixelFormat::Bgra, 0, 4, 0, vec![])).is_err());
         assert!(buf.fill(&frame(PixelFormat::Jpeg, 0, 0, 0, vec![1, 2, 3])).is_err());
+    }
+
+    #[test]
+    fn single_pass_conversion_matches_scalar_reference_bit_for_bit() {
+        fn ref_convert(src: &[u8], stride: usize, width: usize, height: usize, layout: [usize; 4]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+            let [bpp, r_off, g_off, b_off] = layout;
+            let chroma_width = width.div_ceil(2);
+            let chroma_height = height.div_ceil(2);
+            let mut y = vec![0u8; width * height];
+            let mut u = vec![0u8; chroma_width * chroma_height];
+            let mut v = vec![0u8; chroma_width * chroma_height];
+            let pixel = |x: usize, row: usize| -> (i32, i32, i32) {
+                let at = row * stride + x * bpp;
+                (i32::from(src[at + r_off]), i32::from(src[at + g_off]), i32::from(src[at + b_off]))
+            };
+            for row in 0..height {
+                for col in 0..width {
+                    let (r, g, b) = pixel(col, row);
+                    y[row * width + col] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
+                }
+            }
+            for crow in 0..chroma_height {
+                for ccol in 0..chroma_width {
+                    let (mut r, mut g, mut b, mut n) = (0, 0, 0, 0);
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            let (px, py) = (ccol * 2 + dx, crow * 2 + dy);
+                            if px < width && py < height {
+                                let (pr, pg, pb) = pixel(px, py);
+                                r += pr;
+                                g += pg;
+                                b += pb;
+                                n += 1;
+                            }
+                        }
+                    }
+                    let (r, g, b) = (r / n, g / n, b / n);
+                    let at = crow * chroma_width + ccol;
+                    u[at] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128) as u8;
+                    v[at] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128) as u8;
+                }
+            }
+            (y, u, v)
+        }
+
+        let mut seed = 0x517C_C1B7u32;
+        let mut next_byte = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+
+        let cases = [(1, 1, 0), (1, 2, 4), (2, 1, 0), (2, 2, 0), (3, 3, 8), (7, 6, 4), (6, 7, 0), (17, 13, 12)];
+        let mut buf = I420Buf::new();
+        for (w, h, pad) in cases {
+            // BGRA / BGRX (4 bytes per pixel, padded stride)
+            let stride4 = w * 4 + pad;
+            let data4: Vec<u8> = (0..stride4 * h).map(|_| next_byte()).collect();
+            buf.fill(&frame(PixelFormat::Bgra, w as u32, h as u32, stride4 as u32, data4.clone())).unwrap();
+            let (ry, ru, rv) = ref_convert(&data4, stride4, w, h, [4, 2, 1, 0]);
+            assert_eq!((&buf.y, &buf.u, &buf.v), (&ry, &ru, &rv), "bgra {w}x{h} pad={pad}");
+
+            // RGB24 (3 bytes per pixel)
+            let stride3 = w * 3 + pad;
+            let data3: Vec<u8> = (0..stride3 * h).map(|_| next_byte()).collect();
+            buf.convert_packed_into::<3, 0, 1, 2>(&data3, stride3, w, h);
+            let (ry, ru, rv) = ref_convert(&data3, stride3, w, h, [3, 0, 1, 2]);
+            assert_eq!((&buf.y, &buf.u, &buf.v), (&ry, &ru, &rv), "rgb {w}x{h} pad={pad}");
+
+            // Grayscale L8 (1 byte per pixel)
+            let stride1 = w + pad;
+            let data1: Vec<u8> = (0..stride1 * h).map(|_| next_byte()).collect();
+            buf.convert_gray_into(&data1, stride1, w, h);
+            let (ry, ru, rv) = ref_convert(&data1, stride1, w, h, [1, 0, 0, 0]);
+            assert_eq!((&buf.y, &buf.u, &buf.v), (&ry, &ru, &rv), "gray {w}x{h} pad={pad}");
+        }
+
+        // Exhaustive check of all 256 grayscale values.
+        let all_gray: Vec<u8> = (0..=255u8).collect();
+        buf.convert_gray_into(&all_gray, 16, 16, 16);
+        let (ry, ru, rv) = ref_convert(&all_gray, 16, 16, 16, [1, 0, 0, 0]);
+        assert_eq!((&buf.y, &buf.u, &buf.v), (&ry, &ru, &rv), "all 256 gray levels");
     }
 }
