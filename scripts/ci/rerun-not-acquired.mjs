@@ -3,8 +3,8 @@
 //
 // A run is rerun only when every guard holds:
 //   - the run concluded failure on its first attempt (a rerun is never rerun again)
-//   - it is a push to main in the same repository (not a fork, not a pull request)
-//   - it is the Release Gate workflow (the only workflow that runs the multi-system full gate)
+//   - it is a trusted main run (push, schedule, or workflow_dispatch on main) in the same repository (not a fork, not a pull request)
+//   - it is the Release Gate workflow (the only workflow that runs the multi-system gate tiers)
 //   - at least one job concluded cancelled and has an annotation saying its runner was not acquired
 //     (a cancelled job without that annotation, such as one superseded by concurrency, does not count)
 //
@@ -24,6 +24,7 @@ import { pathToFileURL } from 'node:url';
 
 const NOT_ACQUIRED = /not acquired by Runner/i;
 const ALLOWED_WORKFLOW_PATHS = new Set(['.github/workflows/release-gate.yml']);
+const ALLOWED_EVENTS = new Set(['push', 'schedule', 'workflow_dispatch']);
 
 const jobList = (jobs) => {
   if (Array.isArray(jobs)) return jobs.flatMap((entry) => (Array.isArray(entry?.jobs) ? entry.jobs : [entry]));
@@ -62,10 +63,10 @@ export function decideRerun({ run, jobs, annotations }) {
   const base = run.repository?.full_name;
   const head = run.head_repository?.full_name;
   if (base && head && base !== head) return { rerun: false, reason: `run is from ${head}, not ${base}` };
-  if (run.event !== 'push' || run.head_branch !== 'main')
+  if (!ALLOWED_EVENTS.has(run.event) || run.head_branch !== 'main')
     return {
       rerun: false,
-      reason: `run is ${run.event ?? 'unknown'} on ${run.head_branch ?? 'unknown'}, not a push to main`,
+      reason: `run is ${run.event ?? 'unknown'} on ${run.head_branch ?? 'unknown'}, not a trusted main run (push, schedule, or workflow_dispatch)`,
     };
 
   const entries = jobList(jobs);

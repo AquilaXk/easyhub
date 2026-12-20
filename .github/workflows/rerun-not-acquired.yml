@@ -1,9 +1,11 @@
 name: Rerun Unacquired Jobs
 
-# When a Release Gate run on main fails because a hosted runner was never acquired, rerun its failed jobs once.
-# The decision lives in scripts/ci/rerun-not-acquired.mjs: attempt 1 only, same repository, push to main, and a
-# cancelled job whose annotation says its runner was not acquired. A rerun is never rerun automatically again.
-# The retry reruns every failed job, including any independent real failure, which stays failed on attempt 2.
+# When a Release Gate run on main (push tier, daily full schedule, or manual dispatch) fails because a hosted runner
+# was never acquired, rerun its failed jobs once.
+# The decision lives in scripts/ci/rerun-not-acquired.mjs: attempt 1 only, same repository, trusted main event
+# (push, schedule, or workflow_dispatch), and a cancelled job whose annotation says its runner was not acquired.
+# A rerun is never rerun automatically again. The retry reruns every failed job, including any independent real
+# failure, which stays failed on attempt 2.
 
 on:
   # zizmor: ignore[dangerous-triggers] reruns only the trusted Release Gate workflow after a failed run and runs no untrusted code
@@ -26,7 +28,9 @@ jobs:
     if: >-
       github.event.workflow_run.conclusion == 'failure' &&
       github.event.workflow_run.run_attempt == 1 &&
-      github.event.workflow_run.event == 'push' &&
+      (github.event.workflow_run.event == 'push' ||
+       github.event.workflow_run.event == 'schedule' ||
+       github.event.workflow_run.event == 'workflow_dispatch') &&
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-22.04

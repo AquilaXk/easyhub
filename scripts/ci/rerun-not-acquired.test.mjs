@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
+
+import { parse } from 'yaml';
 
 import { decideRerun } from './rerun-not-acquired.mjs';
 
@@ -41,12 +44,14 @@ const cancelledLane = () => ({
   annotations: { 102: [NOT_ACQUIRED] },
 });
 
-test('a runner-not-acquired cancellation on attempt 1 reruns the failed jobs once', () => {
+test('a runner-not-acquired cancellation on attempt 1 reruns the failed jobs once for push, schedule, and workflow_dispatch on main', () => {
   const { jobs, annotations } = cancelledLane();
-  const decision = decideRerun({ run: run(), jobs, annotations });
-  assert.equal(decision.rerun, true);
-  assert.match(decision.reason, /core-real \(macos\)/);
-  assert.match(decision.reason, /rerunning failed jobs once/);
+  for (const event of ['push', 'schedule', 'workflow_dispatch']) {
+    const decision = decideRerun({ run: run({ event }), jobs, annotations });
+    assert.equal(decision.rerun, true, `${event} on main should rerun`);
+    assert.match(decision.reason, /core-real \(macos\)/);
+    assert.match(decision.reason, /rerunning failed jobs once/);
+  }
 });
 
 test('attempt 2 is never rerun automatically', () => {
@@ -115,7 +120,12 @@ test('a run from a fork, another branch, or a pull request is not rerun', () => 
     false
   );
   assert.equal(decideRerun({ run: run({ head_branch: 'feature' }), jobs, annotations }).rerun, false);
+  assert.equal(
+    decideRerun({ run: run({ event: 'workflow_dispatch', head_branch: 'feature' }), jobs, annotations }).rerun,
+    false
+  );
   assert.equal(decideRerun({ run: run({ event: 'pull_request' }), jobs, annotations }).rerun, false);
+  assert.equal(decideRerun({ run: run({ event: 'workflow_call' }), jobs, annotations }).rerun, false);
 });
 
 test('another workflow is not rerun', () => {
@@ -127,4 +137,23 @@ test('another workflow is not rerun', () => {
   });
   assert.equal(decision.rerun, false);
   assert.match(decision.reason, /not the Release Gate/);
+});
+
+test('rerun-not-acquired.yml triggers on push, schedule, and workflow_dispatch on main only and pins actions', () => {
+  const workflow = parse(
+    readFileSync(new URL('../../.github/workflows/rerun-not-acquired.yml', import.meta.url), 'utf8')
+  );
+  const job = workflow.jobs.rerun;
+  for (const event of ['push', 'schedule', 'workflow_dispatch']) {
+    assert.match(job.if, new RegExp(`github\\.event\\.workflow_run\\.event == '${event}'`), event);
+  }
+  assert.doesNotMatch(job.if, /pull_request/);
+  assert.match(job.if, /head_branch == 'main'/);
+  assert.match(job.if, /run_attempt == 1/);
+  assert.ok(Number.isFinite(job['timeout-minutes']) && job['timeout-minutes'] > 0);
+  for (const step of job.steps ?? []) {
+    if (step.uses && !step.uses.startsWith('./')) {
+      assert.match(step.uses, /@[0-9a-f]{40}\b/, `${step.uses} must be SHA-pinned`);
+    }
+  }
 });

@@ -31,11 +31,13 @@ on:
       - apps/mobile/package-lock.json
       - packages/protocol-client/package.json
       - packages/protocol-client/package-lock.json
+      - "**/package.json"
       - "**/package-lock.json"
       - "**/Cargo.lock"
       - "**/Cargo.toml"
       - deny.toml
       - native/core/vendor/audit-bases.lock
+      - scripts/ci/check-npm-signatures.mjs
       - .github/workflows/dependency-audit.yml
   push:
     branches: [main]
@@ -52,15 +54,17 @@ on:
       - apps/mobile/package-lock.json
       - packages/protocol-client/package.json
       - packages/protocol-client/package-lock.json
+      - "**/package.json"
       - "**/package-lock.json"
       - "**/Cargo.lock"
       - "**/Cargo.toml"
       - deny.toml
       - native/core/vendor/audit-bases.lock
+      - scripts/ci/check-npm-signatures.mjs
       - .github/workflows/dependency-audit.yml
   schedule:
-    # Weekly sweep for newly published npm and RustSec advisories.
-    - cron: "47 4 * * 1"
+    # Daily sweep for newly published npm and RustSec advisories.
+    - cron: "47 4 * * *"
   workflow_dispatch:
 
 permissions:
@@ -116,19 +120,14 @@ jobs:
             exit 1
           fi
           exit "$status"
+      # Fails closed on tampered/invalid/missing signatures or install errors; downgrades
+      # upstream registry key unavailability (EMISSINGSIGNATUREKEY) to a warning so unrelated
+      # pushes are not blocked while npm audit and lockfile-lint remain blocking above.
       - name: npm audit signatures (production dependencies)
         if: ${{ !cancelled() }}
         env:
           ONNXRUNTIME_NODE_INSTALL: skip
-        run: |
-          status=0
-          for directory in . apps/desktop apps/relay apps/mobile; do
-            echo "::group::npm audit signatures ${directory}"
-            (cd "$directory" && npm ci --omit=dev --ignore-scripts --silent && npm audit signatures --omit=dev) \
-              || { echo "::error::npm audit signatures failed in ${directory}"; status=1; }
-            echo "::endgroup::"
-          done
-          exit "$status"
+        run: node scripts/ci/check-npm-signatures.mjs . apps/desktop apps/relay apps/mobile
 
   # Every tracked Cargo.lock, so a new crate is audited without touching this
   # file. No toolchain build of the workspace: only cargo-audit is installed

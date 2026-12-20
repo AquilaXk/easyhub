@@ -414,28 +414,23 @@ build made it; the forced rebuild is what keeps it current.
 
 ## CI coverage
 
-What each part of `release-gate.yml` runs, and when, and which run proves what:
+What each tier of `release-gate.yml` runs, when it triggers, and what it proves:
 
-| Run                                                                                                                                                      | Rust core                                                           | Other lanes     | Reconciliation |
-| -------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | --------------- | -------------- |
-| Pull request                                                                                                                                             | the crates the change can affect, built, linted and tested on Linux | by changed path | no             |
-| Full gate: a push to main, every `workflow_call` (the release unless its base is proved, the mirror, the runtime refresh), a manual run with `full_gate` | every crate on Linux, macOS and Windows                             | every lane      | yes            |
+| Tier | Trigger | Rust core | Other lanes | Reconciliation |
+| --- | --- | --- | --- | --- |
+| Pull request | `pull_request` | affected crates built, linted, and tested on Linux | by changed path | no |
+| Push gate | `push` to `main` (or `workflow_dispatch` with `full_gate=false`) | full Linux workspace (`core-build-linux`, `core-tests-linux`, `core-list-linux`, `core-doctests`, `core-entry`, `core-pg`, `core-lint (linux)`, `core-real (linux)`, `core-real-dev`) plus macOS/Windows representative compile, lint, and smoke (`core-lint-macos`, `core-lint (windows)`, `core-real (windows)`) | all Ubuntu lanes + `runtime-macos`; `secure-desktop` and `window` when their own inputs change | no |
+| Full 3-OS gate | daily `schedule` (`17 3 * * *` UTC), `workflow_dispatch` (`full_gate=true`, default), every `workflow_call` (release unless its base is proved, mirror, runtime refresh) | every crate on Linux, macOS, and Windows (including `core-build-macos`, `core-tests-macos`, `core-pg-macos`, `core-tests-windows`, and shipping `core-real` on all three systems) | every lane across Linux, macOS, and Windows (`desktop-computer`, `easyhubd-windows`, Windows `computer-backend` and `spawn`, `secure-desktop`, `window`) | yes |
 
-A pull request proves that the crates the change can affect build and their tests pass on Linux. Only the full gate
-compiles the macOS and Windows code and proves the core's tests there, and only the full gate is a release: a push and a call
-are full runs whatever the selection says (`changes.outputs.full`, pinned by `wiring.mjs`), a full run requires every job of the
-graph to have succeeded, and the reconciliation then requires the evidence of every leg of `plan.json` on its system, so a gate
-that did not run the three systems cannot pass a release. A newer push cancels an older one's run: the older commit has no
-verdict of its own, and the newer run tests the whole tree.
+A pull request proves that affected crates build and pass on Linux. A push to `main` runs the push gate: full Ubuntu coverage plus representative macOS (`runtime-macos` in Wave 1, `core-lint-macos` in Wave 2 — peak 1 hosted macOS runner) and Windows (`core-lint (windows)` and `core-real (windows)`) jobs, keeping per-push turnaround short while catching cross-platform compilation, clippy, and core smoke regressions immediately. Full 3-OS execution and coverage reconciliation run on the daily schedule, on manual `workflow_dispatch`, and on every release/publication `workflow_call` for an immutable commit SHA (`changes.outputs.full`, pinned by `wiring.mjs`): a full run requires every job of the graph to succeed and reconciles every declared leg in `plan.json`, so no release can pass on a partial gate. A newer push cancels an older push run; scheduled, manual, and called full gates use run-scoped concurrency groups and are never superseded.
 
-A deploy does not run the full gate twice. Its release commit is the pushed commit with the release stamp on it: the version
-lines and the dated changelog headings. The release's call of the gate passes that pushed commit as `base`, and `changes`
-proves two things with the base's copy of `scripts/ci/gate-proof.mjs`: the diff from `base` to the release commit is that stamp
-and nothing else, and a push's or a manual run of the gate for `base` succeeded with the reconciliation passed. When both hold,
-the call selects no lane and runs the release's own checks: the inventory the prepared-environment join reads, and the shipped
-programs (`core-real` on the three systems, `relay-rust`). When either does not hold, or cannot be read, the call is the full
-gate: a resumed deploy, a base whose run a newer push cancelled, a deploy that published a native asset (its manifest is
-source the core compiles in), and a release commit carrying anything else but the stamp are all tested in full.
+A deploy does not run the full gate twice when the base commit already passed one. Its release commit is the pushed commit with the release stamp on it: the version lines and the dated changelog headings. The release's call of the gate passes that commit as `base`, and `changes` proves two things with the base's copy of `scripts/ci/gate-proof.mjs`: the diff from `base` to the release commit is that stamp and nothing else, and a scheduled, manual, or push run of the gate for `base` succeeded with the reconciliation step passed. Because tiered pushes skip reconciliation, a release stamped from a commit that has only passed the push gate still runs the full 3-OS gate; when a daily scheduled or manual full gate already reconciled `base`, the call runs only the release's own checks (inventory for the prepared-environment join, and the shipped programs `core-real` on all three systems and `relay-rust`).
+
+Companion CI workflows:
+
+- **`dependency-audit.yml`**: path-filtered on `pull_request` and `push` to `main` (lockfiles, package manifests, `Cargo.toml`/`Cargo.lock`, `deny.toml`, `native/core/vendor/audit-bases.lock`, `scripts/ci/check-npm-signatures.mjs`, and the workflow itself) plus a daily scheduled sweep (`47 4 * * *` UTC) and `workflow_dispatch`. Vulnerability and policy checks (`npm audit --audit-level=high`, `lockfile-lint`, `cargo audit` on every lockfile and `audit-bases.lock`, `cargo deny`, `cargo machete`) stay blocking. `npm audit signatures` runs through `scripts/ci/check-npm-signatures.mjs`, which fails closed on tampered, invalid, or missing signatures and install errors while downgrading upstream registry signing-key unavailability (`EMISSINGSIGNATUREKEY`) to a warning so unrelated pushes are not blocked.
+- **`security-scan.yml`**: runs Trivy, Semgrep, and zizmor on `push` to `main`, `pull_request`, weekly `schedule`, and `workflow_dispatch`.
+- **`rerun-not-acquired.yml`**: automatically reruns failed jobs once (attempt 1 only) when a `Release Gate` run on `main` (`push`, `schedule`, or `workflow_dispatch`) fails because a hosted runner was not acquired (`scripts/ci/rerun-not-acquired.mjs`).
 
 The core inputs are `scripts/ci/core-inputs.mjs` `CORE_INPUTS`: `native/core`, the native trees its workspace builds or reads, the
 toolchain pin, this workflow, its actions and scripts (`scripts/ci`, `scripts/rust-core`), and every path outside `native/` a core
@@ -499,8 +494,8 @@ consumes it (the test runs the selection over a table of paths).
   the job summary. Nothing a release ships, nor the easyhubd `core-real` or the dev daemon jobs build, goes through it, and
   `core-lint` and `core-lint-macos` compile the selection, every target, on plain stable on each system the core is built for
   (`release-gate-wiring.slow.test.mjs` pins both). `core-lint` runs on Linux for a pull request and on Linux and Windows in
-  the full gate, while `core-lint-macos` runs in Wave 2 after `runtime-macos` so Wave 1 stays at at most two concurrent hosted
-  `macos-15` jobs (`runtime-macos` and `core-real`); the format check (`rustfmt`) runs inside `changes` before downstream jobs fan out (selected by the files it
+  push-tier and full runs, while `core-lint-macos` runs in Wave 2 after `runtime-macos` so Wave 1 stays at at most two concurrent hosted
+  `macos-15` jobs in full runs (and one in push-tier runs); the format check (`rustfmt`) runs inside `changes` before downstream jobs fan out (selected by the files it
   formats on a pull request and run in every full run, stopping the gate early on a format failure). The source inventory runs on
   every run; the reconciliation against it only in the full gate. A pull request selects against its base, both sides of a
   rename. Core-real builds the shipping profile in every full run.

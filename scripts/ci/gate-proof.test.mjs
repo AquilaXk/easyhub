@@ -45,9 +45,14 @@ test('only a successful run whose complete job passed the reconciliation is a fu
   ];
   const reconciled = [{ name: RECONCILE_STEP, conclusion: 'success' }];
   assert.equal(provesFull(run, complete(reconciled)), true);
+  assert.equal(provesFull({ ...run, event: 'schedule' }, complete(reconciled)), true);
   assert.equal(provesFull({ ...run, event: 'workflow_dispatch' }, complete(reconciled)), true);
-  // a pull request's run and a generated release commit's skip the reconciliation
+  // a pull request, a tiered push, and a generated release commit skip the reconciliation
   assert.equal(provesFull(run, complete([{ name: RECONCILE_STEP, conclusion: 'skipped' }])), false);
+  assert.equal(
+    provesFull({ ...run, event: 'schedule' }, complete([{ name: RECONCILE_STEP, conclusion: 'skipped' }])),
+    false
+  );
   assert.equal(provesFull({ ...run, event: 'pull_request' }, complete(reconciled)), false);
   assert.equal(provesFull({ ...run, event: 'workflow_call' }, complete(reconciled)), false);
   assert.equal(provesFull({ status: 'completed', conclusion: 'success' }, complete(reconciled)), false);

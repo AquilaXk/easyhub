@@ -730,10 +730,7 @@
       "name": "ci-scripts",
       "family": "node",
       "owner": "release-engineering",
-      "include": [
-        "scripts/ci/**/*.test.mjs",
-        "scripts/ci/**/*-test.mjs"
-      ],
+      "include": ["scripts/ci/**/*.test.mjs", "scripts/ci/**/*-test.mjs"],
       "exclude": [
         "scripts/ci/**/*.slow.test.mjs",
         "scripts/ci/**/*.live.test.mjs",
@@ -1432,11 +1429,7 @@
         "name": "macos",
         "os": "macos",
         "listLeg": "macos/core-list/1of1",
-        "testLegs": [
-          "macos/core-tests/1of3#ci",
-          "macos/core-tests/2of3#ci",
-          "macos/core-tests/3of3#ci"
-        ],
+        "testLegs": ["macos/core-tests/1of3#ci", "macos/core-tests/2of3#ci", "macos/core-tests/3of3#ci"],
         "profileLegs": {
           "pg": ["macos/core-pg/1of1#pg"],
           "services-pg": ["macos/core-pg/1of1#services-pg"],
@@ -1561,6 +1554,8 @@
   ],
   "dynamicMatrixJobs": [
     "runtime",
+    "computer-backend",
+    "spawn",
     "core-tests-linux",
     "core-tests-macos",
     "core-pg",
@@ -1755,7 +1750,7 @@
         "commands": [
           "node scripts/ci/coverage/cli.mjs reconcile --root . --manifest coverage/manifest.json --evidence evidence --rust-lists rust-lists --sha \"$EXPECTED_SHA\" --run-id \"$GITHUB_RUN_ID\" --attempt \"$GITHUB_RUN_ATTEMPT\" --repository \"$GITHUB_REPOSITORY\" --workflow \"$GITHUB_WORKFLOW_REF\""
         ],
-        "digest": "c926da5d3f83812e849212db013f7176a71e34c81283e30d429a4ad2043c3f31"
+        "digest": "f9987eec3d1297785ede7519db32ce6997bd705f414c00866d617904dcedad11"
       },
       "release.yml#prepared-runtime-join": {
         "if": "",

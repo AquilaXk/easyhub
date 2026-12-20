@@ -104,7 +104,9 @@ for (const label of ['release-gate.yml', 'rust-core-unix.yml']) {
           );
           assert.deepEqual(needsOf(workflow.jobs['core-real']), ['changes']);
           assert.ok(
-            !stepsOf(workflow.jobs['core-real']).some((other) => /wait-for-artifact\.sh easyhubd-dev-/.test(other.run ?? '')),
+            !stepsOf(workflow.jobs['core-real']).some((other) =>
+              /wait-for-artifact\.sh easyhubd-dev-/.test(other.run ?? '')
+            ),
             'core-real must not poll for easyhubd-dev on a runner'
           );
         }
@@ -179,7 +181,10 @@ test('release-gate.yml: the Rust core is built once per system and its tests run
   const own = gate.jobs['core-tests-linux'];
   // Linux's legs wait for its own archive alone
   assert.deepEqual(needsOf(own), ['changes', 'core-build-linux']);
-  assert.equal(gate.jobs['core-build-linux'].strategy.matrix, '${{ fromJSON(needs.changes.outputs.build_matrix_linux) }}');
+  assert.equal(
+    gate.jobs['core-build-linux'].strategy.matrix,
+    '${{ fromJSON(needs.changes.outputs.build_matrix_linux) }}'
+  );
   assert.equal(own.strategy.matrix, '${{ fromJSON(needs.changes.outputs.test_matrix_linux) }}');
   const build = gate.jobs['core-build-linux'];
   const tests = gate.jobs['core-tests-linux'];
@@ -204,7 +209,11 @@ test('release-gate.yml: the Rust core is built once per system and its tests run
   );
   assert.deepEqual(needsOf(gate.jobs['core-entry']), ['changes', 'core-build-linux', 'easyhubd-linux']);
   assert.deepEqual(needsOf(gate.jobs['runtime-slow']), ['changes', 'easyhubd-linux']);
-  assert.deepEqual(gate.jobs['desktop-slow'].needs, 'changes', 'no *.slow.test file under apps/desktop reads the daemon');
+  assert.deepEqual(
+    gate.jobs['desktop-slow'].needs,
+    'changes',
+    'no *.slow.test file under apps/desktop reads the daemon'
+  );
   for (const [name, job] of Object.entries(gate.jobs))
     assert.ok(!needsOf(job).includes('easyhubd'), `${name} waits for a daemon matrix`);
   assert.doesNotMatch(JSON.stringify(tests), /easyhubd-dev|EASYHUBD_BIN/);
@@ -335,11 +344,7 @@ test('release-gate.yml: only a push to main writes the Rust dependency cache', (
         );
         const reads = fallbacks.filter(inFamily);
         if ((otherName.startsWith('core-build-') || otherName === 'core-tests-windows') && step.id === 'deps') {
-          assert.deepEqual(
-            reads,
-            [fallbacks.at(-1)],
-            `${otherName} reads ${jobName} cache last, after its own family`
-          );
+          assert.deepEqual(reads, [fallbacks.at(-1)], `${otherName} reads ${jobName} cache last, after its own family`);
           assert.ok(fallbacks.length > 1 && fallbacks[0].startsWith('core-deps-'));
         } else {
           assert.deepEqual(reads, [], `${otherName} (${step.name ?? step.id}) could restore ${jobName} cache`);
@@ -377,9 +382,15 @@ test('release-gate.yml: desktop-computer builds the Computer Use helper once, be
     suite.env.EASYHUB_COMPUTER_BIN,
     '${{ github.workspace }}/native/easyhub-computer/target/debug/easyhub-computer.exe'
   );
-  assert.ok(!desktop.steps.some((step) => step !== helper && /\bcargo\s/.test(step.run ?? '')), 'the helper is built by this step only');
+  assert.ok(
+    !desktop.steps.some((step) => step !== helper && /\bcargo\s/.test(step.run ?? '')),
+    'the helper is built by this step only'
+  );
   const restore = desktop.steps.find((step) => step.id === 'computer-cargo');
-  assert.ok(desktop.steps.indexOf(restore) < desktop.steps.indexOf(helper), 'the helper starts from the restored target');
+  assert.ok(
+    desktop.steps.indexOf(restore) < desktop.steps.indexOf(helper),
+    'the helper starts from the restored target'
+  );
   assert.doesNotMatch(JSON.stringify(helper), /EASYHUBD_BIN/);
 });
 
@@ -418,7 +429,10 @@ test('release-gate.yml: the desktop job runs for desktop or computer changes and
     "needs.changes.outputs.desktop == 'true' || needs.changes.outputs.desktop_computer == 'true'"
   );
   assert.ok(stepsOf(gate.jobs.desktop).some((step) => step.with?.name === 'desktop-out-${{ env.GATE_KEY }}'));
-  assert.match(gate.jobs['easyhubd-windows'].steps.find((step) => step.name === 'Upload easyhubd').with.name, /-windows/);
+  assert.match(
+    gate.jobs['easyhubd-windows'].steps.find((step) => step.name === 'Upload easyhubd').with.name,
+    /-windows/
+  );
 });
 
 test('release-gate.yml: the Node lanes install and build nothing a root test does not read', () => {
@@ -587,7 +601,10 @@ test('release-gate.yml: a split cache restore never falls back to an entry built
   assert.equal(prefixed.length, 1);
   for (const step of prefixed) {
     const fallback = step.with['restore-keys'].trim();
-    assert.ok(fallback.endsWith('-') && step.with.key.startsWith(fallback), `${step.name} falls back to its own prefix`);
+    assert.ok(
+      fallback.endsWith('-') && step.with.key.startsWith(fallback),
+      `${step.name} falls back to its own prefix`
+    );
   }
   const real = stepsOf(gate.jobs['core-real']).find((step) => step.id === 'deps');
   const realSave = stepsOf(gate.jobs['core-real']).find(
@@ -641,9 +658,15 @@ test('release-gate.yml: release calls take the shipped relay and use version-neu
     (step) => step.uses?.startsWith('actions/download-artifact@') && step.with.name === SHIPPED_RELAY
   );
   const chmodRelay = relaySteps.find((step) => step.name === 'Name the shipped relay executable');
-  assert.ok(waitRelay && downloadRelay && chmodRelay, 'relay-rust waits for, downloads, and prepares the shipped relay');
+  assert.ok(
+    waitRelay && downloadRelay && chmodRelay,
+    'relay-rust waits for, downloads, and prepares the shipped relay'
+  );
   assert.equal(waitRelay.if, "env.SHIPPED_BUILD == 'true'");
-  assert.match(waitRelay.run, /wait-for-artifact\.sh easyhub-relay-x86_64-unknown-linux-gnu easyhubd-x86_64-unknown-linux-gnu 100/);
+  assert.match(
+    waitRelay.run,
+    /wait-for-artifact\.sh easyhub-relay-x86_64-unknown-linux-gnu easyhubd-x86_64-unknown-linux-gnu 100/
+  );
   assert.equal(downloadRelay.if, "env.SHIPPED_BUILD == 'true'");
   assert.equal(downloadRelay.with.path, 'native/core/target/release');
   assert.equal(chmodRelay.if, "env.SHIPPED_BUILD == 'true'");
@@ -666,7 +689,8 @@ test('release-gate.yml: release calls take the shipped relay and use version-neu
 
   // Caches whose files are rewritten by scripts/set-core-version.mjs must key on scripts/cargo-cache-key.mjs
   // rather than raw hashFiles() over those version-bumped files, and must never save on a release call.
-  const versionBumped = /hashFiles\([^)]*(?:native\/core\/Cargo\.(?:toml|lock)|native\/easyhub-main-native\/Cargo\.lock)/;
+  const versionBumped =
+    /hashFiles\([^)]*(?:native\/core\/Cargo\.(?:toml|lock)|native\/easyhub-main-native\/Cargo\.lock)/;
   for (const [jobName, prefix, keyStepId, args, saves] of [
     ['core-build-linux', 'core-deps-', 'cargo-key', 'native/core/Cargo.toml native/core/Cargo.lock', true],
     ['core-build-macos', 'core-deps-', 'cargo-key', 'native/core/Cargo.toml native/core/Cargo.lock', true],
@@ -723,7 +747,11 @@ test('release-gate.yml: release calls take the shipped relay and use version-neu
       restore.with.key.includes(`\${{ steps.${keyStepId}.outputs.key }}`),
       `${jobName} ${prefix} key uses steps.${keyStepId}.outputs.key`
     );
-    assert.doesNotMatch(restore.with.key, versionBumped, `${jobName} ${prefix} key does not hashFiles version-bumped files`);
+    assert.doesNotMatch(
+      restore.with.key,
+      versionBumped,
+      `${jobName} ${prefix} key does not hashFiles version-bumped files`
+    );
     assert.doesNotMatch(
       restore.with['restore-keys'] ?? '',
       versionBumped,
@@ -768,7 +796,11 @@ test('release-gate.yml: release calls take the shipped relay and use version-neu
   assert.ok(suiteKey && suiteRestore, 'suite-health.yml resolves and restores main-native-cargo');
   assert.ok(sweepSteps.indexOf(suiteKey) < sweepSteps.indexOf(suiteRestore));
   assert.equal(suiteKey.run, gateKey.run, 'suite-health.yml computes main-native-key the same way as release-gate.yml');
-  assert.equal(suiteRestore.with.key, gateRestore.with.key, 'suite-health.yml restores main-native-cargo by the gate key');
+  assert.equal(
+    suiteRestore.with.key,
+    gateRestore.with.key,
+    'suite-health.yml restores main-native-cargo by the gate key'
+  );
   assert.equal(
     suiteRestore.with['restore-keys'],
     gateRestore.with['restore-keys'],
@@ -961,7 +993,11 @@ test('release-gate.yml: complete fails any job its own `if` selected that did no
   for (const job of jobs) {
     assert.ok(gate.jobs[job].if !== undefined, `${job} has no \`if\`, so nothing says when it is selected`);
     // the selection is the job's own condition, verbatim, and the result is the job's own
-    assert.equal(flat(step.env[`SEL_${variable(job)}`]), `\${{ ${flat(gate.jobs[job].if)} }}`, `${job}: SEL_ differs from the job's if`);
+    assert.equal(
+      flat(step.env[`SEL_${variable(job)}`]),
+      `\${{ ${flat(gate.jobs[job].if)} }}`,
+      `${job}: SEL_ differs from the job's if`
+    );
     assert.equal(step.env[variable(job)], `\${{ needs.${job}.result }}`);
     assert.match(
       step.run,
@@ -1050,15 +1086,19 @@ test('release-gate.yml: the build is a clean checkout and no tracked script read
 // CARGO_BUILD_BUILD_DIR or CARGO_HOME in the build step's own env or written to $GITHUB_ENV after the removal. A build that runs
 // on Linux alone is named below and exempt: cargo names every program there by its build's hash.
 const LINUX_ONLY_BUILDS = {
-  'easyhubd-build.yml#build step "Build the programs (glibc 2.28)"': 'the Linux legs, in their container (matrix.image)',
+  'easyhubd-build.yml#build step "Build the programs (glibc 2.28)"':
+    'the Linux legs, in their container (matrix.image)',
 };
 // `nextest list` builds what it lists, as `run` does, unless it is given a build (the exemption below).
 const CARGO_BUILD = /\bcargo\s+(?:\+\S+\s+)?(?:build|test|run|nextest\s+(?:run|archive|list))\b/;
-const SCRIPT_BUILD = new RegExp(`${CARGO_BUILD.source}|['"]cargo['"]\\s*,\\s*\\[\\s*['"](?:build|test|run|nextest)['"]`);
+const SCRIPT_BUILD = new RegExp(
+  `${CARGO_BUILD.source}|['"]cargo['"]\\s*,\\s*\\[\\s*['"](?:build|test|run|nextest)['"]`
+);
 const SCRIPT_PATH = /(?:^|[\s"'/=])((?:apps|scripts|bin|native|\.github)\/[\w./-]+\.(?:sh|mjs|cjs|js|ps1|py))\b/g;
 const unquote = (word) => word.replace(/^["']|["']$/g, '');
 // `${{ matrix.target }}` as one word, written alike wherever it stands
-const compact = (text) => String(text ?? '').replace(/\$\{\{\s*([^}]*?)\s*\}\}/g, (_, inner) => `\${{${inner.replace(/\s+/g, '')}}}`);
+const compact = (text) =>
+  String(text ?? '').replace(/\$\{\{\s*([^}]*?)\s*\}\}/g, (_, inner) => `\${{${inner.replace(/\s+/g, '')}}}`);
 const exists = (path) => existsSync(new URL(path, ROOT));
 /** The Cargo.toml cargo reads from `dir` of the repository: the first one up from it. */
 function manifestFrom(dir) {
@@ -1071,15 +1111,23 @@ function manifestFrom(dir) {
 /** The manifests of the cargo builds a run starts, from `dir` and its `cd`s. */
 function cargoBuilds(run, dir) {
   const builds = [];
-  for (const line of compact(run).replace(/\\\r?\n\s*/g, ' ').split(/\r?\n/))
+  for (const line of compact(run)
+    .replace(/\\\r?\n\s*/g, ' ')
+    .split(/\r?\n/))
     for (const command of line.split(/&&|;|\|\|/)) {
       const words = command.trim().split(/\s+/).map(unquote);
       if (words[0] === 'cd' && words[1]) dir = posix.normalize(posix.join(dir, words[1]));
       if (!CARGO_BUILD.test(command)) continue;
       const moving = words.find((word) => /^(?:--target-dir|--artifact-dir|--config)(?:=|$)|^-Z/.test(word));
-      assert.equal(moving, undefined, `${command.trim()}: ${moving} moves what it builds from the target folder the removal clears`);
+      assert.equal(
+        moving,
+        undefined,
+        `${command.trim()}: ${moving} moves what it builds from the target folder the removal clears`
+      );
       const option = (name) => (words.includes(name) ? words[words.indexOf(name) + 1] : undefined);
-      builds.push(option('--manifest-path') ? posix.normalize(posix.join(dir, option('--manifest-path'))) : manifestFrom(dir));
+      builds.push(
+        option('--manifest-path') ? posix.normalize(posix.join(dir, option('--manifest-path'))) : manifestFrom(dir)
+      );
     }
   return builds;
 }
@@ -1088,7 +1136,12 @@ const MOVING_ENV = /\b(CARGO_TARGET_DIR|CARGO_BUILD_TARGET_DIR|CARGO_BUILD_BUILD
 function runsOf(step, seen = []) {
   const own = [String(step.run ?? '')];
   if (!step.uses?.startsWith('./') || seen.includes(step.uses)) return own;
-  return [...own, ...(parse(read(`${step.uses.slice(2)}/action.yml`)).runs?.steps ?? []).flatMap((inner) => runsOf(inner, [...seen, step.uses]))];
+  return [
+    ...own,
+    ...(parse(read(`${step.uses.slice(2)}/action.yml`)).runs?.steps ?? []).flatMap((inner) =>
+      runsOf(inner, [...seen, step.uses])
+    ),
+  ];
 }
 /** The scripts of the repository a step runs, and those of the composite actions it uses, that start a cargo build. */
 function scriptBuilds(step, seen = []) {
@@ -1098,7 +1151,9 @@ function scriptBuilds(step, seen = []) {
       .split(/\r?\n/)
       .filter((line) => !/^\s*(?:\/\/|#|\*|\/\*)/.test(line))
       .join('\n');
-  const found = [...String(step.run ?? '').matchAll(SCRIPT_PATH)].map((match) => match[1]).filter((path) => exists(path) && SCRIPT_BUILD.test(code(path)));
+  const found = [...String(step.run ?? '').matchAll(SCRIPT_PATH)]
+    .map((match) => match[1])
+    .filter((path) => exists(path) && SCRIPT_BUILD.test(code(path)));
   if (step.uses?.startsWith('./') && !seen.includes(step.uses))
     for (const inner of parse(read(`${step.uses.slice(2)}/action.yml`)).runs?.steps ?? []) {
       if (CARGO_BUILD.test(inner.run ?? '')) found.push(`${step.uses} (its own step)`);
@@ -1118,7 +1173,9 @@ test('every workflow: a build in a kept build folder is preceded by the removal 
     for (const [name, job] of Object.entries(workflow.jobs ?? {})) {
       const steps = stepsOf(job);
       const checkout = steps.find((step) => step.uses?.startsWith('actions/checkout@'));
-      const targetDir = [workflow.env, job.env, ...steps.map((step) => step.env)].some((env) => env?.CARGO_TARGET_DIR !== undefined);
+      const targetDir = [workflow.env, job.env, ...steps.map((step) => step.env)].some(
+        (env) => env?.CARGO_TARGET_DIR !== undefined
+      );
       if (!targetDir && (checkout?.with?.clean === undefined || checkout.with.clean === true)) continue;
       const ref = `${file}#${name}`;
       const base = job.defaults?.run?.['working-directory'] ?? workflow.defaults?.run?.['working-directory'] ?? '.';
@@ -1127,19 +1184,24 @@ test('every workflow: a build in a kept build folder is preceded by the removal 
         const label = `${ref} step ${JSON.stringify(step.name ?? step.uses ?? String(at + 1))}`;
         // nextest runs the binaries of an archive, or of a build named by its two metadata files, as they are: it compiles
         // nothing into the folder
-        if (
-          /--(?:archive-file|binaries-metadata)\b/.test(step.run ?? '') &&
-          !/\bnextest\s+archive\b/.test(step.run)
-        )
+        if (/--(?:archive-file|binaries-metadata)\b/.test(step.run ?? '') && !/\bnextest\s+archive\b/.test(step.run))
           return [];
         const own = cargoBuilds(step.run, step['working-directory'] ?? base);
         const scripts = scriptBuilds(step);
         if (!own.length && !scripts.length) return [];
         starts = true;
         if (Object.hasOwn(LINUX_ONLY_BUILDS, ref) || Object.hasOwn(LINUX_ONLY_BUILDS, label)) return [];
-        assert.deepEqual(scripts, [], `${label} builds through ${scripts.join(', ')}: what it builds cannot be read here`);
+        assert.deepEqual(
+          scripts,
+          [],
+          `${label} builds through ${scripts.join(', ')}: what it builds cannot be read here`
+        );
         const moved = Object.keys(step.env ?? {}).find((name) => MOVING_ENV.test(name));
-        assert.equal(moved, undefined, `${label} sets ${moved}, which moves what it builds from the target folder the removal clears`);
+        assert.equal(
+          moved,
+          undefined,
+          `${label} sets ${moved}, which moves what it builds from the target folder the removal clears`
+        );
         return own.map((manifest) => ({ manifest, at, label }));
       });
       if (!starts) continue;
@@ -1148,16 +1210,26 @@ test('every workflow: a build in a kept build folder is preceded by the removal 
       const stamp = steps.findIndex((step) => /\.build-stamp/.test(step.run ?? ''));
       const forget = steps.findIndex((step) => /node scripts\/ci\/forget-kept-programs\.mjs\b/.test(step.run ?? ''));
       assert.ok(forget >= 0, `${ref} builds in a kept folder without removing the programs an earlier build left`);
-      assert.ok(stamp >= 0 && stamp < forget && builds.every(({ at }) => forget < at), `${ref}: the removal comes after the folder's stamp and before every build`);
+      assert.ok(
+        stamp >= 0 && stamp < forget && builds.every(({ at }) => forget < at),
+        `${ref}: the removal comes after the folder's stamp and before every build`
+      );
       assert.equal(steps[forget].if, steps[stamp].if, `${ref}: the removal runs wherever the folder is kept`);
       const last = Math.max(...builds.map(({ at }) => at));
       for (const [offset, step] of steps.slice(forget + 1, last).entries()) {
         const written = runsOf(step).find((run) => /\bGITHUB_ENV\b/.test(run) && MOVING_ENV.test(run));
-        assert.equal(written, undefined, `${ref} step ${forget + 2 + offset} writes ${MOVING_ENV.exec(written ?? '')?.[1]} to $GITHUB_ENV between the removal and a build`);
+        assert.equal(
+          written,
+          undefined,
+          `${ref} step ${forget + 2 + offset} writes ${MOVING_ENV.exec(written ?? '')?.[1]} to $GITHUB_ENV between the removal and a build`
+        );
       }
       const removed = removedManifests(steps[forget].run);
       for (const { manifest, label } of builds)
-        assert.ok(removed.has(manifest), `${label} builds ${manifest} in the kept folder, and the removal does not name it`);
+        assert.ok(
+          removed.has(manifest),
+          `${label} builds ${manifest} in the kept folder, and the removal does not name it`
+        );
     }
   }
   assert.deepEqual(kept.sort(), [
@@ -1172,7 +1244,10 @@ test('every workflow: a build in a kept build folder is preceded by the removal 
 
 // The `paths` step of `changes`, run over a two-commit repository: which selector outputs a change turns on.
 // `renames` are files of the base commit moved by the change; `changedOut` receives the list the step selected from.
-function selected(changedPaths, { renames = [], changedOut, eventName = 'pull_request', proven = '' } = {}) {
+function selected(
+  changedPaths,
+  { renames = [], changedOut, outputsOut, eventName = 'pull_request', fullGate = false, proven = '' } = {}
+) {
   const script = stepsOf(gate.jobs.changes).find((step) => step.id === 'paths').run;
   const dir = mkdtempSync(join(tmpdir(), 'gate-select-'));
   const slash = (path) => path.replaceAll('\\', '/');
@@ -1221,7 +1296,7 @@ function selected(changedPaths, { renames = [], changedOut, eventName = 'pull_re
         ...process.env,
         PROVEN: proven,
         EVENT_NAME: eventName,
-        FULL_GATE: 'false',
+        FULL_GATE: fullGate ? 'true' : 'false',
         PR_BASE: eventName === 'pull_request' ? base : '',
         PUSH_BASE: eventName === 'push' ? base : '',
         HEAD_MESSAGE: '',
@@ -1236,8 +1311,12 @@ function selected(changedPaths, { renames = [], changedOut, eventName = 'pull_re
       readFileSync(output, 'utf8')
         .split('\n')
         .filter(Boolean)
-        .map((line) => line.split('='))
+        .map((line) => {
+          const eq = line.indexOf('=');
+          return [line.slice(0, eq), line.slice(eq + 1)];
+        })
     );
+    if (outputsOut) Object.assign(outputsOut, flags);
     return Object.keys(flags)
       .filter((name) => flags[name] === 'true')
       .sort();
@@ -1247,16 +1326,7 @@ function selected(changedPaths, { renames = [], changedOut, eventName = 'pull_re
 }
 
 test('release-gate.yml: a change to the toolchain pin, the workflow or the core workspace selects every job that consumes it', () => {
-  const TOOLCHAIN_JOBS = [
-    'computer',
-    'core_scripts',
-    'graph',
-    'patch',
-    'relay',
-    'secure_desktop',
-    'spawn',
-    'window',
-  ];
+  const TOOLCHAIN_JOBS = ['computer', 'core_scripts', 'graph', 'patch', 'relay', 'secure_desktop', 'spawn', 'window'];
   const WORKFLOW_JOBS = [...TOOLCHAIN_JOBS, 'desktop', 'desktop_tests', 'mobile', 'packages', 'runtime'];
   const WORKSPACE_JOBS = ['core_scripts', 'desktop', 'desktop_tests', 'relay', 'runtime', 'spawn'];
   const table = [
@@ -1283,15 +1353,7 @@ test('release-gate.yml: a change to the toolchain pin, the workflow or the core 
 });
 
 test('release-gate.yml: nextest inputs and the computer helper select their PR consumers without adding unrelated lanes', () => {
-  const standalone = [
-    'computer',
-    'core_scripts',
-    'graph',
-    'patch',
-    'secure_desktop',
-    'spawn',
-    'window',
-  ];
+  const standalone = ['computer', 'core_scripts', 'graph', 'patch', 'secure_desktop', 'spawn', 'window'];
   const inputs = ['.github/actions/install-nextest/action.yml', 'native/.config/nextest-standalone.toml'];
   for (const paths of [inputs, ...inputs.map((path) => [path])]) {
     assert.deepEqual(selected(paths), standalone, paths.join(', '));
@@ -1303,9 +1365,10 @@ test('release-gate.yml: nextest inputs and the computer helper select their PR c
     'rustfmt',
   ]);
   // A helper-only PR runs the Windows job alone; any desktop test change runs the three Linux shards and the Windows job.
+  // On tiered pushes, desktop-computer is deferred to the full 3-OS gate (schedule, dispatch, workflow_call).
   assert.equal(
     gate.jobs['desktop-computer'].if,
-    "needs.changes.outputs.desktop_tests == 'true' || needs.changes.outputs.desktop_computer == 'true'"
+    "(needs.changes.outputs.full == 'true' || github.event_name == 'pull_request') && (needs.changes.outputs.desktop_tests == 'true' || needs.changes.outputs.desktop_computer == 'true')"
   );
   assert.equal(gate.jobs['desktop-tests'].if, "needs.changes.outputs.desktop_tests == 'true'");
   assert.deepEqual(gate.jobs['desktop-tests'].strategy.matrix, { shard: [1, 2, 3] });
@@ -1417,7 +1480,11 @@ test('release-gate.yml: every system lists its archive unfiltered for the reconc
     assert.ok(listIdx >= 0 && uploadIdx > listIdx, os);
     assert.equal(steps[listIdx].if, undefined, os);
     assert.equal(steps[uploadIdx].with.name, uploadName, os);
-    assert.match(steps[listIdx].run, new RegExp(`printf '\\{"leg":"%s","sha":"%s"\\}\\\\n' "${os}\\/core-list\\/1of1"`), os);
+    assert.match(
+      steps[listIdx].run,
+      new RegExp(`printf '\\{"leg":"%s","sha":"%s"\\}\\\\n' "${os}\\/core-list\\/1of1"`),
+      os
+    );
     assert.match(steps[listIdx].run, /--message-format json > "?(?:\$RUNNER_TEMP\/)?rust-lists\/all\.json/, os);
   }
   const macList = stepsOf(gate.jobs['core-pg-macos']).find((step) => step.id === 'ignored-audit');
@@ -1482,11 +1549,16 @@ test('release-gate.yml: every system lists its archive unfiltered for the reconc
     const variant = plan.rust.variants.find((entry) => entry.name === os);
     assert.deepEqual(variant.profileLegs.handoff, [`${leg}#handoff`], os);
   }
-  assert.match(stepsOf(gate.jobs['core-entry']).find((step) => step.id === 'handoff').run, /EASYHUBD_BIN="\$PWD\/native-dev\/easyhubd"/);
+  assert.match(
+    stepsOf(gate.jobs['core-entry']).find((step) => step.id === 'handoff').run,
+    /EASYHUBD_BIN="\$PWD\/native-dev\/easyhubd"/
+  );
   for (const text of [rust.run, macList.run])
     assert.match(
       text,
-      new RegExp(`--run-ignored only -E '${handoffSet}' --message-format json > "?(\\$RUNNER_TEMP/)?rust-lists/handoff\\.json`)
+      new RegExp(
+        `--run-ignored only -E '${handoffSet}' --message-format json > "?(\\$RUNNER_TEMP/)?rust-lists/handoff\\.json`
+      )
     );
   const readers = stepsOf(gate.jobs.changes).find((step) => /check-clean-checkout\.mjs --readers/.test(step.run ?? ''));
   assert.equal(readers['continue-on-error'], true, 'the reader scan is advice, like the silent-return scan');
@@ -1565,8 +1637,14 @@ test('the store keys hold every path outside the crates that a compiled source, 
       for (const tool of ['spawn', 'patch', 'graph', 'secure-desktop'])
         for (const path of paths.filter((file) => file.startsWith(`native/easyhub-${tool}/`)))
           assert.ok(keyed.has(path), `${store}: ${path} is linked into easyhubd and missing from its key`);
-    assert.ok(['native/core/Cargo.lock', 'rust-toolchain.toml'].every((path) => keyed.has(path)), store);
-    assert.ok(!paths.some((path) => /^scripts\/ci\//.test(path) && keyed.has(path)), `${store}: no CI script is a key input`);
+    assert.ok(
+      ['native/core/Cargo.lock', 'rust-toolchain.toml'].every((path) => keyed.has(path)),
+      store
+    );
+    assert.ok(
+      !paths.some((path) => /^scripts\/ci\//.test(path) && keyed.has(path)),
+      `${store}: no CI script is a key input`
+    );
   }
 });
 
@@ -1630,7 +1708,10 @@ test('the core inputs cover every path outside native/core that a tracked core s
       problems.some((problem) => wanted.test(problem)),
       `${wanted} in ${problems.join('; ')}`
     );
-  assert.ok(!problems.some((problem) => /comment\.txt|string\.txt|native\/docs\/h\.md/.test(problem)), problems.join('; '));
+  assert.ok(
+    !problems.some((problem) => /comment\.txt|string\.txt|native\/docs\/h\.md/.test(problem)),
+    problems.join('; ')
+  );
   // the daemon's embedded catalogs are a core input
   assert.ok(isCoreInput('apps/desktop/src/shared/native-ui-catalogs.json'));
   // and a reach to the repository root is accepted only with what it reads reviewed, inside the declared set
@@ -1641,9 +1722,11 @@ test('the core inputs cover every path outside native/core that a tracked core s
   );
 });
 
-test('release-gate.yml: the core runs on Linux for a pull request, on three systems in the full gate, which every push and call is', () => {
-  assert.equal(gate.on.schedule, undefined, 'a release is gated once: no nightly run repeats it');
+test('release-gate.yml: PR runs Linux incremental, push runs Ubuntu full plus macOS/Windows lint/smoke, and schedule/dispatch/call run the full 3-OS gate', () => {
+  assert.ok(Array.isArray(gate.on.schedule) && gate.on.schedule.length === 1, 'daily schedule runs the full 3-OS gate');
+  assert.match(gate.on.schedule[0].cron, /^\d+ \d+ \* \* \*$/, 'schedule runs daily');
   assert.equal(gate.on.workflow_dispatch.inputs.full_gate.type, 'boolean');
+  assert.equal(gate.on.workflow_dispatch.inputs.full_gate.default, true);
   assert.equal(
     gate.jobs.changes.outputs.full,
     "${{ inputs.ref != '' && steps.proof.outputs.proven != 'true' && 'true' || steps.paths.outputs.full }}"
@@ -1653,9 +1736,10 @@ test('release-gate.yml: the core runs on Linux for a pull request, on three syst
     core.env.FULL,
     "${{ (inputs.ref != '' && steps.proof.outputs.proven != 'true') || steps.paths.outputs.full == 'true' }}"
   );
-  // only the full gate builds every crate whatever changed
-  assert.match(core.run, /if \[\[ "\$FULL" == true \]\]; then args\+=\(--all\); fi\n/);
-  assert.doesNotMatch(core.run, /--push/);
+  // full gate runs --all; proved release commit runs --shipped; non-PR tiered push/dispatch runs --push-tier
+  assert.match(core.run, /if \[\[ "\$FULL" == true \]\]; then\s+args\+=\(--all\)/);
+  assert.match(core.run, /elif \[\[ "\$SHIPPED" == true \]\]; then[\s\S]*?args\+=\(--shipped\)/);
+  assert.match(core.run, /elif \[\[ "\$EVENT_NAME" != pull_request \]\]; then[\s\S]*?args\+=\(--push-tier\)/);
   // a full run requires every job: a skipped macOS or Windows job fails `complete`, so no release passes a Linux-only gate
   assert.equal(runGate('false', 'skipped'), true);
   const script = stepsOf(gate.jobs.complete)[0].run;
@@ -1859,16 +1943,38 @@ test('release-gate.yml: the core builds compile the workspace crates with the pa
   assert.match(source, /if code == 101 \{/);
 });
 
-test('release-gate.yml: a push is a full run, and a pull request selects a rename by both of its paths', () => {
+test('release-gate.yml: tier selection separates full gate, push tier, and PR rename selection', () => {
   const paths = stepsOf(gate.jobs.changes).find((step) => step.id === 'paths');
   assert.deepEqual(gate.jobs.changes.permissions, { contents: 'read', actions: 'read' });
   // a release commit whose base passed the full gate selects no lane, whatever it changed
   assert.deepEqual(selected(['native/core/Cargo.toml', 'package.json'], { eventName: 'push', proven: 'true' }), []);
   assert.equal(
     paths.env.FULL_GATE,
-    "${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.full_gate) }}"
+    "${{ (inputs.ref != '' && steps.proof.outputs.proven != 'true') || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full_gate) }}"
   );
   assert.match(paths.run, /if \[\[ "\$FULL_GATE" == true \]\]; then echo "full=true" >> "\$GITHUB_OUTPUT"/);
+
+  // Push tier on an unrelated file: Ubuntu lanes stay on, Windows-only crates stay off, computer-backend/spawn run Linux only.
+  const pushOutputs = {};
+  const pushFlags = selected(['docs/notes.md'], { eventName: 'push', fullGate: false, outputsOut: pushOutputs });
+  assert.equal(pushOutputs.full, 'false');
+  assert.ok(pushFlags.includes('runtime') && pushFlags.includes('desktop') && pushFlags.includes('desktop_tests'));
+  assert.ok(!pushFlags.includes('secure_desktop') && !pushFlags.includes('window'));
+  assert.deepEqual(JSON.parse(pushOutputs.computer_backend_matrix).runner, ['ubuntu-22.04']);
+  assert.deepEqual(JSON.parse(pushOutputs.spawn_matrix).runner, ['ubuntu-22.04']);
+
+  // Push tier touching a Windows-only crate still selects that crate immediately.
+  const pushWinFlags = selected(['native/easyhub-window/src/lib.rs'], { eventName: 'push', fullGate: false });
+  assert.ok(pushWinFlags.includes('window') && !pushWinFlags.includes('secure_desktop'));
+
+  // Full 3-OS gate (schedule / workflow_dispatch full_gate / workflow_call) selects every lane and both Linux+Windows matrices.
+  const fullOutputs = {};
+  const fullFlags = selected(['docs/notes.md'], { eventName: 'schedule', fullGate: true, outputsOut: fullOutputs });
+  assert.equal(fullOutputs.full, 'true');
+  assert.ok(fullFlags.includes('secure_desktop') && fullFlags.includes('window'));
+  assert.deepEqual(JSON.parse(fullOutputs.computer_backend_matrix).runner, ['ubuntu-22.04', 'windows-2022']);
+  assert.deepEqual(JSON.parse(fullOutputs.spawn_matrix).runner, ['ubuntu-22.04', 'windows-2022']);
+
   const changed = [];
   selected([], {
     renames: [['native/core/crates/a/tests/moved.rs', 'native/core/crates/b/tests/moved.rs']],
@@ -1976,7 +2082,10 @@ test('release-gate.yml: the format check runs in changes before downstream fan-o
   ])
     assert.ok(selected([path]).includes('rustfmt'), path);
   assert.ok(!selected(['docs/notes.md']).includes('rustfmt'));
-  assert.ok(!selected(['docs/notes.md'], { eventName: 'push' }).includes('rustfmt'), 'push on docs does not select rustfmt');
+  assert.ok(
+    !selected(['docs/notes.md'], { eventName: 'push' }).includes('rustfmt'),
+    'push on docs does not select rustfmt'
+  );
   assert.ok(
     selected(['native/easyhub-window/src/lib.rs'], { eventName: 'push' }).includes('rustfmt'),
     'push on Rust source selects rustfmt'
@@ -2110,10 +2219,7 @@ test('kept build folders survive lockfile changes, libvpx builds in parallel, co
 
   // Kept build folder stamps must depend on compiler/image only (not Cargo.lock / cargo-cache-key.mjs)
   for (const [label, step] of [
-    [
-      'easyhubd-build.yml#build',
-      stepsOf(easyhubdBuild.jobs.build).find((s) => /\.build-stamp/.test(s.run ?? '')),
-    ],
+    ['easyhubd-build.yml#build', stepsOf(easyhubdBuild.jobs.build).find((s) => /\.build-stamp/.test(s.run ?? ''))],
     [
       'release-gate.yml#core-build-linux',
       stepsOf(gate.jobs['core-build-linux']).find((s) => /\.build-stamp/.test(s.run ?? '')),
@@ -2130,17 +2236,18 @@ test('kept build folders survive lockfile changes, libvpx builds in parallel, co
       'release-gate.yml#easyhubd-windows',
       stepsOf(gate.jobs['easyhubd-windows']).find((s) => /\.build-stamp/.test(s.run ?? '')),
     ],
-    [
-      'release-gate.yml#core-lint',
-      stepsOf(gate.jobs['core-lint']).find((s) => /\.build-stamp/.test(s.run ?? '')),
-    ],
+    ['release-gate.yml#core-lint', stepsOf(gate.jobs['core-lint']).find((s) => /\.build-stamp/.test(s.run ?? ''))],
     [
       'release-gate.yml#core-lint-macos',
       stepsOf(gate.jobs['core-lint-macos']).find((s) => /\.build-stamp/.test(s.run ?? '')),
     ],
   ]) {
     assert.ok(step, `${label} has a .build-stamp step`);
-    assert.doesNotMatch(step.run, /cargo-cache-key|cargo-lock\.outputs\.key|Cargo\.lock/, `${label} stamp ignores Cargo.lock`);
+    assert.doesNotMatch(
+      step.run,
+      /cargo-cache-key|cargo-lock\.outputs\.key|Cargo\.lock/,
+      `${label} stamp ignores Cargo.lock`
+    );
     assert.match(step.run, /rustc\b.*--version/, `${label} stamp tracks compiler version`);
   }
   const lintTargetStep = stepsOf(gate.jobs['core-lint']).find((s) => /CARGO_TARGET_DIR=/.test(s.run ?? ''));
@@ -2167,13 +2274,20 @@ test('kept build folders survive lockfile changes, libvpx builds in parallel, co
 
   // x86_64 macOS libvpx source build runs make across all cores
   const nativeBuildStep = stepsOf(easyhubdBuild.jobs.build).find((s) => s.name === 'Build the programs');
-  assert.match(nativeBuildStep.run, /export CHOST=x86_64-apple-darwin19\s+export MAKEFLAGS="-j\$\(sysctl -n hw\.ncpu\)"/);
+  assert.match(
+    nativeBuildStep.run,
+    /export CHOST=x86_64-apple-darwin19\s+export MAKEFLAGS="-j\$\(sysctl -n hw\.ncpu\)"/
+  );
 
   // Self-hosted PC never touches drive D
   for (const jobName of ['core-tests-windows', 'easyhubd-windows', 'core-lint']) {
     const driveDStep = stepsOf(gate.jobs[jobName]).find((s) => s.name === 'Put the Rust homes on drive D (Windows)');
     assert.ok(driveDStep, `${jobName} has drive D step`);
-    assert.match(driveDStep.if, /runner\.environment == 'github-hosted'/, `${jobName} never sets drive D on self-hosted PC`);
+    assert.match(
+      driveDStep.if,
+      /runner\.environment == 'github-hosted'/,
+      `${jobName} never sets drive D on self-hosted PC`
+    );
   }
 
   // No static gate job targets the self-hosted signing Mac that does not exist for EasyHub
@@ -2228,11 +2342,19 @@ test('the x86_64 macOS programs build on an arm64 Mac and Rosetta 2 is there bef
   assert.equal(steps[rosetta].if, "${{ matrix.target == 'x86_64-apple-darwin' && runner.arch == 'ARM64' }}");
   assert.match(steps[rosetta].run, /\/usr\/sbin\/softwareupdate --install-rosetta --agree-to-license/);
   assert.match(steps[rosetta].run, /arch -x86_64 \/usr\/bin\/true\s*$/, 'the step ends with the check');
-  const launches = steps.flatMap((step, i) => (/\bout\/(easyhubd|easyhub|easyhub-askpass|treerun)\b/.test(step.run ?? '') && /\$\{run\[@\]\}|--version|--help/.test(step.run ?? '') ? [i] : []));
+  const launches = steps.flatMap((step, i) =>
+    /\bout\/(easyhubd|easyhub|easyhub-askpass|treerun)\b/.test(step.run ?? '') &&
+    /\$\{run\[@\]\}|--version|--help/.test(step.run ?? '')
+      ? [i]
+      : []
+  );
   assert.ok(launches.length > 0, 'a step starts the programs');
   for (const i of launches) assert.ok(rosetta < i, `Rosetta 2 is installed before "${steps[i].name}"`);
   assert.ok(rosetta < at('Build the programs'));
-  assert.equal(steps.find((step) => step.name === 'Build the programs').env.X86_64_ON_ARM, "${{ matrix.target == 'x86_64-apple-darwin' && runner.arch == 'ARM64' }}");
+  assert.equal(
+    steps.find((step) => step.name === 'Build the programs').env.X86_64_ON_ARM,
+    "${{ matrix.target == 'x86_64-apple-darwin' && runner.arch == 'ARM64' }}"
+  );
 });
 
 // The macOS signing and packaging lanes run on GitHub-hosted runners: a label no machine serves queues forever.
@@ -2254,7 +2376,9 @@ test('release lanes that sign or package on macOS use hosted runners, the x64 la
   assert.equal(release.jobs['publish-mobile-ios']['runs-on'], 'macos-15');
   assert.equal(serverCores.jobs['sign-darwin']['runs-on'], 'macos-15');
   assert.equal(mobile.jobs.archive['runs-on'], 'macos-15');
-  const darwinNpm = release.jobs['verify-npm-install'].strategy.matrix.include.find((leg) => leg.key === 'darwin-arm64');
+  const darwinNpm = release.jobs['verify-npm-install'].strategy.matrix.include.find(
+    (leg) => leg.key === 'darwin-arm64'
+  );
   assert.equal(darwinNpm.runner, 'macos-15');
 });
 
@@ -2264,15 +2388,28 @@ test('release lanes that sign or package on macOS use hosted runners, the x64 la
 // never collide coverage-gate with easyhubd/signing/npm/packaging on macOS in release.yml.
 test('macOS arm64 waves in release-gate.yml and release.yml are paced against hosted runner queue starvation', () => {
   const release = parse(read('.github/workflows/release.yml'));
-  // computer-backend and spawn run macOS inside runtime-macos instead of separate Wave-1 macos-15 runners
-  assert.deepEqual(gate.jobs['computer-backend'].strategy.matrix.runner, ['ubuntu-22.04', 'windows-2022']);
-  assert.deepEqual(gate.jobs.spawn.strategy.matrix.runner, ['ubuntu-22.04', 'windows-2022']);
+  // computer-backend and spawn run macOS inside runtime-macos instead of separate Wave-1 macos-15 runners;
+  // their dynamic matrices select ubuntu-22.04 on push-tier and [ubuntu-22.04, windows-2022] on full gate and PRs.
+  assert.equal(
+    gate.jobs['computer-backend'].strategy.matrix,
+    '${{ fromJSON(needs.changes.outputs.computer_backend_matrix) }}'
+  );
+  assert.equal(gate.jobs.spawn.strategy.matrix, '${{ fromJSON(needs.changes.outputs.spawn_matrix) }}');
+  assert.doesNotMatch(
+    stepsOf(gate.jobs.changes).find((s) => s.id === 'paths').run,
+    /computer_backend_matrix=.*macos|spawn_matrix=.*macos/i
+  );
   // Wave 1 (2 macOS jobs): runtime-macos and core-real (macos); Wave 2 (2): core-lint-macos beside core-real;
   // Wave 3 (1): core-build-macos; Wave 4 (4): 3 core-tests-macos legs + core-pg-macos
   assert.deepEqual(needsOf(gate.jobs['runtime-macos']), ['changes']);
   assert.deepEqual(needsOf(gate.jobs['core-real']), ['changes']);
   assert.deepEqual(needsOf(gate.jobs['core-lint-macos']), ['changes', 'runtime-macos']);
-  assert.deepEqual(needsOf(gate.jobs['core-build-macos']), ['changes', 'runtime-macos', 'core-lint-macos', 'core-real']);
+  assert.deepEqual(needsOf(gate.jobs['core-build-macos']), [
+    'changes',
+    'runtime-macos',
+    'core-lint-macos',
+    'core-real',
+  ]);
   assert.deepEqual(needsOf(gate.jobs['core-tests-macos']), ['changes', 'core-build-macos']);
   assert.deepEqual(needsOf(gate.jobs['core-pg-macos']), ['changes', 'core-build-macos']);
   // Verify exact set of macOS-capable jobs in release-gate.yml (9 total acquisitions on hosted macos-15)
@@ -2322,7 +2459,10 @@ test('macOS arm64 waves in release-gate.yml and release.yml are paced against ho
       `runtime-macos ${name} only runs when runtime is selected`
     );
   for (const step of macSteps.filter(
-    (s) => s.id === 'rust-pin' || /^dtolnay\/rust-toolchain@/.test(s.uses ?? '') || s.uses === './.github/actions/install-nextest'
+    (s) =>
+      s.id === 'rust-pin' ||
+      /^dtolnay\/rust-toolchain@/.test(s.uses ?? '') ||
+      s.uses === './.github/actions/install-nextest'
   ))
     assert.equal(
       step.if,
@@ -2333,7 +2473,7 @@ test('macOS arm64 waves in release-gate.yml and release.yml are paced against ho
   // core-lint-macos sets matrix.os=macos so shared *core-lint-steps cache keys and self-hosted target dirs expand cleanly
   assert.deepEqual(gate.jobs['core-lint-macos'].strategy?.matrix?.include, [{ os: 'macos' }]);
   assert.equal(gate.jobs['core-lint-macos']['runs-on'], '${{ needs.changes.outputs.macos_side }}');
-  assert.match(gate.jobs['core-lint-macos'].if, /core_macos == 'true'/);
+  assert.match(gate.jobs['core-lint-macos'].if, /core_lint_macos == 'true'/);
 
   // core-tests-macos runs one `ci` partition per leg from the archive; core-pg-macos runs the Postgres profiles and hand-off
   const macTestSteps = stepsOf(gate.jobs['core-tests-macos']);
@@ -2426,7 +2566,9 @@ test('easyhubd-build.yml caches pruned third-party release targets safely and co
     assert.match(save.if, /github\.ref == 'refs\/heads\/main'/);
     assert.match(save.if, /github\.event\.inputs\.rehearsal != 'true'/);
     assert.match(save.if, new RegExp(`steps\\.${id}\\.outputs\\.cache-hit != 'true'`));
-    assert.ok(buildSteps.indexOf(restore) < buildSteps.indexOf(prune) && buildSteps.indexOf(prune) < buildSteps.indexOf(save));
+    assert.ok(
+      buildSteps.indexOf(restore) < buildSteps.indexOf(prune) && buildSteps.indexOf(prune) < buildSteps.indexOf(save)
+    );
     if (id === 'deps-container') {
       assert.ok(
         restore.with.key.includes('${{ steps.cargo-key.outputs.image }}'),
@@ -2468,7 +2610,11 @@ test('easyhubd-build.yml caches pruned third-party release targets safely and co
     assert.equal(prune.id, 'prune', 'windows: prune step declares id: prune');
     assert.match(save.if, /steps\.prune\.outcome == 'success'/, 'windows: save requires prune to succeed');
     for (const step of [prune, save]) {
-      assert.match(step.if, /^always\(\) && !cancelled\(\) && steps\.ignored-audit\.outcome == 'success'/, `windows: ${step.name}`);
+      assert.match(
+        step.if,
+        /^always\(\) && !cancelled\(\) && steps\.ignored-audit\.outcome == 'success'/,
+        `windows: ${step.name}`
+      );
       assert.match(step.if, /inputs\.gate != 'release'/, `windows: ${step.name}`);
     }
   }

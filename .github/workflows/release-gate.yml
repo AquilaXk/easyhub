@@ -4,15 +4,18 @@ on:
   pull_request:
   push:
     branches: [main]
-  # A push to main is the full gate of its commit: the core on the three systems, every lane, the reconciliation. A pull
-  # request runs the core on Linux only, on the crates its change can affect. No nightly run: it tested the commit a push had
-  # tested (docs/testing.md, "Which run proves what").
+  # Daily full 3-OS gate + coverage reconciliation on main (outside top-of-hour load spikes).
+  # A push to main runs the push tier (Ubuntu full + macOS/Windows representative compile/lint and smoke);
+  # full 3-OS verification runs on this daily schedule, manual workflow_dispatch (full_gate=true by default),
+  # and every release/publication workflow_call on an immutable commit (docs/testing.md, "CI coverage").
+  schedule:
+    - cron: "17 3 * * *"
   workflow_dispatch:
     inputs:
       full_gate:
-        description: "Run the full gate: the Rust core on Linux, macOS and Windows, every lane, and the reconciliation"
+        description: "Run the full 3-OS gate: the Rust core on Linux, macOS and Windows, every lane, and the reconciliation"
         required: false
-        default: false
+        default: true
         type: boolean
   # The full-release gate. Every publication path calls this with the immutable commit it publishes (release.yml `coverage-gate`,
   # deploy.yml `coverage-gate`, tidy-engines-mirror.yml `coverage-gate`) and lists the call in its `needs`: a call is never made
@@ -86,8 +89,11 @@ env:
 # core-pg-macos — peak 2 concurrent in Waves 1-2, 1 in Wave 3, 4 in Wave 4).
 #
 # A pull request builds and tests on Linux only the crates the change can affect and the
-# crates that depend on them (scripts/ci/core-select.mjs); the full gate (a push to main, every gate call, a
-# manual full_gate run) runs every crate on the three systems. The Rust jobs restore
+# crates that depend on them (scripts/ci/core-select.mjs). A push to main runs the push tier:
+# full Ubuntu lanes + Linux Rust workspace, plus representative macOS (`runtime-macos`, `core-lint-macos`)
+# and Windows (`core-lint (windows)`, `core-real (windows)`) jobs without the heavy macOS archive/tests or
+# monolithic Windows workspace test job. The full 3-OS gate (daily schedule, every gate call, manual
+# `full_gate` run) runs every crate and every lane on the three systems with full reconciliation. The Rust jobs restore
 # the compiled third-party dependencies from a cache that a build of every crate on main refreshes
 # (and easyhubd-linux / easyhubd-windows keep their own daemon-only caches on hosted main runs). The dev easyhubd is built on a
 # runner of its own beside the archive, not after it: its feature set recompiles most of the
@@ -157,6 +163,9 @@ jobs:
       test_matrix_linux: ${{ steps.core.outputs.test_matrix_linux || '{"include":[]}' }}
       core_macos: ${{ steps.core.outputs.core_macos || 'false' }}
       core_windows: ${{ steps.core.outputs.core_windows || 'false' }}
+      core_lint_macos: ${{ steps.core.outputs.core_lint_macos || 'false' }}
+      computer_backend_matrix: ${{ steps.paths.outputs.computer_backend_matrix || '{"runner":[]}' }}
+      spawn_matrix: ${{ steps.paths.outputs.spawn_matrix || '{"runner":[]}' }}
       build_matrix_linux: ${{ steps.core.outputs.build_matrix_linux || '{"include":[]}' }}
       core_real_matrix: ${{ steps.core.outputs.core_real_matrix || '{"include":[]}' }}
       # Where the macOS jobs outside the core's matrices run: the project's own Mac while it is on, a hosted runner otherwise
@@ -198,7 +207,7 @@ jobs:
         env:
           PROVEN: ${{ steps.proof.outputs.proven }}
           EVENT_NAME: ${{ github.event_name }}
-          FULL_GATE: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.full_gate) }}
+          FULL_GATE: ${{ (inputs.ref != '' && steps.proof.outputs.proven != 'true') || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full_gate) }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PUSH_BASE: ${{ github.event.before }}
           HEAD_MESSAGE: ${{ github.event.head_commit.message }}
@@ -208,25 +217,33 @@ jobs:
           set -euo pipefail
           if [[ "$EVENT_NAME" == push && "$ACTOR" == github-actions\[bot\] && "$HEAD_MESSAGE" =~ ^easyhub\ v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Release workflow owns validation for this generated version commit."
-            echo "release_commit=true" >> "$GITHUB_OUTPUT"
-            echo "full=false" >> "$GITHUB_OUTPUT"
-            for name in computer core_scripts desktop desktop_computer desktop_css_only desktop_tests graph mobile packages patch relay runtime rustfmt secure_desktop spawn window; do
-              echo "${name}=false" >> "$GITHUB_OUTPUT"
-            done
+            {
+              echo "release_commit=true"
+              echo "full=false"
+              echo 'computer_backend_matrix={"runner":[]}'
+              echo 'spawn_matrix={"runner":[]}'
+              for name in computer core_scripts desktop desktop_computer desktop_css_only desktop_tests graph mobile packages patch relay runtime rustfmt secure_desktop spawn window; do
+                echo "${name}=false"
+              done
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if [[ "$PROVEN" == true ]]; then
             echo "The base of this release commit passed the full gate: no lane is selected."
-            echo "full=false" >> "$GITHUB_OUTPUT"
-            for name in computer core_scripts desktop desktop_computer desktop_css_only desktop_tests graph mobile packages patch relay runtime rustfmt secure_desktop spawn window; do
-              echo "${name}=false" >> "$GITHUB_OUTPUT"
-            done
+            {
+              echo "full=false"
+              echo 'computer_backend_matrix={"runner":[]}'
+              echo 'spawn_matrix={"runner":[]}'
+              for name in computer core_scripts desktop desktop_computer desktop_css_only desktop_tests graph mobile packages patch relay runtime rustfmt secure_desktop spawn window; do
+                echo "${name}=false"
+              done
+            } >> "$GITHUB_OUTPUT"
             : > /tmp/changed
             exit 0
           fi
-          # The full gate (a push, a call, a manual run that asks for it) runs every lane on every system it is declared for,
-          # and the reconciliation in `complete` then requires the evidence of all of them; a pull request runs the lanes its
-          # change can affect.
+          # The full gate (daily schedule, a gate call, a manual run with full_gate) runs every lane on every system it is
+          # declared for, and the reconciliation in `complete` requires the evidence of all of them. A push to main runs the
+          # push tier (Ubuntu full + macOS/Windows representative jobs); a pull request runs the lanes its change can affect.
           if [[ "$FULL_GATE" == true ]]; then echo "full=true" >> "$GITHUB_OUTPUT"; else echo "full=false" >> "$GITHUB_OUTPUT"; fi
           BASE=$PUSH_BASE
           if [[ "$EVENT_NAME" == pull_request ]]; then BASE=$PR_BASE; fi
@@ -293,9 +310,13 @@ jobs:
           else
             echo "desktop_tests=false" >> "$GITHUB_OUTPUT"
           fi
+          win_only_flag() {
+            if [[ "$FULL_GATE" == true ]]; then echo "$1=true" >> "$GITHUB_OUTPUT"; return; fi
+            if grep -Eq "$2" "${3:-/tmp/changed}"; then echo "$1=true" >> "$GITHUB_OUTPUT"; else echo "$1=false" >> "$GITHUB_OUTPUT"; fi
+          }
           flag graph "^(native/easyhub-graph/|${STANDALONE_NEXTEST_INPUTS})"
-          flag secure_desktop "^(native/easyhub-secure-desktop/|${STANDALONE_NEXTEST_INPUTS})"
-          flag window "^(native/easyhub-window/|${STANDALONE_NEXTEST_INPUTS})"
+          win_only_flag secure_desktop "^(native/easyhub-secure-desktop/|${STANDALONE_NEXTEST_INPUTS})"
+          win_only_flag window "^(native/easyhub-window/|${STANDALONE_NEXTEST_INPUTS})"
           flag patch "$PATCH_RE"
           flag computer "^(${COMPUTER_HELPER}|scripts/computer-backend-smoke\.mjs$|src/runtime/computer-bridge/actions\.mjs$|${STANDALONE_NEXTEST_INPUTS})"
           flag relay "$RELAY_RE"
@@ -304,6 +325,13 @@ jobs:
           flag packages "$PACKAGES_RE"
           flag spawn "$SPAWN_RE"
           flag core_scripts "$CORE_SCRIPTS_RE"
+          if [[ "$FULL_GATE" == true || "$EVENT_NAME" == pull_request ]]; then
+            echo 'computer_backend_matrix={"runner":["ubuntu-22.04","windows-2022"]}' >> "$GITHUB_OUTPUT"
+            echo 'spawn_matrix={"runner":["ubuntu-22.04","windows-2022"]}' >> "$GITHUB_OUTPUT"
+          else
+            echo 'computer_backend_matrix={"runner":["ubuntu-22.04"]}' >> "$GITHUB_OUTPUT"
+            echo 'spawn_matrix={"runner":["ubuntu-22.04"]}' >> "$GITHUB_OUTPUT"
+          fi
           # What the format check formats or is configured by: every Rust source and manifest under native/ (the core, each
           # standalone tool), the tree helper's workspace, the rustfmt the toolchain pins. Unlike
           # `flag`, on a push too: the format check follows its files on every event (a full run selects it in `changes.outputs`).
@@ -348,8 +376,8 @@ jobs:
           SHIPPED: ${{ steps.proof.outputs.proven == 'true' }}
           # The runtime slow lane needs the dev programs; core-select adds them independently for the entry tests.
           EASYHUBD_DEV: ${{ steps.paths.outputs.runtime == 'true' }}
-          # The Windows leg (desktop-computer) boots the built app against this run's Windows dev daemon.
-          EASYHUBD_WINDOWS: ${{ steps.paths.outputs.desktop_tests == 'true' || steps.paths.outputs.desktop_computer == 'true' }}
+          # The Windows leg (desktop-computer) boots the built app against this run's Windows dev daemon (full gate and PRs).
+          EASYHUBD_WINDOWS: ${{ ((inputs.ref != '' && steps.proof.outputs.proven != 'true') || steps.paths.outputs.full == 'true' || github.event_name == 'pull_request') && (steps.paths.outputs.desktop_tests == 'true' || steps.paths.outputs.desktop_computer == 'true') }}
           RUSTUP_TOOLCHAIN: ${{ steps.rust-pin.outputs.version }}
           RUNNER_STATUS_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
           PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
@@ -357,9 +385,15 @@ jobs:
         run: |
           set -euo pipefail
           args=(--changed /tmp/changed --easyhubd-dev "$EASYHUBD_DEV" --easyhubd-windows "$EASYHUBD_WINDOWS")
-          if [[ "$FULL" == true ]]; then args+=(--all); fi
-          # A proved release commit: no crate is built or tested, and core-real boots the shipped easyhubd of every system.
-          if [[ "$SHIPPED" == true ]]; then args+=(--shipped); fi
+          if [[ "$FULL" == true ]]; then
+            args+=(--all)
+          elif [[ "$SHIPPED" == true ]]; then
+            # A proved release commit: no crate is built or tested, and core-real boots the shipped easyhubd of every system.
+            args+=(--shipped)
+          elif [[ "$EVENT_NAME" != pull_request ]]; then
+            # Push tier: full Linux workspace plus representative macOS/Windows compile-lint and Windows core-real smoke.
+            args+=(--push-tier)
+          fi
           # The project's own machines build an archive (and the dev daemon when core-build-<os> is not using it)
           # only while they are on (core-select.mjs SYSTEMS `buildRunner`): the runners online now, read with a token that may
           # list them (the workflow's own may not). Without the token, for a pull request from a fork and on a failed read,
@@ -906,8 +940,7 @@ jobs:
     timeout-minutes: 15
     strategy:
       fail-fast: false
-      matrix:
-        runner: [ubuntu-22.04, windows-2022]
+      matrix: ${{ fromJSON(needs.changes.outputs.computer_backend_matrix) }}
     runs-on: ${{ matrix.runner }}
     env:
       EASYHUB_LEG: ${{ format('{0}/computer/1of1', startsWith(matrix.runner, 'ubuntu') && 'linux' || 'windows') }}
@@ -1321,7 +1354,7 @@ jobs:
   # dependencies gate only this leg and never the independent Linux fast receipts above.
   desktop-computer:
     needs: [changes, desktop, easyhubd-windows]
-    if: needs.changes.outputs.desktop_tests == 'true' || needs.changes.outputs.desktop_computer == 'true'
+    if: (needs.changes.outputs.full == 'true' || github.event_name == 'pull_request') && (needs.changes.outputs.desktop_tests == 'true' || needs.changes.outputs.desktop_computer == 'true')
     timeout-minutes: 15
     runs-on: windows-latest
     env:
@@ -1858,8 +1891,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix:
-        runner: [ubuntu-22.04, windows-2022]
+      matrix: ${{ fromJSON(needs.changes.outputs.spawn_matrix) }}
     runs-on: ${{ matrix.runner }}
     env:
       EASYHUB_LEG: ${{ format('{0}/spawn/1of1', startsWith(matrix.runner, 'ubuntu') && 'linux' || 'windows') }}
@@ -3796,7 +3828,7 @@ jobs:
   core-lint-macos:
     name: core-lint (macos)
     needs: [changes, runtime-macos]
-    if: needs.changes.outputs.core == 'true' && needs.changes.outputs.core_macos == 'true'
+    if: needs.changes.outputs.core == 'true' && needs.changes.outputs.core_lint_macos == 'true'
     timeout-minutes: 60
     runs-on: ${{ needs.changes.outputs.macos_side }}
     strategy:
@@ -4167,7 +4199,7 @@ jobs:
           SEL_COMPUTER_BACKEND: ${{ needs.changes.outputs.computer == 'true' }}
           SEL_DESKTOP: ${{ needs.changes.outputs.desktop == 'true' || needs.changes.outputs.desktop_computer == 'true' }}
           SEL_DESKTOP_TESTS: ${{ needs.changes.outputs.desktop_tests == 'true' }}
-          SEL_DESKTOP_COMPUTER: ${{ needs.changes.outputs.desktop_tests == 'true' || needs.changes.outputs.desktop_computer == 'true' }}
+          SEL_DESKTOP_COMPUTER: ${{ (needs.changes.outputs.full == 'true' || github.event_name == 'pull_request') && (needs.changes.outputs.desktop_tests == 'true' || needs.changes.outputs.desktop_computer == 'true') }}
           SEL_DESKTOP_SLOW: ${{ needs.changes.outputs.desktop == 'true' && needs.changes.outputs.desktop_css_only != 'true' }}
           SEL_RELAY: ${{ needs.changes.outputs.relay == 'true' }}
           SEL_RELAY_RUST: ${{ needs.changes.outputs.relay == 'true' || needs.changes.outputs.shipped == 'true' }}
@@ -4191,7 +4223,7 @@ jobs:
           SEL_CORE_PG: ${{ needs.changes.outputs.core_pg == 'true' }}
           SEL_CORE_PG_MACOS: ${{ needs.changes.outputs.core_pg_macos == 'true' }}
           SEL_CORE_LINT: ${{ needs.changes.outputs.core == 'true' }}
-          SEL_CORE_LINT_MACOS: ${{ needs.changes.outputs.core == 'true' && needs.changes.outputs.core_macos == 'true' }}
+          SEL_CORE_LINT_MACOS: ${{ needs.changes.outputs.core == 'true' && needs.changes.outputs.core_lint_macos == 'true' }}
           SEL_CORE_REAL: ${{ (github.event_name != 'pull_request' && (needs.changes.outputs.core == 'true' || needs.changes.outputs.core_scripts == 'true')) || (github.event_name == 'pull_request' && needs.changes.outputs.core_scripts == 'true') || needs.changes.outputs.shipped == 'true' }}
           SEL_CORE_REAL_DEV: ${{ github.event_name != 'pull_request' && needs.changes.outputs.easyhubd_linux == 'true' && (needs.changes.outputs.core == 'true' || needs.changes.outputs.core_scripts == 'true') }}
         run: |

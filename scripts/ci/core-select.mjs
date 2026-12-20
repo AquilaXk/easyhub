@@ -2,14 +2,16 @@
 // Prints, as `name=value` lines (GitHub's output file format): core, core_scope (all | packages | none), core_packages,
 // core_archive_args, core_filter, core_features, core_pg, core_pg_matrix, core_pg_macos, core_pg_macos_profiles, core_entry,
 // core_tests, core_build, easyhubd_linux, easyhubd_windows, easyhubd_matrix_linux, easyhubd_matrix_windows, test_matrix_linux,
-// test_matrix_macos, core_systems, core_macos, core_windows, windows_build, build_matrix_linux, build_matrix_macos,
-// core_real_matrix, lint_matrix, core_doctests, core_daemon, store_key_<program>.
+// test_matrix_macos, core_systems, core_macos, core_windows, core_lint_macos, windows_build, build_matrix_linux,
+// build_matrix_macos, core_real_matrix, lint_matrix, core_doctests, core_daemon, store_key_<program>.
 //
-// --all is the full gate (every crate, three systems); without it a push or a pull request (the crates the change can affect,
-// Linux). --shipped is a release commit whose base passed the full gate: core-real on the three systems and no crate. Also store_key_<program>: the content key of each program a job keeps in its store (STORES).
+// --all is the full gate (every crate, three systems); --push-tier is a main push (every crate built and tested on Linux,
+// plus representative macOS and Windows compile/lint and Windows core-real smoke); without either is a pull request (the crates
+// the change can affect, Linux). --shipped is a release commit whose base passed the full gate: core-real on the three systems
+// and no crate. Also store_key_<program>: the content key of each program a job keeps in its store (STORES).
 //
-// Usage: node scripts/ci/core-select.mjs --changed <file with one path per line> [--all] [--easyhubd-dev true|false] [--easyhubd-windows true|false]
-//          [--shipped] [--metadata <cargo metadata json>] [--root <repository root>]
+// Usage: node scripts/ci/core-select.mjs --changed <file with one path per line> [--all | --push-tier] [--easyhubd-dev true|false]
+//          [--easyhubd-windows true|false] [--shipped] [--metadata <cargo metadata json>] [--root <repository root>]
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
@@ -103,7 +105,8 @@ const NODE_TEST = /(?:\.test|-test)\.(?:mjs|ts)$|^benchmarks\/.*(?:\/tests\/|\/t
 
 // The libraries of four standalone native tools are built into the core by the crates of the same name (their sources are
 // `path = "../../../easyhub-spawn/src/lib.rs"` and so on); their own tests are not compiled by the core.
-const STANDALONE = /^native\/(easyhub-(?:spawn|patch|graph|secure-desktop))\/(?:src\/|Cargo\.(?:toml|lock)$|build\.rs$)/;
+const STANDALONE =
+  /^native\/(easyhub-(?:spawn|patch|graph|secure-desktop))\/(?:src\/|Cargo\.(?:toml|lock)$|build\.rs$)/;
 
 // Reader text classification only: a changed file propagates whatever its name; a reader in these files reaches its tests alone.
 const TEST_ONLY = /(^|\/)(tests|benches|examples)\/|_tests?\.rs$|\/tests\.rs$/;
@@ -434,7 +437,9 @@ export function storeInputs({ root, crates, stage, packages }) {
     const manifest = readFileSync(join(root, dir, 'Cargo.toml'), 'utf8');
     for (const match of manifest.matchAll(/\bpath\s*=\s*"([^"]+)"/g)) read(posix.normalize(posix.join(dir, match[1])));
     // `name.workspace = true` takes the path the workspace manifest gives the dependency.
-    for (const match of manifest.matchAll(/^([\w-]+)(?:\.workspace\s*=\s*true|\s*=\s*\{[^}\n]*\bworkspace\s*=\s*true)/gm))
+    for (const match of manifest.matchAll(
+      /^([\w-]+)(?:\.workspace\s*=\s*true|\s*=\s*\{[^}\n]*\bworkspace\s*=\s*true)/gm
+    ))
       if (workspacePaths.has(match[1])) read(posix.normalize(posix.join('native/core', workspacePaths.get(match[1]))));
   };
   const workspacePaths = new Map();
@@ -516,8 +521,9 @@ function storeKey(options) {
 
 /**
  * @param {object} options
- * @param {boolean} [options.all] the full gate: every crate on the three systems, whatever changed (otherwise a push or a pull
- *   request: the crates the change can affect, on Linux)
+ * @param {boolean} [options.all] the full gate: every crate on the three systems, whatever changed
+ * @param {boolean} [options.pushTier] main-push tier: every crate on Linux plus representative macOS/Windows compile/lint and
+ *   Windows core-real smoke, without the heavy macOS archive/tests or monolithic Windows workspace test job
  * @param {boolean} [options.shipped] a release commit whose base passed the full gate: no crate is selected, and core-real
  *   runs on the three systems, on the release's own build
  * @param {string[]} [options.stage] the tracked files (`git ls-files -s`), for the store keys
@@ -529,6 +535,7 @@ export function selectCore({
   root,
   changed,
   all = false,
+  pushTier = false,
   shipped = false,
   ownMachines = [],
   easyhubdDev = false,
@@ -541,7 +548,7 @@ export function selectCore({
   const owner = ownerOf(crates);
 
   const { textOf, readers } = crateReaders(root, crates);
-  const { whole, direct, propagate, reasons } = classifyChanges({ changed, all, owner, readers });
+  const { whole, direct, propagate, reasons } = classifyChanges({ changed, all: all || pushTier, owner, readers });
 
   let scope = 'none';
   let packages = [];
@@ -569,7 +576,7 @@ export function selectCore({
     ({ maxLegs, buildRunner, testRunner, daemonRunner, ...system }) => system
   );
   const pgMatrix = pgProfiles.map((profile) => ({ ...linuxSystem, profile }));
-  // The full gate tests on the three systems; a push and a pull request on Linux.
+  // The full gate builds and tests on the three systems; push-tier and pull requests build and test on Linux.
   const systems = all ? SYSTEMS.map((system) => system.os) : ['linux'];
   const pgMacos = all ? pgProfiles : [];
   const entry = selected.some((crate) => crate.name === 'easyhub-entry');
@@ -582,16 +589,22 @@ export function selectCore({
     systems,
     ownMachines,
   });
-  const real = (shipped ? SYSTEMS.map((system) => system.os) : systems).map((os) => ({ os, ...REAL[os] }));
-  // Clippy and the plain stable compile on Linux and Windows in Wave 1; macOS runs in its own paced job
-  // (`core-lint-macos`, after `runtime-macos`, on `macos_side`) so Wave 1 never queues more than two hosted macos-15 jobs.
+  // Full gate and shipped runs smoke core-real on all three systems; push-tier adds Windows core-real (fast Job Object
+  // helper + harness smoke, no shipping easyhubd build) while keeping macOS paced to runtime-macos + core-lint-macos.
+  const realSystems = shipped || all ? SYSTEMS.map((system) => system.os) : pushTier ? ['linux', 'windows'] : ['linux'];
+  const real = realSystems.map((os) => ({ os, ...REAL[os] }));
+  // Clippy and the plain stable compile on Linux and Windows in Wave 1 (both full gate and push-tier); macOS runs in its
+  // own paced job (`core-lint-macos`, after `runtime-macos`, on `macos_side`) so Wave 1 never queues more than two hosted
+  // macos-15 jobs (one on push-tier).
+  const lintSystems = all || pushTier ? ['linux', 'windows'] : ['linux'];
   const lint =
     scope === 'none'
       ? []
-      : SYSTEMS.filter((system) => system.os !== 'macos' && systems.includes(system.os)).map(({ os, runner }) => ({
+      : SYSTEMS.filter((system) => system.os !== 'macos' && lintSystems.includes(system.os)).map(({ os, runner }) => ({
           os,
           runner,
         }));
+  const coreLintMacos = scope !== 'none' && (all || pushTier);
   // The doctest packages (coverage/plan.json rust.doctests) the selection holds.
   const doctests = selected.filter((crate) => DOCTEST_DIRS.includes(crate.dir)).map((crate) => crate.name);
   return {
@@ -599,6 +612,7 @@ export function selectCore({
     core_systems: JSON.stringify(scope === 'none' ? [] : systems),
     core_macos: scope !== 'none' && systems.includes('macos'),
     core_windows: scope !== 'none' && systems.includes('windows'),
+    core_lint_macos: coreLintMacos,
     build_matrix_linux: JSON.stringify({ include: build.linux }),
     build_matrix_macos: JSON.stringify({ include: build.macos }),
     core_real_matrix: JSON.stringify({ include: real }),
@@ -641,10 +655,11 @@ export function selectCore({
 }
 
 function parseArgs(argv) {
-  const out = { all: false, easyhubdDev: false };
+  const out = { all: false, pushTier: false, easyhubdDev: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--all') out.all = true;
+    else if (arg === '--push-tier') out.pushTier = true;
     else if (arg === '--shipped') out.shipped = true;
     else if (arg === '--own-machines') out.ownMachines = argv[++i].split(',').filter(Boolean);
     else if (arg === '--changed') out.changed = argv[++i];
@@ -665,6 +680,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     root,
     changed,
     all: args.all,
+    pushTier: args.pushTier,
     shipped: args.shipped,
     ownMachines: args.ownMachines,
     easyhubdDev: args.easyhubdDev,
@@ -677,7 +693,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const { reasons, ...outputs } = result;
   for (const reason of reasons) console.error(`[core-select] ${reason}`);
   console.error(
-    `[core-select] scope ${result.core_scope}: ${result.core_packages || '(every crate)'}; ${result.core_tests} tests, legs ${SYSTEMS.filter((system) => system.maxLegs).map((system) => `${system.os} ${JSON.parse(result[`test_matrix_${system.os}`]).include.length}`).join(', ')}`
+    `[core-select] scope ${result.core_scope}: ${result.core_packages || '(every crate)'}; ${result.core_tests} tests, legs ${SYSTEMS.filter(
+      (system) => system.maxLegs
+    )
+      .map((system) => `${system.os} ${JSON.parse(result[`test_matrix_${system.os}`]).include.length}`)
+      .join(', ')}`
   );
   for (const [name, value] of Object.entries(outputs)) console.log(`${name}=${value}`);
 }

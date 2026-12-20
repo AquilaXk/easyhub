@@ -271,7 +271,11 @@ test("a stored program's key moves with the inputs its build compiles, and with 
       'docs/notes.md',
     ])
       assert.equal(keys(path).store_key_easyhubd, base.store_key_easyhubd, path);
-    assert.equal(keys('src/runtime/manifest.json').store_key_relay, base.store_key_relay, 'the relay reads no manifest');
+    assert.equal(
+      keys('src/runtime/manifest.json').store_key_relay,
+      base.store_key_relay,
+      'the relay reads no manifest'
+    );
     assert.equal(keys('native/core/crates/alpha/src/lib.rs').store_key_relay, base.store_key_relay);
     assert.equal(select([]).store_key_easyhubd, undefined, 'no key without the tracked files');
   } finally {
@@ -346,7 +350,10 @@ test('the full gate (a call, a manual full run) selects every crate on the three
     'the M4 runs every macOS test in one leg while it is on'
   );
   assert.equal(select([], { all: true, ownMachines: ['easyhub-m4-build'] }).windows_build, 'windows-2022');
-  assert.deepEqual([...new Set(JSON.parse(onOwn.test_matrix_linux).include.map((leg) => leg.runner))], ['ubuntu-22.04']);
+  assert.deepEqual(
+    [...new Set(JSON.parse(onOwn.test_matrix_linux).include.map((leg) => leg.runner))],
+    ['ubuntu-22.04']
+  );
   assert.deepEqual(
     JSON.parse(result.core_real_matrix).include.map((entry) => `${entry.os}:${entry.target}`),
     ['linux:x86_64-unknown-linux-gnu', 'macos:aarch64-apple-darwin', 'windows:x86_64-pc-windows-msvc']
@@ -442,9 +449,7 @@ test('an empty diff still builds the Linux daemon needed by desktop replay, and 
     easyhubdDev: true,
     ownMachines: ['easyhub-pc-linux'],
   });
-  assert.deepEqual(JSON.parse(partialOnOwn.build_matrix_linux).include, [
-    { os: 'linux', runner: 'easyhub-pc-linux' },
-  ]);
+  assert.deepEqual(JSON.parse(partialOnOwn.build_matrix_linux).include, [{ os: 'linux', runner: 'easyhub-pc-linux' }]);
   assert.deepEqual(JSON.parse(partialOnOwn.easyhubd_matrix_linux).include, [
     { os: 'linux', runner: 'ubuntu-22.04', exe: '' },
   ]);
@@ -464,12 +469,17 @@ test('the Windows boot asks for the Windows dev daemon alone, beside the archive
   assert.deepEqual(JSON.parse(hosted.easyhubd_matrix_windows).include, [
     { os: 'windows', runner: 'windows-2022', exe: '.exe' },
   ]);
-  assert.deepEqual(JSON.parse(select([], { easyhubdWindows: true, ownMachines: ['easyhub-pc-linux'] }).easyhubd_matrix_windows).include, [
-    { os: 'windows', runner: 'windows-2022', exe: '.exe' },
-  ]);
-  assert.deepEqual(JSON.parse(select([], { easyhubdWindows: true, ownMachines: ['easyhub-pc', 'easyhub-pc2'] }).easyhubd_matrix_windows).include, [
-    { os: 'windows', runner: 'windows-2022', exe: '.exe' },
-  ]);
+  assert.deepEqual(
+    JSON.parse(select([], { easyhubdWindows: true, ownMachines: ['easyhub-pc-linux'] }).easyhubd_matrix_windows)
+      .include,
+    [{ os: 'windows', runner: 'windows-2022', exe: '.exe' }]
+  );
+  assert.deepEqual(
+    JSON.parse(
+      select([], { easyhubdWindows: true, ownMachines: ['easyhub-pc', 'easyhub-pc2'] }).easyhubd_matrix_windows
+    ).include,
+    [{ os: 'windows', runner: 'windows-2022', exe: '.exe' }]
+  );
   // core-tests-windows builds on easyhub-pc; the dev daemon stays hosted, and easyhub-pc2 builds release easyhubd alone
   const fullOnOwn = select([], { all: true, easyhubdWindows: true, ownMachines: ['easyhub-pc', 'easyhub-pc2'] });
   assert.equal(fullOnOwn.windows_build, 'easyhub-pc');
@@ -576,4 +586,54 @@ test('the Postgres-backed tests get a Linux leg per profile whose crate the arch
   assert.equal(selectCore({ root, changed: [], metadata: both }).core_pg, false);
   assert.equal(all.core_pg_macos, true);
   assert.equal(other.core_pg_macos, false);
+});
+
+test('push-tier runs full Linux workspace plus macOS/Windows compile-lint and Windows core-real without full 3-OS archives', () => {
+  const push = selectCore({ root, changed: ['docs/readme.md'], pushTier: true, easyhubdDev: true, metadata });
+  assert.equal(push.core, true);
+  assert.equal(push.core_scope, 'all');
+  assert.equal(push.core_archive_args, '--workspace');
+  assert.equal(push.core_build, true);
+  assert.equal(push.core_macos, false);
+  assert.equal(push.core_windows, false);
+  assert.equal(push.core_pg_macos, false);
+  assert.equal(push.core_lint_macos, true);
+  assert.equal(push.easyhubd_linux, true);
+  assert.equal(push.easyhubd_windows, false);
+  assert.deepEqual(
+    JSON.parse(push.build_matrix_linux).include.map((e) => e.os),
+    ['linux']
+  );
+  assert.deepEqual(JSON.parse(push.build_matrix_macos).include, []);
+  assert.deepEqual(JSON.parse(push.test_matrix_macos).include, []);
+  assert.deepEqual(
+    JSON.parse(push.lint_matrix).include.map((e) => e.os),
+    ['linux', 'windows']
+  );
+  assert.deepEqual(
+    JSON.parse(push.core_real_matrix).include.map((e) => e.os),
+    ['linux', 'windows']
+  );
+
+  // Pull requests stay Linux-only (no macOS or Windows lint/real)
+  const pr = selectCore({ root, changed: ['native/core/crates/delta/src/lib.rs'], metadata });
+  assert.equal(pr.core_lint_macos, false);
+  assert.deepEqual(
+    JSON.parse(pr.lint_matrix).include.map((e) => e.os),
+    ['linux']
+  );
+  assert.deepEqual(
+    JSON.parse(pr.core_real_matrix).include.map((e) => e.os),
+    ['linux']
+  );
+
+  // Full gate (`all`) runs all 3 OSes including macOS archive/lint/real and Windows tests
+  const full = selectCore({ root, changed: [], all: true, metadata });
+  assert.equal(full.core_macos, true);
+  assert.equal(full.core_windows, true);
+  assert.equal(full.core_lint_macos, true);
+  assert.deepEqual(
+    JSON.parse(full.core_real_matrix).include.map((e) => e.os),
+    ['linux', 'macos', 'windows']
+  );
 });

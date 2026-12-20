@@ -2,17 +2,17 @@
 // Whether a release commit needs the full gate again: it does not when the commit it was stamped from already passed one.
 //
 // A deploy makes its release commit from a commit of the default branch (deploy.yml `prepare-app`): the version and the dated
-// changelog heading. A push to the default branch is the full gate of its
-// commit, so the lanes of the release commit would run the same sources a second time. A release's call of the gate names that
+// changelog heading. When a full gate run (daily schedule, manual full gate, or full push) already passed for that exact
+// commit, the lanes of the release commit would run the same sources a second time. A release's call of the gate names that
 // commit (`base`); when both checks below hold the call runs only what is the release's own (the shipped programs), and
 // otherwise the full gate, as a call without a base does. Nothing here fails the call: an answer of "no" is the full gate.
 //
 //   1. The release commit descends from the base and differs from it by the stamp alone: only the files the deploy commits, and
 //      in them only version lines and changelog headings. A deploy that also published a native asset rewrites that asset's
 //      manifest, which the core compiles in and tests: that is a change of source, and the full gate.
-//   2. A push's or a manual run of this workflow for exactly the base ended in success with the reconciliation step of `complete` passed. That
-//      step runs in a full gate alone (a pull request's run and the run of a generated release commit skip it), and passes
-//      only when every declared leg left its evidence for that commit.
+//   2. A scheduled, manual, or push run of this workflow for exactly the base ended in success with the reconciliation step of
+//      `complete` passed. That step runs in a full gate alone (a pull request, a tiered push, and a generated release commit
+//      all skip it), and passes only when every declared leg left its evidence for that commit.
 //
 // The gate runs the base's copy of this file, not the release commit's: the commit under proof does not supply its own verdict.
 //
@@ -81,7 +81,7 @@ export function stampProblems(nameStatus, patch) {
 /** Whether `run` (a workflow run of the API) with its latest `jobs` is a passed full gate. */
 export function provesFull(run, jobs) {
   if (run.status !== 'completed' || run.conclusion !== 'success') return false;
-  if (run.event !== 'push' && run.event !== 'workflow_dispatch') return false;
+  if (run.event !== 'push' && run.event !== 'schedule' && run.event !== 'workflow_dispatch') return false;
   const complete = jobs.filter((job) => job.name === 'complete');
   return (
     complete.length === 1 &&
