@@ -58,7 +58,9 @@ pub(crate) fn open_reader(path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     // Reads by mapping the file (shared with the OS page cache) instead of copying pages into a private 2 MB cache: the
     // usage scans read the same pages again and again.
-    conn.execute_batch("PRAGMA query_only=1; PRAGMA mmap_size=268435456")?;
+    conn.execute_batch("PRAGMA query_only=1; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=268435456")?;
+    // WHY: Ledger readers cache >16 statements across rollup, maintenance, sums, requests, and quota queries.
+    conn.set_prepared_statement_cache_capacity(64);
     Ok(conn)
 }
 

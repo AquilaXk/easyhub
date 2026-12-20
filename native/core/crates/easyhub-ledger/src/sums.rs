@@ -31,7 +31,7 @@ pub const SUM_BUILD_STEP_EVENTS: i64 = 1000;
 /// Persisted cursor of the build lives in `usage_session_days_state`; a maintenance job
 /// needs no other state.
 pub fn sums_complete(conn: &Connection) -> Result<bool> {
-    Ok(conn.query_row("SELECT complete FROM usage_session_days_state", [], |r| r.get::<_, i64>(0)).map(|complete| complete == 1)?)
+    Ok(conn.prepare_cached("SELECT complete FROM usage_session_days_state")?.query_row([], |r| r.get::<_, i64>(0)).map(|complete| complete == 1)?)
 }
 
 /// One (day, route) of a session: the values SQLite's own `SUM` gives over the session's records
@@ -75,12 +75,12 @@ pub(crate) fn aggregate_batch(conn: &impl ConnectionRef, from_next: i64, budget:
     let mut exhausted = false;
     while events < budget.max(1) {
         let first: Option<i64> =
-            conn.query_row("SELECT session FROM usage_events WHERE session>=?1 ORDER BY session LIMIT 1", [cursor], |r| r.get(0)).optional()?;
+            conn.prepare_cached("SELECT session FROM usage_events WHERE session>=?1 ORDER BY session LIMIT 1")?.query_row([cursor], |r| r.get(0)).optional()?;
         let Some(session) = first else {
             exhausted = true;
             break;
         };
-        events += conn.query_row("SELECT COUNT(*) FROM usage_events WHERE session=?1", [session], |r| r.get::<_, i64>(0))?;
+        events += conn.prepare_cached("SELECT COUNT(*) FROM usage_events WHERE session=?1")?.query_row([session], |r| r.get::<_, i64>(0))?;
         // The statement of Node's build (`buildSessionDaysStep`), restricted to one session.
         let mut stmt = conn.prepare_cached(
             "SELECT e.day,e.route,COUNT(*),SUM(e.input),SUM(e.output),SUM(e.cache_read),SUM(e.cache_write),
@@ -145,15 +145,16 @@ pub(crate) enum Applied {
 /// The writer is the only writer of records and the only caller, so `late` is every record
 /// written since the snapshot.
 pub(crate) fn apply_snapshot(tx: &Transaction, snapshot: &Snapshot, late: &[Late]) -> Result<Applied> {
-    let (complete, next): (i64, i64) = tx.query_row("SELECT complete, next FROM usage_session_days_state", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let (complete, next): (i64, i64) =
+        tx.prepare_cached("SELECT complete, next FROM usage_session_days_state")?.query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     if complete == 1 || next != snapshot.from_next {
         return Ok(Applied::Stale);
     }
     // Leftover rows of sessions the build is about to cover.
     if snapshot.exhausted {
-        tx.execute("DELETE FROM usage_session_days WHERE session >= ?1", [next])?;
+        tx.prepare_cached("DELETE FROM usage_session_days WHERE session >= ?1")?.execute([next])?;
     } else {
-        tx.execute("DELETE FROM usage_session_days WHERE session >= ?1 AND session < ?2", params![next, snapshot.upto])?;
+        tx.prepare_cached("DELETE FROM usage_session_days WHERE session >= ?1 AND session < ?2")?.execute(params![next, snapshot.upto])?;
     }
     let mut insert = tx.prepare_cached(
         "INSERT INTO usage_session_days (session,day,route,turns,input,output,cache_read,cache_write,
@@ -183,7 +184,7 @@ pub(crate) fn apply_snapshot(tx: &Transaction, snapshot: &Snapshot, late: &[Late
             add_record(tx, record.session, &record.id)?;
         }
     }
-    tx.execute("UPDATE usage_session_days_state SET complete = ?1, next = ?2 WHERE id = 1", params![snapshot.exhausted, snapshot.upto])?;
+    tx.prepare_cached("UPDATE usage_session_days_state SET complete = ?1, next = ?2 WHERE id = 1")?.execute(params![snapshot.exhausted, snapshot.upto])?;
     Ok(Applied::Done(snapshot.exhausted))
 }
 
@@ -216,7 +217,8 @@ fn add_record(tx: &Transaction, session: i64, id: &[u8]) -> Result<()> {
 /// once the sums are complete.
 pub fn build_sums_step(conn: &mut Connection, budget: i64) -> Result<bool> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let (complete, next): (i64, i64) = tx.query_row("SELECT complete, next FROM usage_session_days_state", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let (complete, next): (i64, i64) =
+        tx.prepare_cached("SELECT complete, next FROM usage_session_days_state")?.query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     if complete == 1 {
         return Ok(true);
     }

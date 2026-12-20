@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use serde_json::Map;
 use serde_json::Value;
 
@@ -327,21 +329,24 @@ fn amount_from_events(row: &rusqlite::Row<'_>) -> rusqlite::Result<AmountRow> {
     })
 }
 
-/// `ts` keeps the time index for a bounded window; an unbounded one matches every row, so
-/// `+ts` scans the table instead of paying one primary-key search per index entry.
-fn ts_expr(alias: &str, from_ts: i64, to_ts: i64) -> String {
-    if from_ts > 0 || to_ts < MAX_SAFE_INTEGER { format!("{alias}ts") } else { format!("+{alias}ts") }
+/// Whether the timestamp window is bounded: bounded windows keep the `ts` index, while unbounded
+/// ones match every row and use `+ts` to scan the table instead of paying one PK search per index entry.
+fn is_bounded_ts(from_ts: i64, to_ts: i64) -> bool {
+    from_ts > 0 || to_ts < MAX_SAFE_INTEGER
 }
 
 fn read_hourly_rows(conn: &impl ConnectionRef, query: &RollupQuery, hourly_day: &str, from_ts: i64, to_ts: i64) -> Result<Vec<HourRow>> {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT e.ts,e.provider,e.source_type,e.input,e.output,e.cache_read,e.cache_write,e.cost_usd
+             FROM events e JOIN ({BEST_SQL}) b USING(day,provider,model,rank)
+             WHERE e.ts>=? AND e.ts<? AND e.cost_source<>'{NO_USAGE_COST_SOURCE}' ORDER BY e.ts"
+        )
+    });
     let date = parse_day(hourly_day)?;
     let (lo, hi) =
         (if query.from_ms.is_none() { local_midnight_ms(date) } else { from_ts }, if query.to_ms.is_none() { next_midnight_ms(date) } else { to_ts });
-    let mut stmt = conn.prepare(&format!(
-        "SELECT e.ts,e.provider,e.source_type,e.input,e.output,e.cache_read,e.cache_write,e.cost_usd
-         FROM events e JOIN ({BEST_SQL}) b USING(day,provider,model,rank)
-         WHERE e.ts>=? AND e.ts<? AND e.cost_source<>'{NO_USAGE_COST_SOURCE}' ORDER BY e.ts"
-    ))?;
+    let mut stmt = conn.prepare_cached(&SQL)?;
     let rows = stmt.query_map(params![query.from_day, query.to_day, lo, hi], |row| {
         let provider: String = row.get(1)?;
         let unmeasuring = is_unmeasuring_provider(&provider);
@@ -365,23 +370,29 @@ fn read_hourly_rows(conn: &impl ConnectionRef, query: &RollupQuery, hourly_day: 
 /// Partial calendar days must be rebuilt from retained timestamps; cached whole-day totals
 /// would include usage outside a rolling window.
 fn read_daily_amounts(conn: &impl ConnectionRef, query: &RollupQuery, from_ts: i64, to_ts: i64) -> Result<Vec<AmountRow>> {
-    if query.from_ms.is_none() {
-        let mut stmt = conn.prepare(&format!(
+    static DAILY_SQL: LazyLock<String> = LazyLock::new(|| {
+        format!(
             "SELECT d.day,d.provider,d.model,d.kind,d.cost_source,d.conversation,d.turns,d.input,d.output,
                 d.cache_read,d.cache_write,d.cost_usd,d.duration_ms,d.imported
              FROM daily d JOIN ({BEST_SQL}) b USING(day,provider,model,rank)"
-        ))?;
+        )
+    });
+    static EVENTS_SQL: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT e.day,e.provider,e.model,e.kind,e.cost_source,e.source_type,
+                COUNT(*),SUM(e.input),SUM(e.output),SUM(e.cache_read),SUM(e.cache_write),
+                SUM(e.cost_usd),SUM(e.duration_ms),MAX(e.origin!='live')
+             FROM events e JOIN ({BEST_SQL}) b USING(day,provider,model,rank)
+             WHERE e.ts>=? AND e.ts<? AND e.cost_source<>'{NO_USAGE_COST_SOURCE}'
+             GROUP BY e.day,e.rank,e.provider,e.model,e.kind,e.cost_source,e.source_type"
+        )
+    });
+    if query.from_ms.is_none() {
+        let mut stmt = conn.prepare_cached(&DAILY_SQL)?;
         let rows = stmt.query_map(params![query.from_day, query.to_day], amount_from_daily)?;
         return Ok(rows.collect::<std::result::Result<_, _>>()?);
     }
-    let mut stmt = conn.prepare(&format!(
-        "SELECT e.day,e.provider,e.model,e.kind,e.cost_source,e.source_type,
-            COUNT(*),SUM(e.input),SUM(e.output),SUM(e.cache_read),SUM(e.cache_write),
-            SUM(e.cost_usd),SUM(e.duration_ms),MAX(e.origin!='live')
-         FROM events e JOIN ({BEST_SQL}) b USING(day,provider,model,rank)
-         WHERE e.ts>=? AND e.ts<? AND e.cost_source<>'{NO_USAGE_COST_SOURCE}'
-         GROUP BY e.day,e.rank,e.provider,e.model,e.kind,e.cost_source,e.source_type"
-    ))?;
+    let mut stmt = conn.prepare_cached(&EVENTS_SQL)?;
     let rows = stmt.query_map(params![query.from_day, query.to_day, from_ts, to_ts], amount_from_events)?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
@@ -418,46 +429,55 @@ fn fold_daily_amounts(days: &mut Days, amounts: &[AmountRow]) -> Result<()> {
 /// Premium-speed calls (the tier is on the route signature, not in the daily totals) read from
 /// the retained originals, to become a route of their own.
 fn read_premium_amounts(conn: &impl ConnectionRef, query: &RollupQuery, from_ts: i64, to_ts: i64) -> Result<Vec<(AmountRow, SpeedTier)>> {
-    let ts = ts_expr("e.", from_ts, to_ts);
+    static PREMIUM_ROUTES_SQL: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT * FROM (
+              SELECT r.id,
+                json_extract(r.signature,'$[0]') AS provider,
+                json_extract(r.signature,'$[1]') AS model,
+                json_extract(r.signature,'$[2]') AS kind,
+                json_extract(r.signature,'$[3]') AS source_type,
+                json_extract(r.signature,'$[4]') AS cost_source,
+                json_extract(r.signature,'$[7]') AS rank,
+                {tier} AS speed_tier
+              FROM usage_routes r
+              WHERE json_extract(r.signature,'$[4]')<>'{NO_USAGE_COST_SOURCE}'
+            ) WHERE speed_tier<>'standard'",
+            tier = speed_tier_sql("r.signature")
+        )
+    });
+    static ANY_SQL: LazyLock<String> = LazyLock::new(|| format!("{} LIMIT 1", *PREMIUM_ROUTES_SQL));
+    static BOUNDED_SQL: LazyLock<String> = LazyLock::new(|| build_premium_sql("e.ts"));
+    static UNBOUNDED_SQL: LazyLock<String> = LazyLock::new(|| build_premium_sql("+e.ts"));
+    fn build_premium_sql(ts: &str) -> String {
+        format!(
+            "WITH premium_routes AS MATERIALIZED ({routes}), premium AS (
+                SELECT {day} AS day,
+                    r.provider,r.model,r.kind,r.source_type,r.cost_source,r.rank,r.speed_tier,
+                    e.input,e.output,e.cache_read,e.cache_write,e.cost_usd,e.duration_ms
+                FROM usage_events e JOIN premium_routes r ON r.id=e.route
+                WHERE {ts}>=? AND {ts}<?
+            )
+            SELECT f.day,f.provider,f.model,f.kind,f.cost_source,f.source_type,
+                COUNT(*),SUM(f.input),SUM(f.output),SUM(f.cache_read),SUM(f.cache_write),
+                SUM(f.cost_usd),SUM(f.duration_ms),0,f.speed_tier
+            FROM premium f JOIN ({BEST_SQL}) b USING(day,provider,model,rank)
+            GROUP BY f.day,f.rank,f.provider,f.model,f.kind,f.cost_source,f.source_type,f.speed_tier",
+            routes = *PREMIUM_ROUTES_SQL,
+            day = day_text_sql("e"),
+        )
+    }
     // Routes are few and events many: a ledger with no premium route
     // skips the event scan, and the tier is read once per route, not per event.
-    let premium_routes = format!(
-        "SELECT * FROM (
-          SELECT r.id,
-            json_extract(r.signature,'$[0]') AS provider,
-            json_extract(r.signature,'$[1]') AS model,
-            json_extract(r.signature,'$[2]') AS kind,
-            json_extract(r.signature,'$[3]') AS source_type,
-            json_extract(r.signature,'$[4]') AS cost_source,
-            json_extract(r.signature,'$[7]') AS rank,
-            {tier} AS speed_tier
-          FROM usage_routes r
-          WHERE json_extract(r.signature,'$[4]')<>'{NO_USAGE_COST_SOURCE}'
-        ) WHERE speed_tier<>'standard'",
-        tier = speed_tier_sql("r.signature")
-    );
-    let any: Option<i64> = conn.prepare(&format!("{premium_routes} LIMIT 1"))?.query_row([], |r| r.get(0)).map(Some).or_else(|e| match e {
+    let any: Option<i64> = conn.prepare_cached(&ANY_SQL)?.query_row([], |r| r.get(0)).map(Some).or_else(|e| match e {
         rusqlite::Error::QueryReturnedNoRows => Ok(None),
         e => Err(e),
     })?;
     if any.is_none() {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare(&format!(
-        "WITH premium_routes AS MATERIALIZED ({premium_routes}), premium AS (
-            SELECT {day} AS day,
-                r.provider,r.model,r.kind,r.source_type,r.cost_source,r.rank,r.speed_tier,
-                e.input,e.output,e.cache_read,e.cache_write,e.cost_usd,e.duration_ms
-            FROM usage_events e JOIN premium_routes r ON r.id=e.route
-            WHERE {ts}>=? AND {ts}<?
-        )
-        SELECT f.day,f.provider,f.model,f.kind,f.cost_source,f.source_type,
-            COUNT(*),SUM(f.input),SUM(f.output),SUM(f.cache_read),SUM(f.cache_write),
-            SUM(f.cost_usd),SUM(f.duration_ms),0,f.speed_tier
-        FROM premium f JOIN ({BEST_SQL}) b USING(day,provider,model,rank)
-        GROUP BY f.day,f.rank,f.provider,f.model,f.kind,f.cost_source,f.source_type,f.speed_tier",
-        day = day_text_sql("e"),
-    ))?;
+    let sql = if is_bounded_ts(from_ts, to_ts) { &*BOUNDED_SQL } else { &*UNBOUNDED_SQL };
+    let mut stmt = conn.prepare_cached(sql)?;
     let rows = stmt.query_map(params![from_ts, to_ts, query.from_day, query.to_day], |row| Ok((amount_from_events(row)?, row.get(14)?)))?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
@@ -521,32 +541,37 @@ struct SessionRow {
 /// modifying them or guessing from account/pool ids. Compact integer keys are aggregated
 /// BEFORE the attribution is decoded.
 fn read_session_attribution(conn: &impl ConnectionRef, query: &RollupQuery, from_ts: i64, to_ts: i64) -> Result<Vec<SessionRow>> {
-    let ts = ts_expr("", from_ts, to_ts);
-    let mut stmt = conn.prepare(&format!(
-        "WITH grouped AS (
-            SELECT day,route,session,SUM(input) AS input,SUM(output) AS output,
-                SUM(cache_read) AS cacheRead,SUM(cache_write) AS cacheWrite
-            FROM usage_events WHERE {ts}>=? AND {ts}<?
-            GROUP BY day,route,session
-        ), attributed AS (
-            SELECT {day} AS day,
-                json_extract(r.signature,'$[0]') AS provider,
-                json_extract(r.signature,'$[1]') AS model,
-                json_extract(r.signature,'$[3]') AS source_type,
-                json_extract(r.signature,'$[6]') AS origin,
-                json_extract(r.signature,'$[7]') AS rank,
-                {tier} AS speed_tier,
-                s.value AS session_id,e.input,e.output,e.cacheRead,e.cacheWrite
-            FROM grouped e JOIN usage_routes r ON r.id=e.route
-            JOIN usage_sessions s ON s.id=e.session
-            WHERE json_extract(r.signature,'$[4]')<>'{NO_USAGE_COST_SOURCE}'
+    static BOUNDED_SQL: LazyLock<String> = LazyLock::new(|| build_session_attribution_sql("ts"));
+    static UNBOUNDED_SQL: LazyLock<String> = LazyLock::new(|| build_session_attribution_sql("+ts"));
+    fn build_session_attribution_sql(ts: &str) -> String {
+        format!(
+            "WITH grouped AS (
+                SELECT day,route,session,SUM(input) AS input,SUM(output) AS output,
+                    SUM(cache_read) AS cacheRead,SUM(cache_write) AS cacheWrite
+                FROM usage_events WHERE {ts}>=? AND {ts}<?
+                GROUP BY day,route,session
+            ), attributed AS (
+                SELECT {day} AS day,
+                    json_extract(r.signature,'$[0]') AS provider,
+                    json_extract(r.signature,'$[1]') AS model,
+                    json_extract(r.signature,'$[3]') AS source_type,
+                    json_extract(r.signature,'$[6]') AS origin,
+                    json_extract(r.signature,'$[7]') AS rank,
+                    {tier} AS speed_tier,
+                    s.value AS session_id,e.input,e.output,e.cacheRead,e.cacheWrite
+                FROM grouped e JOIN usage_routes r ON r.id=e.route
+                JOIN usage_sessions s ON s.id=e.session
+                WHERE json_extract(r.signature,'$[4]')<>'{NO_USAGE_COST_SOURCE}'
+            )
+            SELECT e.day,e.provider,e.model,e.source_type,e.origin,e.speed_tier,e.session_id,
+                e.input,e.output,e.cacheRead,e.cacheWrite
+            FROM attributed e JOIN ({BEST_SQL}) b USING(day,provider,model,rank)",
+            day = day_text_sql("e"),
+            tier = speed_tier_sql("r.signature"),
         )
-        SELECT e.day,e.provider,e.model,e.source_type,e.origin,e.speed_tier,e.session_id,
-            e.input,e.output,e.cacheRead,e.cacheWrite
-        FROM attributed e JOIN ({BEST_SQL}) b USING(day,provider,model,rank)",
-        day = day_text_sql("e"),
-        tier = speed_tier_sql("r.signature"),
-    ))?;
+    }
+    let sql = if is_bounded_ts(from_ts, to_ts) { &*BOUNDED_SQL } else { &*UNBOUNDED_SQL };
+    let mut stmt = conn.prepare_cached(sql)?;
     let rows = stmt.query_map(params![from_ts, to_ts, query.from_day, query.to_day], |row| {
         Ok(SessionRow {
             day: row.get(0)?,
@@ -597,26 +622,31 @@ fn attribute(target: &mut Bucket, session_id: &str, named: bool, tokens: f64) {
 /// Output speed: output tokens over the wall time of the requests that produced them. Only
 /// timed requests with output count, so untimed output never dilutes a route's figure.
 fn read_output_speed(conn: &impl ConnectionRef, query: &RollupQuery, from_ts: i64, to_ts: i64) -> Result<Vec<SpeedRow>> {
-    let ts = ts_expr("", from_ts, to_ts);
-    let mut stmt = conn.prepare(&format!(
-        "WITH timed AS (
-            SELECT day,route,SUM(output) AS output,SUM(duration_ms) AS duration_ms
-            FROM usage_events WHERE {ts}>=? AND {ts}<? AND duration_ms>0 AND output>0
-            GROUP BY day,route
-        ), attributed AS (
-            SELECT {day} AS day,
-                json_extract(r.signature,'$[0]') AS provider,
-                json_extract(r.signature,'$[1]') AS model,
-                json_extract(r.signature,'$[7]') AS rank,
-                {tier} AS speed_tier,
-                t.output,t.duration_ms
-            FROM timed t JOIN usage_routes r ON r.id=t.route
+    static BOUNDED_SQL: LazyLock<String> = LazyLock::new(|| build_output_speed_sql("ts"));
+    static UNBOUNDED_SQL: LazyLock<String> = LazyLock::new(|| build_output_speed_sql("+ts"));
+    fn build_output_speed_sql(ts: &str) -> String {
+        format!(
+            "WITH timed AS (
+                SELECT day,route,SUM(output) AS output,SUM(duration_ms) AS duration_ms
+                FROM usage_events WHERE {ts}>=? AND {ts}<? AND duration_ms>0 AND output>0
+                GROUP BY day,route
+            ), attributed AS (
+                SELECT {day} AS day,
+                    json_extract(r.signature,'$[0]') AS provider,
+                    json_extract(r.signature,'$[1]') AS model,
+                    json_extract(r.signature,'$[7]') AS rank,
+                    {tier} AS speed_tier,
+                    t.output,t.duration_ms
+                FROM timed t JOIN usage_routes r ON r.id=t.route
+            )
+            SELECT a.day,a.provider,a.model,a.speed_tier,a.output,a.duration_ms
+            FROM attributed a JOIN ({BEST_SQL}) b USING(day,provider,model,rank)",
+            day = day_text_sql("t"),
+            tier = speed_tier_sql("r.signature"),
         )
-        SELECT a.day,a.provider,a.model,a.speed_tier,a.output,a.duration_ms
-        FROM attributed a JOIN ({BEST_SQL}) b USING(day,provider,model,rank)",
-        day = day_text_sql("t"),
-        tier = speed_tier_sql("r.signature"),
-    ))?;
+    }
+    let sql = if is_bounded_ts(from_ts, to_ts) { &*BOUNDED_SQL } else { &*UNBOUNDED_SQL };
+    let mut stmt = conn.prepare_cached(sql)?;
     let rows = stmt.query_map(params![from_ts, to_ts, query.from_day, query.to_day], |row| {
         Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
     })?;
@@ -725,7 +755,7 @@ fn merge_legacy_bucket(target: &mut Bucket, source: &Value, kind: &str) {
 }
 
 fn merge_legacy_days(conn: &impl ConnectionRef, days: &mut Days, hourly: &mut Option<Hourly>, query: &RollupQuery) -> Result<()> {
-    let mut stmt = conn.prepare("SELECT day, document FROM legacy_days WHERE day BETWEEN ?1 AND ?2")?;
+    let mut stmt = conn.prepare_cached("SELECT day, document FROM legacy_days WHERE day BETWEEN ?1 AND ?2")?;
     let documents: Vec<(String, String)> =
         stmt.query_map(params![query.from_day, query.to_day], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?;
     let mut unallocated: Vec<Value> = Vec::new();
@@ -806,4 +836,89 @@ pub(crate) fn rollup_usage(conn: &impl ConnectionRef, query: &RollupQuery) -> Re
         })
         .collect();
     Ok(Rollup { days, hourly })
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test fixture: temporary ledger files")]
+mod tests {
+    use super::*;
+    use crate::append::{UsageRecord, append_batch};
+    use crate::db::Connection;
+    use crate::maintenance::{cached_rollup, day_fingerprints, recompute_rollup_days};
+    use crate::schema::prepare;
+    use crate::sums::build_sums_step;
+
+    fn count_cached_stmts(conn: &Connection) -> usize {
+        let mut n = 0;
+        let mut stmt = std::ptr::null_mut();
+        loop {
+            // SAFETY: `conn` is open and exclusively used on this thread; `sqlite3_next_stmt` walks its active/cached stmts.
+            stmt = unsafe { rusqlite::ffi::sqlite3_next_stmt(conn.handle(), stmt) };
+            if stmt.is_null() {
+                break;
+            }
+            n += 1;
+        }
+        n
+    }
+
+    #[test]
+    fn q11_rollup_maintenance_and_sums_cache_prepared_statements() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = Connection::open(dir.path().join("ledger.sqlite")).unwrap();
+        conn.set_prepared_statement_cache_capacity(64);
+        prepare(&mut conn).unwrap();
+
+        let rec = |n: u64, day: &str, ts: i64, speed_tier: Option<&str>| -> UsageRecord {
+            let mut v = serde_json::json!({
+                "id": format!("{n:064x}"), "ts": ts, "day": day, "provider": "p", "model": "m",
+                "kind": "api", "sessionId": format!("s{}", n % 3), "sourceType": "user",
+                "input": 100, "output": 50, "cacheRead": 10, "cacheWrite": 5,
+                "costUsd": 0.02, "costSource": "catalog", "origin": "live", "durationMs": 200
+            });
+            if let Some(tier) = speed_tier {
+                v["speedTier"] = serde_json::json!(tier);
+            }
+            serde_json::from_value(v).unwrap()
+        };
+
+        let ts_day1 = crate::time::local_midnight_ms(parse_day("2026-01-10").unwrap()) + 3_600_000;
+        let ts_day2 = crate::time::local_midnight_ms(parse_day("2026-01-11").unwrap()) + 3_600_000;
+        let rows = vec![rec(1, "2026-01-10", ts_day1, None), rec(2, "2026-01-10", ts_day1 + 1_000, Some("fast")), rec(3, "2026-01-11", ts_day2, None)];
+        append_batch(&mut conn, &rows).unwrap();
+        conn.execute("INSERT INTO legacy_days(day, document) VALUES ('2026-01-09', '{\"turns\":1,\"output\":5,\"models\":{}}')", []).unwrap();
+        conn.execute_batch("DELETE FROM usage_session_days; UPDATE usage_session_days_state SET complete=0,next=0").unwrap();
+
+        let now_ms = ts_day2 + 86_400_000;
+        let queries = [
+            RollupQuery { from_day: FIRST_DAY.into(), to_day: LAST_DAY.into(), from_ms: None, to_ms: None, hourly_day: Some("2026-01-10".into()) },
+            RollupQuery { from_day: "2026-01-10".into(), to_day: "2026-01-11".into(), from_ms: Some(ts_day1), to_ms: Some(ts_day2), hourly_day: None },
+        ];
+
+        // First pass warms the statement cache across rollup, maintenance, and sums.
+        let r0_a = rollup_usage(&conn, &queries[0]).unwrap();
+        let r1_a = rollup_usage(&conn, &queries[1]).unwrap();
+        let fp_a = day_fingerprints(&conn, FIRST_DAY, LAST_DAY).unwrap();
+        let recompute_a = recompute_rollup_days(&mut conn, now_ms).unwrap();
+        assert_eq!(recompute_a.recomputed, 3);
+        let cached_a = cached_rollup(&conn, &queries[0], now_ms).unwrap();
+        while !build_sums_step(&mut conn, 1).unwrap() {}
+        let stmts_after_first = count_cached_stmts(&conn);
+        assert!(stmts_after_first >= 15, "expected rollup+maintenance+sums statements cached, got {stmts_after_first}");
+
+        // Second pass hits cache with exact parity and zero newly allocated cached statements.
+        let r0_b = rollup_usage(&conn, &queries[0]).unwrap();
+        let r1_b = rollup_usage(&conn, &queries[1]).unwrap();
+        let fp_b = day_fingerprints(&conn, FIRST_DAY, LAST_DAY).unwrap();
+        let recompute_b = recompute_rollup_days(&mut conn, now_ms).unwrap();
+        assert_eq!(recompute_b.recomputed, 0);
+        let cached_b = cached_rollup(&conn, &queries[0], now_ms).unwrap();
+        let stmts_after_second = count_cached_stmts(&conn);
+
+        assert_eq!(r0_a, r0_b);
+        assert_eq!(r1_a, r1_b);
+        assert_eq!(fp_a, fp_b);
+        assert_eq!(cached_a, cached_b);
+        assert_eq!(stmts_after_first, stmts_after_second, "repeated calls must reuse cached statements without leaks");
+    }
 }

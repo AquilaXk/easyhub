@@ -22,13 +22,13 @@ pub const RECOMPUTE_STEP_DAYS: usize = 8;
 
 /// Every day with any stored rollup input, with its revision fingerprint.
 pub fn day_fingerprints(conn: &impl ConnectionRef, from_day: &str, to_day: &str) -> Result<BTreeMap<String, String>> {
-    let global: i64 = conn.query_row("SELECT COALESCE((SELECT rev FROM day_revisions WHERE day=''),0)", [], |r| r.get(0))?;
+    let global: i64 = conn.prepare_cached("SELECT COALESCE((SELECT rev FROM day_revisions WHERE day=''),0)")?.query_row([], |r| r.get(0))?;
     let revisions: BTreeMap<String, i64> = conn
-        .prepare("SELECT day,rev FROM day_revisions WHERE day<>'' AND day BETWEEN ?1 AND ?2")?
+        .prepare_cached("SELECT day,rev FROM day_revisions WHERE day<>'' AND day BETWEEN ?1 AND ?2")?
         .query_map(params![from_day, to_day], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<std::result::Result<_, _>>()?;
     let days: Vec<String> = conn
-        .prepare(
+        .prepare_cached(
             "SELECT day FROM daily WHERE day BETWEEN ?1 AND ?2 UNION SELECT day FROM day_sessions WHERE day BETWEEN ?1 AND ?2
              UNION SELECT day FROM legacy_days WHERE day BETWEEN ?1 AND ?2",
         )?
@@ -44,7 +44,7 @@ pub fn day_fingerprints(conn: &impl ConnectionRef, from_day: &str, to_day: &str)
 }
 
 fn has_legacy_day(conn: &impl ConnectionRef, day: &str) -> Result<bool> {
-    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM legacy_days WHERE day=?1)", [day], |r| r.get(0))?)
+    Ok(conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM legacy_days WHERE day=?1)")?.query_row([day], |r| r.get(0))?)
 }
 
 fn day_value(conn: &impl ConnectionRef, day: &str) -> Result<Value> {
@@ -67,17 +67,15 @@ pub fn recompute_rollup_days(conn: &mut Connection, now_ms: i64) -> Result<Recom
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let fingerprints = day_fingerprints(&tx, FIRST_DAY, LAST_DAY)?;
     let cached: BTreeMap<String, String> =
-        tx.prepare("SELECT day,fingerprint FROM rollup_days")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?;
+        tx.prepare_cached("SELECT day,fingerprint FROM rollup_days")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?;
     for day in cached.keys().filter(|d| !fingerprints.contains_key(*d)) {
-        tx.execute("DELETE FROM rollup_days WHERE day=?1", [day])?;
+        tx.prepare_cached("DELETE FROM rollup_days WHERE day=?1")?.execute([day])?;
     }
     let stale: Vec<&String> = fingerprints.iter().filter(|(day, fp)| **day < today && cached.get(*day) != Some(*fp)).map(|(day, _)| day).collect();
     for day in stale.iter().take(RECOMPUTE_STEP_DAYS) {
         let value = day_value(&tx, day)?;
-        tx.execute(
-            "INSERT INTO rollup_days VALUES (?1,?2,?3) ON CONFLICT(day) DO UPDATE SET fingerprint=excluded.fingerprint,value=excluded.value",
-            params![day, fingerprints[*day], value.to_string()],
-        )?;
+        tx.prepare_cached("INSERT INTO rollup_days VALUES (?1,?2,?3) ON CONFLICT(day) DO UPDATE SET fingerprint=excluded.fingerprint,value=excluded.value")?
+            .execute(params![day, fingerprints[*day], value.to_string()])?;
     }
     let recomputed = stale.len().min(RECOMPUTE_STEP_DAYS);
     let remaining = stale.len() - recomputed;
@@ -92,7 +90,7 @@ pub(crate) fn cached_rollup(conn: &Connection, query: &RollupQuery, now_ms: i64)
     let today = day_key(now_ms);
     let fingerprints = day_fingerprints(conn, &query.from_day, &query.to_day)?;
     let mut cached: BTreeMap<String, (String, String)> = BTreeMap::new();
-    let mut stmt = conn.prepare("SELECT day,fingerprint,value FROM rollup_days WHERE day BETWEEN ?1 AND ?2")?;
+    let mut stmt = conn.prepare_cached("SELECT day,fingerprint,value FROM rollup_days WHERE day BETWEEN ?1 AND ?2")?;
     for row in stmt.query_map(params![query.from_day, query.to_day], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
         let (day, fp, value): (String, String, String) = row?;
         cached.insert(day, (fp, value));

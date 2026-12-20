@@ -451,7 +451,9 @@ impl UsageWriter {
         build_budget: i64,
     ) -> Result<Arc<Self>> {
         let mut conn = Connection::open(path)?;
-        conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL")?;
+        conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY")?;
+        // WHY: Ledger writer caches statements across append, maintenance, rollup recompute, and sums builds.
+        conn.set_prepared_statement_cache_capacity(64);
         prepare(&mut conn)?;
         bound_log(&conn)?;
         let (commands, receiver) = mpsc::sync_channel(QUEUE);
