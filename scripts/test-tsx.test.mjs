@@ -3,19 +3,46 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { accessSync, constants, lstatSync, statSync } from 'node:fs';
 import { chmod, copyFile, cp, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const loaderUrl = new URL('./test-tsx.mjs', import.meta.url).href;
 // The cache is per installed tsx version, so an upgrade never reuses an older transpile.
 const { version: tsxVersion } = createRequire(import.meta.url)('tsx/package.json');
-const cacheRoot = process.env.EASYHUB_TEST_TSX_CACHE_DIR
-  ? join(resolve(process.env.EASYHUB_TEST_TSX_CACHE_DIR), `tsx-${tsxVersion}`)
-  : fileURLToPath(new URL(`../node_modules/.cache/easyhub-tests/tsx-${tsxVersion}`, import.meta.url));
+const defaultCacheRoot = fileURLToPath(
+  new URL(`../node_modules/.cache/easyhub-tests/tsx-${tsxVersion}`, import.meta.url)
+);
+const envCacheDir = process.env.EASYHUB_TEST_TSX_CACHE_DIR?.trim();
+const resolvedEnvCacheDir = envCacheDir ? resolve(envCacheDir) : undefined;
+const cacheRoot = resolvedEnvCacheDir ? join(resolvedEnvCacheDir, `tsx-${tsxVersion}`) : defaultCacheRoot;
+
+function canWriteDir(dir) {
+  let current = dir;
+  while (true) {
+    try {
+      if (!statSync(current).isDirectory()) return false;
+      accessSync(current, constants.W_OK);
+      return true;
+    } catch (error) {
+      if (error && typeof error === 'object' && error.code === 'ENOENT') {
+        try {
+          lstatSync(current);
+          return false;
+        } catch {}
+        const parent = dirname(current);
+        if (parent === current) return false;
+        current = parent;
+        continue;
+      }
+      return false;
+    }
+  }
+}
 
 // Records the temp variables at the moment the loader asks for tsx.
 const observer = `
@@ -65,12 +92,22 @@ async function runProbe(t, { withTmpdir, cacheOverride }) {
   t.after(() => rm(scratch, { recursive: true, force: true }));
   const token = `cache-probe-${randomUUID()}`;
   await writeFile(join(scratch, 'observer.mjs'), observer);
-  const selectedCache = cacheOverride?.trim() ? join(resolve(cacheOverride.trim()), `tsx-${tsxVersion}`) : cacheRoot;
+  const env = { ...process.env, TEMP: scratch, TMP: scratch, TMPDIR: scratch };
+  let selectedCache;
+  if (cacheOverride !== undefined) {
+    env.EASYHUB_TEST_TSX_CACHE_DIR = cacheOverride;
+    const trimmedOverride = cacheOverride.trim();
+    if (trimmedOverride) {
+      selectedCache = join(resolve(scratch, trimmedOverride), `tsx-${tsxVersion}`);
+    } else {
+      selectedCache = canWriteDir(defaultCacheRoot) ? defaultCacheRoot : scratch;
+    }
+  } else {
+    if (resolvedEnvCacheDir) env.EASYHUB_TEST_TSX_CACHE_DIR = resolvedEnvCacheDir;
+    selectedCache = cacheRoot;
+  }
   await writeFile(join(scratch, 'probe.mjs'), probe(token, selectedCache));
   await writeFile(join(scratch, 'typed.ts'), `export const value: string = ${JSON.stringify(token)};\n`);
-  const env = { ...process.env, TEMP: scratch, TMP: scratch, TMPDIR: scratch };
-  if (cacheOverride !== undefined) env.EASYHUB_TEST_TSX_CACHE_DIR = cacheOverride;
-  else delete env.EASYHUB_TEST_TSX_CACHE_DIR;
   if (!withTmpdir) delete env.TMPDIR;
   delete env.NODE_TEST_CONTEXT;
   delete env.TSX_DISABLE_CACHE;
@@ -81,7 +118,7 @@ async function runProbe(t, { withTmpdir, cacheOverride }) {
   );
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr);
-  return { scratch, token, report: JSON.parse(result.stdout.trim().split('\n').at(-1)) };
+  return { scratch, selectedCache, token, report: JSON.parse(result.stdout.trim().split('\n').at(-1)) };
 }
 
 test('root tsx loads with its cache in the persistent folder, and tests see the run temp directory again', async (t) => {
@@ -131,8 +168,8 @@ test('a checkout without node_modules reports an actionable setup hint instead o
 });
 
 test('a whitespace-only EASYHUB_TEST_TSX_CACHE_DIR is ignored instead of creating a blank folder', async (t) => {
-  const { scratch, token, report } = await runProbe(t, { withTmpdir: true, cacheOverride: '   ' });
-  assert.deepEqual(report.whileTsxLoads, { TEMP: cacheRoot, TMP: cacheRoot, TMPDIR: cacheRoot });
+  const { scratch, selectedCache, token, report } = await runProbe(t, { withTmpdir: true, cacheOverride: '   ' });
+  assert.deepEqual(report.whileTsxLoads, { TEMP: selectedCache, TMP: selectedCache, TMPDIR: selectedCache });
   assert.equal(report.value, token);
   assert.equal(report.cached, true);
   assert.equal((await readdir(scratch)).includes('   '), false);
