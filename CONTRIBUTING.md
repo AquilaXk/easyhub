@@ -45,24 +45,35 @@ release coverage rules.
 2. **Install multi-package dependencies.**
    ```sh
    npm run setup
+   # Opt-in fast git worktree bootstrap (links matching node_modules + copies fresh libeasyhub_main_native):
+   node scripts/worktree-setup.mjs --link
    # Optional: documentation site dependencies
    cd docs-site && bun install --frozen-lockfile
    ```
-   `npm run setup` runs `npm ci` in the root package, `apps/desktop`,
+   `npm run setup` runs `scripts/worktree-setup.mjs`, which invokes
+   `npm ci --prefer-offline --no-audit --no-fund` in parallel with
+   `ONNXRUNTIME_NODE_INSTALL=skip` across the root package, `apps/desktop`,
    `packages/protocol-client`, `apps/mobile`, and `apps/relay`.
 3. **Run TypeScript, lint, and formatting checks.**
    ```sh
    npm run typecheck:packages     # protocol-client, protocol, workflows
    npm run typecheck              # packages + apps/desktop + apps/mobile
-   npm run lint                   # Biome lint
-   npm run format:check           # Biome format verification
+   npm run lint:changed           # Biome lint + format on changed files (matches CI)
+   npm run lint                   # Biome lint (full repo)
+   npm run format:check           # Biome format verification (full repo)
    ```
 4. **Run Rust checks and nextest profiles (when touching `native/`).**
    ```sh
-   cargo fmt --check --manifest-path native/core/Cargo.toml
-   cargo clippy --locked --workspace --all-targets --manifest-path native/core/Cargo.toml -- -D warnings
+   npm run check:rustfmt          # cargo fmt --all -- --check across all 8 native/*/Cargo.lock workspaces + scripts/rust-core/tree-helper
+   npm run lint:rust              # CI-parity core-lint (scripts/ci/clippy-dispatch.rs + scripts/ci/clippy-graph.mjs)
    cargo nextest run --profile agent --manifest-path native/core/Cargo.toml
    ```
+   `npm run check:rustfmt` covers `--all`, the 7 standalone `native/easyhub-*`
+   crates, and `scripts/rust-core/tree-helper` (matching `release-gate.yml`).
+   `npm run lint:rust` mirrors CI's `core-lint` pass (`clippy-driver` on
+   `easyhub-app-server-daemon` and its workspace dependency libraries/build
+   scripts, plain `rustc` on the remaining targets; bare
+   `cargo clippy --workspace --all-targets -- -D warnings` differs from CI).
    Nextest profiles in `native/core/.config/nextest.toml`:
    - `agent`: fast local workspace suite (skips heavy migration crash matrices).
    - `default`: all non-ignored workspace tests.

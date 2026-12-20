@@ -54,10 +54,16 @@ the lane discovers (one shard per 250 files, at most three; one today).
 
 ## Local gate
 
-`npm run gate:local` runs the desktop build/e2e leg, then shares one
-test-worker budget across the four lanes: up to six workers interactively,
-`EASYHUB_TEST_CONCURRENCY` sets the total. All lanes run, including after one
-fails.
+`npm run gate:local` verifies installed dependencies and runs up-front
+pre-checks (`scripts/check-changelog-locales.mjs`,
+`scripts/check-machine-paths.mjs`, and `apps/desktop`'s
+`build-test-native.mjs`), then schedules the four sharded test lanes
+(`runtime`, `runtime-slow`, `desktop-tests-fast`, `desktop-tests-slow`), the
+desktop build (`npm run build --prefix apps/desktop`), and
+`npm run typecheck:packages` in one shared below-normal-priority worker pool:
+half the logical cores, capped at `DEFAULT_MAX_WORKERS = 8`
+(`EASYHUB_TEST_CONCURRENCY` or `--test-concurrency=<workers>` sets the total).
+All units run, including after one fails.
 
 ## The Rust core's committed suite
 

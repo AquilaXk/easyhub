@@ -59,19 +59,56 @@ for how they work with prompt management and compaction.
 
 ## Development
 
-```bash
-npm install
+Requirements:
 
-npm test                       # discovered fast-lane tests
-npm test -- src/runtime/office  # narrow to one path
-npm run test:slow              # *.slow.test.mjs
+- Node.js `^22.19.0 || >=24.0.0` (declared in every package's `engines.node`)
+- Rust toolchain pinned in `rust-toolchain.toml` (`1.99.1`, with `clippy` and `rustfmt`) and `cargo-nextest` (`cargo install cargo-nextest`; CI uses `0.9.151`)
+- Bun (`1.4.4`) when working on `docs-site/`
+
+Install all npm package dependencies from the repository root:
+
+```bash
+npm run setup                  # parallel npm ci (via scripts/worktree-setup.mjs) across root, apps/desktop, packages/protocol-client, apps/mobile, apps/relay
+# Opt-in fast git worktree bootstrap (links matching node_modules + copies fresh libeasyhub_main_native):
+node scripts/worktree-setup.mjs --link
+# For the documentation site (managed with Bun):
+cd docs-site && bun install --frozen-lockfile
 ```
 
-For desktop development, install the root dependencies above, then:
+`npm run setup` runs `scripts/worktree-setup.mjs`, which invokes
+`npm ci --prefer-offline --no-audit --no-fund` in parallel with
+`ONNXRUNTIME_NODE_INSTALL=skip` (unless `ONNXRUNTIME_NODE_INSTALL` is already
+set). In a secondary git worktree, passing `--link` (auto-detects the primary
+checkout via `git worktree list`) or `--link-from <base-checkout>` links
+`node_modules` for each package whose `package-lock.json` hash matches, falls
+back to parallel `npm ci` when a lockfile differs, and copies a fresh
+`libeasyhub_main_native` release library when its Rust source hashes match.
+
+Common root developer commands:
+
+```bash
+npm test                        # discovered root fast-lane tests
+npm test -- --changed           # fast-lane tests reached by local edits
+npm test -- src/runtime/office  # narrow to one path
+npm run test:slow               # *.slow.test.mjs
+npm run test:relay              # apps/relay test suite
+npm run test:mobile             # apps/mobile shell typecheck, unit tests, native config check
+npm run docs:check              # docs-site astro check, unit tests, build, and link verification
+npm run typecheck               # packages, apps/desktop, and apps/mobile TypeScript checks
+npm run typecheck:packages      # packages/protocol-client, packages/protocol, packages/workflows
+npm run lint                    # Biome lint check (full repo)
+npm run lint:changed            # Biome lint + format check on changed files (matches CI)
+npm run format:check            # Biome formatting check (full repo)
+npm run format                  # Biome format in place
+npm run check:rustfmt           # CI-parity cargo fmt --all -- --check across all 9 Rust workspaces
+npm run lint:rust               # CI-parity core-lint (clippy-dispatch.rs + clippy-graph.mjs)
+npm run gate:local              # local pre-push check mirroring release-gate Node/desktop lanes
+```
+
+For desktop development, run `npm run setup` above, then:
 
 ```bash
 cd apps/desktop
-npm install
 npm run dev
 ```
 
@@ -88,20 +125,118 @@ occupied, reuse the running dev app or choose another port with
 On Windows, `npm run e2e:direct` and `npm run e2e:direct:source` also use isolated
 profiles and port `9342` (override with `-- -Port 9343`).
 
-Both packages discover `*.test.mjs` and `*-test.mjs` under their `src/` and
-`scripts/` directories. Fast, slow, and live tests run in separate lanes;
-live checks need their corresponding built artifacts or services. See
+Both root and `apps/desktop` discover `*.test.mjs` and `*-test.mjs` under their
+`src/` and `scripts/` directories. Fast, slow, and live tests run in separate
+lanes; live checks need their corresponding built artifacts or services. See
 [testing practices](/reference/testing/) for details.
+
+### Local Rust edit-compile-debug workflow
+
+`native/core/Cargo.toml` sets `[profile.dev]` to `debug = false` and
+`incremental = false` so parallel CI and shared-machine builds stay within disk
+budgets and link quickly. During local Rust iteration you can opt into
+incremental builds and line-table backtraces without editing tracked manifests
+or inflating CI artifacts:
+
+```bash
+# POSIX (bash/zsh) — per command or exported in your shell
+export CARGO_PROFILE_DEV_INCREMENTAL=true
+export CARGO_PROFILE_DEV_DEBUG=line-tables-only
+
+cargo nextest run --manifest-path native/core/Cargo.toml --profile agent -p <crate>
+```
+
+```powershell
+# PowerShell
+$env:CARGO_PROFILE_DEV_INCREMENTAL = "true"
+$env:CARGO_PROFILE_DEV_DEBUG = "line-tables-only"
+cargo nextest run --manifest-path native/core/Cargo.toml --profile agent -p <crate>
+```
+
+To keep those defaults across local Cargo invocations without touching the
+repository, add them to your user-level `~/.cargo/config.toml` (do not modify
+the tracked `native/core/.cargo/config.toml` or commit a root
+`.cargo/config.toml`):
+
+```toml
+[profile.dev]
+incremental = true
+debug = "line-tables-only"
+```
+
+When working across multiple git worktrees, point `CARGO_TARGET_DIR` at one
+shared directory outside any checkout so worktrees reuse compiled third-party
+dependencies instead of duplicating `target/` per worktree (Cargo coordinates
+concurrent access with its build lock):
+
+```bash
+# POSIX (bash/zsh)
+export CARGO_TARGET_DIR="$HOME/.cache/easyhub-cargo-target"
+```
+
+```powershell
+# PowerShell
+$env:CARGO_TARGET_DIR = "$env:LOCALAPPDATA\easyhub-cargo-target"
+```
+
+`apps/desktop/scripts/build-test-native.mjs` honors `CARGO_TARGET_DIR`
+automatically, and `scripts/worktree-setup.mjs --link` skips copying
+`libeasyhub_main_native` when `CARGO_TARGET_DIR` is already shared.
+
+Full Rust workspace lint, format, and test commands (matching CI):
+
+```bash
+npm run check:rustfmt                                                   # cargo fmt --all -- --check across all 8 native/*/Cargo.lock workspaces + scripts/rust-core/tree-helper
+npm run lint:rust                                                       # CI-parity core-lint (scripts/ci/clippy-dispatch.rs + scripts/ci/clippy-graph.mjs)
+cargo nextest run --profile agent --manifest-path native/core/Cargo.toml   # fast local default (skips heavy migration matrices)
+cargo nextest run --profile ci --manifest-path native/core/Cargo.toml      # full CI profile (no retries)
+```
+
+Use `npm run check:rustfmt` and `npm run lint:rust` rather than bare
+`cargo fmt --check` or `cargo clippy --workspace --all-targets -- -D warnings`:
+`check:rustfmt` includes `--all`, the 7 standalone `native/easyhub-*` crates,
+and `scripts/rust-core/tree-helper`, while `lint:rust` reproduces CI's
+`core-lint` pass (`clippy-driver` on `easyhub-app-server-daemon` and its
+workspace dependency libraries/build scripts, plain `rustc` on the remaining
+targets). Pass `-- --write` to `npm run check:rustfmt` to format all 9 Rust
+workspaces in place, or forward Cargo flags (such as `-- -j 4`) to
+`npm run lint:rust`.
+
+### Platform-specific scripts
+
+- **VPS / fast remote deploy (`npm run deploy:vps`, `npm run deploy:fast`):**
+  Both wrap `scripts/deploy-remote.ps1` via `scripts/run-pwsh.mjs --windows-only`
+  and run on Windows only with PowerShell 7 (`pwsh`) on `PATH` (the script uses
+  Windows paths, `pwsh.exe`, and `apps/desktop/scripts/dev-update-windows.ps1`).
+  On macOS, update a local desktop build with
+  `npm run update:dev:mac --prefix apps/desktop` (`update:dev:mac:plan` for a
+  dry run).
+- **Windows desktop scripts (`npm run deploy:local`, `apps/desktop`):**
+  Root `deploy:local` and `apps/desktop` scripts `e2e:direct`,
+  `e2e:direct:source`, `update:dev*` (non-mac variants), and `acceptance:win`
+  route through `scripts/run-pwsh.mjs --windows-only`. On macOS and Linux they
+  fail closed with an actionable platform message (pointing to
+  `npm run update:dev:mac --prefix apps/desktop` for update commands) rather
+  than failing with `powershell: command not found`.
+- **Android APK builds (`apps/mobile`):** `npm run apk:debug --prefix apps/mobile`
+  and `npm run apk:release --prefix apps/mobile` run through
+  `apps/mobile/scripts/run-gradlew.mjs`, which launches `.\gradlew.bat` on
+  Windows and `./gradlew` (or `sh ./gradlew`) on macOS and Linux.
 
 Main directories:
 
 ```text
-src/            skills, workflows, agents, rules, and the extension host
-apps/desktop/   desktop app
-apps/relay/     remote web app and relay
-native/         Rust core (`native/core`), search, graph, patch, and support binaries
-scripts/        tests, diagnostics, benchmarks, and build scripts
-benchmarks/     reproducible benchmark harnesses, results, and raw artifacts
+src/                 skills, workflows, agents, rules, and the extension host
+bin/                 published `easyhub` and `easyhub-runtime` CLI launchers
+packages/            shared TypeScript packages (`protocol`, `protocol-client`, `workflows`)
+apps/desktop/        Electron desktop app (main, preload, React renderer)
+apps/mobile/         Capacitor mobile shell (iOS + Android)
+apps/relay/          remote web app and relay server
+apps/easyhubd-npm/   npm platform launcher package for `easyhubd`
+docs-site/           Astro Starlight documentation site (Bun)
+native/              Rust core workspace (`native/core`) and standalone native crates
+scripts/             tests, diagnostics, benchmarks, CI wiring, and build scripts
+benchmarks/          reproducible benchmark harnesses, results, and raw artifacts
 ```
 
 ## macOS signing and notarization

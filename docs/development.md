@@ -66,10 +66,21 @@ Requirements:
 Install all npm package dependencies from the repository root:
 
 ```bash
-npm run setup                  # npm ci in root, apps/desktop, packages/protocol-client, apps/mobile, apps/relay
+npm run setup                  # parallel npm ci (via scripts/worktree-setup.mjs) across root, apps/desktop, packages/protocol-client, apps/mobile, apps/relay
+# Opt-in fast git worktree bootstrap (links matching node_modules + copies fresh libeasyhub_main_native):
+node scripts/worktree-setup.mjs --link
 # For the documentation site (managed with Bun):
 cd docs-site && bun install --frozen-lockfile
 ```
+
+`npm run setup` runs `scripts/worktree-setup.mjs`, which invokes
+`npm ci --prefer-offline --no-audit --no-fund` in parallel with
+`ONNXRUNTIME_NODE_INSTALL=skip` (unless `ONNXRUNTIME_NODE_INSTALL` is already
+set). In a secondary git worktree, passing `--link` (auto-detects the primary
+checkout via `git worktree list`) or `--link-from <base-checkout>` links
+`node_modules` for each package whose `package-lock.json` hash matches, falls
+back to parallel `npm ci` when a lockfile differs, and copies a fresh
+`libeasyhub_main_native` release library when its Rust source hashes match.
 
 Common root developer commands:
 
@@ -83,9 +94,12 @@ npm run test:mobile             # apps/mobile shell typecheck, unit tests, nativ
 npm run docs:check              # docs-site astro check, unit tests, build, and link verification
 npm run typecheck               # packages, apps/desktop, and apps/mobile TypeScript checks
 npm run typecheck:packages      # packages/protocol-client, packages/protocol, packages/workflows
-npm run lint                    # Biome lint check
-npm run format:check            # Biome formatting check
+npm run lint                    # Biome lint check (full repo)
+npm run lint:changed            # Biome lint + format check on changed files (matches CI)
+npm run format:check            # Biome formatting check (full repo)
 npm run format                  # Biome format in place
+npm run check:rustfmt           # CI-parity cargo fmt --all -- --check across all 9 Rust workspaces
+npm run lint:rust               # CI-parity core-lint (clippy-dispatch.rs + clippy-graph.mjs)
 npm run gate:local              # local pre-push check mirroring release-gate Node/desktop lanes
 ```
 
@@ -148,14 +162,43 @@ incremental = true
 debug = "line-tables-only"
 ```
 
-Full Rust workspace lint and test commands:
+When working across multiple git worktrees, point `CARGO_TARGET_DIR` at one
+shared directory outside any checkout so worktrees reuse compiled third-party
+dependencies instead of duplicating `target/` per worktree (Cargo coordinates
+concurrent access with its build lock):
 
 ```bash
-cargo fmt --check --manifest-path native/core/Cargo.toml
-cargo clippy --locked --workspace --all-targets --manifest-path native/core/Cargo.toml -- -D warnings
+# POSIX (bash/zsh)
+export CARGO_TARGET_DIR="$HOME/.cache/easyhub-cargo-target"
+```
+
+```powershell
+# PowerShell
+$env:CARGO_TARGET_DIR = "$env:LOCALAPPDATA\easyhub-cargo-target"
+```
+
+`apps/desktop/scripts/build-test-native.mjs` honors `CARGO_TARGET_DIR`
+automatically, and `scripts/worktree-setup.mjs --link` skips copying
+`libeasyhub_main_native` when `CARGO_TARGET_DIR` is already shared.
+
+Full Rust workspace lint, format, and test commands (matching CI):
+
+```bash
+npm run check:rustfmt                                                   # cargo fmt --all -- --check across all 8 native/*/Cargo.lock workspaces + scripts/rust-core/tree-helper
+npm run lint:rust                                                       # CI-parity core-lint (scripts/ci/clippy-dispatch.rs + scripts/ci/clippy-graph.mjs)
 cargo nextest run --profile agent --manifest-path native/core/Cargo.toml   # fast local default (skips heavy migration matrices)
 cargo nextest run --profile ci --manifest-path native/core/Cargo.toml      # full CI profile (no retries)
 ```
+
+Use `npm run check:rustfmt` and `npm run lint:rust` rather than bare
+`cargo fmt --check` or `cargo clippy --workspace --all-targets -- -D warnings`:
+`check:rustfmt` includes `--all`, the 7 standalone `native/easyhub-*` crates,
+and `scripts/rust-core/tree-helper`, while `lint:rust` reproduces CI's
+`core-lint` pass (`clippy-driver` on `easyhub-app-server-daemon` and its
+workspace dependency libraries/build scripts, plain `rustc` on the remaining
+targets). Pass `-- --write` to `npm run check:rustfmt` to format all 9 Rust
+workspaces in place, or forward Cargo flags (such as `-- -j 4`) to
+`npm run lint:rust`.
 
 ### Platform-specific scripts
 
@@ -167,10 +210,12 @@ cargo nextest run --profile ci --manifest-path native/core/Cargo.toml      # ful
   `npm run update:dev:mac --prefix apps/desktop` (`update:dev:mac:plan` for a
   dry run).
 - **Windows desktop scripts (`npm run deploy:local`, `apps/desktop`):**
-  Root `deploy:local` (which delegates to `apps/desktop` `update:dev:fast`),
-  `e2e:direct`, `e2e:direct:source`, `update:dev*` (non-mac variants), and
-  `acceptance:win` invoke Windows PowerShell (`powershell`) and run on Windows
-  only.
+  Root `deploy:local` and `apps/desktop` scripts `e2e:direct`,
+  `e2e:direct:source`, `update:dev*` (non-mac variants), and `acceptance:win`
+  route through `scripts/run-pwsh.mjs --windows-only`. On macOS and Linux they
+  fail closed with an actionable platform message (pointing to
+  `npm run update:dev:mac --prefix apps/desktop` for update commands) rather
+  than failing with `powershell: command not found`.
 - **Android APK builds (`apps/mobile`):** `npm run apk:debug --prefix apps/mobile`
   and `npm run apk:release --prefix apps/mobile` run through
   `apps/mobile/scripts/run-gradlew.mjs`, which launches `.\gradlew.bat` on
