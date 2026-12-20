@@ -301,7 +301,7 @@ pub(crate) const TURNLESS_RUN_END_SQL: &str = "SELECT ordinal FROM history
 /// ([`read_count::take_steps`](crate::read_count::take_steps)): what a read costs its index, whichever statements serve
 /// it, as the connection itself reports them.
 #[cfg(any(test, feature = "test-support"))]
-pub(super) fn counted<T>(c: &Connection, lineage: &[LineageLevel], read: impl FnOnce(&Connection) -> T) -> T {
+pub(crate) fn counted<T>(c: &Connection, lineage: &[LineageLevel], read: impl FnOnce(&Connection) -> T) -> T {
     use std::sync::atomic::AtomicU64;
     use std::sync::atomic::Ordering::Relaxed;
 
@@ -330,7 +330,7 @@ pub(super) fn counted<T>(c: &Connection, lineage: &[LineageLevel], read: impl Fn
 }
 
 #[cfg(not(any(test, feature = "test-support")))]
-pub(super) fn counted<T>(c: &Connection, _lineage: &[LineageLevel], read: impl FnOnce(&Connection) -> T) -> T {
+pub(crate) fn counted<T>(c: &Connection, _lineage: &[LineageLevel], read: impl FnOnce(&Connection) -> T) -> T {
     read(c)
 }
 

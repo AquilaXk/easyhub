@@ -902,28 +902,9 @@ impl SqliteStore {
         if self.archive_owed() {
             self.project_archive(Vec::new()).await?;
         }
-        let (sql, arg, limit) = search_statement(query, limit);
+        let query = query.to_owned();
         // A page of matches over every session: it waits for each one owed its rows, and a failed one fails it.
-        self.read(Need::All, move |c| {
-            let mut stmt = c.prepare_cached(&sql)?;
-            let rows = stmt
-                .query_map(
-                    params![
-                        arg,
-                        limit as i64,
-                        after.as_ref().map(|a| a.archived),
-                        after.as_ref().map(|a| a.activity),
-                        after.as_ref().map(|a| a.id_key.clone())
-                    ],
-                    |r| {
-                        let summary: String = r.get(0)?;
-                        Ok(if r.get::<_, bool>(1)? { withheld::blank_summary(&summary) } else { summary })
-                    },
-                )?
-                .collect::<Result<_, _>>()?;
-            Ok(rows)
-        })
-        .await
+        self.read(Need::All, move |c| search_on(c, &query, limit, after.as_ref())).await
     }
 }
 impl SqliteStore {

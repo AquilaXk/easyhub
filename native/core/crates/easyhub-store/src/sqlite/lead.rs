@@ -152,9 +152,28 @@ pub(super) fn withhold(withheld: bool, row: &mut Map<String, Value>) {
 /// Rows read from the table per round trip while looking for lead-visible ones.
 const SCAN_BATCH: usize = 256;
 
-const SCAN_SQL: &str = "SELECT summary, activity, id, archived, EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = sessions.id) FROM sessions
-     WHERE deleted = 0 AND (?1 IS NULL OR activity < ?1 OR (activity = ?1 AND id > ?2))
+/// First batch of `lead_page` (no cursor): walks `sessions_recent(deleted, activity DESC, id)` from the newest row.
+pub(crate) const SCAN_FIRST_SQL: &str =
+    "SELECT summary, activity, id, archived, EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = sessions.id) FROM sessions
+     WHERE deleted = 0
+     ORDER BY activity DESC, id ASC LIMIT ?1";
+
+/// Subsequent batches of `lead_page` (with cursor): `activity <= ?1` lets SQLite seek directly
+/// into `sessions_recent(deleted, activity DESC, id)` instead of rescanning from row 0.
+pub(crate) const SCAN_AFTER_SQL: &str =
+    "SELECT summary, activity, id, archived, EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = sessions.id) FROM sessions
+     WHERE deleted = 0 AND activity <= ?1 AND (activity < ?1 OR id > ?2)
      ORDER BY activity DESC, id ASC LIMIT ?3";
+
+type ScanRow = (String, f64, String, bool, bool);
+
+fn scan_batch(snapshot: &rusqlite::Connection, position: Option<&CatalogCursor>, limit: usize) -> rusqlite::Result<Vec<ScanRow>> {
+    let map = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?));
+    match position {
+        None => snapshot.prepare_cached(SCAN_FIRST_SQL)?.query_map([limit as i64], map)?.collect(),
+        Some(p) => snapshot.prepare_cached(SCAN_AFTER_SQL)?.query_map(params![p.activity, p.id.as_str(), limit as i64], map)?.collect(),
+    }
+}
 
 impl SqliteStore {
     /// The listed row of `session` as [`SqliteStore::lead_page`] would list it; `None` when the
@@ -212,15 +231,10 @@ impl SqliteStore {
             // One snapshot for every batch of the scan: a session whose activity changes meanwhile is neither missed nor listed twice.
             let own = super::read_snapshot(c)?;
             let snapshot: &rusqlite::Connection = own.as_deref().unwrap_or(c);
-            let mut stmt = snapshot.prepare_cached(SCAN_SQL)?;
             let mut position = after;
             let mut rows = Vec::new();
             loop {
-                let batch: Vec<(String, f64, String, bool, bool)> = stmt
-                    .query_map(params![position.as_ref().map(|p| p.activity), position.as_ref().map(|p| p.id.clone()), SCAN_BATCH as i64], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                    })?
-                    .collect::<Result<_, _>>()?;
+                let batch = scan_batch(snapshot, position.as_ref(), SCAN_BATCH)?;
                 let scanned = batch.len();
                 for (summary, activity, id, archived, withheld) in batch {
                     position = Some(CatalogCursor { activity, id });

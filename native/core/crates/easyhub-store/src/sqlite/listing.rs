@@ -26,11 +26,16 @@ use super::lead::CatalogCursor;
 use crate::summary::get;
 
 /// Not deleted sessions with their first log file in place, in catalog order (newest activity
-/// first, ties by id) after the keyset position. `?1`: agent-only sessions included; `?2`/`?3`:
-/// the position; `?4`: the row cap (-1: none).
-const LIST_SQL: &str = "SELECT summary, newest_file_no, EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = sessions.id) FROM sessions
+/// first, ties by id) from the top. `?1`: agent-only sessions included; `?2`: row cap (-1: none).
+pub(crate) const LIST_FIRST_SQL: &str = "SELECT summary, newest_file_no, EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = sessions.id) FROM sessions
      WHERE deleted = 0 AND log_id <> '' AND (?1 OR visibility IS NOT 'agent-only')
-       AND (?2 IS NULL OR activity < ?2 OR (activity = ?2 AND id > ?3))
+     ORDER BY activity DESC, id ASC LIMIT ?2";
+
+/// [`LIST_FIRST_SQL`] after a keyset cursor (`?2`, `?3`): `activity <= ?2` lets SQLite seek
+/// directly into `sessions_recent(deleted, activity DESC, id)` instead of scanning from row 0.
+pub(crate) const LIST_AFTER_SQL: &str = "SELECT summary, newest_file_no, EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = sessions.id) FROM sessions
+     WHERE deleted = 0 AND log_id <> '' AND (?1 OR visibility IS NOT 'agent-only')
+       AND activity <= ?2 AND (activity < ?2 OR id > ?3)
      ORDER BY activity DESC, id ASC LIMIT ?4";
 
 /// One listed session: its list row and the number of its newest log file.
@@ -41,13 +46,12 @@ pub struct Listed {
 }
 
 fn list_on(c: &Connection, agent_only: bool, after: Option<&CatalogCursor>, limit: Option<usize>) -> Result<Vec<Listed>, DbError> {
-    let mut stmt = c.prepare_cached(LIST_SQL)?;
-    let found: Vec<(String, u32, bool)> = stmt
-        .query_map(
-            params![agent_only, after.map(|a| a.activity), after.map(|a| a.id.clone()), limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX))],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?
-        .collect::<Result<_, _>>()?;
+    let cap = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
+    let map = |r: &rusqlite::Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?, r.get::<_, bool>(2)?));
+    let found: Vec<(String, u32, bool)> = match after {
+        None => c.prepare_cached(LIST_FIRST_SQL)?.query_map(params![agent_only, cap], map)?.collect::<Result<_, _>>()?,
+        Some(a) => c.prepare_cached(LIST_AFTER_SQL)?.query_map(params![agent_only, a.activity, a.id.as_str(), cap], map)?.collect::<Result<_, _>>()?,
+    };
     // A session owing its sensitive rewrite is listed without its content, decided in the statement that read its row.
     found
         .into_iter()

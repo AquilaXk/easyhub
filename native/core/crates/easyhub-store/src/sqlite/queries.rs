@@ -180,43 +180,107 @@ pub(crate) const LIVE_ROWS_SQL: &str = "SELECT count(*), coalesce(sum(visible), 
 pub(crate) const LIVE_COMPACTION_SQL: &str = "SELECT ordinal, file_no, frame_offset FROM compactions
      WHERE session = ?1 AND ordinal < ?2 AND superseded_rev IS NULL ORDER BY ordinal DESC LIMIT 1";
 
-/// `(sql, ?1, limit)` of a session search (FORMAT.md §8.2); `?3..?5` are the keyset. Its rows are `(summary, withheld)`.
-pub(crate) fn search_statement(query: &str, limit: usize) -> (String, String, usize) {
+/// Session search SQL statements (FORMAT.md §8.2). Splitting first-page vs cursor-page queries
+/// lets SQLite push `activity <= ?` into `sessions_search_order(deleted, archived, activity DESC, id_key)`
+/// instead of scanning from the newest row on every page.
+pub(crate) const SEARCH_EMPTY_FIRST_SQL: &str = "SELECT s.summary, EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = s.id)
+     FROM sessions s
+     WHERE s.deleted = 0 AND s.classification IN ('task','project') AND s.archived = 0
+     ORDER BY s.archived, s.activity DESC, s.id_key LIMIT ?1";
+
+pub(crate) const SEARCH_EMPTY_AFTER_SQL: &str = "SELECT s.summary, EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = s.id)
+     FROM sessions s
+     WHERE s.deleted = 0 AND s.classification IN ('task','project') AND s.archived = 0
+       AND s.activity <= ?2 AND (s.activity < ?2 OR s.id_key > ?3)
+     ORDER BY s.archived, s.activity DESC, s.id_key LIMIT ?1";
+
+pub(crate) const SEARCH_SHORT_FIRST_SQL: &str = "SELECT s.summary, 0 FROM sessions s
+     WHERE s.deleted = 0 AND s.classification IN ('task','project')
+       AND (instr(s.title_fold, ?1) OR instr(s.preview_fold, ?1) OR instr(s.cwd_fold, ?1)
+         OR instr(s.project_fold, ?1) OR instr(s.id_fold, ?1) OR instr(s.model_fold, ?1)
+         OR instr(s.source_fold, ?1))
+       AND NOT EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = s.id)
+     ORDER BY s.archived, s.activity DESC, s.id_key LIMIT ?2";
+
+pub(crate) const SEARCH_SHORT_AFTER_PARTITION_SQL: &str = "SELECT s.summary, 0 FROM sessions s
+     WHERE s.deleted = 0 AND s.classification IN ('task','project')
+       AND s.archived = ?3 AND s.activity <= ?4 AND (s.activity < ?4 OR s.id_key > ?5)
+       AND (instr(s.title_fold, ?1) OR instr(s.preview_fold, ?1) OR instr(s.cwd_fold, ?1)
+         OR instr(s.project_fold, ?1) OR instr(s.id_fold, ?1) OR instr(s.model_fold, ?1)
+         OR instr(s.source_fold, ?1))
+       AND NOT EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = s.id)
+     ORDER BY s.archived, s.activity DESC, s.id_key LIMIT ?2";
+
+pub(crate) const SEARCH_SHORT_ARCHIVED_SQL: &str = "SELECT s.summary, 0 FROM sessions s
+     WHERE s.deleted = 0 AND s.classification IN ('task','project')
+       AND s.archived = 1
+       AND (instr(s.title_fold, ?1) OR instr(s.preview_fold, ?1) OR instr(s.cwd_fold, ?1)
+         OR instr(s.project_fold, ?1) OR instr(s.id_fold, ?1) OR instr(s.model_fold, ?1)
+         OR instr(s.source_fold, ?1))
+       AND NOT EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = s.id)
+     ORDER BY s.archived, s.activity DESC, s.id_key LIMIT ?2";
+
+pub(crate) const SEARCH_TRIGRAM_FIRST_SQL: &str = "SELECT s.summary, 0 FROM session_search f JOIN sessions s ON s.sid = f.rowid
+     WHERE session_search MATCH ?1 AND s.deleted = 0 AND s.classification IN ('task','project')
+       AND NOT EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = s.id)
+     ORDER BY s.archived, s.activity DESC, s.id_key LIMIT ?2";
+
+pub(crate) const SEARCH_TRIGRAM_AFTER_SQL: &str = "SELECT s.summary, 0 FROM session_search f JOIN sessions s ON s.sid = f.rowid
+     WHERE session_search MATCH ?1 AND s.deleted = 0 AND s.classification IN ('task','project')
+       AND (s.archived > ?3 OR (s.archived = ?3 AND (s.activity < ?4 OR (s.activity = ?4 AND s.id_key > ?5))))
+       AND NOT EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = s.id)
+     ORDER BY s.archived, s.activity DESC, s.id_key LIMIT ?2";
+
+pub(crate) fn search_on(c: &Connection, query: &str, limit: usize, after: Option<&SearchCursor>) -> Result<Vec<String>, DbError> {
     let needle = fold(query.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{FEFF}'));
-    let keyset = "(?3 IS NULL OR s.archived > ?3 OR (s.archived = ?3 AND (s.activity < ?4
-        OR (s.activity = ?4 AND s.id_key > ?5))))";
-    let held = "EXISTS (SELECT 1 FROM withheld_sessions w WHERE w.id = s.id)";
-    let len = needle.chars().count();
-    let (sql, limit) = match len {
-        0 => (
-            format!(
-                "SELECT s.summary, {held} FROM sessions s WHERE s.deleted = 0 AND s.classification IN ('task','project')
-                 AND s.archived = 0 AND ?1 = ?1 AND {keyset}
-                 ORDER BY s.archived, s.activity DESC, s.id_key LIMIT ?2"
-            ),
-            limit.min(RECENT_SESSION_ROWS),
-        ),
-        1 | 2 => (
-            format!(
-                "SELECT s.summary, 0 FROM sessions s WHERE s.deleted = 0 AND s.classification IN ('task','project')
-                 AND (instr(s.title_fold, ?1) OR instr(s.preview_fold, ?1) OR instr(s.cwd_fold, ?1)
-                   OR instr(s.project_fold, ?1) OR instr(s.id_fold, ?1) OR instr(s.model_fold, ?1)
-                   OR instr(s.source_fold, ?1)) AND {keyset} AND NOT {held}
-                 ORDER BY s.archived, s.activity DESC, s.id_key LIMIT ?2"
-            ),
-            limit,
-        ),
-        _ => (
-            format!(
-                "SELECT s.summary, 0 FROM session_search f JOIN sessions s ON s.sid = f.rowid
-                 WHERE session_search MATCH ?1 AND s.deleted = 0 AND s.classification IN ('task','project')
-                 AND {keyset} AND NOT {held} ORDER BY s.archived, s.activity DESC, s.id_key LIMIT ?2"
-            ),
-            limit,
-        ),
+    let map = |r: &rusqlite::Row<'_>| {
+        let summary: String = r.get(0)?;
+        Ok(if r.get::<_, bool>(1)? { withheld::blank_summary(&summary) } else { summary })
     };
-    let arg = if len >= 3 { format!("\"{}\"", needle.replace('"', "\"\"")) } else { needle };
-    (sql, arg, limit)
+    match needle.chars().count() {
+        0 => {
+            let cap = limit.min(RECENT_SESSION_ROWS) as i64;
+            match after {
+                None => Ok(c.prepare_cached(SEARCH_EMPTY_FIRST_SQL)?.query_map([cap], map)?.collect::<Result<_, _>>()?),
+                Some(a) if a.archived => Ok(Vec::new()),
+                Some(a) => {
+                    Ok(c.prepare_cached(SEARCH_EMPTY_AFTER_SQL)?.query_map(params![cap, a.activity, a.id_key.as_slice()], map)?.collect::<Result<_, _>>()?)
+                }
+            }
+        }
+        1 | 2 => match after {
+            None => Ok(c.prepare_cached(SEARCH_SHORT_FIRST_SQL)?.query_map(params![needle, limit as i64], map)?.collect::<Result<_, _>>()?),
+            Some(a) if a.archived => Ok(c
+                .prepare_cached(SEARCH_SHORT_AFTER_PARTITION_SQL)?
+                .query_map(params![needle, limit as i64, true, a.activity, a.id_key.as_slice()], map)?
+                .collect::<Result<_, _>>()?),
+            Some(a) => {
+                // One read snapshot across the unarchived tail and archived head so no session is
+                // missed or duplicated if its archived flag changes concurrently.
+                let own = read_snapshot(c)?;
+                let tx: &Connection = own.as_deref().unwrap_or(c);
+                let mut rows: Vec<String> = tx
+                    .prepare_cached(SEARCH_SHORT_AFTER_PARTITION_SQL)?
+                    .query_map(params![&needle, limit as i64, false, a.activity, a.id_key.as_slice()], map)?
+                    .collect::<Result<_, _>>()?;
+                if rows.len() < limit {
+                    let rem = (limit - rows.len()) as i64;
+                    rows.extend(tx.prepare_cached(SEARCH_SHORT_ARCHIVED_SQL)?.query_map(params![&needle, rem], map)?.collect::<Result<Vec<_>, _>>()?);
+                }
+                Ok(rows)
+            }
+        },
+        _ => {
+            let arg = format!("\"{}\"", needle.replace('"', "\"\""));
+            match after {
+                None => Ok(c.prepare_cached(SEARCH_TRIGRAM_FIRST_SQL)?.query_map(params![arg, limit as i64], map)?.collect::<Result<_, _>>()?),
+                Some(a) => Ok(c
+                    .prepare_cached(SEARCH_TRIGRAM_AFTER_SQL)?
+                    .query_map(params![arg, limit as i64, a.archived, a.activity, a.id_key.as_slice()], map)?
+                    .collect::<Result<_, _>>()?),
+            }
+        }
+    }
 }
 
 pub(super) fn projected_on(c: &Connection, session: &str) -> Result<Option<FramePos>, DbError> {

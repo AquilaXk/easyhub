@@ -1316,9 +1316,20 @@ fn every_interactive_query_is_index_backed() {
             assert!(!scan && (allow_sort || !sort), "{name}: {steps:?}");
         }
     };
-    for (query, trigram) in [("", false), ("ab", false), ("spec", true)] {
-        let (sql, _, _) = crate::sqlite::search_statement(query, 50);
-        check(&format!("search {query:?}"), &sql, trigram);
+    for (name, sql, trigram) in [
+        ("search empty first", crate::sqlite::SEARCH_EMPTY_FIRST_SQL, false),
+        ("search empty after", crate::sqlite::SEARCH_EMPTY_AFTER_SQL, false),
+        ("search short first", crate::sqlite::SEARCH_SHORT_FIRST_SQL, false),
+        ("search short after partition", crate::sqlite::SEARCH_SHORT_AFTER_PARTITION_SQL, false),
+        ("search short archived", crate::sqlite::SEARCH_SHORT_ARCHIVED_SQL, false),
+        ("search trigram first", crate::sqlite::SEARCH_TRIGRAM_FIRST_SQL, true),
+        ("search trigram after", crate::sqlite::SEARCH_TRIGRAM_AFTER_SQL, true),
+        ("lead scan first", crate::sqlite::lead::SCAN_FIRST_SQL, false),
+        ("lead scan after", crate::sqlite::lead::SCAN_AFTER_SQL, false),
+        ("list first", crate::sqlite::listing::LIST_FIRST_SQL, false),
+        ("list after", crate::sqlite::listing::LIST_AFTER_SQL, false),
+    ] {
+        check(name, sql, trigram);
     }
     check("page", crate::sqlite::PAGE_SQL, false);
     check("page after", crate::sqlite::PAGE_AFTER_SQL, false);
@@ -5173,4 +5184,158 @@ async fn history_page_cost_does_not_scale_with_unrelated_session_amends() {
     // with the index seek, both pages cost essentially the same O(page * log(amends)) steps.
     let ratio = steps[1] as f64 / steps[0].max(1) as f64;
     assert!(ratio < 1.5, "page cost scaled with unrelated amends: few={} steps, many={} steps (ratio={ratio:.2}x)", steps[0], steps[1]);
+}
+
+#[test]
+fn cursor_pagination_queries_push_activity_bound_into_btree_seek() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(crate::schema::sql::INDEX_DDL).unwrap();
+    conn.execute_batch(crate::sqlite::WITHHELD_DDL).unwrap();
+    for (name, sql, index) in [
+        ("SCAN_AFTER_SQL", crate::sqlite::lead::SCAN_AFTER_SQL, "sessions_recent"),
+        ("LIST_AFTER_SQL", crate::sqlite::listing::LIST_AFTER_SQL, "sessions_recent"),
+        ("SEARCH_EMPTY_AFTER_SQL", crate::sqlite::SEARCH_EMPTY_AFTER_SQL, "sessions_search_order"),
+        ("SEARCH_SHORT_AFTER_PARTITION_SQL", crate::sqlite::SEARCH_SHORT_AFTER_PARTITION_SQL, "sessions_search_order"),
+    ] {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let args: Vec<rusqlite::types::Value> = (0..stmt.parameter_count()).map(|_| rusqlite::types::Value::Integer(1)).collect();
+        let plan: Vec<String> = stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3)).unwrap().collect::<Result<_, _>>().unwrap();
+        assert!(plan.iter().any(|step| step.contains(index) && step.contains("activity<")), "{name} must seek {index} by activity bound: {plan:?}");
+        assert!(plan.iter().all(|step| !step.starts_with("SCAN") && !step.contains("TEMP B-TREE")), "{name}: {plan:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cursor_pagination_handles_activity_ties_archived_boundary_and_constant_deep_page_cost() {
+    let env = Env::new();
+    // Seed 600 sessions including explicit ties at activity=5000 and 200 archived matches so
+    // pagination exercises unarchived->unarchived, unarchived->archived, and archived->archived cursors.
+    let mut tied_ids = Vec::new();
+    let mut archived_ids = std::collections::HashSet::new();
+    for i in 0..600_usize {
+        let id = format!("sess_{i:04}");
+        let mut h = head(&id, "task", &format!("ab item {i}"));
+        let activity = if (295..305).contains(&i) {
+            tied_ids.push(id.clone());
+            5000.0
+        } else {
+            ((i + 1) as f64) * 10.0
+        };
+        h.header.insert("updatedAt".into(), json!(activity));
+        if i % 3 == 0 {
+            h.header.insert("archivedAt".into(), json!(activity));
+            archived_ids.insert(id.clone());
+        }
+        env.store.upsert(h, DirtyMark::Clear).await.unwrap();
+    }
+
+    // 1. `lead_page` walks all 600 rows across small pages without duplicates or drops, preserving tie order.
+    let mut seen_lead = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = env.store.lead_page(cursor, crate::sqlite::lead::LeadFilter::default(), 75).await.unwrap();
+        for row in &page.rows {
+            seen_lead.push(row.row["id"].as_str().unwrap().to_owned());
+        }
+        if !page.more {
+            break;
+        }
+        let last = page.rows.last().unwrap();
+        cursor =
+            Some(crate::sqlite::lead::CatalogCursor { activity: crate::sqlite::lead::activity_of(&last.row), id: last.row["id"].as_str().unwrap().to_owned() });
+    }
+    assert_eq!(seen_lead.len(), 600);
+    let tied_positions: Vec<usize> = tied_ids.iter().map(|id| seen_lead.iter().position(|x| x == id).unwrap()).collect();
+    assert!(tied_positions.windows(2).all(|w| w[0] + 1 == w[1]), "tied activity rows must remain contiguous and sorted by id: {tied_positions:?}");
+
+    // 2. `list_sessions` matches the exact same order across cursor pages.
+    let mut seen_list = Vec::new();
+    let mut list_cursor = None;
+    loop {
+        let page = env.store.list_sessions(true, list_cursor, Some(75)).await.unwrap();
+        if page.is_empty() {
+            break;
+        }
+        for row in &page {
+            seen_list.push(row.row["id"].as_str().unwrap().to_owned());
+        }
+        if page.len() < 75 {
+            break;
+        }
+        let last = page.last().unwrap();
+        list_cursor =
+            Some(crate::sqlite::lead::CatalogCursor { activity: crate::sqlite::lead::activity_of(&last.row), id: last.row["id"].as_str().unwrap().to_owned() });
+    }
+    assert_eq!(seen_list, seen_lead);
+
+    // 3. Short-query `search("ab")` paginates cleanly across unarchived -> archived -> archived pages.
+    let mut seen_search = Vec::new();
+    let mut sc = None;
+    loop {
+        let page = env.store.search("ab", 120, sc).await.unwrap();
+        if page.is_empty() {
+            break;
+        }
+        for raw in &page {
+            let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let id = v["id"].as_str().unwrap().to_owned();
+            let is_archived = archived_ids.contains(&id);
+            seen_search.push((id, is_archived));
+        }
+        if page.len() < 120 {
+            break;
+        }
+        let last: serde_json::Value = serde_json::from_str(page.last().unwrap()).unwrap();
+        let last_id = last["id"].as_str().unwrap();
+        sc = Some(crate::sqlite::SearchCursor {
+            archived: archived_ids.contains(last_id),
+            activity: last["updatedAt"].as_f64().unwrap_or(0.0),
+            id_key: crate::schema::sql::session_id_key(last_id),
+        });
+    }
+    assert_eq!(seen_search.len(), 600);
+    let archived_start = seen_search.iter().position(|(_, a)| *a).unwrap();
+    assert_eq!(archived_start, 400);
+    assert!(seen_search[archived_start..].iter().all(|(_, a)| *a), "archived rows must all follow unarchived rows");
+    // Empty query with an unarchived cursor returns remaining recent unarchived rows; with an archived cursor returns empty.
+    let empty_first = env.store.search("", 4, None).await.unwrap();
+    assert_eq!(empty_first.len(), 4);
+    let last_empty: serde_json::Value = serde_json::from_str(empty_first.last().unwrap()).unwrap();
+    let last_empty_id = last_empty["id"].as_str().unwrap();
+    let empty_second = env
+        .store
+        .search(
+            "",
+            4,
+            Some(crate::sqlite::SearchCursor {
+                archived: false,
+                activity: last_empty["updatedAt"].as_f64().unwrap(),
+                id_key: crate::schema::sql::session_id_key(last_empty_id),
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_second.len(), 4);
+    assert!(!empty_second.iter().any(|r| empty_first.contains(r)), "second empty-query page must not repeat rows");
+    assert!(env.store.search("", 10, Some(crate::sqlite::SearchCursor { archived: true, activity: 999999.0, id_key: vec![] })).await.unwrap().is_empty());
+
+    // 4. Deep cursor seek costs O(page) VM steps, not O(offset) — compare page at rank 5 vs rank 550.
+    let conn = rusqlite::Connection::open(env.data.join(INDEX_FILE)).unwrap();
+    let measure_cursor = |activity: f64, id: &str| -> u64 {
+        let l = [LineageLevel { session: "cursor_bench".into(), end: None }];
+        crate::read_count::take_steps("cursor_bench");
+        let n = crate::sqlite::counted(&conn, &l, |c| {
+            c.prepare_cached(crate::sqlite::lead::SCAN_AFTER_SQL)
+                .unwrap()
+                .query_map(rusqlite::params![activity, id, 25_i64], |r| r.get::<_, String>(2))
+                .unwrap()
+                .count()
+        });
+        assert_eq!(n, 25);
+        crate::read_count::take_steps("cursor_bench")
+    };
+    let near_top = measure_cursor(5950.0, "sess_0595");
+    let near_bottom = measure_cursor(450.0, "sess_0045");
+    let ratio = near_bottom as f64 / near_top.max(1) as f64;
+    assert!(ratio < 1.5, "deep cursor page scanned earlier rows: top={near_top} steps, bottom={near_bottom} steps (ratio={ratio:.2}x)");
 }
