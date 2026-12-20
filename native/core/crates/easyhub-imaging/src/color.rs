@@ -20,8 +20,11 @@ const CHUNK_PIXELS: usize = 1 << 16;
 pub fn rgb_to_srgb(data: &mut [u8], has_alpha: bool, icc: &[u8]) {
     let Some(transform) = to_srgb(has_alpha, icc) else { return };
     let stride = if has_alpha { 4 } else { 3 };
-    for chunk in data.chunks_mut(CHUNK_PIXELS * stride) {
-        let source = chunk.to_vec();
+    let chunk_bytes = CHUNK_PIXELS * stride;
+    let mut source = Vec::with_capacity(data.len().min(chunk_bytes));
+    for chunk in data.chunks_mut(chunk_bytes) {
+        source.clear();
+        source.extend_from_slice(chunk);
         if moxcms::TransformExecutor::transform(transform.as_ref(), &source, chunk).is_err() {
             // A failed transform is skipped like libvips skips it: the chunk keeps its colours (a transform that
             // wrote a part leaves the part, which is no worse than the profile's own range).
@@ -46,8 +49,11 @@ fn to_srgb(has_alpha: bool, icc: &[u8]) -> Option<Arc<Transform8BitExecutor>> {
 pub fn rgb_to_srgb_exactly(data: &mut [u8], has_alpha: bool, icc: &[u8]) -> Result<(), ProfileUnusable> {
     let transform = to_srgb(has_alpha, icc).ok_or(ProfileUnusable)?;
     let stride = if has_alpha { 4 } else { 3 };
-    for chunk in data.chunks_mut(CHUNK_PIXELS * stride) {
-        let source = chunk.to_vec();
+    let chunk_bytes = CHUNK_PIXELS * stride;
+    let mut source = Vec::with_capacity(data.len().min(chunk_bytes));
+    for chunk in data.chunks_mut(chunk_bytes) {
+        source.clear();
+        source.extend_from_slice(chunk);
         moxcms::TransformExecutor::transform(transform.as_ref(), &source, chunk).map_err(|_| ProfileUnusable)?;
     }
     Ok(())
@@ -82,9 +88,20 @@ impl CmykConverter {
     /// libvips does. The answer is 3 bytes a pixel.
     pub(crate) fn convert(&self, cmyk: &[u8], inverted: bool) -> Option<Vec<u8>> {
         let mut rgb = vec![0u8; cmyk.len() / 4 * 3];
-        for (source, target) in cmyk.chunks(CHUNK_PIXELS * 4).zip(rgb.chunks_mut(CHUNK_PIXELS * 3)) {
-            let inks: Vec<u8> = if inverted { source.iter().map(|ink| 255 - ink).collect() } else { source.to_vec() };
-            moxcms::TransformExecutor::transform(self.transform.as_ref(), &inks, target).ok()?;
+        let chunk_in = CHUNK_PIXELS * 4;
+        let chunk_out = CHUNK_PIXELS * 3;
+        let mut scratch = if inverted { Vec::with_capacity(cmyk.len().min(chunk_in)) } else { Vec::new() };
+        for (source, target) in cmyk.chunks(chunk_in).zip(rgb.chunks_mut(chunk_out)) {
+            let inks = if inverted {
+                scratch.resize(source.len(), 0);
+                for (dst, &ink) in scratch.iter_mut().zip(source) {
+                    *dst = 255 - ink;
+                }
+                scratch.as_slice()
+            } else {
+                source
+            };
+            moxcms::TransformExecutor::transform(self.transform.as_ref(), inks, target).ok()?;
             for value in target.iter_mut() {
                 *value = self.compensation[usize::from(*value)];
             }
@@ -178,5 +195,64 @@ mod tests {
         assert_eq!((curve[0], curve[255]), (0, 255));
         assert_eq!(curve[30], 0, "a value at the black's own luminance is black");
         assert!(curve[128] < 128 && curve[128] > 120);
+    }
+
+    #[test]
+    fn multi_chunk_rgb_to_srgb_reuses_scratch_identically_across_chunk_boundaries() {
+        let srgb = ColorProfile::new_srgb().encode().expect("sRGB encodes");
+        let pixels = CHUNK_PIXELS + 37;
+        for has_alpha in [false, true] {
+            let stride = if has_alpha { 4 } else { 3 };
+            let mut input = vec![0u8; pixels * stride];
+            for (i, byte) in input.iter_mut().enumerate() {
+                *byte = ((i * 37 + 13) & 0xff) as u8;
+            }
+            let mut got = input.clone();
+            rgb_to_srgb(&mut got, has_alpha, &srgb);
+
+            let mut exact = input.clone();
+            assert_eq!(rgb_to_srgb_exactly(&mut exact, has_alpha, &srgb), Ok(()));
+            assert_eq!(got, exact, "has_alpha={has_alpha}");
+
+            // Single-chunk conversion of the trailing slice must match the multi-chunk tail bit-for-bit.
+            let tail_start = CHUNK_PIXELS * stride;
+            let mut tail_only = input[tail_start..].to_vec();
+            rgb_to_srgb(&mut tail_only, has_alpha, &srgb);
+            assert_eq!(&got[tail_start..], tail_only.as_slice(), "tail parity has_alpha={has_alpha}");
+        }
+    }
+
+    #[test]
+    fn empty_buffer_is_a_no_op_for_color_conversion() {
+        let srgb = ColorProfile::new_srgb().encode().expect("sRGB encodes");
+        let mut empty = Vec::new();
+        rgb_to_srgb(&mut empty, true, &srgb);
+        assert!(empty.is_empty());
+        assert_eq!(rgb_to_srgb_exactly(&mut empty, false, &srgb), Ok(()));
+    }
+
+    #[test]
+    fn cmyk_converter_multi_chunk_inverted_and_direct_borrow_match_exactly() {
+        let transform = ColorProfile::new_srgb()
+            .create_transform_8bit(Layout::Rgba, &ColorProfile::new_srgb(), Layout::Rgb, TransformOptions::default())
+            .expect("4-to-3 transform");
+        let converter = CmykConverter { transform, compensation: black_point_curve(0.0159) };
+        assert_eq!(converter.convert(&[], false), Some(Vec::new()));
+        assert_eq!(converter.convert(&[], true), Some(Vec::new()));
+
+        let pixels = CHUNK_PIXELS + 37;
+        let cmyk: Vec<u8> = (0..pixels * 4).map(|i| ((i * 53 + 7) & 0xff) as u8).collect();
+        let inverted_cmyk: Vec<u8> = cmyk.iter().map(|&b| 255 - b).collect();
+
+        let direct = converter.convert(&cmyk, false).expect("direct convert");
+        let uninverted = converter.convert(&inverted_cmyk, true).expect("inverted convert");
+        assert_eq!(direct.len(), pixels * 3);
+        assert_eq!(direct, uninverted, "inverted path must undo 255-x identically across chunks");
+
+        // Trailing partial chunk converted alone must equal the multi-chunk tail bit-for-bit.
+        let tail_in = CHUNK_PIXELS * 4;
+        let tail_out = CHUNK_PIXELS * 3;
+        assert_eq!(&direct[tail_out..], converter.convert(&cmyk[tail_in..], false).unwrap().as_slice());
+        assert_eq!(&uninverted[tail_out..], converter.convert(&inverted_cmyk[tail_in..], true).unwrap().as_slice());
     }
 }
