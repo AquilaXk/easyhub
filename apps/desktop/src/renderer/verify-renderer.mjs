@@ -29,6 +29,12 @@ await build({
     '*?worker',
     '*?raw',
     '*.jpg',
+    // WHY: Ambient skin loops (desktop-skin.ts) and the Vite chunk-prefetch virtual module
+    // are resolved natively by electron-vite; electron is only reached via a dynamic import
+    // inside shared main/renderer helpers and is externalized by Vite.
+    '*.webm',
+    'virtual:easyhub-chunk-prefetch',
+    'electron',
     'monaco-editor',
     'monaco-editor/*',
     '@monaco-editor/react',

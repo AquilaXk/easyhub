@@ -18,6 +18,7 @@
     "src/renderer/desktop-api.d.ts",
     "src/renderer/fontsource.d.ts",
     "src/renderer/monaco-basic-languages.d.ts",
+    "src/renderer/monaco-internals.d.ts",
     "src/renderer/monaco-locales.d.ts",
     "src/renderer/renderer-logic.d.mts",
     "src/renderer/virtual-modules.d.ts",
