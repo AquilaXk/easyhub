@@ -230,3 +230,103 @@ test('machine-paths pre-check runs in a git checkout and stops the gate on failu
   assert.match(failRun.stderr, /pre-check failed: node scripts\/check-machine-paths\.mjs/);
   assert.equal(failRun.stdout, '');
 });
+
+test('skip parity runs check-skips.mjs on lane receipts and fails gate:local on unreviewed skips', async (t) => {
+  const root = await stubbedCheckout(t);
+  const tempRoot = await mkdtemp(join(tmpdir(), 'easyhub-gate-local-skips-'));
+  t.after(() => rm(tempRoot, { recursive: true, force: true }));
+  const git = (...args) =>
+    spawnSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.com', ...args], {
+      cwd: root,
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+  assert.equal(git('init', '-q').status, 0);
+  assert.equal(git('commit', '-q', '--allow-empty', '-m', 'init').status, 0);
+
+  await mkdir(join(root, 'scripts', 'ci', 'coverage'), { recursive: true });
+  for (const name of ['check-skips.mjs', 'receipt.mjs']) {
+    await copyFile(join(here, 'ci', name), join(root, 'scripts', 'ci', name));
+  }
+  for (const name of ['evidence.mjs', 'exceptions.mjs', 'ids.mjs', 'plan.mjs']) {
+    await copyFile(join(here, 'ci', 'coverage', name), join(root, 'scripts', 'ci', 'coverage', name));
+  }
+  await writeFile(
+    join(root, 'scripts', 'ci', 'coverage', 'plan.json'),
+    JSON.stringify({
+      v: 1,
+      owners: { classifier: 'test', routing: 'test', exceptions: 'test' },
+      legs: [],
+      routes: [],
+      classes: [],
+    })
+  );
+  const reviewedOs = process.platform === 'darwin' ? 'macos' : process.platform === 'win32' ? 'windows' : 'linux';
+  await writeFile(
+    join(root, 'scripts', 'ci', 'coverage', 'exceptions.json'),
+    JSON.stringify({
+      v: 1,
+      exceptions: [
+        {
+          id: ['node', 'stub.test.mjs', 'reviewed skip'],
+          platform: reviewedOs,
+          kind: 'skip',
+          reasonCode: 'uncoded',
+          reasonText: 'reviewed reason',
+          owner: 'test',
+          reason: 'reviewed fixture',
+          replacement: { kind: 'none', reason: 'fixture' },
+        },
+      ],
+    })
+  );
+  await writeFile(
+    join(root, 'scripts', 'test.mjs'),
+    [
+      "import { readFileSync } from 'node:fs';",
+      "import { resolve } from 'node:path';",
+      "import { fileURLToPath } from 'node:url';",
+      "import { appendPart, beginReceipt, finishReceipt } from './ci/receipt.mjs';",
+      "const slow = process.argv.includes('slow');",
+      "if (process.argv.includes('--list')) {",
+      "  console.log(slow ? 'slow  stub.slow.test.mjs' : 'fast  stub.test.mjs');",
+      '  process.exit(0);',
+      '}',
+      'const receipt = process.env.EASYHUB_RECEIPT;',
+      'if (receipt) {',
+      "  const mode = readFileSync(new URL('./skip-mode.txt', import.meta.url), 'utf8').trim();",
+      "  beginReceipt(receipt, 'node');",
+      '  const records = [',
+      "    { kind: 'case', id: ['node', slow ? 'stub.slow.test.mjs' : 'stub.test.mjs', 'ok'], status: 'pass' },",
+      '  ];',
+      "  if (!slow && resolve(process.cwd()) === resolve(fileURLToPath(new URL('..', import.meta.url)))) {",
+      "    if (mode === 'reviewed') {",
+      "      records.push({ kind: 'case', id: ['node', 'stub.test.mjs', 'reviewed skip'], status: 'skip', reasonCode: 'uncoded', reasonText: 'reviewed reason' });",
+      "    } else if (mode === 'unreviewed') {",
+      "      records.push({ kind: 'case', id: ['node', 'stub.test.mjs', 'accidental skip'], status: 'skip', reasonCode: 'uncoded', reasonText: 'wip' });",
+      '    }',
+      '  }',
+      '  appendPart(receipt, { records });',
+      '  finishReceipt(receipt, 0);',
+      '}',
+    ].join('\n')
+  );
+
+  await writeFile(join(root, 'scripts', 'skip-mode.txt'), 'reviewed');
+  const reviewedRun = await runGate(root, tempRoot);
+  assert.equal(reviewedRun.code, 0, `${reviewedRun.stdout}\n${reviewedRun.stderr}`);
+
+  await writeFile(join(root, 'scripts', 'skip-mode.txt'), 'unreviewed');
+  const unreviewedRun = await runGate(root, tempRoot);
+  if (process.platform === 'win32') {
+    assert.equal(unreviewedRun.code, 0);
+    assert.match(unreviewedRun.stdout, /Skip-check omitted on win32/);
+  } else {
+    assert.equal(unreviewedRun.code, 1, `${unreviewedRun.stdout}\n${unreviewedRun.stderr}`);
+    assert.match(unreviewedRun.stdout, /^FAIL {2}runtime\b/m);
+    assert.match(unreviewedRun.stdout, /accidental skip.*has no reviewed exception/);
+  }
+
+  const remainingReceiptDirs = (await readdir(tempRoot)).filter((name) => name.startsWith('easyhub-gate-receipts-'));
+  assert.deepEqual(remainingReceiptDirs, []);
+});

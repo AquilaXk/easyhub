@@ -181,3 +181,48 @@ test('the command line: exit 1 names the problem, exit 0 prints ok; matches coun
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('allowPlatforms lets local Linux-only CI lanes match reviewed exceptions without weakening suite-skip or unreviewed-skip checks', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'check-skips-allow-plat-'));
+  try {
+    const skip = (extra) => ({
+      kind: 'case',
+      id: id('x'),
+      status: 'skip',
+      reasonCode: 'platform-windows-only',
+      reasonText: 'Windows only',
+      ...extra,
+    });
+    const reviewed = receipt(dir, 'reviewed', [skip()]);
+    assert.deepEqual(
+      receiptsProblems([reviewed], exceptions(tuple({ platform: OTHER })), PLATFORM, {
+        allowPlatforms: [OS, OTHER],
+      }),
+      []
+    );
+    const unreviewed = receipt(dir, 'unreviewed', [skip({ id: id('accidental') })]);
+    assert.equal(
+      receiptsProblems([unreviewed], exceptions(tuple({ platform: OTHER })), PLATFORM, {
+        allowPlatforms: [OS, OTHER],
+      }).length,
+      1
+    );
+    const suite = receipt(dir, 'suite', [
+      {
+        kind: 'suite',
+        id: ['node-suite', 'src/a.test.mjs', 's'],
+        status: 'skip',
+        reasonCode: 'platform-windows-only',
+        reasonText: 'r',
+      },
+    ]);
+    assert.match(
+      receiptsProblems([suite], exceptions(tuple({ platform: OTHER })), PLATFORM, {
+        allowPlatforms: [OS, OTHER],
+      })[0],
+      /skipped suite/
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

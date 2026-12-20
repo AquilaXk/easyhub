@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-//   node scripts/ci/check-skips.mjs receipts <receipt.json>...      (`--strict`: no skip at all)
+//   node scripts/ci/check-skips.mjs receipts [--strict] [--allow-platform <os>]... <receipt.json>...
 //   node scripts/ci/check-skips.mjs matches <list.json>             exit 0 when the nextest list has a test that matches its filter
 import { readFileSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -19,10 +19,19 @@ const observedOf = (record, platform, slot) => ({
 });
 
 /** The problems of a set of receipts: each is intact, none shares an invocation id, every skip has an exact exception. */
-export function receiptsProblems(paths, exceptions, platform = process.platform, { strict = false } = {}) {
+export function receiptsProblems(
+  paths,
+  exceptions,
+  platform = process.platform,
+  { strict = false, allowPlatforms = null } = {}
+) {
   const problems = [];
   const ids = new Map();
   const os = OS_OF[platform] ?? platform;
+  const allowedOses =
+    Array.isArray(allowPlatforms) && allowPlatforms.length > 0
+      ? [...new Set(allowPlatforms.map((entry) => OS_OF[entry] ?? entry))]
+      : [os];
   for (const { path, receipt, problem } of readReceipts(paths)) {
     if (problem) {
       problems.push(`${path}: ${problem}`);
@@ -47,7 +56,11 @@ export function receiptsProblems(paths, exceptions, platform = process.platform,
       if (strict) problems.push(`${where} where no skip is accepted`);
       else if (record.kind === 'suite')
         problems.push(`${where}: a skipped suite has no reviewed exception: skip its cases, not the suite`);
-      else if (!exceptions.exceptions.some((tuple) => allows(tuple, observedOf(record, os, receipt.envelope?.slot))))
+      else if (
+        !exceptions.exceptions.some((tuple) =>
+          allowedOses.some((candidateOs) => allows(tuple, observedOf(record, candidateOs, receipt.envelope?.slot)))
+        )
+      )
         problems.push(`${where} on ${os} has no reviewed exception`);
     }
   }
@@ -64,16 +77,44 @@ export function matchingTests(list) {
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === fileURLToPath(pathToFileURL(process.argv[1]))) {
-  const args = process.argv.slice(2);
-  const strictAt = args.indexOf('--strict');
-  const strict = strictAt >= 0 && args.splice(strictAt, 1).length === 1;
-  const [mode, file, ...rest] = args;
+  const rawArgs = process.argv.slice(2);
+  let strict = false;
+  const allowPlatforms = [];
+  const positional = [];
+  for (let index = 0; index < rawArgs.length; index += 1) {
+    const arg = rawArgs[index];
+    if (arg === '--strict') {
+      strict = true;
+    } else if (arg === '--allow-platform') {
+      const value = rawArgs[++index];
+      if (!value) {
+        console.error('usage: --allow-platform requires an OS name (linux, macos, windows)');
+        process.exit(2);
+      }
+      allowPlatforms.push(value);
+    } else if (arg.startsWith('--allow-platform=')) {
+      const value = arg.slice('--allow-platform='.length);
+      if (!value) {
+        console.error('usage: --allow-platform requires an OS name (linux, macos, windows)');
+        process.exit(2);
+      }
+      allowPlatforms.push(value);
+    } else {
+      positional.push(arg);
+    }
+  }
+  const [mode, file, ...rest] = positional;
   if (mode === 'matches' && file) process.exit(matchingTests(JSON.parse(readFileSync(file, 'utf8'))) > 0 ? 0 : 1);
   if (mode !== 'receipts' || !file) {
-    console.error('usage: check-skips.mjs receipts [--strict] <receipt.json>... | matches <list.json>');
+    console.error(
+      'usage: check-skips.mjs receipts [--strict] [--allow-platform <os>]... <receipt.json>... | matches <list.json>'
+    );
     process.exit(2);
   }
-  const problems = receiptsProblems([file, ...rest], loadExceptions(loadPlan()), process.platform, { strict });
+  const problems = receiptsProblems([file, ...rest], loadExceptions(loadPlan()), process.platform, {
+    strict,
+    allowPlatforms: allowPlatforms.length > 0 ? allowPlatforms : null,
+  });
   for (const problem of problems) console.error(problem);
   if (problems.length) {
     console.error(
