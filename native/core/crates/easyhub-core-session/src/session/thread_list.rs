@@ -157,8 +157,31 @@ fn working_agent_owner(handle: &super::SessionHandle) -> Option<String> {
     handle.cell.run.load().as_ref()?;
     let header = handle.cell.header.load();
     let owner = clean_text(header.get("ownerSessionId").filter(|v| truthy(v)).or_else(|| header.get("parentSessionId")), false);
+    if owner.is_empty() {
+        return None;
+    }
     let agent = clean_text(header.get("agent"), true);
     (clean_text(header.get("owner"), true) == "agent" || (!agent.is_empty() && agent != "lead")).then_some(owner)
+}
+
+/// The own-thread live facts of `handle` (`working`, `unsaved_messages`, `awaiting_approval`,
+/// `awaiting_question`), or `None` when the thread neither runs a turn nor shows an approval.
+fn own_overlay(handle: &super::SessionHandle) -> Option<RowOverlay> {
+    let mut own = RowOverlay::default();
+    let mut has_own = false;
+    if let Some(run) = handle.cell.run.load().as_ref() {
+        own.working = Some(true);
+        own.unsaved_messages = run.unsaved_messages.load(std::sync::atomic::Ordering::SeqCst);
+        has_own = true;
+    }
+    if let Some(shown) = handle.cell.shown_approval.load().as_ref() {
+        own.awaiting_approval = Some(true);
+        if shown.ask.tool.as_deref() == Some("ask_user") {
+            own.awaiting_question = Some(true);
+        }
+        has_own = true;
+    }
+    has_own.then_some(own)
 }
 
 impl super::SessionDirectory {
@@ -172,7 +195,7 @@ impl super::SessionDirectory {
             if handle.cell.run.load().is_some() {
                 working.push(id.clone());
             }
-            if let Some(owner) = working_agent_owner(&handle).filter(|owner| !owner.is_empty() && *owner != id.as_str() && !agents.contains(owner)) {
+            if let Some(owner) = working_agent_owner(&handle).filter(|owner| *owner != id.as_str() && !agents.contains(owner)) {
                 agents.push(owner);
             }
         }
@@ -189,11 +212,7 @@ impl ListOverlay for LiveListOverlay {
                 continue;
             }
             live.own.push(id.clone());
-            let header = handle.cell.header.load();
-            let owner = clean_text(header.get("ownerSessionId").filter(|v| truthy(v)).or_else(|| header.get("parentSessionId")), false);
-            let agent = clean_text(header.get("agent"), true);
-            if !owner.is_empty()
-                && (clean_text(header.get("owner"), true) == "agent" || (!agent.is_empty() && agent != "lead"))
+            if let Some(owner) = working_agent_owner(&handle)
                 && !live.agents.iter().any(|known| known.as_str() == owner)
             {
                 live.agents.push(ThreadId::from(owner));
@@ -203,19 +222,7 @@ impl ListOverlay for LiveListOverlay {
     }
 
     fn of(&self, thread: &ThreadId) -> RowOverlay {
-        let mut overlay = RowOverlay::default();
-        if let Some(handle) = self.directory.handle(thread) {
-            if let Some(run) = handle.cell.run.load().as_ref() {
-                overlay.working = Some(true);
-                overlay.unsaved_messages = run.unsaved_messages.load(std::sync::atomic::Ordering::SeqCst);
-            }
-            if let Some(shown) = handle.cell.shown_approval.load().as_ref() {
-                overlay.awaiting_approval = Some(true);
-                if shown.ask.tool.as_deref() == Some("ask_user") {
-                    overlay.awaiting_question = Some(true);
-                }
-            }
-        }
+        let mut overlay = self.directory.handle(thread).and_then(|handle| own_overlay(&handle)).unwrap_or_default();
         let agent_working = self
             .directory
             .loaded_ids()
@@ -233,21 +240,7 @@ impl ListOverlay for LiveListOverlay {
         let mut map: std::collections::HashMap<String, RowOverlay> = std::collections::HashMap::new();
         for id in self.directory.loaded_ids() {
             let Some(handle) = self.directory.handle(&id) else { continue };
-            let mut own = RowOverlay::default();
-            let mut has_own = false;
-            if let Some(run) = handle.cell.run.load().as_ref() {
-                own.working = Some(true);
-                own.unsaved_messages = run.unsaved_messages.load(std::sync::atomic::Ordering::SeqCst);
-                has_own = true;
-            }
-            if let Some(shown) = handle.cell.shown_approval.load().as_ref() {
-                own.awaiting_approval = Some(true);
-                if shown.ask.tool.as_deref() == Some("ask_user") {
-                    own.awaiting_question = Some(true);
-                }
-                has_own = true;
-            }
-            if has_own {
+            if let Some(own) = own_overlay(&handle) {
                 let entry = map.entry(id.as_str().to_owned()).or_default();
                 entry.working = own.working;
                 entry.unsaved_messages = own.unsaved_messages;
