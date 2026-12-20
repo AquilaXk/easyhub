@@ -291,12 +291,16 @@ async function run(options) {
   if (isRootRun) {
     try {
       createRequire(import.meta.url).resolve('tsx/package.json');
-    } catch {
-      console.error(
-        '[test] Root dependencies are not installed (cannot resolve "tsx"). Run "npm run setup" (or "npm ci") first.'
-      );
-      process.exitCode = 1;
-      return;
+    } catch (error) {
+      const code = error && typeof error === 'object' ? error.code : undefined;
+      if (code === 'MODULE_NOT_FOUND' || code === 'ERR_MODULE_NOT_FOUND') {
+        console.error(
+          '[test] Root dependencies are not installed (cannot resolve "tsx"). Run "npm run setup" (or "npm ci") first.'
+        );
+        process.exitCode = 1;
+        return;
+      }
+      throw error;
     }
   }
   const rootLoader = isRootRun ? ['--import', new URL('./test-tsx.mjs', import.meta.url).href] : [];

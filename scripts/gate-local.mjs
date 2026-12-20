@@ -65,7 +65,11 @@ if (missingDeps.length > 0) {
 }
 
 if (
-  spawnSync(process.execPath, ['scripts/check-changelog-locales.mjs'], { cwd: root, stdio: 'inherit' }).status !== 0
+  spawnSync(process.execPath, ['scripts/check-changelog-locales.mjs'], {
+    cwd: root,
+    stdio: 'inherit',
+    windowsHide: true,
+  }).status !== 0
 ) {
   console.error('[gate:local] pre-check failed: node scripts/check-changelog-locales.mjs');
   process.exit(1);
@@ -74,10 +78,17 @@ if (
 const commonDir = spawnSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
   cwd: root,
   encoding: 'utf8',
+  windowsHide: true,
 });
 
 if (commonDir.status === 0 && fs.existsSync(path.join(root, 'scripts/check-machine-paths.mjs'))) {
-  if (spawnSync(process.execPath, ['scripts/check-machine-paths.mjs'], { cwd: root, stdio: 'inherit' }).status !== 0) {
+  if (
+    spawnSync(process.execPath, ['scripts/check-machine-paths.mjs'], {
+      cwd: root,
+      stdio: 'inherit',
+      windowsHide: true,
+    }).status !== 0
+  ) {
     console.error('[gate:local] pre-check failed: node scripts/check-machine-paths.mjs');
     process.exit(1);
   }
@@ -87,13 +98,13 @@ if (commonDir.status === 0 && fs.existsSync(path.join(root, 'scripts/check-machi
 // pretest lifecycle hook (build-test-native.mjs). Run it once up front so the
 // main-process native module is built and up to date before any desktop shard starts.
 const desktopDir = path.join(root, 'apps/desktop');
-const desktopPretest = readPackageJson(desktopDir).scripts?.pretest;
+const desktopPretest = readPackageJson(desktopDir).scripts?.pretest?.trim();
 if (desktopPretest) {
   const [program, ...args] = desktopPretest.split(/\s+/);
   if (program !== 'node') {
     throw new Error(`apps/desktop/package.json "pretest" must be a node command: ${desktopPretest}`);
   }
-  if (spawnSync(process.execPath, args, { cwd: desktopDir, stdio: 'inherit' }).status !== 0) {
+  if (spawnSync(process.execPath, args, { cwd: desktopDir, stdio: 'inherit', windowsHide: true }).status !== 0) {
     console.error(`[gate:local] pre-check failed: (apps/desktop) ${desktopPretest}`);
     process.exit(1);
   }

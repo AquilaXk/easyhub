@@ -5,11 +5,22 @@
 // tsx fixes its transpile-cache directory (os.tmpdir()/tsx-<uid>) when it loads, so TEMP/TMP/TMPDIR point under
 // node_modules/.cache/easyhub-tests only while tsx loads. Without this, scripts/lib/run-node-tests.mjs replaces
 // TMPDIR with a fresh per-run scratch directory and forces cold re-transpilation on every test run and shard.
+import { accessSync, constants, mkdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const TEMP_VARIABLES = ['TEMP', 'TMP', 'TMPDIR'];
+
+function ensureWritableDir(dir) {
+  try {
+    mkdirSync(dir, { recursive: true });
+    accessSync(dir, constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 let tsxVersion;
 try {
@@ -26,11 +37,17 @@ try {
 }
 
 // A shared/read-only dependency junction can use a checkout-owned persistent cache.
-const cacheRoot = process.env.EASYHUB_TEST_TSX_CACHE_DIR
-  ? join(resolve(process.env.EASYHUB_TEST_TSX_CACHE_DIR), `tsx-${tsxVersion}`)
+// If the selected cache directory is not writable (e.g. a read-only node_modules junction),
+// leave TEMP/TMP/TMPDIR untouched so tsx falls back to the run's writable temp directory.
+const envCacheDir = process.env.EASYHUB_TEST_TSX_CACHE_DIR?.trim();
+const cacheRoot = envCacheDir
+  ? join(resolve(envCacheDir), `tsx-${tsxVersion}`)
   : fileURLToPath(new URL(`../node_modules/.cache/easyhub-tests/tsx-${tsxVersion}`, import.meta.url));
-const saved = TEMP_VARIABLES.map((name) => [name, process.env[name]]);
-for (const name of TEMP_VARIABLES) process.env[name] = cacheRoot;
+const usePersistentCache = ensureWritableDir(cacheRoot);
+const saved = usePersistentCache ? TEMP_VARIABLES.map((name) => [name, process.env[name]]) : [];
+if (usePersistentCache) {
+  for (const name of TEMP_VARIABLES) process.env[name] = cacheRoot;
+}
 try {
   await import('tsx');
 } finally {

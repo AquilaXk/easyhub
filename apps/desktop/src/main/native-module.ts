@@ -75,9 +75,11 @@ export function loadNativeModule<Exports>(spec: NativeModuleSpec<Exports>): Expo
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const packaged = Boolean(process.versions.electron && !process.defaultApp);
-    const hint = packaged
-      ? ''
-      : ` Build it with: node apps/desktop/scripts/build-test-native.mjs (or cargo build --locked --release in native/${spec.crate}).`;
+    const buildHint =
+      spec.crate === 'easyhub-main-native'
+        ? `node apps/desktop/scripts/build-test-native.mjs (or cargo build --locked --release in native/${spec.crate})`
+        : `cargo build --locked --release in native/${spec.crate}`;
+    const hint = packaged ? '' : ` Build it with: ${buildHint}.`;
     throw new Error(
       `[easyhub-native] The native module ${spec.packagedFile} could not be loaded from ${library}: ${message}.${hint}`
     );

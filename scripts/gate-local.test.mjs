@@ -2,7 +2,7 @@
 // command is a no-op; the test runner stand-in lists one file per lane and
 // runs nothing), with its temp root pointed at a private directory.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -202,4 +202,31 @@ test('a failed command unit prints its log tail inline in the summary', async (t
   assert.equal(run.code, 1);
   assert.match(run.stdout, /^FAIL {2}packages\b/m);
   assert.match(run.stdout, /error TS2322: bad type/);
+});
+
+test('machine-paths pre-check runs in a git checkout and stops the gate on failure', async (t) => {
+  const root = await stubbedCheckout(t);
+  const tempRoot = await mkdtemp(join(tmpdir(), 'easyhub-gate-local-git-'));
+  t.after(() => rm(tempRoot, { recursive: true, force: true }));
+  const init = spawnSync('git', ['init', '-q'], { cwd: root, encoding: 'utf8', windowsHide: true });
+  assert.equal(init.status, 0, init.stderr);
+
+  const marker = join(root, 'machine-paths-ran.txt');
+  await writeFile(
+    join(root, 'scripts', 'check-machine-paths.mjs'),
+    `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, 'checked');\n`
+  );
+  const okRun = await runGate(root, tempRoot);
+  assert.equal(okRun.code, 0, okRun.stderr);
+  assert.equal(await readFile(marker, 'utf8'), 'checked');
+
+  await writeFile(
+    join(root, 'scripts', 'check-machine-paths.mjs'),
+    "console.error('[machine-paths] leaked path'); process.exit(1);\n"
+  );
+  const failRun = await runGate(root, tempRoot);
+  assert.equal(failRun.code, 1);
+  assert.match(failRun.stderr, /\[machine-paths\] leaked path/);
+  assert.match(failRun.stderr, /pre-check failed: node scripts\/check-machine-paths\.mjs/);
+  assert.equal(failRun.stdout, '');
 });

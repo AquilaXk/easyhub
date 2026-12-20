@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { copyFile, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, cp, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -65,11 +65,11 @@ async function runProbe(t, { withTmpdir, cacheOverride }) {
   t.after(() => rm(scratch, { recursive: true, force: true }));
   const token = `cache-probe-${randomUUID()}`;
   await writeFile(join(scratch, 'observer.mjs'), observer);
-  const selectedCache = cacheOverride ? join(resolve(cacheOverride), `tsx-${tsxVersion}`) : cacheRoot;
+  const selectedCache = cacheOverride?.trim() ? join(resolve(cacheOverride.trim()), `tsx-${tsxVersion}`) : cacheRoot;
   await writeFile(join(scratch, 'probe.mjs'), probe(token, selectedCache));
   await writeFile(join(scratch, 'typed.ts'), `export const value: string = ${JSON.stringify(token)};\n`);
   const env = { ...process.env, TEMP: scratch, TMP: scratch, TMPDIR: scratch };
-  if (cacheOverride) env.EASYHUB_TEST_TSX_CACHE_DIR = cacheOverride;
+  if (cacheOverride !== undefined) env.EASYHUB_TEST_TSX_CACHE_DIR = cacheOverride;
   else delete env.EASYHUB_TEST_TSX_CACHE_DIR;
   if (!withTmpdir) delete env.TMPDIR;
   delete env.NODE_TEST_CONTEXT;
@@ -128,4 +128,79 @@ test('a checkout without node_modules reports an actionable setup hint instead o
   assert.ifError(result.error);
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /\[test-tsx\].*npm run setup/);
+});
+
+test('a whitespace-only EASYHUB_TEST_TSX_CACHE_DIR is ignored instead of creating a blank folder', async (t) => {
+  const { scratch, token, report } = await runProbe(t, { withTmpdir: true, cacheOverride: '   ' });
+  assert.deepEqual(report.whileTsxLoads, { TEMP: cacheRoot, TMP: cacheRoot, TMPDIR: cacheRoot });
+  assert.equal(report.value, token);
+  assert.equal(report.cached, true);
+  assert.equal((await readdir(scratch)).includes('   '), false);
+});
+
+test('an unwritable tsx cache directory falls back cleanly to the run temp directory', async (t) => {
+  const scratch = await mkdtemp(join(tmpdir(), 'easyhub-root-tsx-fallback-'));
+  t.after(() => rm(scratch, { recursive: true, force: true }));
+  await writeFile(join(scratch, 'typed.ts'), 'export const value: number = 7;\n');
+  // A regular file as the cache root fails mkdirSync on every OS (including Windows and root POSIX).
+  const blockedFile = join(scratch, 'blocked-cache-root');
+  await writeFile(blockedFile, 'not a directory');
+  const unwritableRoots = [blockedFile];
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+    const readonlyDir = join(scratch, 'readonly-cache-root');
+    await mkdir(readonlyDir);
+    await chmod(readonlyDir, 0o555);
+    t.after(() => chmod(readonlyDir, 0o755).catch(() => {}));
+    unwritableRoots.push(readonlyDir);
+  }
+  for (const badRoot of unwritableRoots) {
+    const env = { ...process.env, TEMP: scratch, TMP: scratch, TMPDIR: scratch, EASYHUB_TEST_TSX_CACHE_DIR: badRoot };
+    delete env.NODE_TEST_CONTEXT;
+    delete env.TSX_DISABLE_CACHE;
+    const result = spawnSync(
+      process.execPath,
+      [
+        '--import',
+        loaderUrl,
+        '--input-type=module',
+        '-e',
+        'const m = await import("./typed.ts"); console.log(m.value);',
+      ],
+      { cwd: scratch, env, encoding: 'utf8', windowsHide: true, timeout: 60_000 }
+    );
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), '7');
+  }
+});
+
+test('scripts/test.mjs root preflight keeps --list working and fails fast with a setup hint when tsx is missing', async (t) => {
+  const isolated = await mkdtemp(join(tmpdir(), 'easyhub-root-test-preflight-'));
+  t.after(() => rm(isolated, { recursive: true, force: true }));
+  const scriptsDir = fileURLToPath(new URL('.', import.meta.url));
+  await mkdir(join(isolated, 'scripts'), { recursive: true });
+  await copyFile(join(scriptsDir, 'test.mjs'), join(isolated, 'scripts', 'test.mjs'));
+  await cp(join(scriptsDir, 'ci'), join(isolated, 'scripts', 'ci'), { recursive: true });
+  await cp(join(scriptsDir, 'lib'), join(isolated, 'scripts', 'lib'), { recursive: true });
+  await writeFile(join(isolated, 'sample.test.mjs'), 'import test from "node:test"; test("ok", () => {});\n');
+
+  const listResult = spawnSync(process.execPath, ['scripts/test.mjs', '--list', 'sample.test.mjs'], {
+    cwd: isolated,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 15_000,
+  });
+  assert.ifError(listResult.error);
+  assert.equal(listResult.status, 0, listResult.stderr);
+  assert.match(listResult.stdout, /fast\s+sample\.test\.mjs/);
+
+  const runResult = spawnSync(process.execPath, ['scripts/test.mjs', 'sample.test.mjs'], {
+    cwd: isolated,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 15_000,
+  });
+  assert.ifError(runResult.error);
+  assert.equal(runResult.status, 1);
+  assert.match(runResult.stderr, /\[test\].*npm run setup/);
 });

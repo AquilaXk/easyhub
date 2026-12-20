@@ -35,15 +35,33 @@ test('cargo names the library of a crate by the platform', () => {
 });
 
 test('a module that is not built is a fatal error naming the file, raised at the first call and not before', () => {
-  const spec = {
+  const otherSpec = {
     crate: 'easyhub-no-such-crate',
     packagedFile: 'easyhub_no_such.node',
     builtFile: (platform) => cargoLibraryFile('easyhub_no_such', platform),
     check() {},
   };
-  assert.match(nativeModulePath(spec), /easyhub_no_such/);
+  assert.match(nativeModulePath(otherSpec), /easyhub_no_such/);
   assert.throws(
-    () => loadNativeModule(spec),
-    /easyhub_no_such\.node could not be loaded from .*easyhub_no_such.*build-test-native\.mjs/
+    () => loadNativeModule(otherSpec),
+    (error) => {
+      assert.match(
+        error.message,
+        /easyhub_no_such\.node could not be loaded from .*easyhub_no_such.*cargo build --locked --release in native\/easyhub-no-such-crate/
+      );
+      assert.doesNotMatch(error.message, /build-test-native\.mjs/);
+      return true;
+    }
+  );
+
+  const mainNativeSpec = {
+    crate: 'easyhub-main-native',
+    packagedFile: 'easyhub_main_native.node',
+    builtFile: (platform) => cargoLibraryFile('easyhub_no_such_main_native', platform),
+    check() {},
+  };
+  assert.throws(
+    () => loadNativeModule(mainNativeSpec),
+    /easyhub_main_native\.node could not be loaded from .*build-test-native\.mjs.*cargo build --locked --release in native\/easyhub-main-native/
   );
 });

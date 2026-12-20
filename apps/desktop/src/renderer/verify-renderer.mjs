@@ -1,12 +1,30 @@
 import { build } from 'esbuild';
 import { fileURLToPath } from 'node:url';
 
+// WHY: Renderer helpers import remoteAccessInfoFromDescriptor from
+// src/main/remote-access-window.ts; Rollup tree-shakes its unused
+// showRemoteAccessWindow() (which dynamically imports 'electron'), whereas
+// esbuild resolves imports before tree-shaking. Scoped to that dynamic import
+// so accidental static 'electron' imports in renderer code still fail here.
+const allowTreeShakenElectronImport = {
+  name: 'allow-tree-shaken-electron-import',
+  setup(buildApi) {
+    buildApi.onResolve({ filter: /^electron$/ }, (args) => {
+      if (args.kind === 'dynamic-import' && /[\\/]main[\\/]remote-access-window\.ts$/.test(args.importer)) {
+        return { path: args.path, external: true };
+      }
+      return null;
+    });
+  },
+};
+
 await build({
   entryPoints: [fileURLToPath(new URL('./main.tsx', import.meta.url))],
   bundle: true,
   write: false,
   platform: 'browser',
   format: 'esm',
+  plugins: [allowTreeShakenElectronImport],
   external: [
     'react',
     'react-dom',
@@ -29,12 +47,10 @@ await build({
     '*?worker',
     '*?raw',
     '*.jpg',
-    // WHY: Ambient skin loops (desktop-skin.ts) and the Vite chunk-prefetch virtual module
-    // are resolved natively by electron-vite; electron is only reached via a dynamic import
-    // inside shared main/renderer helpers and is externalized by Vite.
+    // WHY: Ambient skin loops (desktop-skin.ts) and the Vite chunk-prefetch
+    // virtual module are resolved natively by electron-vite.
     '*.webm',
     'virtual:easyhub-chunk-prefetch',
-    'electron',
     'monaco-editor',
     'monaco-editor/*',
     '@monaco-editor/react',
