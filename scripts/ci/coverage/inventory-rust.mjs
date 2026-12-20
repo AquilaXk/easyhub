@@ -226,6 +226,35 @@ function skipItem(tokens, i, to) {
   return j;
 }
 
+/** The index after the `include!(<literal>)` macro at `i`, visiting the file it names; an unresolved literal is an error. */
+function visitInclude(tokens, i, ctx, out) {
+  const end = matching(tokens, i + 2);
+  const body = tokens.slice(i + 3, end);
+  if (body[0]?.t === 'str') {
+    const file = posix.join(posix.dirname(ctx.file), body[0].v);
+    if (ctx.files.has(file)) out.visit(file, { ...ctx, dir: ctx.dir, include: true, inline: false });
+    else
+      out.errors.push({
+        code: 'unresolved-include',
+        path: ctx.file,
+        line: tokens[i].line,
+        message: `include!(${body[0].v}) names no tracked file`,
+      });
+  }
+  return end;
+}
+
+/** Follows `include!` macros written in a skipped range (a function body or an item's expression): its fragments are statements, not items. */
+function visitIncludes(tokens, from, to, ctx, out) {
+  let i = from;
+  while (i < to) {
+    const token = tokens[i];
+    if (token.t === 'id' && token.v === 'include' && tokens[i + 1]?.v === '!' && ['(', '[', '{'].includes(tokens[i + 2]?.v)) {
+      i = visitInclude(tokens, i, ctx, out) + 1;
+    } else i += 1;
+  }
+}
+
 /** Parse the items of one token range, appending declarations to `out`. */
 function parseItems(tokens, from, to, ctx, out) {
   let i = from;
@@ -276,7 +305,9 @@ function parseItems(tokens, from, to, ctx, out) {
       continue;
     }
     if (token.t === 'id' && token.v === 'fn' && tokens[i + 1]?.t === 'id') {
-      i = skipFn(tokens, i, to) + 1;
+      const end = skipFn(tokens, i, to);
+      visitIncludes(tokens, i + 1, end + 1, ctx, out);
+      i = end + 1;
       attrs = [];
       continue;
     }
@@ -286,25 +317,15 @@ function parseItems(tokens, from, to, ctx, out) {
       continue;
     }
     if (token.t === 'id' && tokens[i + 1]?.v === '!' && ['(', '[', '{'].includes(tokens[i + 2]?.v)) {
-      const end = matching(tokens, i + 2);
-      const body = tokens.slice(i + 3, end);
-      if (token.v === 'include' && body[0]?.t === 'str') {
-        const file = posix.join(posix.dirname(ctx.file), body[0].v);
-        if (ctx.files.has(file)) out.visit(file, { ...ctx, dir: ctx.dir, include: true, inline: false });
-        else
-          out.errors.push({
-            code: 'unresolved-include',
-            path: ctx.file,
-            line: token.line,
-            message: `include!(${body[0].v}) names no tracked file`,
-          });
-      }
+      const end = token.v === 'include' ? visitInclude(tokens, i, ctx, out) : matching(tokens, i + 2);
       i = end + 1;
       attrs = [];
       continue;
     }
     if (token.t === 'id' && ITEM_SKIP_TO_END.has(token.v)) {
-      i = skipItem(tokens, i, to) + 1;
+      const end = skipItem(tokens, i, to);
+      visitIncludes(tokens, i + 1, end + 1, ctx, out);
+      i = end + 1;
       attrs = [];
       continue;
     }

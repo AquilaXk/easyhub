@@ -2108,6 +2108,21 @@ test('inventory: a Rust file no target reaches is an orphan unless a reviewed cl
   );
 });
 
+test('inventory: an include! in a function body reaches its file, and one naming no tracked file is an error', () => {
+  assert.deepEqual(
+    rustCodes({
+      ...RUST_FILES,
+      'crates/p/src/lib.rs': 'pub fn f() {\n  let _x = include!("parts/one.rs");\n}\n',
+      'crates/p/src/parts/one.rs': '1\n',
+    }),
+    []
+  );
+  assert.deepEqual(
+    rustCodes({ ...RUST_FILES, 'crates/p/src/lib.rs': 'pub fn f() { include!("missing.rs"); }\n' }),
+    ['unresolved-include crates/p/src/lib.rs']
+  );
+});
+
 test('inventory: rustdoc blocks are unassigned until the plan names a doctest leg for the package', () => {
   assert.deepEqual(rustCodes(rustLib(DOC_BLOCK)), ['unassigned-test-file crates/p/src/lib.rs']);
   const documented = world(

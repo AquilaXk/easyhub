@@ -1207,6 +1207,12 @@
       "owner": "release-engineering"
     },
     {
+      "glob": "native/core/vendor/jiff-tzdb/**",
+      "class": "vendor",
+      "reason": "third-party crate vendored for a [patch]; its upstream suite is not EasyHub's and no workspace member depends on running it",
+      "owner": "release-engineering"
+    },
+    {
       "glob": "native/core/vendor/secret-service/**",
       "class": "vendor",
       "reason": "third-party crate vendored for a [patch]; its upstream suite needs a running Secret Service and is not EasyHub's",

@@ -117,6 +117,7 @@ exclude = [
     "vendor/fancy-regex",
     "vendor/icu_collator",
     "vendor/regress",
+    "vendor/jiff-tzdb",
     "vendor/rtc",
     "vendor/rtc-ice",
     "vendor/rtc-turn",
