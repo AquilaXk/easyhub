@@ -350,4 +350,120 @@ mod tests {
         let (ry, ru, rv) = ref_convert(&all_gray, 16, 16, 16, [1, 0, 0, 0]);
         assert_eq!((&buf.y, &buf.u, &buf.v), (&ry, &ru, &rv), "all 256 gray levels");
     }
+
+    #[test]
+    fn jpeg_end_to_end_rgb24_l8_and_vp8_encode() {
+        /// Builds a valid baseline JPEG (4:4:4 RGB24 when `components == 3`, L8 when `components == 1`)
+        /// with distinct per-MCU DC values so both multi-MCU decoding and odd-dimension tails are exercised.
+        fn build_baseline_jpeg(width: u16, height: u16, components: u8, mcu_dc_codes: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            // SOI
+            out.extend_from_slice(&[0xFF, 0xD8]);
+            // DQT: table 0, 8-bit, all-1 quantization
+            out.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+            out.extend_from_slice(&[1u8; 64]);
+            // SOF0: 8-bit baseline, 1x1 sampling per component
+            let sof_len = 8 + 3 * u16::from(components);
+            out.extend_from_slice(&[0xFF, 0xC0]);
+            out.extend_from_slice(&sof_len.to_be_bytes());
+            out.push(8);
+            out.extend_from_slice(&height.to_be_bytes());
+            out.extend_from_slice(&width.to_be_bytes());
+            out.push(components);
+            for id in 1..=components {
+                out.extend_from_slice(&[id, 0x11, 0x00]);
+            }
+            // DHT DC table 0: code `0` -> cat 0, code `10` -> cat 6 (6-bit signed diff)
+            out.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x15, 0x00]);
+            let mut dc_counts = [0u8; 16];
+            dc_counts[0] = 1;
+            dc_counts[1] = 1;
+            out.extend_from_slice(&dc_counts);
+            out.extend_from_slice(&[0x00, 0x06]);
+            // DHT AC table 0: code `0` -> 0x00 (EOB)
+            out.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x10]);
+            let mut ac_counts = [0u8; 16];
+            ac_counts[0] = 1;
+            out.extend_from_slice(&ac_counts);
+            out.push(0x00);
+            // SOS
+            let sos_len = 6 + 2 * u16::from(components);
+            out.extend_from_slice(&[0xFF, 0xDA]);
+            out.extend_from_slice(&sos_len.to_be_bytes());
+            out.push(components);
+            for id in 1..=components {
+                out.extend_from_slice(&[id, 0x00]);
+            }
+            out.extend_from_slice(&[0x00, 0x3F, 0x00]);
+            // Entropy-coded scan data (MSB-first with 0xFF byte stuffing)
+            let mut bit_buf = 0u32;
+            let mut bit_len = 0u32;
+            let mut push_bits = |val: u32, len: u32| {
+                bit_buf = (bit_buf << len) | (val & ((1u32 << len) - 1));
+                bit_len += len;
+                while bit_len >= 8 {
+                    bit_len -= 8;
+                    let byte = ((bit_buf >> bit_len) & 0xFF) as u8;
+                    out.push(byte);
+                    if byte == 0xFF {
+                        out.push(0x00);
+                    }
+                }
+            };
+            let mcus = usize::from(width.div_ceil(8)) * usize::from(height.div_ceil(8));
+            for i in 0..(mcus * usize::from(components)) {
+                let code = mcu_dc_codes[i % mcu_dc_codes.len()];
+                push_bits(0b10, 2); // DC cat 6
+                push_bits(u32::from(code & 0x3F), 6); // 6-bit signed diff
+                push_bits(0b0, 1); // AC EOB
+            }
+            drop(push_bits);
+            if bit_len > 0 {
+                let pad = 8 - bit_len;
+                let byte = (((bit_buf << pad) | ((1u32 << pad) - 1)) & 0xFF) as u8;
+                out.push(byte);
+                if byte == 0xFF {
+                    out.push(0x00);
+                }
+            }
+            // EOI
+            out.extend_from_slice(&[0xFF, 0xD9]);
+            out
+        }
+
+        // Odd 13x9 and even 16x16 RGB24 + L8 JPEG fixtures through I420Buf::fill(PixelFormat::Jpeg).
+        let mut buf = I420Buf::new();
+        for (w, h) in [(13u16, 9u16), (16u16, 16u16)] {
+            let rgb_jpeg = build_baseline_jpeg(w, h, 3, &[0b110101, 0b001010, 0b101100, 0b010011, 0b111000, 0b000111]);
+            let mut dec = jpeg_decoder::Decoder::new(&rgb_jpeg[..]);
+            let rgb_pixels = dec.decode().unwrap();
+            assert_eq!(dec.info().unwrap().pixel_format, jpeg_decoder::PixelFormat::RGB24);
+
+            buf.fill(&frame(PixelFormat::Jpeg, u32::from(w), u32::from(h), 0, rgb_jpeg)).unwrap();
+            assert_eq!((buf.width, buf.height), (usize::from(w), usize::from(h)));
+            assert!(buf.u.iter().any(|&v| v != 128) || buf.v.iter().any(|&v| v != 128));
+            let mut expected = I420Buf::new();
+            expected.convert_packed_into::<3, 0, 1, 2>(&rgb_pixels, usize::from(w) * 3, usize::from(w), usize::from(h));
+            assert_eq!((&buf.y, &buf.u, &buf.v), (&expected.y, &expected.u, &expected.v));
+
+            if w % 2 == 0 && h % 2 == 0 {
+                let mut encoder = super::super::encoder::Vp8Encoder::new(usize::from(w), usize::from(h), super::super::encoder::DEFAULT_BITRATE_BPS).unwrap();
+                let encoded = encoder.encode(&buf, true).unwrap().expect("vp8 keyframe");
+                assert!(encoded.keyframe && !encoded.data.is_empty());
+            }
+
+            let gray_jpeg = build_baseline_jpeg(w, h, 1, &[0b110010, 0b001100, 0b100110, 0b011001]);
+            let mut dec_l8 = jpeg_decoder::Decoder::new(&gray_jpeg[..]);
+            let gray_pixels = dec_l8.decode().unwrap();
+            assert_eq!(dec_l8.info().unwrap().pixel_format, jpeg_decoder::PixelFormat::L8);
+
+            buf.fill(&frame(PixelFormat::Jpeg, u32::from(w), u32::from(h), 0, gray_jpeg)).unwrap();
+            assert!(buf.u.iter().all(|&u| u == 128) && buf.v.iter().all(|&v| v == 128));
+            for (got_y, &px) in buf.y.iter().zip(&gray_pixels) {
+                let p = i32::from(px);
+                let want_y = (((66 * p + 129 * p + 25 * p + 128) >> 8) + 16) as u8;
+                assert_eq!(*got_y, want_y);
+            }
+        }
+    }
 }

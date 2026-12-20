@@ -314,41 +314,155 @@ const SHRINK_I32_MAX_FACTOR: usize = 4_000_000;
 fn shrink(src: &Plane, axis: Axis, factor: usize) -> Plane {
     let n = src.len(axis);
     let out = n.div_ceil(factor);
-    let table = TapTable::build(out, factor, |o, entries| {
-        for i in 0..factor {
-            entries.push(((o * factor + i).min(n - 1), 1));
-        }
-    });
-    if factor <= SHRINK_I32_MAX_FACTOR {
-        let factor_i32 = factor as i32;
-        let half = factor_i32 / 2;
-        return map_axis(src, axis, out, &table, |sum| (sum + half) / factor_i32);
-    }
-    // Overflow-safe fallback for extreme 1D shrink factors above `SHRINK_I32_MAX_FACTOR`.
     let (width, height) = match axis {
         Axis::X => (out, src.height),
         Axis::Y => (src.width, out),
     };
     let mut data = vec![0i32; width * height * 4];
-    let factor_i64 = factor as i64;
-    let half = factor_i64 / 2;
-    for o in 0..out {
-        let taps = table.of(o);
+    if factor <= SHRINK_I32_MAX_FACTOR {
+        let factor_i32 = factor as i32;
+        let half = factor_i32 / 2;
         match axis {
             Axis::Y => {
-                for x in 0..width {
-                    for c in 0..4 {
-                        let sum: i64 = taps.iter().map(|&(k, _)| i64::from(src.data[(k * src.width + x) * 4 + c])).sum();
-                        data[(o * width + x) * 4 + c] = ((sum + half) / factor_i64) as i32;
+                let row_stride = width * 4;
+                let last_row = src.data[(n - 1) * row_stride..n * row_stride].as_chunks::<4>().0;
+                let mut row_acc = vec![[0i32; 4]; width];
+                for o in 0..out {
+                    let first = o * factor;
+                    let end = first.saturating_add(factor).min(n);
+                    let tail_repeats = (factor - (end - first)) as i32;
+                    let first_row = src.data[first * row_stride..(first + 1) * row_stride].as_chunks::<4>().0;
+                    for (acc, px) in row_acc.iter_mut().zip(first_row) {
+                        *acc = *px;
+                    }
+                    for k in (first + 1)..end {
+                        let src_row = src.data[k * row_stride..(k + 1) * row_stride].as_chunks::<4>().0;
+                        for (acc, px) in row_acc.iter_mut().zip(src_row) {
+                            acc[0] += px[0];
+                            acc[1] += px[1];
+                            acc[2] += px[2];
+                            acc[3] += px[3];
+                        }
+                    }
+                    if tail_repeats > 0 {
+                        for (acc, px) in row_acc.iter_mut().zip(last_row) {
+                            acc[0] += tail_repeats * px[0];
+                            acc[1] += tail_repeats * px[1];
+                            acc[2] += tail_repeats * px[2];
+                            acc[3] += tail_repeats * px[3];
+                        }
+                    }
+                    let dst_row = data[o * row_stride..(o + 1) * row_stride].as_chunks_mut::<4>().0;
+                    for (dst, acc) in dst_row.iter_mut().zip(&row_acc) {
+                        dst[0] = (acc[0] + half) / factor_i32;
+                        dst[1] = (acc[1] + half) / factor_i32;
+                        dst[2] = (acc[2] + half) / factor_i32;
+                        dst[3] = (acc[3] + half) / factor_i32;
                     }
                 }
             }
             Axis::X => {
+                let src_stride = src.width * 4;
+                let dst_stride = width * 4;
                 for y in 0..height {
-                    for c in 0..4 {
-                        let sum: i64 = taps.iter().map(|&(k, _)| i64::from(src.data[(y * src.width + k) * 4 + c])).sum();
-                        data[(y * width + o) * 4 + c] = ((sum + half) / factor_i64) as i32;
+                    let src_row = src.data[y * src_stride..(y + 1) * src_stride].as_chunks::<4>().0;
+                    let dst_row = data[y * dst_stride..(y + 1) * dst_stride].as_chunks_mut::<4>().0;
+                    let last_px = src_row[n - 1];
+                    for (o, dst) in dst_row.iter_mut().enumerate() {
+                        let first = o * factor;
+                        let end = first.saturating_add(factor).min(n);
+                        let tail_repeats = (factor - (end - first)) as i32;
+                        let mut acc = [0i32; 4];
+                        for px in &src_row[first..end] {
+                            acc[0] += px[0];
+                            acc[1] += px[1];
+                            acc[2] += px[2];
+                            acc[3] += px[3];
+                        }
+                        if tail_repeats > 0 {
+                            acc[0] += tail_repeats * last_px[0];
+                            acc[1] += tail_repeats * last_px[1];
+                            acc[2] += tail_repeats * last_px[2];
+                            acc[3] += tail_repeats * last_px[3];
+                        }
+                        dst[0] = (acc[0] + half) / factor_i32;
+                        dst[1] = (acc[1] + half) / factor_i32;
+                        dst[2] = (acc[2] + half) / factor_i32;
+                        dst[3] = (acc[3] + half) / factor_i32;
                     }
+                }
+            }
+        }
+        return Plane { width, height, data };
+    }
+    // Overflow-safe row-major i64 fallback for extreme 1D shrink factors above `SHRINK_I32_MAX_FACTOR`
+    // (collapses repeated tail samples into a single multiply so memory and time stay O(n)).
+    let factor_i64 = factor as i64;
+    let half = factor_i64 / 2;
+    match axis {
+        Axis::Y => {
+            let row_stride = width * 4;
+            let last_row = src.data[(n - 1) * row_stride..n * row_stride].as_chunks::<4>().0;
+            let mut row_acc = vec![[0i64; 4]; width];
+            for o in 0..out {
+                let first = o * factor;
+                let end = first.saturating_add(factor).min(n);
+                let tail_repeats = (factor - (end - first)) as i64;
+                row_acc.fill([0; 4]);
+                for k in first..end {
+                    let src_row = src.data[k * row_stride..(k + 1) * row_stride].as_chunks::<4>().0;
+                    for (acc, px) in row_acc.iter_mut().zip(src_row) {
+                        acc[0] += i64::from(px[0]);
+                        acc[1] += i64::from(px[1]);
+                        acc[2] += i64::from(px[2]);
+                        acc[3] += i64::from(px[3]);
+                    }
+                }
+                if tail_repeats > 0 {
+                    for (acc, px) in row_acc.iter_mut().zip(last_row) {
+                        acc[0] += tail_repeats * i64::from(px[0]);
+                        acc[1] += tail_repeats * i64::from(px[1]);
+                        acc[2] += tail_repeats * i64::from(px[2]);
+                        acc[3] += tail_repeats * i64::from(px[3]);
+                    }
+                }
+                let dst_row = data[o * row_stride..(o + 1) * row_stride].as_chunks_mut::<4>().0;
+                for (dst, acc) in dst_row.iter_mut().zip(&row_acc) {
+                    dst[0] = ((acc[0] + half) / factor_i64) as i32;
+                    dst[1] = ((acc[1] + half) / factor_i64) as i32;
+                    dst[2] = ((acc[2] + half) / factor_i64) as i32;
+                    dst[3] = ((acc[3] + half) / factor_i64) as i32;
+                }
+            }
+        }
+        Axis::X => {
+            let src_stride = src.width * 4;
+            let dst_stride = width * 4;
+            for y in 0..height {
+                let src_row = src.data[y * src_stride..(y + 1) * src_stride].as_chunks::<4>().0;
+                let dst_row = data[y * dst_stride..(y + 1) * dst_stride].as_chunks_mut::<4>().0;
+                let last_px = src_row[n - 1];
+                for (o, dst) in dst_row.iter_mut().enumerate() {
+                    let first = o * factor;
+                    let end = first.saturating_add(factor).min(n);
+                    let tail_repeats = (factor - (end - first)) as i64;
+                    let mut acc = [0i64; 4];
+                    for px in &src_row[first..end] {
+                        acc[0] += i64::from(px[0]);
+                        acc[1] += i64::from(px[1]);
+                        acc[2] += i64::from(px[2]);
+                        acc[3] += i64::from(px[3]);
+                    }
+                    if tail_repeats > 0 {
+                        acc[0] += tail_repeats * i64::from(last_px[0]);
+                        acc[1] += tail_repeats * i64::from(last_px[1]);
+                        acc[2] += tail_repeats * i64::from(last_px[2]);
+                        acc[3] += tail_repeats * i64::from(last_px[3]);
+                    }
+                    dst[0] = ((acc[0] + half) / factor_i64) as i32;
+                    dst[1] = ((acc[1] + half) / factor_i64) as i32;
+                    dst[2] = ((acc[2] + half) / factor_i64) as i32;
+                    dst[3] = ((acc[3] + half) / factor_i64) as i32;
                 }
             }
         }
@@ -1097,9 +1211,6 @@ mod tests {
             };
             let mut data = vec![0i32; width * height * 4];
             for o in 0..out_len {
-                for &(k, w) in table.of(o) {
-                    let _ = (k, w);
-                }
                 match axis {
                     Axis::Y => {
                         for x in 0..width {
@@ -1120,6 +1231,142 @@ mod tests {
                 }
             }
             Plane { width, height, data }
+        }
+
+        fn ref_shrink(src: &Plane, axis: Axis, factor: usize) -> Plane {
+            let n = src.len(axis);
+            let out = n.div_ceil(factor);
+            let (width, height) = match axis {
+                Axis::X => (out, src.height),
+                Axis::Y => (src.width, out),
+            };
+            let mut data = vec![0i32; width * height * 4];
+            let factor_i64 = factor as i64;
+            let half = factor_i64 / 2;
+            for o in 0..out {
+                let first = o * factor;
+                let end = first.saturating_add(factor).min(n);
+                let tail = (factor - (end - first)) as i64;
+                match axis {
+                    Axis::Y => {
+                        for x in 0..width {
+                            for c in 0..4 {
+                                let mut sum: i64 = (first..end).map(|k| i64::from(src.data[(k * src.width + x) * 4 + c])).sum();
+                                sum += tail * i64::from(src.data[((n - 1) * src.width + x) * 4 + c]);
+                                data[(o * width + x) * 4 + c] = ((sum + half) / factor_i64) as i32;
+                            }
+                        }
+                    }
+                    Axis::X => {
+                        for y in 0..height {
+                            for c in 0..4 {
+                                let mut sum: i64 = (first..end).map(|k| i64::from(src.data[(y * src.width + k) * 4 + c])).sum();
+                                sum += tail * i64::from(src.data[(y * src.width + (n - 1)) * 4 + c]);
+                                data[(y * width + o) * 4 + c] = ((sum + half) / factor_i64) as i32;
+                            }
+                        }
+                    }
+                }
+            }
+            Plane { width, height, data }
+        }
+
+        fn ref_reduce(src: &Plane, axis: Axis, out_len: usize, factor: f64, kernel: Kernel) -> Plane {
+            let n = src.len(axis);
+            let offset = (n as f64 - out_len as f64 * factor) / 2.0;
+            let last = n as i64 - 1;
+            let scale = (1i64 << WEIGHT_BITS) as f64;
+            let table = TapTable::build(out_len, 8, |o, entries| {
+                if kernel == Kernel::Nearest {
+                    let at = ((o as f64 + 0.5) * factor + offset).floor() as i64;
+                    entries.push((at.clamp(0, last) as usize, 1i32 << WEIGHT_BITS));
+                    return;
+                }
+                let position = (o as f64 + 0.5) * factor - 0.5 + offset;
+                let base = position.floor();
+                let fraction = phase(position - base);
+                let reach = kernel.support() * factor;
+                let first = (fraction - reach).ceil() as i64;
+                let end = (fraction + reach).floor() as i64;
+                let weights: Vec<(i64, f64)> = (first..=end).map(|k| (k, kernel.weight((k as f64 - fraction) / factor))).collect();
+                let sum: f64 = weights.iter().map(|(_, w)| w).sum();
+                for (k, w) in weights {
+                    entries.push((((base as i64 + k).clamp(0, last)) as usize, (w / sum * scale).trunc() as i32));
+                }
+            });
+            ref_map_axis(src, axis, out_len, &table, |s| clip_byte((s + (1i64 << (WEIGHT_BITS - 1))) >> WEIGHT_BITS))
+        }
+
+        fn ref_enlarge_cubic(src: &Plane, axis: Axis, out_len: usize, inverse: f64) -> Plane {
+            let last = src.len(axis) as i64 - 1;
+            let positions = enlarge_positions(out_len, inverse, axis);
+            let scale = (1i64 << WEIGHT_BITS) as f64;
+            let table = TapTable::build(out_len, 4, |o, entries| {
+                let position = positions[o] - 0.5;
+                let base = position.floor();
+                let fraction = phase(position - base);
+                for t in -1..=2i64 {
+                    entries.push((((base as i64 + t).clamp(0, last)) as usize, (Kernel::Cubic.weight(t as f64 - fraction) * scale).trunc() as i32));
+                }
+            });
+            ref_map_axis(src, axis, out_len, &table, |s| ((s + (1i64 << (WEIGHT_BITS - 1))) >> WEIGHT_BITS) as i32)
+        }
+
+        fn ref_resize_exact(image: &Image, ow: u32, oh: u32, kernel: Kernel) -> Image {
+            let alpha = image.has_alpha();
+            let mut plane = Plane { width: image.width() as usize, height: image.height() as usize, data: Vec::with_capacity(image.rgba().len()) };
+            for p in image.rgba().as_chunks::<4>().0 {
+                if alpha {
+                    let f = f32::from(p[3]) / 255.0;
+                    plane.data.extend_from_slice(&[(f32::from(p[0]) * f) as i32, (f32::from(p[1]) * f) as i32, (f32::from(p[2]) * f) as i32, i32::from(p[3])]);
+                } else {
+                    plane.data.extend(p.iter().map(|&b| i32::from(b)));
+                }
+            }
+            let (x_factor, y_factor) = (f64::from(image.width()) / f64::from(ow), f64::from(image.height()) / f64::from(oh));
+            let ref_shrink_axis = |p: &Plane, axis: Axis, out_len: usize, factor: f64| {
+                let whole = if kernel == Kernel::Nearest { 1 } else { ((factor / 2.0).floor() as usize).max(1) };
+                if whole > 1 {
+                    let shrunk = ref_shrink(p, axis, whole);
+                    ref_reduce(&shrunk, axis, out_len, factor / whole as f64, kernel)
+                } else {
+                    ref_reduce(p, axis, out_len, factor, kernel)
+                }
+            };
+            if y_factor > 1.0 {
+                plane = ref_shrink_axis(&plane, Axis::Y, oh as usize, y_factor);
+            }
+            if x_factor > 1.0 {
+                plane = ref_shrink_axis(&plane, Axis::X, ow as usize, x_factor);
+            }
+            if x_factor < 1.0 || y_factor < 1.0 {
+                let (xi, yi) = (x_factor.min(1.0), y_factor.min(1.0));
+                plane = match kernel {
+                    Kernel::Linear => enlarge_linear(&plane, ow as usize, oh as usize, Some(xi), Some(yi)),
+                    Kernel::Nearest => {
+                        let px = enlarge_nearest(&plane, Axis::X, ow as usize, xi);
+                        enlarge_nearest(&px, Axis::Y, oh as usize, yi)
+                    }
+                    _ => {
+                        let px = ref_enlarge_cubic(&plane, Axis::X, ow as usize, xi);
+                        ref_enlarge_cubic(&px, Axis::Y, oh as usize, yi)
+                    }
+                };
+            }
+            let mut bytes = Vec::with_capacity(plane.data.len());
+            for p in plane.data.as_chunks::<4>().0 {
+                let a = p[3].clamp(0, 255);
+                if alpha {
+                    let gain = if a > 0 { 255.0f32 / a as f32 } else { 0.0 };
+                    for &c in &p[..3] {
+                        bytes.push((c.clamp(0, 255) as f32 * gain).clamp(0.0, 255.0) as u8);
+                    }
+                    bytes.push(a as u8);
+                } else {
+                    bytes.extend_from_slice(&[p[0].clamp(0, 255) as u8, p[1].clamp(0, 255) as u8, p[2].clamp(0, 255) as u8, 255]);
+                }
+            }
+            Image::from_rgba(ow, oh, colour_channels(image.channels()), bytes)
         }
 
         // Verify exact bit-identity of both alpha LUTs across all 256 values.
@@ -1156,16 +1403,36 @@ mod tests {
             assert_eq!((got.width, got.height, got.data), (want.width, want.height, want.data));
         }
 
-        // Verify edge dimensions (1x1, odd sizes) across all kernels with alpha.
-        let mut rgba = Vec::with_capacity(17 * 11 * 4);
-        for i in 0..(17 * 11) {
-            rgba.extend_from_slice(&[((i * 13) % 256) as u8, ((i * 29) % 256) as u8, ((i * 47) % 256) as u8, if i % 5 == 0 { 0 } else { (i % 256) as u8 }]);
+        // Verify direct row-major shrink (both normal i32 and extreme i64 > SHRINK_I32_MAX_FACTOR paths).
+        let byte_plane = Plane { width: w, height: h, data: src.data.iter().map(|&v| v.clamp(0, 255)).collect() };
+        for axis in [Axis::X, Axis::Y] {
+            for factor in [2usize, 3, 5, 19, SHRINK_I32_MAX_FACTOR + 7] {
+                let got = shrink(&byte_plane, axis, factor);
+                let want = ref_shrink(&byte_plane, axis, factor);
+                assert_eq!((got.width, got.height, got.data), (want.width, want.height, want.data), "shrink factor={factor}");
+            }
         }
-        let img = Image::from_raw(17, 11, 4, &rgba).unwrap();
-        for kernel in [Kernel::Nearest, Kernel::Linear, Kernel::Cubic, Kernel::Mitchell, Kernel::Lanczos2, Kernel::Lanczos3] {
-            for (ow, oh) in [(1, 1), (5, 3), (33, 21)] {
-                let out = resize_exact(&img, ow, oh, kernel);
-                assert_eq!((out.width(), out.height(), out.channels()), (ow, oh, 4));
+
+        // Verify end-to-end bit-exact pixel parity across all 6 kernels, RGB + RGBA (with zero/partial alpha),
+        // multi-axis downscales (triggering shrink + reduce), upscales (triggering chained cubic overshoot), and 1x1.
+        let mut rgba = Vec::with_capacity(17 * 11 * 4);
+        let mut rgb = Vec::with_capacity(17 * 11 * 3);
+        for i in 0..(17 * 11) {
+            let (r, g, b) = (((i * 13) % 256) as u8, ((i * 29) % 256) as u8, ((i * 47) % 256) as u8);
+            let a = if i % 5 == 0 { 0 } else { (i % 256) as u8 };
+            rgba.extend_from_slice(&[r, g, b, a]);
+            rgb.extend_from_slice(&[r, g, b]);
+        }
+        let img_rgba = Image::from_raw(17, 11, 4, &rgba).unwrap();
+        let img_rgb = Image::from_raw(17, 11, 3, &rgb).unwrap();
+        for img in [&img_rgba, &img_rgb] {
+            for kernel in [Kernel::Nearest, Kernel::Linear, Kernel::Cubic, Kernel::Mitchell, Kernel::Lanczos2, Kernel::Lanczos3] {
+                for (ow, oh) in [(1, 1), (3, 2), (5, 3), (33, 21), (5, 21), (33, 3)] {
+                    let got = resize_exact(img, ow, oh, kernel);
+                    let want = ref_resize_exact(img, ow, oh, kernel);
+                    assert_eq!((got.width(), got.height(), got.channels()), (want.width(), want.height(), want.channels()));
+                    assert_eq!(got.rgba(), want.rgba(), "ch={} kernel={kernel:?} {ow}x{oh}", img.channels());
+                }
             }
         }
     }

@@ -25,7 +25,6 @@ use crate::pathguard::comparable;
 use crate::rank::CompiledQuery;
 use crate::rank::FileMatch;
 use crate::rank::compare;
-use crate::rank::normalize_query;
 use crate::walk::INDEX_MAX_ENTRIES;
 use crate::walk::Pending;
 use crate::walk::index_paths;
@@ -303,20 +302,20 @@ impl SearchSessions {
 
     /// Matches among the unvisited folders: answered from an earlier finished walk when the
     /// query extends its needle, else walked within the time budget (an unfinished walk keeps nothing).
-    async fn beyond(&self, session: &Session, generation: u64, root: &Path, index: &Arc<Index>, query: &str) -> WsResult<Vec<String>> {
-        let compiled = CompiledQuery::new(query);
+    async fn beyond(&self, session: &Session, generation: u64, root: &Path, index: &Arc<Index>, compiled: &CompiledQuery) -> WsResult<Vec<String>> {
         if let Some((cached, matches)) = &*index.beyond.lock().expect("beyond cache")
             && compiled.as_str().contains(cached.as_str())
         {
             return Ok(matches.iter().filter(|p| compiled.match_file(p).is_some()).cloned().collect());
         }
         let needle = compiled.as_str().to_owned();
+        let compiled_walk = compiled.clone();
         let (walk_root, pending, include_ignored) = (root.to_path_buf(), index.pending.clone(), session.config.include_ignored);
         let watch = SessionStop { generation, session_generation: session.generation.clone() };
         let deadline = std::time::Instant::now() + session.config.beyond_budget.unwrap_or(BEYOND_BUDGET);
         let (found, finished) = run_in(self.lanes.maintenance, &session.cancel, move |lane| {
             matches_beyond(lane, &walk_root, &pending, include_ignored, &|| watch.superseded() || std::time::Instant::now() > deadline, &|p| {
-                compiled.match_file(p).is_some()
+                compiled_walk.match_file(p).is_some()
             })
         })
         .await?;
@@ -328,15 +327,16 @@ impl SearchSessions {
     }
 
     async fn search(&self, session: &Arc<Session>, generation: u64, query: String, lone: bool) -> WsResult<()> {
+        let compiled = CompiledQuery::new(&query);
         let mut scored_roots = Vec::new();
         for (root_no, root) in session.config.roots.iter().enumerate().filter(|_| !lone) {
             let Some(index) = self.index_for(session, generation, root_no, root).await? else { return Ok(()) };
             // The cap keeps the cached index small, not the search narrow: a typed query also
             // walks the folders the cap left over, keeping only what matches.
-            let extra = if index.pending.is_empty() || normalize_query(&query).is_empty() {
+            let extra = if index.pending.is_empty() || compiled.is_empty() {
                 Vec::new()
             } else {
-                let found = self.beyond(session, generation, root, &index, &query).await?;
+                let found = self.beyond(session, generation, root, &index, &compiled).await?;
                 let indexed: std::collections::HashSet<&String> = index.files.iter().collect();
                 found.into_iter().filter(|p| !indexed.contains(p)).collect()
             };
@@ -344,8 +344,7 @@ impl SearchSessions {
         }
         let limit = session.config.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
         let include_directories = session.config.include_directories;
-        let q = query.clone();
-        let files = run(self.lanes.cpu_bulk, &session.cancel, move || rank_roots(&scored_roots, &q, limit, include_directories)).await?;
+        let files = run(self.lanes.cpu_bulk, &session.cancel, move || rank_roots_compiled(&scored_roots, &compiled, limit, include_directories)).await?;
         if session.generation.load(Ordering::SeqCst) != generation {
             return Ok(());
         }
@@ -836,9 +835,48 @@ mod tests {
         assert_eq!(top2[1]["path"], "main.rs");
         assert_eq!(top2[1]["root"], "/root-b");
     }
+
+    #[tokio::test]
+    async fn beyond_cache_hit_filters_with_compiled_query() {
+        let tokens = easyhub_rt::testing::tokens();
+        let lanes =
+            Lanes { interactive: tokens.interactive_io, durability: tokens.durability_io, maintenance: tokens.maintenance_io, cpu_bulk: tokens.cpu_bulk };
+        let feeds = Arc::new(MockScopedFeeds::new(MockLimits::default()));
+        let sessions = SearchSessions::new(lanes, feeds, Arc::new(FolderWatcher::without_backend(Arc::new(Null))));
+        let config = SessionConfig {
+            roots: vec![PathBuf::from("/nonexistent-root")],
+            limit: Some(10),
+            include_ignored: false,
+            include_directories: false,
+            consumer: None,
+            scan_cap: Some(1),
+            beyond_budget: None,
+        };
+        let _publisher = sessions.start("s-beyond", config).unwrap();
+        let session = sessions.sessions.lock().unwrap().get("s-beyond").cloned().unwrap();
+        let index = Arc::new(Index {
+            files: Vec::new(),
+            pending: Vec::new(),
+            beyond: Mutex::new(Some((
+                "main".into(),
+                vec!["src/Main.rs".into(), "src/main_loop.rs".into(), "docs/café_main_loop.md".into(), "src/other.rs".into()],
+            ))),
+        });
+        // Extending "main" -> "MAIN_LOOP" hits the cache without touching the nonexistent root.
+        let got = sessions.beyond(&session, 1, Path::new("/nonexistent-root"), &index, &CompiledQuery::new("MAIN_LOOP")).await.unwrap();
+        assert_eq!(got, vec!["src/main_loop.rs", "docs/café_main_loop.md"]);
+        // Non-ASCII query extending "main" also hits the cache and matches via Unicode fallback.
+        let got_uni = sessions.beyond(&session, 1, Path::new("/nonexistent-root"), &index, &CompiledQuery::new("CAFÉ_MAIN")).await.unwrap();
+        assert_eq!(got_uni, vec!["docs/café_main_loop.md"]);
+    }
 }
 
+#[cfg(test)]
 fn rank_roots(roots: &[(PathBuf, Arc<Index>, Vec<String>)], query: &str, limit: usize, include_directories: bool) -> Vec<Value> {
+    rank_roots_compiled(roots, &CompiledQuery::new(query), limit, include_directories)
+}
+
+fn rank_roots_compiled(roots: &[(PathBuf, Arc<Index>, Vec<String>)], compiled: &CompiledQuery, limit: usize, include_directories: bool) -> Vec<Value> {
     if limit == 0 {
         return Vec::new();
     }
@@ -850,7 +888,6 @@ fn rank_roots(roots: &[(PathBuf, Arc<Index>, Vec<String>)], query: &str, limit: 
         directory: bool,
         order: usize,
     }
-    let compiled = CompiledQuery::new(query);
     let root_only = compiled.is_empty();
     let mut hits: Vec<Hit> = Vec::new();
     for (root, index, extra) in roots {

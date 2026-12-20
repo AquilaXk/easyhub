@@ -18,16 +18,16 @@ pub fn normalize_query(query: &str) -> String {
 #[derive(Clone, Debug)]
 pub struct CompiledQuery {
     normalized: String,
-    ascii: Option<Vec<u8>>,
+    is_ascii: bool,
     chars: Vec<char>,
 }
 
 impl CompiledQuery {
     pub fn new(query: &str) -> Self {
         let normalized = normalize_query(query);
-        let ascii = normalized.is_ascii().then(|| normalized.as_bytes().to_vec());
+        let is_ascii = normalized.is_ascii();
         let chars = normalized.chars().collect();
-        Self { normalized, ascii, chars }
+        Self { normalized, is_ascii, chars }
     }
 
     pub fn as_str(&self) -> &str {
@@ -35,20 +35,18 @@ impl CompiledQuery {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.chars.is_empty()
+        self.normalized.is_empty()
     }
 
     /// Best tier first: 0 name equals query (sans extension), 1 name prefix, 2 word start in
     /// name, 3 name contains, 4 path segment prefix, 5 path contains. Offsets are in chars.
     pub fn match_file(&self, path: &str) -> Option<FileMatch> {
-        if self.chars.is_empty() {
+        if self.normalized.is_empty() {
             return Some(FileMatch { tier: 0, start: 0, end: 0 });
         }
         let entry_str = path.strip_suffix('/').unwrap_or(path);
-        if let Some(needle) = self.ascii.as_deref()
-            && entry_str.is_ascii()
-        {
-            return match_ascii(entry_str.as_bytes(), needle);
+        if self.is_ascii && entry_str.is_ascii() {
+            return match_ascii(entry_str.as_bytes(), self.normalized.as_bytes());
         }
         match_unicode(entry_str, &self.chars)
     }
@@ -116,12 +114,10 @@ fn match_ascii(entry: &[u8], needle: &[u8]) -> Option<FileMatch> {
     if entry.len() >= nlen {
         let max_i = entry.len() - nlen;
         let mut seg_start = 0usize;
-        loop {
-            if seg_start <= max_i {
-                let head_matches = if first_is_letter { (entry[seg_start] | 0x20) == first } else { entry[seg_start] == first };
-                if head_matches && entry[seg_start..seg_start + nlen].eq_ignore_ascii_case(needle) {
-                    return hit(4, seg_start);
-                }
+        while seg_start <= max_i {
+            let head_matches = if first_is_letter { (entry[seg_start] | 0x20) == first } else { entry[seg_start] == first };
+            if head_matches && entry[seg_start..seg_start + nlen].eq_ignore_ascii_case(needle) {
+                return hit(4, seg_start);
             }
             match entry[seg_start..].iter().position(|&b| b == b'/') {
                 Some(rel) => seg_start += rel + 1,
@@ -174,7 +170,16 @@ fn match_unicode(entry_str: &str, needle: &[char]) -> Option<FileMatch> {
 /// Best tier first: 0 name equals query (sans extension), 1 name prefix, 2 word start in
 /// name, 3 name contains, 4 path segment prefix, 5 path contains. Offsets are in chars.
 pub fn match_file(path: &str, query: &str) -> Option<FileMatch> {
-    CompiledQuery::new(query).match_file(path)
+    let normalized = normalize_query(query);
+    if normalized.is_empty() {
+        return Some(FileMatch { tier: 0, start: 0, end: 0 });
+    }
+    let entry_str = path.strip_suffix('/').unwrap_or(path);
+    if normalized.is_ascii() && entry_str.is_ascii() {
+        return match_ascii(entry_str.as_bytes(), normalized.as_bytes());
+    }
+    let chars: Vec<char> = normalized.chars().collect();
+    match_unicode(entry_str, &chars)
 }
 
 fn segment_count(path: &str) -> usize {
@@ -229,10 +234,15 @@ mod tests {
 
     #[test]
     fn ascii_fast_path_matches_unicode_reference_across_edge_cases() {
-        let queries = ["", "   ", "main", "MAIN", "src\\main", "a/b", "foo-bar", "foo.rs", ".env", "x", "/", "café", "k", "i"];
+        let queries =
+            ["", "   ", "main", "MAIN", "src\\main", "a/b", "foo-bar", "foo.rs", ".env", "x", "/", "/b", "café", "k", "i", "\u{212A}", "\u{0130}", "\u{017F}"];
         let paths = [
             "",
             "/",
+            "///",
+            "a//",
+            "a//b",
+            ".a.b",
             "main",
             "Main.rs",
             "src/Main.rs",
@@ -253,8 +263,11 @@ mod tests {
             "src/Foo.Bar.rs",
             "docs/café_main.md",
             "docs/CAFÉ/index.md",
+            "src/kelvin.rs",
             "src/\u{212A}elvin.rs",
             "src/\u{0130}stanbul.rs",
+            "src/i\u{0307}stanbul.rs",
+            "src/\u{017F}ample.rs",
             "한글/Main.rs",
         ];
         for query in queries {
