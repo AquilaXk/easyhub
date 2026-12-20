@@ -180,14 +180,9 @@ test('[T1] Open a terminal and run a command', async ({ page }) => {
   const palette = page.getByRole('dialog', { name: 'Command Palette' });
   await palette.getByRole('textbox', { name: 'Command Palette' }).fill('Create New Terminal');
   await palette.getByRole('option').filter({ hasText: 'Create New Terminal' }).first().click();
+  await expect(palette).toHaveCount(0);
 
-  // A no-model home thread may offer its model picker over the pane; close it so the terminal owns focus.
   const modelPicker = page.getByRole('dialog', { name: 'Select model' });
-  if (await modelPicker.isVisible()) {
-    await page.keyboard.press('Escape');
-    await expect(modelPicker).toHaveCount(0);
-  }
-
   const input = page.locator('.xterm-helper-textarea').first();
   await expect(input).toBeAttached();
   const marker = 'EASYHUB_E2E_TERMINAL_OK';
@@ -213,7 +208,29 @@ test('[T1] Open a terminal and run a command', async ({ page }) => {
       { timeout: 20_000 }
     )
     .toBe(true);
+  // A no-model home thread may offer its model picker over the pane. Wait for one of the two legal post-open states
+  // (the picker or the focused terminal input) instead of sampling visibility once, then close the picker if it won.
   await input.focus();
+  let postOpen = '';
+  await expect
+    .poll(
+      async () => {
+        if (await modelPicker.isVisible()) {
+          postOpen = 'model-picker';
+          return postOpen;
+        }
+        const focused = await input.evaluate((element) => element === document.activeElement).catch(() => false);
+        if (focused) postOpen = 'terminal';
+        return postOpen;
+      },
+      { timeout: 20_000 }
+    )
+    .not.toBe('');
+  if (postOpen === 'model-picker') {
+    await page.keyboard.press('Escape');
+    await expect(modelPicker).toHaveCount(0);
+    await input.focus();
+  }
   await expect(input).toBeFocused();
   await page.keyboard.insertText(`echo ${marker}`);
   await page.keyboard.press('Enter');
