@@ -284,7 +284,7 @@ pub(super) fn call_results_on(c: &Connection, lineage: &[LineageLevel], cut: Opt
 pub(crate) const CALL_RESULTS_SQL: &str = "SELECT h.ordinal, h.iid, h.turn, h.form, h.model, h.file_no, h.frame_offset, h.frame_len,
        a.ordinal, a.file_no, a.frame_offset, a.frame_len,
        h.facets, h.end_form
-     FROM history h INDEXED BY history_turn LEFT JOIN amends a ON a.session = h.session AND a.ordinal = (SELECT max(x.ordinal) FROM amends x WHERE x.session = h.session
+     FROM history h INDEXED BY history_turn LEFT JOIN amends a ON a.session = h.session AND a.ordinal = (SELECT max(x.ordinal) FROM amends x INDEXED BY amends_target WHERE x.session = h.session
        AND x.target_ordinal = h.ordinal AND x.ordinal < ?6 AND (x.superseded_rev IS NULL OR x.superseded_rev >= ?6))
      WHERE h.session = ?1 AND h.turn IS ?4 AND h.ordinal < ?2 AND h.ordinal >= ?5 AND h.model = 1 AND h.visible = 1
        AND (h.superseded_rev IS NULL OR h.superseded_rev >= ?3)
@@ -748,10 +748,12 @@ pub(crate) const ENTRY_SWITCHES_SQL: &str = "SELECT min(m.idx), s.ordinal, s.pro
      WHERE s.session = ?1 AND s.anchor_ordinal = ?2 AND s.ordinal < ?4 GROUP BY s.ordinal";
 
 /// One history page level: visible rows below `?2`, live for the reader at `?3`.
+/// The amend subquery names `amends_target`: left to itself SQLite's min/max rewrite picks the
+/// primary key `(session, ordinal)` and scans every amend in the session for every row on the page.
 pub(crate) const PAGE_SQL: &str = "SELECT h.ordinal, h.iid, h.turn, h.form, h.model, h.file_no, h.frame_offset, h.frame_len,
        a.ordinal, a.file_no, a.frame_offset, a.frame_len,
        h.facets, h.end_form
-     FROM history h LEFT JOIN amends a ON a.session = h.session AND a.ordinal = (SELECT max(x.ordinal) FROM amends x WHERE x.session = h.session
+     FROM history h LEFT JOIN amends a ON a.session = h.session AND a.ordinal = (SELECT max(x.ordinal) FROM amends x INDEXED BY amends_target WHERE x.session = h.session
        AND x.target_ordinal = h.ordinal AND x.ordinal < ?5 AND (x.superseded_rev IS NULL OR x.superseded_rev >= ?5))
      WHERE h.session = ?1 AND h.ordinal < ?2 AND h.visible = 1
        AND (h.superseded_rev IS NULL OR h.superseded_rev >= ?3)
@@ -767,7 +769,7 @@ pub(crate) const TURN_MESSAGES_SQL: &str = "SELECT h.ordinal, h.iid, h.form, h.f
 pub(crate) const PAGE_AFTER_SQL: &str = "SELECT h.ordinal, h.iid, h.turn, h.form, h.model, h.file_no, h.frame_offset, h.frame_len,
        a.ordinal, a.file_no, a.frame_offset, a.frame_len,
        h.facets, h.end_form
-     FROM history h LEFT JOIN amends a ON a.session = h.session AND a.ordinal = (SELECT max(x.ordinal) FROM amends x WHERE x.session = h.session
+     FROM history h LEFT JOIN amends a ON a.session = h.session AND a.ordinal = (SELECT max(x.ordinal) FROM amends x INDEXED BY amends_target WHERE x.session = h.session
        AND x.target_ordinal = h.ordinal AND x.ordinal < ?6 AND (x.superseded_rev IS NULL OR x.superseded_rev >= ?6))
      WHERE h.session = ?1 AND h.ordinal < ?2 AND h.ordinal >= ?5 AND h.visible = 1
        AND (h.superseded_rev IS NULL OR h.superseded_rev >= ?3)

@@ -138,6 +138,25 @@ fn cut_on(c: &Connection, lineage: &[LineageLevel], cut: Option<u64>, ordinal: u
     Ok(total)
 }
 
+/// Live model-history rows of a session in `[?2, ?3)` with their latest live amend as of `?5`.
+/// Names `amends_target` so the correlated `max(x.ordinal)` seeks by `target_ordinal` rather than
+/// scanning every amend in the session.
+pub(crate) const ABANDONED_ROWS_SQL: &str = "SELECT h.ordinal, h.iid, h.file_no, h.frame_offset, h.frame_len,
+        a.ordinal, a.file_no, a.frame_offset, a.frame_len
+ FROM history h
+ LEFT JOIN amends a
+   ON a.session = h.session
+  AND a.ordinal = (
+      SELECT max(x.ordinal) FROM amends x INDEXED BY amends_target
+      WHERE x.session = h.session
+        AND x.target_ordinal = h.ordinal
+        AND x.ordinal < ?5
+        AND (x.superseded_rev IS NULL OR x.superseded_rev >= ?5)
+  )
+ WHERE h.session = ?1 AND h.model = 1 AND h.ordinal >= ?2 AND h.ordinal < ?3
+   AND (h.superseded_rev IS NULL OR h.superseded_rev >= ?4)
+ ORDER BY h.ordinal DESC LIMIT ?6";
+
 /// The live model-history rows of the lineage from `ordinal` on, newest first, up to `limit`
 /// (hard-capped at [`MAX_ABANDONED_BRANCH_ROWS`]) for opt-in abandoned branch summarization.
 fn abandoned_rows_on(c: &Connection, lineage: &[LineageLevel], cut: Option<u64>, ordinal: u64, limit: usize) -> Result<Vec<AbandonedBranchRow>, DbError> {
@@ -156,23 +175,7 @@ fn abandoned_rows_on(c: &Connection, lineage: &[LineageLevel], cut: Option<u64>,
         }
         let amend_limit = amend_bound(lineage, cut, level);
         let remaining = (cap - found.len()) as i64;
-        let mut stmt = c.prepare_cached(
-            "SELECT h.ordinal, h.iid, h.file_no, h.frame_offset, h.frame_len,
-                    a.ordinal, a.file_no, a.frame_offset, a.frame_len
-             FROM history h
-             LEFT JOIN amends a
-               ON a.session = h.session
-              AND a.ordinal = (
-                  SELECT max(x.ordinal) FROM amends x
-                  WHERE x.session = h.session
-                    AND x.target_ordinal = h.ordinal
-                    AND x.ordinal < ?5
-                    AND (x.superseded_rev IS NULL OR x.superseded_rev >= ?5)
-              )
-             WHERE h.session = ?1 AND h.model = 1 AND h.ordinal >= ?2 AND h.ordinal < ?3
-               AND (h.superseded_rev IS NULL OR h.superseded_rev >= ?4)
-             ORDER BY h.ordinal DESC LIMIT ?6",
-        )?;
+        let mut stmt = c.prepare_cached(ABANDONED_ROWS_SQL)?;
         let rows = stmt.query_map(params![entry.session, bound(ordinal), bound(below), floor, amend_limit, remaining], |row| {
             let row_ordinal = row.get::<_, i64>(0)? as u64;
             let iid = row.get::<_, String>(1)?;

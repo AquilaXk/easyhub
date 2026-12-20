@@ -78,6 +78,15 @@ pub(super) fn serde_name<T: serde::Serialize>(v: &T) -> String {
 pub(crate) const AMEND_TARGET_SQL: &str = "SELECT ordinal FROM history INDEXED BY history_iid
      WHERE session = ?1 AND iid = ?2 AND superseded_rev IS NULL ORDER BY ordinal DESC LIMIT 1";
 
+/// Surviving history rows whose live amend was superseded fall back to the newest live amend for
+/// that row. Names `amends_target` so the correlated `max(a.ordinal)` seeks by `target_ordinal`
+/// instead of scanning every amend of the session.
+pub(crate) const REWIND_AMEND_FALLBACK_SQL: &str = "UPDATE history SET amend_ordinal = (SELECT max(a.ordinal) FROM amends a INDEXED BY amends_target
+       WHERE a.session = history.session AND a.target_ordinal = history.ordinal
+       AND a.superseded_rev IS NULL)
+     WHERE session = ?1 AND ordinal IN (SELECT ordinal FROM history WHERE session = ?1
+       AND ordinal < ?2 AND amend_ordinal >= ?2 AND superseded_rev IS NULL LIMIT ?3)";
+
 /// Applies one frame within `budget` rows: `(rows written, frame complete)`. Only a
 /// rewind can be incomplete; it resumes where it stopped (its updates are idempotent).
 pub(super) fn apply_frame(tx: &Transaction<'_>, session: &str, frame: &ProjectedFrame, budget: usize, cap: usize) -> rusqlite::Result<(usize, bool)> {
@@ -424,15 +433,7 @@ pub(super) fn apply_rewind(tx: &Transaction<'_>, session: &str, to: i64, ordinal
     left -= n;
     used += n;
     // Surviving items whose live amend was superseded fall back to the newest live one.
-    let n = tx
-        .prepare_cached(
-            "UPDATE history SET amend_ordinal = (SELECT max(a.ordinal) FROM amends a
-               WHERE a.session = history.session AND a.target_ordinal = history.ordinal
-               AND a.superseded_rev IS NULL)
-             WHERE session = ?1 AND ordinal IN (SELECT ordinal FROM history WHERE session = ?1
-               AND ordinal < ?2 AND amend_ordinal >= ?2 AND superseded_rev IS NULL LIMIT ?3)",
-        )?
-        .execute(params![session, to, left as i64])?;
+    let n = tx.prepare_cached(REWIND_AMEND_FALLBACK_SQL)?.execute(params![session, to, left as i64])?;
     left -= n;
     used += n;
     let n = tx

@@ -5113,3 +5113,64 @@ async fn an_append_and_a_retry_check_ownership_before_they_run_a_pending_rollbac
     assert!(matches!(w.state(), WriterState::Fenced(_)));
     assert_eq!(std::fs::metadata(&path).unwrap().len(), left, "a writer that lost the log cut its file");
 }
+
+#[test]
+fn history_and_rewind_amend_subqueries_seek_amends_target_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = crate::sqlite::open_schema(
+        &dir.path().join("i.sqlite"),
+        crate::schema::sql::INDEX_DDL,
+        crate::schema::sql::INDEX_APPLICATION_ID,
+        crate::schema::sql::INDEX_USER_VERSION,
+    )
+    .unwrap();
+    for (name, sql) in [
+        ("PAGE_SQL", crate::sqlite::PAGE_SQL),
+        ("PAGE_AFTER_SQL", crate::sqlite::PAGE_AFTER_SQL),
+        ("CALL_RESULTS_SQL", crate::sqlite::CALL_RESULTS_SQL),
+        ("ABANDONED_ROWS_SQL", crate::sqlite::rewind::ABANDONED_ROWS_SQL),
+        ("REWIND_AMEND_FALLBACK_SQL", crate::sqlite::REWIND_AMEND_FALLBACK_SQL),
+    ] {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let args: Vec<rusqlite::types::Value> = (0..stmt.parameter_count()).map(|_| rusqlite::types::Value::Integer(1)).collect();
+        let plan: Vec<String> = stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3)).unwrap().collect::<Result<_, _>>().unwrap();
+        assert!(
+            plan.iter().any(|step| step.contains("amends_target") && step.contains("target_ordinal=?")),
+            "{name} must seek amends_target by target_ordinal: {plan:?}"
+        );
+        assert!(plan.iter().all(|step| !step.starts_with("SCAN") && !step.contains("TEMP B-TREE")), "{name}: {plan:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_page_cost_does_not_scale_with_unrelated_session_amends() {
+    let env = Env::new();
+    let mut steps = Vec::new();
+    for (id, amend_count) in [("few_amends", 2usize), ("many_amends", 400usize)] {
+        let w = env.create(id, None).await;
+        let mut batch = vec![item("old_target")];
+        for n in 0..amend_count {
+            batch.push(rec(json!({"k":"amend","iid":"old_target","refs":[],"body":{"inline":{"role":"user","content":format!("v{n}")}}})));
+        }
+        // 20 unamended tail rows that the newest page reads.
+        for n in 0..20 {
+            batch.push(item(&format!("tail_{n}")));
+        }
+        let (_w, _) = env.commit(w, batch).await;
+        let levels = lineage(&[(id, None)]);
+        crate::read_count::take_steps(id);
+        let store = env.store.clone();
+        let (rows, _) = easyhub_rt::testing::tokens()
+            .interactive_io
+            .submit(&CancellationToken::new(), move |l| store.history_page_on_lane(l, &levels, None, None, 20).unwrap())
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 20);
+        steps.push(crate::read_count::take_steps(id));
+    }
+    // Without `INDEXED BY amends_target`, 400 amends * 20 rows adds ~40,000+ VM steps;
+    // with the index seek, both pages cost essentially the same O(page * log(amends)) steps.
+    let ratio = steps[1] as f64 / steps[0].max(1) as f64;
+    assert!(ratio < 1.5, "page cost scaled with unrelated amends: few={} steps, many={} steps (ratio={ratio:.2}x)", steps[0], steps[1]);
+}
