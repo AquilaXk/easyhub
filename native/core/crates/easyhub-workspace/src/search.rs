@@ -22,9 +22,9 @@ use crate::lanes::Lanes;
 use crate::lanes::run;
 use crate::lanes::run_in;
 use crate::pathguard::comparable;
+use crate::rank::CompiledQuery;
 use crate::rank::FileMatch;
 use crate::rank::compare;
-use crate::rank::match_file;
 use crate::rank::normalize_query;
 use crate::walk::INDEX_MAX_ENTRIES;
 use crate::walk::Pending;
@@ -304,18 +304,19 @@ impl SearchSessions {
     /// Matches among the unvisited folders: answered from an earlier finished walk when the
     /// query extends its needle, else walked within the time budget (an unfinished walk keeps nothing).
     async fn beyond(&self, session: &Session, generation: u64, root: &Path, index: &Arc<Index>, query: &str) -> WsResult<Vec<String>> {
-        let needle = normalize_query(query);
+        let compiled = CompiledQuery::new(query);
         if let Some((cached, matches)) = &*index.beyond.lock().expect("beyond cache")
-            && needle.contains(cached.as_str())
+            && compiled.as_str().contains(cached.as_str())
         {
-            return Ok(matches.iter().filter(|p| match_file(p, query).is_some()).cloned().collect());
+            return Ok(matches.iter().filter(|p| compiled.match_file(p).is_some()).cloned().collect());
         }
-        let (walk_root, pending, include_ignored, q) = (root.to_path_buf(), index.pending.clone(), session.config.include_ignored, query.to_owned());
+        let needle = compiled.as_str().to_owned();
+        let (walk_root, pending, include_ignored) = (root.to_path_buf(), index.pending.clone(), session.config.include_ignored);
         let watch = SessionStop { generation, session_generation: session.generation.clone() };
         let deadline = std::time::Instant::now() + session.config.beyond_budget.unwrap_or(BEYOND_BUDGET);
         let (found, finished) = run_in(self.lanes.maintenance, &session.cancel, move |lane| {
             matches_beyond(lane, &walk_root, &pending, include_ignored, &|| watch.superseded() || std::time::Instant::now() > deadline, &|p| {
-                match_file(p, &q).is_some()
+                compiled.match_file(p).is_some()
             })
         })
         .await?;
@@ -796,17 +797,61 @@ mod tests {
         assert!(!sessions.sessions.lock().unwrap().contains_key("s-reuse"));
         assert_eq!(sessions.index_count(), 0);
     }
+
+    #[test]
+    fn rank_roots_partial_selection_preserves_full_sort_order_and_root_stability() {
+        let idx_a = Arc::new(Index {
+            files: vec![
+                "z/app-main.rs".into(),
+                "src/main.rs".into(),
+                "a/xmainx.rs".into(),
+                "main.rs".into(),
+                "dir/".into(),
+                "src/main_loop.rs".into(),
+                "amain/x.rs".into(),
+            ],
+            pending: Vec::new(),
+            beyond: Mutex::new(None),
+        });
+        let idx_b = Arc::new(Index {
+            files: vec!["main.rs".into(), "src/Main.rs".into(), "sub/main_util.rs".into(), "main/".into()],
+            pending: Vec::new(),
+            beyond: Mutex::new(None),
+        });
+        let roots = vec![(PathBuf::from("/root-a"), idx_a, Vec::new()), (PathBuf::from("/root-b"), idx_b, Vec::new())];
+
+        assert!(rank_roots(&roots, "main", 0, true).is_empty());
+
+        for query in ["main", ""] {
+            let full = rank_roots(&roots, query, 100, true);
+            for limit in [1, 2, 3, 5, full.len()] {
+                let top = rank_roots(&roots, query, limit, true);
+                assert_eq!(top, full[..limit.min(full.len())], "query={query:?} limit={limit}");
+            }
+        }
+        // Identical path across two roots keeps root-a before root-b (stable order).
+        let top2 = rank_roots(&roots, "main", 2, false);
+        assert_eq!(top2[0]["path"], "main.rs");
+        assert_eq!(top2[0]["root"], "/root-a");
+        assert_eq!(top2[1]["path"], "main.rs");
+        assert_eq!(top2[1]["root"], "/root-b");
+    }
 }
 
 fn rank_roots(roots: &[(PathBuf, Arc<Index>, Vec<String>)], query: &str, limit: usize, include_directories: bool) -> Vec<Value> {
+    if limit == 0 {
+        return Vec::new();
+    }
     struct Hit<'a> {
         root: &'a Path,
         path: &'a str,
         matched: FileMatch,
         name: &'a str,
         directory: bool,
+        order: usize,
     }
-    let root_only = normalize_query(query).is_empty();
+    let compiled = CompiledQuery::new(query);
+    let root_only = compiled.is_empty();
     let mut hits: Vec<Hit> = Vec::new();
     for (root, index, extra) in roots {
         for path in index.files.iter().chain(extra) {
@@ -818,21 +863,30 @@ fn rank_roots(roots: &[(PathBuf, Arc<Index>, Vec<String>)], query: &str, limit: 
             if root_only && entry.contains('/') {
                 continue;
             }
-            if let Some(matched) = match_file(path, query) {
+            if let Some(matched) = compiled.match_file(path) {
                 let name = entry.rsplit('/').next().unwrap_or(entry);
-                hits.push(Hit { root, path, matched, name, directory });
+                let order = hits.len();
+                hits.push(Hit { root, path, matched, name, directory, order });
             }
         }
     }
-    if root_only {
-        hits.sort_by(|a, b| {
-            b.directory.cmp(&a.directory).then_with(|| easyhub_js::locale_compare(a.name, b.name)).then_with(|| easyhub_js::locale_compare(a.path, b.path))
-        });
-    } else {
-        hits.sort_by(|a, b| compare((a.path, &a.matched), (b.path, &b.matched)));
+    let cmp_hit = |a: &Hit<'_>, b: &Hit<'_>| {
+        if root_only {
+            b.directory
+                .cmp(&a.directory)
+                .then_with(|| easyhub_js::locale_compare(a.name, b.name))
+                .then_with(|| easyhub_js::locale_compare(a.path, b.path))
+                .then_with(|| a.order.cmp(&b.order))
+        } else {
+            compare((a.path, &a.matched), (b.path, &b.matched)).then_with(|| a.order.cmp(&b.order))
+        }
+    };
+    if hits.len() > limit {
+        hits.select_nth_unstable_by(limit, cmp_hit);
+        hits.truncate(limit);
     }
+    hits.sort_unstable_by(cmp_hit);
     hits.into_iter()
-        .take(limit)
         .map(|h| {
             let path = h.path.strip_suffix('/').unwrap_or(h.path);
             json!({
