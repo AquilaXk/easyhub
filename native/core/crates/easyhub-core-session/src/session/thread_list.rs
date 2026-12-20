@@ -83,12 +83,35 @@ pub struct LiveWork {
     pub agents: Vec<ThreadId>,
 }
 
+/// Precomputed per-page overlay snapshot: `O(loaded + bots)` to build, `O(1)` per row.
+pub struct PageOverlay<'a> {
+    map: Option<std::collections::HashMap<String, RowOverlay>>,
+    fallback: &'a dyn ListOverlay,
+}
+
+impl<'a> PageOverlay<'a> {
+    pub fn new(overlay: &'a dyn ListOverlay) -> Self {
+        Self { map: overlay.snapshot(), fallback: overlay }
+    }
+
+    pub fn of(&self, thread: &ThreadId) -> RowOverlay {
+        match &self.map {
+            Some(map) => map.get(thread.as_str()).cloned().unwrap_or_default(),
+            None => self.fallback.of(thread),
+        }
+    }
+}
+
 /// The host side of the overlay: the live facts of one session.
 pub trait ListOverlay: Send + Sync {
     fn of(&self, thread: &ThreadId) -> RowOverlay;
     /// Every session with live work now.
     fn live_work(&self) -> LiveWork {
         LiveWork::default()
+    }
+    /// Precomputed map of non-empty live overlays for a multi-row page (`None`: fall back to per-row `of`).
+    fn snapshot(&self) -> Option<std::collections::HashMap<String, RowOverlay>> {
+        None
     }
 }
 
@@ -204,6 +227,46 @@ impl ListOverlay for LiveListOverlay {
         }
         overlay.handed_by = self.bot_work.by_session().into_iter().find(|(session, _)| session == thread.as_str()).map(|(_, bots)| bots);
         overlay
+    }
+
+    fn snapshot(&self) -> Option<std::collections::HashMap<String, RowOverlay>> {
+        let mut map: std::collections::HashMap<String, RowOverlay> = std::collections::HashMap::new();
+        for id in self.directory.loaded_ids() {
+            let Some(handle) = self.directory.handle(&id) else { continue };
+            let mut own = RowOverlay::default();
+            let mut has_own = false;
+            if let Some(run) = handle.cell.run.load().as_ref() {
+                own.working = Some(true);
+                own.unsaved_messages = run.unsaved_messages.load(std::sync::atomic::Ordering::SeqCst);
+                has_own = true;
+            }
+            if let Some(shown) = handle.cell.shown_approval.load().as_ref() {
+                own.awaiting_approval = Some(true);
+                if shown.ask.tool.as_deref() == Some("ask_user") {
+                    own.awaiting_question = Some(true);
+                }
+                has_own = true;
+            }
+            if has_own {
+                let entry = map.entry(id.as_str().to_owned()).or_default();
+                entry.working = own.working;
+                entry.unsaved_messages = own.unsaved_messages;
+                entry.awaiting_approval = own.awaiting_approval;
+                entry.awaiting_question = own.awaiting_question;
+            }
+            if let Some(owner) = working_agent_owner(&handle)
+                && owner != id.as_str()
+            {
+                map.entry(owner).or_default().agent_working = Some(true);
+            }
+        }
+        for (session, bots) in self.bot_work.by_session() {
+            let entry = map.entry(session).or_default();
+            if entry.handed_by.is_none() {
+                entry.handed_by = Some(bots);
+            }
+        }
+        Some(map)
     }
 }
 
@@ -352,8 +415,12 @@ impl ThreadListService {
 
     /// The roster row of a listed row (desktopSessionSummaries over the catalog's row), with the live overlay.
     fn row_of(&self, id: &ThreadId, listed: &LeadRow, workspace: &str) -> ThreadSummary {
+        Self::row_of_with(id, listed, workspace, self.overlay.of(id))
+    }
+
+    fn row_of_with(id: &ThreadId, listed: &LeadRow, workspace: &str, overlay: RowOverlay) -> ThreadSummary {
         let mut row = on_roster(summary_of_list_row(id, &serde_json::Value::Object(listed.row.clone()), listed.archived), &listed.row, workspace);
-        self.overlay.of(id).lay_over(&mut row);
+        overlay.lay_over(&mut row);
         row
     }
 
@@ -412,7 +479,8 @@ impl ThreadListService {
         self.caught_up().await;
         let page = self.store.lead_page(after, LeadFilter::default(), limit).await.map_err(|error| failed(DOMAIN, error.to_string()))?;
         let next = if page.more { page.rows.last().map(|row| encode_catalog_cursor(&row.row)) } else { None };
-        Ok((page.rows.into_iter().map(|row| self.catalog_row_of(row)).collect(), next))
+        let overlay = PageOverlay::new(self.overlay.as_ref());
+        Ok((page.rows.into_iter().map(|row| Self::catalog_row_of_with(row, &overlay)).collect(), next))
     }
 
     /// For the ids [`Self::catalog_page`] lists after `cursor` (at most `limit`), what [`Self::summary`] answers for each, with
@@ -426,6 +494,7 @@ impl ThreadListService {
         self.caught_up().await;
         let page = self.store.lead_page(after, LeadFilter::default(), limit).await.map_err(|error| failed(DOMAIN, error.to_string()))?;
         let next = if page.more { page.rows.last().map(|row| encode_catalog_cursor(&row.row)) } else { None };
+        let overlay = PageOverlay::new(self.overlay.as_ref());
         let mut failures: Vec<(usize, ThreadId, CoreError)> = Vec::new();
         let mut ordinary: Vec<(usize, ThreadSummary)> = Vec::new();
         let mut rooms: Vec<(usize, ThreadSummary)> = Vec::new();
@@ -441,7 +510,7 @@ impl ThreadListService {
                     }
                 },
             };
-            let row = self.row_of(&id, listed, &workspace);
+            let row = Self::row_of_with(&id, listed, &workspace, overlay.of(&id));
             // Only a room's log or member row is the rooms' to stamp or leave out (`ListRooms::with_rooms`).
             if easyhub_core_base::rooms::ids::is_room_thread_session_id(id.as_str()) {
                 rooms.push((at, row));
@@ -478,9 +547,17 @@ impl ThreadListService {
     }
 
     fn catalog_row_of(&self, listed: LeadRow) -> serde_json::Value {
+        Self::catalog_row_of_overlay(listed, |id| self.overlay.of(id))
+    }
+
+    fn catalog_row_of_with(listed: LeadRow, overlay: &PageOverlay<'_>) -> serde_json::Value {
+        Self::catalog_row_of_overlay(listed, |id| overlay.of(id))
+    }
+
+    fn catalog_row_of_overlay(listed: LeadRow, overlay_of: impl FnOnce(&ThreadId) -> RowOverlay) -> serde_json::Value {
         let mut row = listed.row;
         let id = ThreadId::from(row.get("id").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned());
-        let overlay = self.overlay.of(&id);
+        let overlay = overlay_of(&id);
         if overlay.working == Some(true) {
             row.insert("working".to_owned(), serde_json::Value::Bool(true));
         }
@@ -554,12 +631,13 @@ impl ThreadListService {
         self.caught_up().await;
         let page = self.store.lead_page(after, filter, limit).await.map_err(|error| failed(DOMAIN, error.to_string()))?;
         let mut next_cursor = if page.more { page.rows.last().map(|row| encode_catalog_cursor(&row.row)) } else { None };
+        let overlay = PageOverlay::new(self.overlay.as_ref());
         let mut rows: Vec<ThreadSummary> = page
             .rows
             .iter()
             .map(|listed| {
                 let id = ThreadId::from(listed.row.get("id").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned());
-                self.row_of(&id, listed, &workspace)
+                Self::row_of_with(&id, listed, &workspace, overlay.of(&id))
             })
             .collect();
         let mut held = 0;
@@ -577,12 +655,14 @@ impl ThreadListService {
         }
         let mut data = self.with_rooms(rows).await?;
         if whole {
-            let mut missing = Vec::new();
-            for log in self.rooms.room_threads().await.map_err(|error| failed(DOMAIN, error))? {
-                if self.store.lead_row(log.as_str()).await.map_err(|error| failed(DOMAIN, error.to_string()))?.is_none() {
-                    missing.push(log);
-                }
-            }
+            let logs = self.rooms.room_threads().await.map_err(|error| failed(DOMAIN, error))?;
+            let missing: Vec<ThreadId> = if logs.is_empty() {
+                Vec::new()
+            } else {
+                let ids: Vec<String> = logs.iter().map(|log| log.as_str().to_owned()).collect();
+                let found = self.store.lead_rows(&ids).await.map_err(|error| failed(DOMAIN, error.to_string()))?;
+                logs.into_iter().zip(found).filter_map(|(log, row)| row.is_none().then_some(log)).collect()
+            };
             if !missing.is_empty() {
                 let mut made_up = self.rooms.unlisted(&missing).await.map_err(|error| failed(DOMAIN, error))?;
                 made_up.append(&mut data);
@@ -1894,5 +1974,126 @@ mod tests {
         for params in [json!({ "searchTerm": "x" }), json!({ "sortKey": "createdAt" }), json!({ "sortDirection": "asc" })] {
             assert!(matches!(refused(params).await, CoreError::InvalidParams { .. }));
         }
+    }
+
+    /// Multi-row pages (`thread/list`, `catalog_page`, `summaries_page`) precompute one overlay
+    /// snapshot per page instead of calling `of()` per row, and first-page room checks batch
+    /// `lead_rows` while preserving exact missing-room order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn page_listing_snapshots_overlay_once_and_batches_missing_room_threads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingOverlay {
+            snapshots: AtomicUsize,
+            per_row: AtomicUsize,
+        }
+        impl ListOverlay for CountingOverlay {
+            fn of(&self, _thread: &ThreadId) -> RowOverlay {
+                self.per_row.fetch_add(1, Ordering::SeqCst);
+                RowOverlay::default()
+            }
+            fn snapshot(&self) -> Option<std::collections::HashMap<String, RowOverlay>> {
+                self.snapshots.fetch_add(1, Ordering::SeqCst);
+                let mut map = std::collections::HashMap::new();
+                map.insert("s_0001".to_owned(), RowOverlay { working: Some(true), ..RowOverlay::default() });
+                Some(map)
+            }
+        }
+
+        struct MultiRooms {
+            threads: Vec<ThreadId>,
+            seen_unlisted: std::sync::Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl ListRooms for MultiRooms {
+            async fn with_rooms(&self, rows: Vec<ThreadSummary>) -> Result<Vec<ThreadSummary>, String> {
+                Ok(rows)
+            }
+            async fn room_threads(&self) -> Result<Vec<ThreadId>, String> {
+                Ok(self.threads.clone())
+            }
+            async fn unlisted(&self, logs: &[ThreadId]) -> Result<Vec<ThreadSummary>, String> {
+                *self.seen_unlisted.lock().unwrap() = logs.iter().map(|id| id.as_str().to_owned()).collect();
+                Ok(logs
+                    .iter()
+                    .map(|id| {
+                        serde_json::from_value(json!({
+                            "id": id.as_str(),
+                            "preview": "",
+                            "title": format!("unlisted-{}", id.as_str()),
+                            "updatedAt": 5,
+                            "messageCount": 0,
+                            "cwd": "",
+                            "classification": "task",
+                            "projectPath": null
+                        }))
+                        .expect("row")
+                    })
+                    .collect())
+            }
+        }
+
+        let data = crate::session::testing::DataDir::default();
+        let tokens = easyhub_rt::testing::tokens();
+        let root = data.path().to_path_buf();
+        let index = easyhub_rt::LaneToken::submit(tokens.maintenance_io, &easyhub_rt::CancellationToken::new(), move |lane| {
+            SqliteStore::open(lane, tokens.sqlite_writer_thread, tokens.interactive_io, &root)
+        })
+        .expect("lane")
+        .await
+        .expect("job ran")
+        .expect("index");
+        let store = Arc::new(data.index(index));
+        for i in 0..30_u64 {
+            let id = format!("s_{i:04}");
+            let header = json!({ "id": id, "title": format!("T{i}"), "updatedAt": 1000 + i, "createdAt": 100 + i, "cwd": "C:/w" });
+            store
+                .upsert(
+                    CatalogHead { session: id, log_id: "L".into(), base_session: None, header: header.as_object().unwrap().clone().into() },
+                    DirtyMark::Clear,
+                )
+                .await
+                .unwrap();
+        }
+        for id in ["sess_room_present1", "sess_room_present2"] {
+            let header = json!({ "id": id, "title": id, "updatedAt": 2000, "createdAt": 200, "cwd": "C:/w" });
+            store
+                .upsert(
+                    CatalogHead { session: id.to_owned(), log_id: "L".into(), base_session: None, header: header.as_object().unwrap().clone().into() },
+                    DirtyMark::Clear,
+                )
+                .await
+                .unwrap();
+        }
+        let overlay = Arc::new(CountingOverlay { snapshots: AtomicUsize::new(0), per_row: AtomicUsize::new(0) });
+        let rooms = Arc::new(MultiRooms {
+            threads: ["sess_room_miss_a", "sess_room_present1", "sess_room_miss_b", "sess_room_present2", "sess_room_miss_c"]
+                .into_iter()
+                .map(|s| ThreadId::from(s.to_owned()))
+                .collect(),
+            seen_unlisted: std::sync::Mutex::default(),
+        });
+        let svc = ThreadListService::new(store, overlay.clone(), rooms.clone(), Arc::new(crate::session::testing::FixedTaskWorkspace("/tasks")));
+
+        let listed = value(&svc, request(LIST, json!({ "limit": 50 }), None)).await.unwrap();
+        assert_eq!(overlay.snapshots.load(Ordering::SeqCst), 1);
+        assert_eq!(overlay.per_row.load(Ordering::SeqCst), 0);
+        assert_eq!(*rooms.seen_unlisted.lock().unwrap(), ["sess_room_miss_a", "sess_room_miss_b", "sess_room_miss_c"]);
+        let rows = listed["data"].as_array().unwrap();
+        assert_eq!(rows[0]["id"], "sess_room_miss_a");
+        assert_eq!(rows[1]["id"], "sess_room_miss_b");
+        assert_eq!(rows[2]["id"], "sess_room_miss_c");
+        assert_eq!(rows.iter().find(|r| r["id"] == "s_0001").unwrap()["working"], json!(true));
+
+        let (cat_rows, _) = svc.catalog_page(None, 50).await.unwrap();
+        assert_eq!(cat_rows.len(), 32);
+        assert_eq!(overlay.snapshots.load(Ordering::SeqCst), 2);
+        assert_eq!(overlay.per_row.load(Ordering::SeqCst), 0);
+        assert_eq!(cat_rows.iter().find(|r| r["id"] == "s_0001").unwrap()["working"], json!(true));
+
+        let sum_page = svc.summaries_page(None, 50).await.unwrap();
+        assert_eq!(sum_page.rows.len(), 32);
+        assert_eq!(overlay.snapshots.load(Ordering::SeqCst), 3);
+        assert_eq!(overlay.per_row.load(Ordering::SeqCst), 0);
     }
 }

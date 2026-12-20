@@ -77,4 +77,40 @@ async fn the_overlay_carries_the_hosted_threads_live_facts() {
         }
     );
     assert_eq!(overlay.of(&worker.id), RowOverlay { working: Some(true), ..RowOverlay::default() });
+
+    // Precomputed per-page snapshot matches `of()` across loaded, unloaded-owner, self-owned, and idle threads.
+    let worker_for_unloaded = start_thread(&directory).await;
+    let patch_unloaded = json!({ "threadId": worker_for_unloaded.id, "set": { "parentSessionId": "unloaded_lead", "agent": "worker" }, "unset": [] });
+    worker_for_unloaded
+        .request(CoreRequest { method: Method("thread/header/patch"), params: patch_unloaded, op: None, ctx: CallContext::internal("test") })
+        .await
+        .expect("patch");
+    let self_owned = start_thread(&directory).await;
+    let patch_self = json!({ "threadId": self_owned.id, "set": { "ownerSessionId": self_owned.id, "owner": "agent" }, "unset": [] });
+    self_owned
+        .request(CoreRequest { method: Method("thread/header/patch"), params: patch_self, op: None, ctx: CallContext::internal("test") })
+        .await
+        .expect("patch");
+    let idle = start_thread(&directory).await;
+    turn(&worker_for_unloaded, "work unloaded", "op-3").await;
+    turn(&self_owned, "work self", "op-4").await;
+    eventually_on!(&[&worker_for_unloaded.cell.stepped, &self_owned.cell.stepped], || {
+        (worker_for_unloaded.cell.run.load().is_some() && self_owned.cell.run.load().is_some()).then_some(())
+    })
+    .await;
+
+    let snap = super::thread_list::PageOverlay::new(&overlay);
+    for id in [
+        lead.id.clone(),
+        worker.id.clone(),
+        worker_for_unloaded.id.clone(),
+        self_owned.id.clone(),
+        idle.id.clone(),
+        easyhub_core_api::ids::ThreadId::from("unloaded_lead".to_owned()),
+        easyhub_core_api::ids::ThreadId::from("unknown_thread".to_owned()),
+    ] {
+        assert_eq!(snap.of(&id), overlay.of(&id), "snapshot parity mismatch for {}", id.as_str());
+    }
+    assert_eq!(snap.of(&easyhub_core_api::ids::ThreadId::from("unloaded_lead".to_owned())), RowOverlay { agent_working: Some(true), ..RowOverlay::default() });
+    assert_eq!(snap.of(&self_owned.id), RowOverlay { working: Some(true), ..RowOverlay::default() });
 }
