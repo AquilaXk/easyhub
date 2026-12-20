@@ -527,77 +527,65 @@ impl RetentionHost for DirectoryRetention {
     /// The header with its archive mark as the archive authority resolves it. A record that is not loaded and whose index
     /// stamp has not moved since the last pass read it is answered from that read; the archive mark is resolved anew.
     async fn stored_header(&self, id: &str) -> Result<Option<Header>, CoreError> {
-        let thread = ThreadId::from(id);
-        let stamp = self.current.lock().unwrap_or_else(|p| p.into_inner()).get(id).cloned().filter(|stamp| !stamp.is_empty());
-        if let Some(header) = self.directory.loaded_header_fields(&thread, &KEPT_FIELDS) {
-            return Ok(Some(self.directory.archive_resolved(id, &header)));
-        }
-        if let Some(stamp) = &stamp
-            && let Some((held, header)) = self.read.lock().unwrap_or_else(|p| p.into_inner()).get(id)
-            && held == stamp
-        {
-            return Ok(Some(self.directory.archive_resolved(id, header)));
-        }
-        // Only the fields a pass reads are answered (and kept), so a fresh read and a kept one answer alike.
-        let header = self.directory.try_stored_headers_fields(std::slice::from_ref(&thread), &KEPT_FIELDS).await?.pop().flatten();
-        if let (Some(stamp), Some(header)) = (stamp, header.as_ref()) {
-            self.read.lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_owned(), (stamp, header.clone()));
-            self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-        Ok(header.map(|header| self.directory.archive_resolved(id, &header)))
+        Ok(self.stored_headers(std::slice::from_ref(&id.to_owned())).await?.pop().flatten())
     }
 
     async fn stored_headers(&self, ids: &[String]) -> Result<Vec<Option<Header>>, CoreError> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut out: Vec<Option<Header>> = vec![None; ids.len()];
+        // Resolve live loaded headers first without holding `current` or `read` locks.
+        let mut raw: Vec<Option<Header>> = vec![None; ids.len()];
+        let mut unloaded: Vec<(usize, &str)> = Vec::new();
+        for (at, id) in ids.iter().enumerate() {
+            let thread = ThreadId::from(id.as_str());
+            if let Some(header) = self.directory.loaded_fields(&thread, &KEPT_FIELDS) {
+                raw[at] = Some(header);
+            } else {
+                unloaded.push((at, id.as_str()));
+            }
+        }
+        // Check the disk-stamp cache under `current` + `read` locks only (never nested with directory locks).
         let mut misses: Vec<(usize, ThreadId, Option<String>)> = Vec::new();
-        {
+        if !unloaded.is_empty() {
             let current = self.current.lock().unwrap_or_else(|p| p.into_inner());
             let read = self.read.lock().unwrap_or_else(|p| p.into_inner());
-            for (at, id) in ids.iter().enumerate() {
-                let thread = ThreadId::from(id.as_str());
-                if let Some(header) = self.directory.loaded_header_fields(&thread, &KEPT_FIELDS) {
-                    out[at] = Some(self.directory.archive_resolved(id, &header));
-                    continue;
-                }
+            for (at, id) in unloaded {
                 let stamp = current.get(id).filter(|stamp| !stamp.is_empty());
                 if let Some(stamp) = stamp
                     && let Some((held, header)) = read.get(id)
                     && held == stamp
                 {
-                    out[at] = Some(self.directory.archive_resolved(id, header));
-                    continue;
-                }
-                misses.push((at, thread, stamp.cloned()));
-            }
-        }
-        if misses.is_empty() {
-            return Ok(out);
-        }
-        let miss_ids: Vec<ThreadId> = misses.iter().map(|(_, thread, _)| thread.clone()).collect();
-        let fetched = self.directory.try_stored_headers_fields(&miss_ids, &KEPT_FIELDS).await?;
-        let mut newly_cached: Vec<(String, String, Header)> = Vec::new();
-        for ((at, thread, stamp), header) in misses.into_iter().zip(fetched) {
-            if let Some(header) = header {
-                let id = thread.as_str();
-                out[at] = Some(self.directory.archive_resolved(id, &header));
-                if let Some(stamp) = stamp
-                    && self.directory.handle(&thread).is_none()
-                {
-                    newly_cached.push((id.to_owned(), stamp, header));
+                    raw[at] = Some(header.clone());
+                } else {
+                    misses.push((at, ThreadId::from(id), stamp.cloned()));
                 }
             }
         }
-        if !newly_cached.is_empty() {
-            let mut read = self.read.lock().unwrap_or_else(|p| p.into_inner());
-            for (id, stamp, header) in newly_cached {
-                read.insert(id, (stamp, header));
+        if !misses.is_empty() {
+            let miss_ids: Vec<ThreadId> = misses.iter().map(|(_, thread, _)| thread.clone()).collect();
+            let fetched = self.directory.try_stored_headers_fields(&miss_ids, &KEPT_FIELDS).await?;
+            let mut newly_cached: Vec<(String, String, Header)> = Vec::new();
+            for ((at, thread, stamp), entry) in misses.into_iter().zip(fetched) {
+                if let Some((header, live)) = entry {
+                    if !live
+                        && let Some(stamp) = stamp
+                        && self.directory.handle(&thread).is_none()
+                    {
+                        newly_cached.push((thread.as_str().to_owned(), stamp, header.clone()));
+                    }
+                    raw[at] = Some(header);
+                }
             }
-            self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+            if !newly_cached.is_empty() {
+                let mut read = self.read.lock().unwrap_or_else(|p| p.into_inner());
+                for (id, stamp, header) in newly_cached {
+                    read.insert(id, (stamp, header));
+                }
+                self.dirty.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
         }
-        Ok(out)
+        Ok(ids.iter().zip(raw).map(|(id, header)| header.map(|header| self.directory.archive_resolved(id, &header))).collect())
     }
 
     fn trusted(&self, id: &str, header: &Header) -> bool {

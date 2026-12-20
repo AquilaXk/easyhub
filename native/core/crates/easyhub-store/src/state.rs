@@ -613,6 +613,15 @@ impl CoreState {
         C: FnOnce(&R) + Send + 'static,
         R: Send + 'static,
     {
+        self.write_with_post(f, move |_conn, out| committed(out)).await
+    }
+
+    async fn write_with_post<R, F, P>(&self, f: F, post: P) -> Result<R, DbError>
+    where
+        F: FnOnce(&StateTx<'_>) -> Result<R, DbError> + Send + 'static,
+        P: FnOnce(&Connection, &R) + Send + 'static,
+        R: Send + 'static,
+    {
         let (ack, rx) = oneshot::channel();
         #[cfg(any(test, feature = "test-support"))]
         let shared = self.shared.clone();
@@ -625,7 +634,7 @@ impl CoreState {
                     return Err(DbError::Write(std::io::Error::other("injected EIO at the commit").to_string()));
                 }
                 tx.commit()?;
-                committed(&out);
+                post(conn, &out);
                 Ok(out)
             })();
             let _ = ack.send(result);
@@ -788,27 +797,15 @@ impl CoreState {
     /// `StateTx::delete_ops_before` in its own transaction, followed by bounded incremental vacuum when rows were deleted.
     pub async fn delete_ops_before(&self, scope: &str, ms: u64, limit: usize) -> Result<usize, DbError> {
         let scope = scope.to_owned();
-        let (ack, rx) = oneshot::channel();
-        #[cfg(any(test, feature = "test-support"))]
-        let shared = self.shared.clone();
-        let job: Job = Box::new(move |conn| {
-            let result = (|| {
-                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                let deleted = StateTx { tx: &tx }.delete_ops_before(&scope, ms, limit)?;
-                #[cfg(any(test, feature = "test-support"))]
-                if shared.commit_fault.load(std::sync::atomic::Ordering::SeqCst) {
-                    return Err(DbError::Write(std::io::Error::other("injected EIO at the commit").to_string()));
-                }
-                tx.commit()?;
-                if deleted > 0 {
+        self.write_with_post(
+            move |tx| tx.delete_ops_before(&scope, ms, limit),
+            |conn, deleted| {
+                if *deleted > 0 {
                     let _ = crate::sqlite::incremental_vacuum(conn, crate::sqlite::INCREMENTAL_VACUUM_PAGES);
                 }
-                Ok(deleted)
-            })();
-            let _ = ack.send(result);
-        });
-        self.sender.send(job).map_err(|_| DbError::Stopped)?;
-        rx.await.map_err(|_| DbError::Stopped)?
+            },
+        )
+        .await
     }
 }
 

@@ -10841,3 +10841,137 @@ async fn consume_steers_commits_dequeue_and_transcript_row_atomically() {
     release_turn.notify_one();
     directory.shutdown().await;
 }
+
+/// End-to-end `DirectoryRetention::stored_headers` over a real `SessionDirectory` with >64 cold-disk
+/// sessions (crossing the 64-session chunk boundary), a live loaded session, a missing session,
+/// stamp-cache reuse on repeat passes, and mid-pass live loading without poisoning the stamp cache.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directory_retention_batches_cold_headers_uses_stamp_cache_and_prefers_live_headers() {
+    use super::sub_agent_retention::{AgentOnlyIndex, DirectoryRetention, members_of};
+    use super::thread_settings::ArchiveStamps;
+    use easyhub_store::schema::blob::Slot;
+    use easyhub_store::schema::bounded::Text;
+    use easyhub_store::schema::record::{Header, Record, SESSION_RECORD_VERSION, SessionRecord};
+
+    struct StaticIndex {
+        rows: Mutex<Vec<(String, Header)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentOnlyIndex for StaticIndex {
+        async fn agent_only_ids(&self) -> Result<Vec<String>, CoreError> {
+            Ok(lock(&self.rows).iter().map(|(id, _)| id.clone()).collect())
+        }
+        async fn agent_only_rows(&self) -> Result<Vec<(String, Header)>, CoreError> {
+            Ok(lock(&self.rows).clone())
+        }
+    }
+
+    let rig = Rig::new();
+    let counted = super::testing::CallCounted::new(rig.store.clone());
+    let directory = Arc::new(SessionDirectory::new(rig.deps_on(counted.clone())));
+
+    let seed_worker = |id: &str, seq: usize, last_used_at: f64| {
+        let header: Header = json!({
+            "id": id,
+            "agent": "worker",
+            "visibility": "agent-only",
+            "ownerSessionId": "sess_lead",
+            "parentSessionId": "sess_lead",
+            "lastUsedAt": last_used_at,
+            "updatedAt": last_used_at,
+            "unusedHugeField": "x".repeat(2048),
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        let log_hex = format!("{seq:024x}");
+        rig.store.seed(
+            &ThreadId::from(id),
+            vec![Record::Session(SessionRecord {
+                v: SESSION_RECORD_VERSION,
+                id: Text::try_from(id).unwrap(),
+                log_id: Text::try_from(log_hex.as_str()).unwrap(),
+                base: None,
+                origin: None,
+                op: None,
+                control: false,
+                header: Slot::Inline(header),
+            })],
+        );
+    };
+
+    let stamp_row = |id: &str, updated_at: u64| -> (String, Header) {
+        (id.to_owned(), json!({ "id": id, "updatedAt": updated_at, "storageSize": 100, "storageMtimeMs": updated_at }).as_object().cloned().unwrap())
+    };
+
+    // 70 cold-disk workers (>64 chunk boundary) + 1 loaded worker + 1 missing worker id.
+    let mut index_rows = Vec::with_capacity(72);
+    for i in 0..70_usize {
+        let id = format!("sess_cold_{i:03}");
+        seed_worker(&id, i + 1, 1_000.0 + i as f64);
+        index_rows.push(stamp_row(&id, 1000 + i as u64));
+    }
+    seed_worker("sess_live", 999, 5_000.0);
+    index_rows.push(stamp_row("sess_live", 5000));
+    index_rows.push(stamp_row("sess_missing", 9000));
+
+    // Load `sess_live` into memory so `DirectoryRetention` reads its live header without disk I/O.
+    let _live_handle = directory.open_handle(&ThreadId::from("sess_live"), &CallContext::internal("test")).await.expect("open live");
+
+    let index = Arc::new(StaticIndex { rows: Mutex::new(index_rows) });
+    let retention = DirectoryRetention::new(directory.clone(), index.clone(), Arc::new(ArchiveStamps::default()));
+    let pick_count = || counted.calls().iter().filter(|c| **c == "pick_header_fields").count();
+    let full_read_count = || counted.calls().iter().filter(|c| **c == "read_header").count();
+
+    // Pass 1: reads 70 cold + 1 missing via batched `pick_header_fields` (0 full `read_header` calls, 0 disk reads for `sess_live`).
+    let picks_before = pick_count();
+    let reads_before = full_read_count();
+    let pass1 = members_of(&retention).await.expect("pass 1");
+    assert_eq!(pass1.len(), 71, "70 cold + 1 live worker resolved; missing skipped");
+    assert_eq!(pick_count() - picks_before, 71, "70 cold + 1 missing hit pick_header_fields; live skipped");
+    assert_eq!(full_read_count() - reads_before, 0, "batch path must use pick_header_fields, not full read_header");
+    assert_eq!(pass1.iter().find(|m| m.id == "sess_live").unwrap().last_active, 5_000.0);
+    assert_eq!(pass1.iter().find(|m| m.id == "sess_cold_069").unwrap().last_active, 1_069.0);
+
+    // Pass 2: unchanged stamps hit the disk-stamp cache for all 70 cold sessions; only `sess_missing` is uncached.
+    let picks_before_2 = pick_count();
+    let pass2 = members_of(&retention).await.expect("pass 2");
+    assert_eq!(pass2, pass1, "cached pass must match cold pass identically");
+    assert_eq!(pick_count() - picks_before_2, 1, "only uncached sess_missing touches disk on pass 2");
+
+    // Pass 3: bumping one cold session's stamp re-reads only that session (plus sess_missing).
+    {
+        let mut rows = lock(&index.rows);
+        rows[5] = stamp_row("sess_cold_005", 99_999);
+    }
+    let picks_before_3 = pick_count();
+    let pass3 = members_of(&retention).await.expect("pass 3");
+    assert_eq!(pass3.len(), 71);
+    assert_eq!(pick_count() - picks_before_3, 2, "only bumped sess_cold_005 and sess_missing touch disk on pass 3");
+
+    // Pass 4 (fresh retention cache): open `sess_cold_068` (in chunk 2, past the 64-session boundary) while
+    // chunk 1 is in flight on the I/O lane; chunk 2 must serve its live header without a disk read and must
+    // not cache that live header under the disk stamp.
+    let fresh = Arc::new(DirectoryRetention::new(directory.clone(), index.clone(), Arc::new(ArchiveStamps::default())));
+    let picks_before_4 = pick_count();
+    let mut held = counted.hold("pick_header_fields");
+    let pass4_task = tokio::spawn({
+        let fresh = fresh.clone();
+        async move { members_of(fresh.as_ref()).await }
+    });
+    held.entered("pick_header_fields").await;
+    let _mid_live = directory.open_handle(&ThreadId::from("sess_cold_068"), &CallContext::internal("test")).await.expect("open mid-pass");
+    held.release();
+    let pass4 = pass4_task.await.unwrap().expect("pass 4");
+    assert_eq!(pass4.len(), 71);
+    assert_eq!(pick_count() - picks_before_4, 70, "chunk 2 must skip disk read for sess_cold_068 opened mid-pass (69 cold + 1 missing = 70)");
+    // Unload `sess_cold_068`; because its live read was not cached under the disk stamp, the next pass reads it from disk.
+    directory.release(&ThreadId::from("sess_cold_068")).await;
+    let picks_before_5 = pick_count();
+    let pass5 = members_of(fresh.as_ref()).await.expect("pass 5");
+    assert_eq!(pass5.len(), 71);
+    assert_eq!(pick_count() - picks_before_5, 2, "sess_cold_068 (not cached while live) + sess_missing must read from disk after unload");
+
+    directory.shutdown().await;
+}

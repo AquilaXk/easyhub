@@ -1286,6 +1286,7 @@ impl ThreadStore for CallCounted {
     forwarded! {
         fn read_head(&self, lane: &InLane<InteractiveIo>, id: &ThreadId) -> Result<HeadRead, CoreError>;
         fn read_header(&self, lane: &InLane<InteractiveIo>, id: &ThreadId) -> Result<Header, CoreError>;
+        fn pick_header_fields(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, fields: &[&str]) -> Result<Header, CoreError>;
         fn read_header_fields(&self, lane: &InLane<InteractiveIo>, id: &ThreadId, fields: &'static [&'static str]) -> Result<Option<Header>, CoreError>;
         fn listed_rows(&self, lane: &InLane<InteractiveIo>, ids: &[ThreadId], fields: &[&str]) -> Result<Vec<Option<Option<Header>>>, CoreError>;
         fn retain(&self, id: &ThreadId) -> ();

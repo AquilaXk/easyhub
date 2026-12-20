@@ -1054,32 +1054,26 @@ impl DirInner {
         Ok(read.ok())
     }
 
-    /// Synchronously reads `fields` from an already-loaded thread's live header without touching the I/O lane.
-    pub(super) fn loaded_header_fields(&self, id: &ThreadId, fields: &[&str]) -> Option<easyhub_store::schema::record::Header> {
-        let handle = self.loaded(id)?;
-        let header = handle.cell.header.load_full();
-        Some(fields.iter().filter_map(|key| header.get(*key).map(|value| ((*key).to_owned(), value.clone()))).collect())
-    }
-
     /// Batched [`try_stored_header`](Self::try_stored_header) restricted to `fields`: loaded threads are read
-    /// synchronously from memory, while unloaded threads wait on one `unheld_all` and run in bounded chunks
-    /// on the I/O lane (avoiding per-session lane hops and full-header clones).
+    /// synchronously from memory (`live = true`), while unloaded threads wait on one `unheld_all` and run in bounded
+    /// chunks on the I/O lane (`live = false`). Re-checks loaded threads before each chunk so a session opened
+    /// mid-pass answers with its live header and never poisons a caller's disk-stamp cache.
     pub(super) async fn try_stored_headers_fields(
         &self,
         ids: &[ThreadId],
         fields: &'static [&'static str],
-    ) -> Result<Vec<Option<easyhub_store::schema::record::Header>>, CoreError> {
+    ) -> Result<Vec<Option<(easyhub_store::schema::record::Header, bool)>>, CoreError> {
         // WHY: Chunking unloaded header reads to 64 per lane job cuts 1,000+ sequential lane round trips to
         // a handful while keeping individual jobs bounded so interactive session opens are not starved.
         const BATCH_SIZE: usize = 64;
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut out: Vec<Option<easyhub_store::schema::record::Header>> = vec![None; ids.len()];
+        let mut out: Vec<Option<(easyhub_store::schema::record::Header, bool)>> = vec![None; ids.len()];
         let mut unloaded: Vec<(usize, ThreadId)> = Vec::new();
         for (at, id) in ids.iter().enumerate() {
-            if let Some(header) = self.loaded_header_fields(id, fields) {
-                out[at] = Some(header);
+            if let Some(handle) = self.loaded(id) {
+                out[at] = Some((keep_fields(handle.cell.header.load_full().as_ref(), Some(fields)), true));
             } else {
                 unloaded.push((at, id.clone()));
             }
@@ -1090,14 +1084,25 @@ impl DirInner {
         let asked: Vec<ThreadId> = unloaded.iter().map(|(_, id)| id.clone()).collect();
         self.deps.store.unheld_all(&asked).await;
         for chunk in unloaded.chunks(BATCH_SIZE) {
+            let mut to_read: Vec<(usize, ThreadId)> = Vec::with_capacity(chunk.len());
+            for (at, id) in chunk {
+                if let Some(handle) = self.loaded(id) {
+                    out[*at] = Some((keep_fields(handle.cell.header.load_full().as_ref(), Some(fields)), true));
+                } else {
+                    to_read.push((*at, id.clone()));
+                }
+            }
+            if to_read.is_empty() {
+                continue;
+            }
             let store = self.deps.store.clone();
-            let batch_ids: Vec<ThreadId> = chunk.iter().map(|(_, id)| id.clone()).collect();
+            let batch_ids: Vec<ThreadId> = to_read.iter().map(|(_, id)| id.clone()).collect();
             let batch = easyhub_core_base::support::on_lane_wait(self.deps.lanes.io, &CancellationToken::new(), move |lane| {
                 batch_ids.into_iter().map(|thread| store.pick_header_fields(lane, &thread, fields).ok()).collect::<Vec<_>>()
             })
             .await?;
-            for ((at, _), header) in chunk.iter().zip(batch) {
-                out[*at] = header;
+            for ((at, _), header) in to_read.into_iter().zip(batch) {
+                out[at] = header.map(|header| (header, false));
             }
         }
         Ok(out)
@@ -2807,17 +2812,13 @@ impl SessionDirectory {
         self.inner.try_stored_header(id).await
     }
 
-    /// Synchronously reads `fields` from a loaded thread's live header; `None` if not loaded.
-    pub fn loaded_header_fields(&self, id: &ThreadId, fields: &[&str]) -> Option<easyhub_store::schema::record::Header> {
-        self.inner.loaded_header_fields(id, fields)
-    }
-
-    /// Batched [`try_stored_header`](Self::try_stored_header) restricted to `fields`.
-    pub async fn try_stored_headers_fields(
+    /// Batched [`try_stored_header`](Self::try_stored_header) restricted to `fields`, tagging whether each
+    /// answer came from a live loaded handle (`true`) or disk (`false`).
+    pub(super) async fn try_stored_headers_fields(
         &self,
         ids: &[ThreadId],
         fields: &'static [&'static str],
-    ) -> Result<Vec<Option<easyhub_store::schema::record::Header>>, CoreError> {
+    ) -> Result<Vec<Option<(easyhub_store::schema::record::Header, bool)>>, CoreError> {
         self.inner.try_stored_headers_fields(ids, fields).await
     }
 

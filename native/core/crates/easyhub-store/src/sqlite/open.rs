@@ -140,10 +140,14 @@ pub(crate) fn open_reader(path: &Path) -> Result<Connection, DbError> {
 }
 
 /// Reclaims up to `pages` free pages when `auto_vacuum = INCREMENTAL` has accumulated a freelist.
-/// Checks `freelist_count` first (an O(1) header read) so an empty freelist never starts a write transaction.
-/// Returns how many freelist pages were reclaimed.
+/// Checks `auto_vacuum` and `freelist_count` first (O(1) header reads) so legacy `auto_vacuum = NONE`
+/// files or an empty freelist never start a write transaction. Returns how many freelist pages were reclaimed.
 pub(crate) fn incremental_vacuum(conn: &Connection, pages: i64) -> rusqlite::Result<i64> {
     if pages <= 0 {
+        return Ok(0);
+    }
+    let mode: i64 = conn.pragma_query_value(None, "auto_vacuum", |r| r.get(0))?;
+    if mode != 2 {
         return Ok(0);
     }
     let before: i64 = conn.pragma_query_value(None, "freelist_count", |r| r.get(0))?;
@@ -359,6 +363,7 @@ pub(super) fn upgrade_from_21(lane: &InLane<MaintenanceIo>, path: &Path) -> Resu
 }
 
 /// The partial covering index version 23 adds for `offload_referencers`'s unreadable check.
+/// Leading `deleted` lets SQLite score an equality SEARCH ahead of `sessions_recent(deleted, ...)` without ANALYZE.
 pub(super) const VERSION_23_DDL: &str = "CREATE INDEX IF NOT EXISTS sessions_unreadable ON sessions(deleted, id) WHERE deleted = 0 AND status <> 'ok';";
 
 /// Brings an index of version 22 to 23 in place, in one transaction: adds `sessions_unreadable`.

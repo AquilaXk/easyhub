@@ -96,6 +96,7 @@ CREATE INDEX sessions_recent ON sessions(deleted, activity DESC, id);
 CREATE INDEX sessions_visibility_recent ON sessions(visibility, activity DESC, id);
 CREATE INDEX sessions_dirty ON sessions(id) WHERE dirty = 1;
 -- Unreadable non-deleted sessions in id order: serves `offload_referencers` without scanning healthy rows.
+-- Leading `deleted` lets SQLite score an equality SEARCH ahead of `sessions_recent(deleted, ...)` without ANALYZE.
 CREATE INDEX sessions_unreadable ON sessions(deleted, id) WHERE deleted = 0 AND status <> 'ok';
 -- The search result order (archived last, newest activity, localeCompare id), over the
 -- searchable rows only: serves the empty query and short needles.

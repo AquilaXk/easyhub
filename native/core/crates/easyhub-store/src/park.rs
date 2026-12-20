@@ -307,8 +307,19 @@ fn decode_checkpoint_row(row: &rusqlite::Row<'_>) -> Result<ParkCheckpoint, Park
     Ok(ParkCheckpoint { checkpoint_id, kind, state, wake_at_ms, wait_signals, payload_json, created_at_ms, updated_at_ms, generation })
 }
 
-const CHECKPOINT_SELECT: &str =
-    "SELECT checkpoint_id, kind, state, wake_at_ms, wait_signals_json, payload_json, created_at_ms, updated_at_ms, generation FROM park_checkpoints";
+macro_rules! checkpoint_select {
+    ($suffix:literal) => {
+        concat!(
+            "SELECT checkpoint_id, kind, state, wake_at_ms, wait_signals_json, payload_json, created_at_ms, updated_at_ms, generation FROM park_checkpoints ",
+            $suffix
+        )
+    };
+}
+
+const SELECT_CHECKPOINT_BY_ID: &str = checkpoint_select!("WHERE checkpoint_id = ?1");
+const SELECT_RECOVERABLE_CHECKPOINTS: &str = checkpoint_select!("WHERE state != 'terminal' ORDER BY updated_at_ms ASC, checkpoint_id ASC");
+const SELECT_DUE_SLEEPING_CHECKPOINTS: &str =
+    checkpoint_select!("WHERE state = 'sleeping' AND wake_at_ms IS NOT NULL AND wake_at_ms <= ?1 ORDER BY wake_at_ms ASC, checkpoint_id ASC LIMIT ?2");
 
 pub(crate) fn create_checkpoint(tx: &Transaction<'_>, new: &NewParkCheckpoint) -> Result<ParkCheckpoint, ParkError> {
     validate_key(&new.checkpoint_id, MAX_CHECKPOINT_ID_BYTES, "checkpoint_id")?;
@@ -337,7 +348,7 @@ pub(crate) fn create_checkpoint(tx: &Transaction<'_>, new: &NewParkCheckpoint) -
 }
 
 pub(crate) fn get_checkpoint(conn: &Connection, checkpoint_id: &str) -> Result<Option<ParkCheckpoint>, ParkError> {
-    let mut stmt = conn.prepare_cached(&format!("{CHECKPOINT_SELECT} WHERE checkpoint_id = ?1"))?;
+    let mut stmt = conn.prepare_cached(SELECT_CHECKPOINT_BY_ID)?;
     let mut rows = stmt.query([checkpoint_id])?;
     match rows.next()? {
         Some(row) => Ok(Some(decode_checkpoint_row(row)?)),
@@ -346,7 +357,7 @@ pub(crate) fn get_checkpoint(conn: &Connection, checkpoint_id: &str) -> Result<O
 }
 
 pub(crate) fn list_recoverable_checkpoints(conn: &Connection) -> Result<Vec<(ParkCheckpoint, RecoveryAction)>, ParkError> {
-    let mut stmt = conn.prepare_cached(&format!("{CHECKPOINT_SELECT} WHERE state != 'terminal' ORDER BY updated_at_ms ASC, checkpoint_id ASC"))?;
+    let mut stmt = conn.prepare_cached(SELECT_RECOVERABLE_CHECKPOINTS)?;
     let mut rows = stmt.query([])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
@@ -367,6 +378,7 @@ pub(crate) fn transition_checkpoint(tx: &Transaction<'_>, req: &ParkTransition) 
 /// Applies `req` to an already-loaded checkpoint row without re-reading it from SQLite.
 fn transition_loaded(tx: &Transaction<'_>, mut current: ParkCheckpoint, req: &ParkTransition) -> Result<ParkCheckpoint, ParkError> {
     validate_key(&req.checkpoint_id, MAX_CHECKPOINT_ID_BYTES, "checkpoint_id")?;
+    debug_assert_eq!(current.checkpoint_id, req.checkpoint_id);
     if current.generation != req.expected_generation {
         return Err(ParkError::GenerationMismatch { expected: req.expected_generation, actual: current.generation });
     }
@@ -467,11 +479,7 @@ pub(crate) fn wake_due_sleeping(tx: &Transaction<'_>, now_ms: i64, limit: usize)
         return Ok(Vec::new());
     }
     let due: Vec<ParkCheckpoint> = {
-        let mut stmt = tx.prepare_cached(&format!(
-            "{CHECKPOINT_SELECT}
-             WHERE state = 'sleeping' AND wake_at_ms IS NOT NULL AND wake_at_ms <= ?1
-             ORDER BY wake_at_ms ASC, checkpoint_id ASC LIMIT ?2"
-        ))?;
+        let mut stmt = tx.prepare_cached(SELECT_DUE_SLEEPING_CHECKPOINTS)?;
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut rows = stmt.query(params![now_ms, limit_i64])?;
         let mut out = Vec::new();

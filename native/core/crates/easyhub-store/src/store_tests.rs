@@ -5883,6 +5883,18 @@ fn q10_incremental_vacuum_reclaims_freed_pages_bounded_after_purge() {
         assert!(crate::sqlite::incremental_vacuum(&conn, crate::sqlite::INCREMENTAL_VACUUM_PAGES).unwrap() > 0);
     }
     assert_eq!(crate::sqlite::incremental_vacuum(&conn, crate::sqlite::INCREMENTAL_VACUUM_PAGES).unwrap(), 0);
+
+    // Legacy DBs created with `auto_vacuum = NONE (0)` skip incremental vacuum cleanly even with freed pages.
+    let legacy_path = dir.path().join("legacy.sqlite");
+    let legacy = rusqlite::Connection::open(&legacy_path).unwrap();
+    legacy.execute_batch("PRAGMA auto_vacuum = NONE; CREATE TABLE t (k TEXT PRIMARY KEY, v TEXT);").unwrap();
+    for i in 0..30_i64 {
+        legacy.execute("INSERT INTO t (k, v) VALUES (?1, ?2)", rusqlite::params![format!("k:{i}"), &big]).unwrap();
+    }
+    legacy.execute("DELETE FROM t", []).unwrap();
+    let legacy_free: i64 = legacy.pragma_query_value(None, "freelist_count", |r| r.get(0)).unwrap();
+    assert!(legacy_free > 0);
+    assert_eq!(crate::sqlite::incremental_vacuum(&legacy, crate::sqlite::INCREMENTAL_VACUUM_PAGES).unwrap(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

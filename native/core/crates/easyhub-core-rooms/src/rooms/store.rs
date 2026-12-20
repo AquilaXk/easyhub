@@ -148,8 +148,13 @@ mod tests {
         store.save(&doc).await.unwrap();
         assert_eq!(state.rooms().await.unwrap().len(), 80);
 
-        // No-op save keeps everything intact.
+        // No-op save keeps everything intact and appends zero WAL frames.
+        let wal = dir.path().join("core.sqlite-wal");
+        #[allow(clippy::disallowed_methods, reason = "test inspects WAL size on no-op vs delta room save")]
+        let wal_len = || std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+        let wal_before_noop = wal_len();
         store.save(&doc).await.unwrap();
+        assert_eq!(wal_len(), wal_before_noop, "no-op room save must not write any WAL frames");
         assert_eq!(state.rooms().await.unwrap().len(), 80);
 
         // Delta save: update 2, add 3, delete 4.
@@ -163,6 +168,7 @@ mod tests {
             doc.remove(gone);
         }
         store.save(&doc).await.unwrap();
+        assert!(wal_len() > wal_before_noop, "delta room save must write WAL frames");
 
         let reloaded = store.load().await.unwrap();
         assert_eq!(reloaded.len(), 79);
