@@ -1469,19 +1469,528 @@ async fn an_automatic_removal_runs_its_checks_outside_the_repository_lock() {
     assert!(!std::path::Path::new(&made[1].path).exists());
 }
 
+/// Deterministic final-status interceptor for timeout tests: lets worktree setup and the pre-lock
+/// `checkout_keep` status run through the real `ProcessManager`, then controls the final
+/// `git status --porcelain=v1` check under the folder hold.
+#[derive(Clone, Copy)]
+enum FinalStatusMode {
+    HangInSpawn,
+    HangUntilKilled,
+    CompleteAtDeadline(std::time::Duration),
+    CleanAfterClockTick,
+    InstantClean,
+}
+
+struct FinalStatusEvents {
+    mode: FinalStatusMode,
+    killed: CancellationToken,
+    done: bool,
+}
+
+#[async_trait::async_trait]
+impl easyhub_core_api::domain::common::EventSource<easyhub_core_api::domain::process::ProcessEvent> for FinalStatusEvents {
+    async fn next(&mut self) -> Option<easyhub_core_api::domain::process::ProcessEvent> {
+        use easyhub_core_api::domain::process::ExitStatus;
+        use easyhub_core_api::domain::process::ProcessEvent;
+        use easyhub_core_api::domain::process::ProcessExit;
+        if self.done {
+            return None;
+        }
+        match self.mode {
+            FinalStatusMode::HangInSpawn => unreachable!("HangInSpawn never constructs an EventSource"),
+            FinalStatusMode::HangUntilKilled => {
+                self.killed.cancelled().await;
+                self.done = true;
+                None
+            }
+            FinalStatusMode::CompleteAtDeadline(duration) => {
+                tokio::time::advance(duration).await;
+                self.done = true;
+                Some(ProcessEvent::Exited { seq: 0, exit: ProcessExit { status: ExitStatus::Code(0), killed: None } })
+            }
+            FinalStatusMode::CleanAfterClockTick => {
+                let entered = tokio::time::Instant::now();
+                while tokio::time::Instant::now() <= entered {
+                    std::hint::spin_loop();
+                }
+                self.done = true;
+                Some(ProcessEvent::Exited { seq: 0, exit: ProcessExit { status: ExitStatus::Code(0), killed: None } })
+            }
+            FinalStatusMode::InstantClean => {
+                self.done = true;
+                Some(ProcessEvent::Exited { seq: 0, exit: ProcessExit { status: ExitStatus::Code(0), killed: None } })
+            }
+        }
+    }
+}
+
+struct FinalStatusControl {
+    inner: std::sync::Arc<dyn easyhub_core_api::domain::process::ProcessManager>,
+    mode: std::sync::Mutex<Option<FinalStatusMode>>,
+    status_seen: std::sync::atomic::AtomicUsize,
+    final_status_spawns: std::sync::atomic::AtomicUsize,
+    spawn_cancelled: std::sync::atomic::AtomicUsize,
+    owned: std::sync::Mutex<std::collections::HashMap<easyhub_protocol::ProcessHandle, CancellationToken>>,
+    kill_count: std::sync::atomic::AtomicUsize,
+}
+
+impl FinalStatusControl {
+    fn new(inner: std::sync::Arc<dyn easyhub_core_api::domain::process::ProcessManager>) -> Self {
+        Self {
+            inner,
+            mode: std::sync::Mutex::new(None),
+            status_seen: std::sync::atomic::AtomicUsize::new(0),
+            final_status_spawns: std::sync::atomic::AtomicUsize::new(0),
+            spawn_cancelled: std::sync::atomic::AtomicUsize::new(0),
+            owned: std::sync::Mutex::new(std::collections::HashMap::new()),
+            kill_count: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn arm(&self, mode: Option<FinalStatusMode>) {
+        self.status_seen.store(0, std::sync::atomic::Ordering::SeqCst);
+        self.final_status_spawns.store(0, std::sync::atomic::Ordering::SeqCst);
+        self.spawn_cancelled.store(0, std::sync::atomic::Ordering::SeqCst);
+        self.kill_count.store(0, std::sync::atomic::Ordering::SeqCst);
+        *self.mode.lock().unwrap() = mode;
+    }
+
+    fn intercept_mode(&self, request: &easyhub_core_api::domain::process::SpawnRequest) -> Option<FinalStatusMode> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mode = *self.mode.lock().unwrap();
+        if let Some(mode) = mode
+            && let easyhub_core_api::domain::process::CommandSpec::Argv { args, .. } = &request.command
+            && args.first().map(String::as_str) == Some("status")
+            && args.iter().any(|arg| arg == "--porcelain=v1")
+            && self.status_seen.fetch_add(1, SeqCst) >= 1
+        {
+            return Some(mode);
+        }
+        None
+    }
+}
+
+#[async_trait::async_trait]
+impl easyhub_core_api::domain::process::ProcessManager for FinalStatusControl {
+    async fn spawn(
+        &self,
+        request: easyhub_core_api::domain::process::SpawnRequest,
+    ) -> Result<easyhub_core_api::domain::process::SpawnedProcess, easyhub_core_api::domain::process::ProcessError> {
+        self.inner.spawn(request).await
+    }
+
+    async fn spawn_subscribed_cancellable(
+        &self,
+        request: easyhub_core_api::domain::process::SpawnRequest,
+        cancel: CancellationToken,
+    ) -> Result<
+        (
+            easyhub_core_api::domain::process::SpawnedProcess,
+            Box<dyn easyhub_core_api::domain::common::EventSource<easyhub_core_api::domain::process::ProcessEvent>>,
+        ),
+        easyhub_core_api::domain::process::ProcessError,
+    > {
+        use std::sync::atomic::Ordering::SeqCst;
+        if let Some(mode) = self.intercept_mode(&request) {
+            if cancel.is_cancelled() {
+                return Err(easyhub_core_api::domain::process::ProcessError::Revoked);
+            }
+            if matches!(mode, FinalStatusMode::HangInSpawn) {
+                cancel.cancelled().await;
+                self.spawn_cancelled.fetch_add(1, SeqCst);
+                return Err(easyhub_core_api::domain::process::ProcessError::Revoked);
+            }
+            let killed = CancellationToken::new();
+            self.final_status_spawns.fetch_add(1, SeqCst);
+            self.owned.lock().unwrap().insert(request.handle.clone(), killed.clone());
+            return Ok((
+                easyhub_core_api::domain::process::SpawnedProcess { handle: request.handle, pid: 1 },
+                Box::new(FinalStatusEvents { mode, killed, done: false }),
+            ));
+        }
+        self.inner.spawn_subscribed_cancellable(request, cancel).await
+    }
+
+    fn subscribe(
+        &self,
+        handle: &easyhub_protocol::ProcessHandle,
+        from_seq: Option<u64>,
+    ) -> Result<
+        Box<dyn easyhub_core_api::domain::common::EventSource<easyhub_core_api::domain::process::ProcessEvent>>,
+        easyhub_core_api::domain::process::ProcessError,
+    > {
+        self.inner.subscribe(handle, from_seq)
+    }
+
+    fn subscribe_holding(
+        &self,
+        handle: &easyhub_protocol::ProcessHandle,
+        from_seq: Option<u64>,
+    ) -> Result<
+        Box<dyn easyhub_core_api::domain::common::EventSource<easyhub_core_api::domain::process::ProcessEvent>>,
+        easyhub_core_api::domain::process::ProcessError,
+    > {
+        self.inner.subscribe_holding(handle, from_seq)
+    }
+
+    async fn write_stdin(&self, handle: &easyhub_protocol::ProcessHandle, bytes: Vec<u8>) -> Result<(), easyhub_core_api::domain::process::ProcessError> {
+        self.inner.write_stdin(handle, bytes).await
+    }
+
+    fn close_stdin(&self, handle: &easyhub_protocol::ProcessHandle) -> Result<(), easyhub_core_api::domain::process::ProcessError> {
+        self.inner.close_stdin(handle)
+    }
+
+    fn resize_pty(
+        &self,
+        handle: &easyhub_protocol::ProcessHandle,
+        size: easyhub_core_api::domain::process::PtySize,
+    ) -> Result<(), easyhub_core_api::domain::process::ProcessError> {
+        self.inner.resize_pty(handle, size)
+    }
+
+    fn kill(&self, handle: &easyhub_protocol::ProcessHandle) -> Result<(), easyhub_core_api::domain::process::ProcessError> {
+        if let Some(killed) = self.owned.lock().unwrap().get(handle).cloned() {
+            self.kill_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            killed.cancel();
+            return Ok(());
+        }
+        self.inner.kill(handle)
+    }
+
+    fn list(&self) -> Vec<easyhub_core_api::domain::process::ProcessInfo> {
+        self.inner.list()
+    }
+}
+
 #[tokio::test]
 async fn an_automatic_removal_whose_final_check_runs_out_of_time_is_kept_busy() {
+    use crate::worktree::manager::CreateRequest;
+    use crate::worktree::manager::Worktrees;
     use crate::worktree::removal::Auto;
     use crate::worktree::removal::AutoOptions;
-    let (_guard, _data, worktrees, made, cancel) = two_worktrees().await;
-    let mut record = worktrees.record(&cancel, &made[0].id).await.unwrap().unwrap();
-    // A zero bound is spent before `git status` can answer: never read as clean.
-    let options = AutoOptions { final_check_timeout: std::time::Duration::ZERO, ..AutoOptions::default() };
-    match worktrees.remove_automatically(&mut record, &options, &cancel).await.unwrap() {
+    use crate::worktree::removal::FINAL_DIRTY_CHECK_TIMEOUT;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let (_guard, repo, _head) = clean_fixture_repo();
+    let data = real_tempdir();
+    let control = std::sync::Arc::new(FinalStatusControl::new(TestProcesses::shared()));
+    let scm = Scm::new(control.clone(), easyhub_rt::testing::tokens().maintenance_io, data.path().join("scm"));
+    let worktrees = Worktrees::new(scm, data.path().to_path_buf());
+    let cancel = CancellationToken::new();
+    let made = worktrees
+        .create(
+            CreateRequest { project_path: repo, session_id: "s1".into(), tx_id: "t-first".into(), name_hint: "first".into(), ..CreateRequest::default() },
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+    // 1. Real unpaused clock and real `git`: a zero bound fails closed immediately without reading as clean.
+    control.arm(None);
+    let mut record = worktrees.record(&cancel, &made.id).await.unwrap().unwrap();
+    let zero = AutoOptions { final_check_timeout: std::time::Duration::ZERO, ..AutoOptions::default() };
+    match worktrees.remove_automatically(&mut record, &zero, &cancel).await.unwrap() {
         Auto::Kept(verdict) => assert_eq!(verdict["reason"], "busy"),
         Auto::Removed(_) => panic!("a check that timed out was read as clean"),
     }
     assert!(std::path::Path::new(&record.path).exists());
+
+    // 1b. Real unpaused clock with a sub-millisecond non-zero bound (inside Tokio's 1 ms timer-wheel
+    // ceiling): a clean status finishing after the deadline must still fail closed as `busy`.
+    control.arm(Some(FinalStatusMode::CleanAfterClockTick));
+    let mut record = worktrees.record(&cancel, &made.id).await.unwrap().unwrap();
+    let sub_ms = AutoOptions { final_check_timeout: std::time::Duration::from_nanos(1), ..AutoOptions::default() };
+    match worktrees.remove_automatically(&mut record, &sub_ms, &cancel).await.unwrap() {
+        Auto::Kept(verdict) => assert_eq!(verdict["reason"], "busy"),
+        Auto::Removed(_) => panic!("a check that timed out within Tokio's 1 ms wheel ceiling was read as clean"),
+    }
+    assert!(std::path::Path::new(&record.path).exists());
+
+    tokio::time::pause();
+
+    // 2. A zero bound fails closed without spawning final `git status` even if it would answer cleanly on poll 1.
+    control.arm(Some(FinalStatusMode::InstantClean));
+    let mut record = worktrees.record(&cancel, &made.id).await.unwrap().unwrap();
+    match worktrees.remove_automatically(&mut record, &zero, &cancel).await.unwrap() {
+        Auto::Kept(verdict) => assert_eq!(verdict["reason"], "busy"),
+        Auto::Removed(_) => panic!("a check that timed out was read as clean"),
+    }
+    assert_eq!(control.final_status_spawns.load(SeqCst), 0, "a zero timeout must not spawn final git status");
+    assert!(std::path::Path::new(&record.path).exists());
+
+    // 3. A final `git status` whose clean exit reaches the deadline is still kept `busy`.
+    control.arm(Some(FinalStatusMode::CompleteAtDeadline(FINAL_DIRTY_CHECK_TIMEOUT)));
+    let mut record = worktrees.record(&cancel, &made.id).await.unwrap().unwrap();
+    match worktrees.remove_automatically(&mut record, &AutoOptions::default(), &cancel).await.unwrap() {
+        Auto::Kept(verdict) => assert_eq!(verdict["reason"], "busy"),
+        Auto::Removed(_) => panic!("a check that timed out was read as clean"),
+    }
+    assert_eq!(control.final_status_spawns.load(SeqCst), 1, "CompleteAtDeadline must spawn final git status");
+    assert!(std::path::Path::new(&record.path).exists());
+
+    // 4. A final `git status` whose spawn hangs past the default timeout has its spawn cancelled before returning `busy`.
+    control.arm(Some(FinalStatusMode::HangInSpawn));
+    let mut record = worktrees.record(&cancel, &made.id).await.unwrap().unwrap();
+    match worktrees.remove_automatically(&mut record, &AutoOptions::default(), &cancel).await.unwrap() {
+        Auto::Kept(verdict) => assert_eq!(verdict["reason"], "busy"),
+        Auto::Removed(_) => panic!("a check that timed out was read as clean"),
+    }
+    assert_eq!(control.spawn_cancelled.load(SeqCst), 1, "timed-out in-flight spawn must be cancelled before returning");
+    assert_eq!(control.final_status_spawns.load(SeqCst), 0);
+    assert!(std::path::Path::new(&record.path).exists());
+
+    // 5. An in-flight final `git status` that hangs past the default timeout is killed before returning `busy`.
+    control.arm(Some(FinalStatusMode::HangUntilKilled));
+    let mut record = worktrees.record(&cancel, &made.id).await.unwrap().unwrap();
+    match worktrees.remove_automatically(&mut record, &AutoOptions::default(), &cancel).await.unwrap() {
+        Auto::Kept(verdict) => assert_eq!(verdict["reason"], "busy"),
+        Auto::Removed(_) => panic!("a check that timed out was read as clean"),
+    }
+    assert_eq!(control.final_status_spawns.load(SeqCst), 1);
+    assert_eq!(control.kill_count.load(SeqCst), 1, "timed-out git status must be killed before returning");
+    assert!(std::path::Path::new(&record.path).exists());
+
+    // Resume the real clock before positive-control removal so external OS lanes (`MaintenanceIo`,
+    // `LocalProcessManager`, admission) never race Tokio's paused-clock auto-advance.
+    tokio::time::resume();
+
+    // 6. With a clean final check inside the bound, the exact same worktree is removed (proves steps 1-5 kept it only for timeout).
+    control.arm(Some(FinalStatusMode::InstantClean));
+    let mut record = worktrees.record(&cancel, &made.id).await.unwrap().unwrap();
+    assert!(matches!(worktrees.remove_automatically(&mut record, &AutoOptions::default(), &cancel).await.unwrap(), Auto::Removed(_)));
+    assert!(!std::path::Path::new(&record.path).exists());
+}
+
+/// Emits one ignored entry from `git status` after parking a 1-thread `MaintenanceIo` lane,
+/// so the post-status `unreproducible_ignored` check deterministically runs past the deadline.
+struct IgnoredStatusThenBlockLane {
+    lane: easyhub_rt::MaintenanceIo,
+    blocker_cancel: CancellationToken,
+    release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    blocker_job: std::sync::Mutex<Option<easyhub_rt::JobHandle<()>>>,
+    status_spawns: std::sync::atomic::AtomicUsize,
+    status_exits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    status_exited_at: std::sync::Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
+    kill_count: std::sync::atomic::AtomicUsize,
+}
+
+struct IgnoredStatusEvents {
+    step: u8,
+    status_exits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    status_exited_at: std::sync::Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
+}
+
+#[async_trait::async_trait]
+impl easyhub_core_api::domain::common::EventSource<easyhub_core_api::domain::process::ProcessEvent> for IgnoredStatusEvents {
+    async fn next(&mut self) -> Option<easyhub_core_api::domain::process::ProcessEvent> {
+        use easyhub_core_api::domain::process::ExitStatus;
+        use easyhub_core_api::domain::process::OutputStream;
+        use easyhub_core_api::domain::process::ProcessEvent;
+        use easyhub_core_api::domain::process::ProcessExit;
+        match self.step {
+            0 => {
+                self.step = 1;
+                Some(ProcessEvent::Output { seq: 0, stream: OutputStream::Stdout, bytes: b"!! ignored.tmp\0".to_vec() })
+            }
+            1 => {
+                self.step = 2;
+                self.status_exits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                *self.status_exited_at.lock().unwrap() = Some(tokio::time::Instant::now());
+                Some(ProcessEvent::Exited { seq: 1, exit: ProcessExit { status: ExitStatus::Code(0), killed: None } })
+            }
+            _ => None,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl easyhub_core_api::domain::process::ProcessManager for IgnoredStatusThenBlockLane {
+    async fn spawn(
+        &self,
+        request: easyhub_core_api::domain::process::SpawnRequest,
+    ) -> Result<easyhub_core_api::domain::process::SpawnedProcess, easyhub_core_api::domain::process::ProcessError> {
+        Ok(easyhub_core_api::domain::process::SpawnedProcess { handle: request.handle, pid: 1 })
+    }
+
+    async fn spawn_subscribed_cancellable(
+        &self,
+        request: easyhub_core_api::domain::process::SpawnRequest,
+        cancel: CancellationToken,
+    ) -> Result<
+        (
+            easyhub_core_api::domain::process::SpawnedProcess,
+            Box<dyn easyhub_core_api::domain::common::EventSource<easyhub_core_api::domain::process::ProcessEvent>>,
+        ),
+        easyhub_core_api::domain::process::ProcessError,
+    > {
+        use std::sync::atomic::Ordering::SeqCst;
+        if cancel.is_cancelled() {
+            return Err(easyhub_core_api::domain::process::ProcessError::Revoked);
+        }
+        let release_rx = self.release.lock().unwrap().take();
+        if let Some(release_rx) = release_rx {
+            use easyhub_rt::LaneToken;
+            // Park the single `MaintenanceIo` worker synchronously before returning so the
+            // paused Tokio runtime never yields/auto-advances `delay` during `bounded_status`.
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let job = self
+                .lane
+                .submit(&self.blocker_cancel, move |_lane| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                })
+                .expect("submit lane blocker");
+            entered_rx.recv().expect("lane blocker entered");
+            *self.blocker_job.lock().unwrap() = Some(job);
+        }
+        self.status_spawns.fetch_add(1, SeqCst);
+        Ok((
+            easyhub_core_api::domain::process::SpawnedProcess { handle: request.handle, pid: 1 },
+            Box::new(IgnoredStatusEvents {
+                step: 0,
+                status_exits: std::sync::Arc::clone(&self.status_exits),
+                status_exited_at: std::sync::Arc::clone(&self.status_exited_at),
+            }),
+        ))
+    }
+
+    fn subscribe(
+        &self,
+        _handle: &easyhub_protocol::ProcessHandle,
+        _from_seq: Option<u64>,
+    ) -> Result<
+        Box<dyn easyhub_core_api::domain::common::EventSource<easyhub_core_api::domain::process::ProcessEvent>>,
+        easyhub_core_api::domain::process::ProcessError,
+    > {
+        Ok(Box::new(IgnoredStatusEvents {
+            step: 0,
+            status_exits: std::sync::Arc::clone(&self.status_exits),
+            status_exited_at: std::sync::Arc::clone(&self.status_exited_at),
+        }))
+    }
+
+    fn subscribe_holding(
+        &self,
+        handle: &easyhub_protocol::ProcessHandle,
+        from_seq: Option<u64>,
+    ) -> Result<
+        Box<dyn easyhub_core_api::domain::common::EventSource<easyhub_core_api::domain::process::ProcessEvent>>,
+        easyhub_core_api::domain::process::ProcessError,
+    > {
+        self.subscribe(handle, from_seq)
+    }
+
+    async fn write_stdin(&self, _handle: &easyhub_protocol::ProcessHandle, _bytes: Vec<u8>) -> Result<(), easyhub_core_api::domain::process::ProcessError> {
+        Ok(())
+    }
+
+    fn close_stdin(&self, _handle: &easyhub_protocol::ProcessHandle) -> Result<(), easyhub_core_api::domain::process::ProcessError> {
+        Ok(())
+    }
+
+    fn resize_pty(
+        &self,
+        _handle: &easyhub_protocol::ProcessHandle,
+        _size: easyhub_core_api::domain::process::PtySize,
+    ) -> Result<(), easyhub_core_api::domain::process::ProcessError> {
+        Ok(())
+    }
+
+    fn kill(&self, _handle: &easyhub_protocol::ProcessHandle) -> Result<(), easyhub_core_api::domain::process::ProcessError> {
+        self.kill_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn list(&self) -> Vec<easyhub_core_api::domain::process::ProcessInfo> {
+        Vec::new()
+    }
+}
+
+#[test]
+fn a_final_check_whose_post_status_checks_run_out_of_time_is_kept_busy() {
+    use crate::worktree::manager::Worktrees;
+    use crate::worktree::registry::WorktreeRecord;
+    use crate::worktree::removal::FINAL_DIRTY_CHECK_TIMEOUT;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let mut cfg = easyhub_rt::exec::RtConfig::for_cores(1);
+    cfg.maintenance_io = easyhub_rt::exec::PoolParams::fixed(1, 2, 8);
+    let (executors, tokens) = easyhub_rt::exec::boot(cfg).expect("boot isolated maintenance lane");
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().expect("build paused test runtime");
+
+    let data = real_tempdir();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let blocker_cancel = CancellationToken::new();
+    let pm = std::sync::Arc::new(IgnoredStatusThenBlockLane {
+        lane: tokens.maintenance_io,
+        blocker_cancel: blocker_cancel.clone(),
+        release: std::sync::Mutex::new(Some(release_rx)),
+        blocker_job: std::sync::Mutex::new(None),
+        status_spawns: std::sync::atomic::AtomicUsize::new(0),
+        status_exits: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        status_exited_at: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        kill_count: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let scm = Scm::new(pm.clone(), tokens.maintenance_io, data.path().join("scm"));
+    let worktrees = Worktrees::new(scm, data.path().to_path_buf());
+    let record = WorktreeRecord {
+        id: "wt-post-status".into(),
+        repo_common_dir: data.path().to_string_lossy().into_owned(),
+        project_path: data.path().to_string_lossy().into_owned(),
+        path: data.path().to_string_lossy().into_owned(),
+        branch: None,
+        base_commit: None,
+        created_at: 0,
+        owner_session_id: None,
+        state: "ready".into(),
+        merge_target: None,
+        shared_session_ids: Vec::new(),
+        extra: serde_json::Map::new(),
+    };
+
+    rt.block_on(async {
+        let cancel = CancellationToken::new();
+        let start = tokio::time::Instant::now();
+        let verdict = worktrees
+            .final_dirty_check(&record, FINAL_DIRTY_CHECK_TIMEOUT, Vec::new(), &cancel)
+            .await
+            .expect("final dirty check must fail closed on post-status timeout")
+            .expect("post-status timeout must not read as clean");
+        let after_timeout = tokio::time::Instant::now();
+
+        assert_eq!(verdict["reason"], "busy");
+        assert_eq!(pm.status_spawns.load(SeqCst), 1, "bounded_status must spawn once");
+        assert_eq!(pm.status_exits.load(SeqCst), 1, "bounded_status must finish and emit its exit event before post-status timeout");
+        assert_eq!(pm.kill_count.load(SeqCst), 0, "bounded_status must not be killed; timeout must fire in post-status checks");
+        let exited_at = pm.status_exited_at.lock().unwrap().expect("status exit timestamp recorded");
+        assert_eq!(exited_at, start, "bounded_status must complete before the paused deadline advances");
+        assert!(
+            after_timeout.duration_since(start) >= FINAL_DIRTY_CHECK_TIMEOUT,
+            "post-status timeout must fire at or after the deadline ({:?})",
+            after_timeout.duration_since(start)
+        );
+
+        // Release the parked lane and confirm the same check reports `ignored` when post-status completes in time.
+        let _ = release_tx.send(());
+        let job = pm.blocker_job.lock().unwrap().take().expect("lane blocker ran");
+        let _ = job.await;
+
+        tokio::time::resume();
+        let verdict = worktrees
+            .final_dirty_check(&record, std::time::Duration::from_secs(60), Vec::new(), &cancel)
+            .await
+            .expect("unblocked final dirty check succeeds")
+            .expect("unreproducible ignored entry must keep the worktree");
+        assert_eq!(verdict["reason"], "ignored");
+        assert_eq!(verdict["files"], serde_json::json!(["ignored.tmp"]));
+        assert_eq!(pm.status_spawns.load(SeqCst), 2, "unblocked positive control must spawn bounded_status once more");
+        assert_eq!(pm.status_exits.load(SeqCst), 2, "unblocked positive control must finish bounded_status cleanly");
+        assert_eq!(pm.kill_count.load(SeqCst), 0, "neither pass should kill bounded_status");
+    });
+
+    drop(rt);
+    drop(executors);
 }
 
 /// An aged-out directory without an owner is removed too (Node ages the entry whatever its kind);

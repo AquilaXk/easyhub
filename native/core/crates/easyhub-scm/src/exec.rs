@@ -162,11 +162,13 @@ impl Exec {
             sandbox: None,
         };
         let starting = std::time::Instant::now();
-        let spawned = self.processes.spawn(request).await;
+        let spawned = self.processes.spawn_subscribed_cancellable(request, cancel.clone()).await;
         let timing = SpawnTiming { queue_ms: starting.duration_since(asked).as_secs_f64() * 1000.0, spawn_ms: starting.elapsed().as_secs_f64() * 1000.0 };
         attempt.spawned(spawned.is_ok());
-        spawned.map_err(|error| spawn_failure(error, &program, timing))?;
-        let events = self.processes.subscribe_holding(&handle, Some(0)).map_err(|error| spawn_failure(error, &program, timing))?;
+        if matches!(spawned, Err(ProcessError::Revoked)) && cancel.is_cancelled() {
+            return Err(ScmFailure::Cancelled);
+        }
+        let (_spawned, events) = spawned.map_err(|error| spawn_failure(error, &program, timing))?;
         if let Some(input) = spec.stdin {
             // A child that exits before reading its input reports through its exit status.
             if !input.is_empty() {
@@ -285,6 +287,7 @@ fn spawn_failure(error: ProcessError, program: &str, timing: SpawnTiming) -> Scm
         ProcessError::LimitReached { limit } => ScmFailure::Io { os_code: None, message: format!("process limit reached ({limit}); nothing ran") },
         ProcessError::Overloaded { .. } => ScmFailure::Io { os_code: None, message: "process manager is overloaded; nothing ran".to_owned() },
         ProcessError::Revoked => ScmFailure::Io { os_code: None, message: "process start revoked; nothing ran".to_owned() },
+        ProcessError::CleanupIncomplete => ScmFailure::Io { os_code: None, message: "process cleanup incomplete after cancellation".to_owned() },
         ProcessError::Io { os_code: None } => ScmFailure::Io { os_code: None, message: format!("could not start {program}; nothing ran") },
         other => ScmFailure::Io { os_code: None, message: format!("internal process start error ({other:?}); nothing ran") },
     }
@@ -419,5 +422,24 @@ mod tests {
         assert!(!text.contains("io error None"), "{text}");
         assert!(!text.contains("HandleInUse"), "{text}");
         assert!(!text.contains("git.exe"), "{text}");
+    }
+
+    #[test]
+    fn cleanup_incomplete_reports_cleanup_failure_instead_of_nothing_ran() {
+        let failure = spawn_failure(ProcessError::CleanupIncomplete, "git", SpawnTiming::default());
+        let text = failure.to_string();
+        assert!(text.contains("cleanup incomplete"), "{text}");
+        assert!(!text.contains("nothing ran"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_exec_maps_revoked_spawn_to_cancelled() {
+        let manager = TrackingManager::new(None);
+        let exec = Exec::new(Arc::clone(&manager) as Arc<dyn ProcessManager>);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = exec.run(ExecSpec::new("git", std::env::temp_dir()), &cancel).await.unwrap_err();
+        assert!(matches!(err, ScmFailure::Cancelled), "expected Cancelled, got {err:?}");
+        assert!(manager.owned.lock().unwrap().is_empty(), "pre-cancelled exec must not spawn a child");
     }
 }

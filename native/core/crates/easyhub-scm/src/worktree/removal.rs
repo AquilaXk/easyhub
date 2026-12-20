@@ -139,6 +139,19 @@ fn kept(reason: &str) -> Value {
     json!({ "reason": reason })
 }
 
+/// Whether `delay` has already elapsed, checking both the timer state and the exact `deadline`
+/// so Tokio's 1 ms timer-wheel ceiling cannot let a check past its deadline read as clean.
+async fn delay_elapsed(delay: std::pin::Pin<&mut easyhub_rt::time::Sleep>, deadline: easyhub_rt::time::Instant) -> bool {
+    if delay.is_elapsed() || easyhub_rt::time::Instant::now() >= deadline {
+        return true;
+    }
+    tokio::select! {
+        biased;
+        () = delay => true,
+        () = std::future::ready(()) => false,
+    }
+}
+
 fn ignored_keep(paths: &[String]) -> Value {
     json!({ "reason": "ignored", "files": paths.iter().take(DIRTY_CHOICE_PREVIEW).collect::<Vec<_>>(), "count": paths.len() })
 }
@@ -753,6 +766,12 @@ impl Worktrees {
         artefacts: Vec<String>,
         cancel: &CancellationToken,
     ) -> Result<Vec<String>, ScmFailure> {
+        if cancel.is_cancelled() {
+            return Err(ScmFailure::Cancelled);
+        }
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
         let roots = self.include_roots(record);
         let identity = Self::identity_path(record);
         let base = PathBuf::from(&record.path);
@@ -837,8 +856,30 @@ impl Worktrees {
         if !self.path_exists(&path, cancel).await? {
             return Ok(None);
         }
-        let started = std::time::Instant::now();
-        let Some(status) = self.bounded_status(&path, timeout, cancel).await? else {
+        if cancel.is_cancelled() {
+            return Err(ScmFailure::Cancelled);
+        }
+        if timeout.is_zero() {
+            return Ok(Some(kept("busy")));
+        }
+        let status_cmd = match self
+            .scm()
+            .git
+            .prepare_outcome(cancel, &path, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"], &no_index_refresh())
+            .await
+        {
+            Ok(cmd) => cmd,
+            Err(ScmFailure::Cancelled) => return Err(ScmFailure::Cancelled),
+            Err(_) if cancel.is_cancelled() => return Err(ScmFailure::Cancelled),
+            Err(_) => return Ok(Some(kept("busy"))),
+        };
+        if cancel.is_cancelled() {
+            return Err(ScmFailure::Cancelled);
+        }
+        let delay = easyhub_rt::time::sleep(timeout);
+        let deadline = delay.deadline();
+        tokio::pin!(delay);
+        let Some(status) = self.bounded_status(status_cmd, delay.as_mut(), cancel).await? else {
             return Ok(Some(kept("busy")));
         };
         let (changed, ignored) = split_status(&status);
@@ -846,42 +887,67 @@ impl Worktrees {
         if !Self::user_status_paths(record, changed, &roots).is_empty() {
             return Ok(Some(kept("dirty")));
         }
-        let left = timeout.saturating_sub(started.elapsed());
-        let checks = async { (self.modified_include_copies(record, cancel).await, self.unreproducible_ignored(record, ignored, artefacts, cancel).await) };
-        match easyhub_rt::time::timeout(left, checks).await {
-            Err(_) => Ok(Some(kept("busy"))),
-            Ok((Err(ScmFailure::Cancelled), _)) | Ok((_, Err(ScmFailure::Cancelled))) => Err(ScmFailure::Cancelled),
-            Ok((Ok(modified), Ok(unreproducible))) => {
-                if !modified.is_empty() {
+        if delay_elapsed(delay.as_mut(), deadline).await {
+            return Ok(Some(kept("busy")));
+        }
+        let checks_cancel = cancel.child_token();
+        let checks = async {
+            (self.modified_include_copies(record, &checks_cancel).await, self.unreproducible_ignored(record, ignored, artefacts, &checks_cancel).await)
+        };
+        let outcome = tokio::select! {
+            biased;
+            () = &mut delay => {
+                checks_cancel.cancel();
+                return if cancel.is_cancelled() { Err(ScmFailure::Cancelled) } else { Ok(Some(kept("busy"))) };
+            }
+            outcome = checks => outcome,
+        };
+        match outcome {
+            (Err(ScmFailure::Cancelled), _) | (_, Err(ScmFailure::Cancelled)) => Err(ScmFailure::Cancelled),
+            (Ok(modified), Ok(unreproducible)) => {
+                if cancel.is_cancelled() {
+                    Err(ScmFailure::Cancelled)
+                } else if !modified.is_empty() {
                     Ok(Some(kept("dirty")))
                 } else if !unreproducible.is_empty() {
                     Ok(Some(ignored_keep(&unreproducible)))
+                } else if delay_elapsed(delay.as_mut(), deadline).await {
+                    Ok(Some(kept("busy")))
                 } else {
                     Ok(None)
                 }
             }
-            Ok(_) => Ok(Some(kept("busy"))),
+            _ if cancel.is_cancelled() => Err(ScmFailure::Cancelled),
+            _ => Ok(Some(kept("busy"))),
         }
     }
 
-    /// The full status of `path`, `None` when git failed or did not answer within `timeout`.
-    async fn bounded_status(&self, path: &Path, timeout: Duration, cancel: &CancellationToken) -> Result<Option<String>, ScmFailure> {
+    /// The full status of `path`, `None` when git failed or did not answer before `delay` fires.
+    async fn bounded_status(
+        &self,
+        status_cmd: crate::git::PreparedGit,
+        delay: std::pin::Pin<&mut easyhub_rt::time::Sleep>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<String>, ScmFailure> {
         let child = cancel.child_token();
-        let status = easyhub_rt::time::timeout(
-            timeout,
-            self.scm().git.outcome(&child, path, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"], &no_index_refresh()),
-        )
-        .await;
-        match status {
-            Err(_) => {
-                // The timed-out git is killed before this returns, so none keeps running in the folder.
+        let run = self.scm().git.run_prepared(&child, status_cmd);
+        tokio::pin!(run);
+        let status = tokio::select! {
+            biased;
+            () = delay => {
+                // Cancel the child before dropping `run` so an already-spawned git process is killed before this returns.
                 child.cancel();
-                Ok(None)
+                let _ = run.await;
+                return if cancel.is_cancelled() { Err(ScmFailure::Cancelled) } else { Ok(None) };
             }
-            Ok(Err(ScmFailure::Cancelled)) => Err(ScmFailure::Cancelled),
-            Ok(Err(_)) => Ok(None),
-            Ok(Ok(out)) if !out.success() => Ok(None),
-            Ok(Ok(out)) => Ok(Some(out.stdout_text())),
+            out = &mut run => out,
+        };
+        match status {
+            Err(ScmFailure::Cancelled) => Err(ScmFailure::Cancelled),
+            Err(_) if cancel.is_cancelled() => Err(ScmFailure::Cancelled),
+            Err(_) => Ok(None),
+            Ok(out) if !out.success() => Ok(None),
+            Ok(out) => Ok(Some(out.stdout_text())),
         }
     }
 
@@ -1204,4 +1270,24 @@ pub struct RemoveRequest {
     pub expected: Option<Expected>,
     pub automatic: bool,
     pub preserve_branch: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn delay_elapsed_fails_closed_at_deadline_even_before_sleep_ticks() {
+        let delay = easyhub_rt::time::sleep(Duration::from_millis(10));
+        let real_deadline = delay.deadline();
+        let now = easyhub_rt::time::Instant::now();
+        tokio::pin!(delay);
+
+        assert!(!delay_elapsed(delay.as_mut(), real_deadline).await, "future deadline must not report elapsed");
+        assert!(!delay.is_elapsed(), "sleep must still be pending before its timer-wheel tick");
+        assert!(delay_elapsed(delay.as_mut(), now).await, "an already-reached deadline must report elapsed even when Sleep::is_elapsed is still false");
+
+        tokio::time::advance(Duration::from_millis(10)).await;
+        assert!(delay_elapsed(delay.as_mut(), real_deadline).await, "deadline reached after advance must report elapsed");
+    }
 }

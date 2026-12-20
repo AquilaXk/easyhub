@@ -118,28 +118,32 @@ impl RunOptions {
         Self { read_limit: true, ..Self::default() }
     }
 }
+/// A git invocation whose Windows launcher resolution (`launch_spec`) has already run, ready to
+/// execute without touching `MaintenanceIo` again unless a missing binary triggers `forget_missing`.
+pub(crate) struct PreparedGit {
+    raw: ExecSpec,
+    launched: ExecSpec,
+}
+
 /// Runs `spec` as git: with the program PATH's `git` resolves to and the environment its launcher
 /// would have built (`git-launch.mjs` `startGit`), and once more with a fresh resolution when the
 /// resolved binary is gone (an uninstalled or moved Git, where bare `git` would find whatever PATH
 /// holds now).
 pub async fn start_git(exec: &Exec, lane: MaintenanceIo, spec: ExecSpec, cancel: &CancellationToken) -> Result<ExecOutput, ScmFailure> {
-    let (outcome, program) = launch_once(exec, lane, spec.clone(), cancel).await;
+    let launched = launch_spec(lane, spec.clone(), cancel).await?;
+    run_launched(exec, lane, spec, launched, cancel).await
+}
+
+async fn run_launched(exec: &Exec, lane: MaintenanceIo, raw: ExecSpec, launched: ExecSpec, cancel: &CancellationToken) -> Result<ExecOutput, ScmFailure> {
+    let program = launched.program.clone();
+    let outcome = exec.run(launched, cancel).await;
     // `forgetMissingGit`: only an ENOENT start, and only when the program it named is gone (a missing cwd reports ENOENT too).
     let missing = matches!(&outcome, Err(ScmFailure::Unavailable { .. } | ScmFailure::Spawn { code: "ENOENT", .. }));
     if missing && crate::repo::in_lane(lane, cancel, move |lane| git_launch::forget_missing(lane, &program)).await.unwrap_or(false) {
-        return launch_once(exec, lane, spec, cancel).await.0;
+        let relaunched = launch_spec(lane, raw, cancel).await?;
+        return exec.run(relaunched, cancel).await;
     }
     outcome
-}
-/// The outcome of one start, and the program it started.
-async fn launch_once(exec: &Exec, lane: MaintenanceIo, spec: ExecSpec, cancel: &CancellationToken) -> (Result<ExecOutput, ScmFailure>, String) {
-    match launch_spec(lane, spec, cancel).await {
-        Ok(spec) => {
-            let program = spec.program.clone();
-            (exec.run(spec, cancel).await, program)
-        }
-        Err(failure) => (Err(failure), "git".to_owned()),
-    }
 }
 async fn launch_spec(lane: MaintenanceIo, mut spec: ExecSpec, cancel: &CancellationToken) -> Result<ExecSpec, ScmFailure> {
     if cfg!(windows) {
@@ -189,33 +193,45 @@ impl Git {
         &self.exec
     }
 
-    /// The raw outcome: the exit code is kept and a non-zero exit is not an error. A child
-    /// that never ran is.
-    pub async fn outcome(&self, cancel: &CancellationToken, cwd: &Path, args: &[&str], options: &RunOptions) -> Result<ExecOutput, ScmFailure> {
-        let mut spec = ExecSpec::new("git", cwd);
-        spec.args = args.iter().map(|arg| (*arg).to_owned()).collect();
+    /// Builds the `ExecSpec` and resolves any Windows launcher layout ahead of time so callers
+    /// with a tight deadline do not pay `MaintenanceIo` launcher probing inside their timer window.
+    pub(crate) async fn prepare_outcome(&self, cancel: &CancellationToken, cwd: &Path, args: &[&str], options: &RunOptions) -> Result<PreparedGit, ScmFailure> {
+        let mut raw = ExecSpec::new("git", cwd);
+        raw.args = args.iter().map(|arg| (*arg).to_owned()).collect();
         if !options.bare_env {
-            spec.env_set = vec![
+            raw.env_set = vec![
                 ("LC_ALL".into(), "C".into()),
                 ("GIT_TERMINAL_PROMPT".into(), "0".into()),
                 ("GIT_EDITOR".into(), "true".into()),
                 ("GIT_SEQUENCE_EDITOR".into(), "true".into()),
             ];
             match &options.index_file {
-                Some(index) => spec.env_set.push(("GIT_INDEX_FILE".into(), index.to_string_lossy().into_owned())),
-                None => spec.env_remove.push("GIT_INDEX_FILE".into()),
+                Some(index) => raw.env_set.push(("GIT_INDEX_FILE".into(), index.to_string_lossy().into_owned())),
+                None => raw.env_remove.push("GIT_INDEX_FILE".into()),
             }
             if options.protect_hook {
-                spec.env_remove.extend(provider_secret_names());
+                raw.env_remove.extend(provider_secret_names());
             }
-            spec.env_set.extend(options.extra_env.iter().cloned());
+            raw.env_set.extend(options.extra_env.iter().cloned());
         }
-        spec.stdin = options.input.clone();
-        spec.time_limit = options.time_limit.or(options.read_limit.then_some(GIT_READ_LIMIT));
-        spec.max_output = options.max_output.unwrap_or(RUN_MAX_BYTES);
-        let mut output = start_git(&self.exec, self.lane, spec, cancel).await?;
+        raw.stdin = options.input.clone();
+        raw.time_limit = options.time_limit.or(options.read_limit.then_some(GIT_READ_LIMIT));
+        raw.max_output = options.max_output.unwrap_or(RUN_MAX_BYTES);
+        let launched = launch_spec(self.lane, raw.clone(), cancel).await?;
+        Ok(PreparedGit { raw, launched })
+    }
+
+    pub(crate) async fn run_prepared(&self, cancel: &CancellationToken, prepared: PreparedGit) -> Result<ExecOutput, ScmFailure> {
+        let mut output = run_launched(&self.exec, self.lane, prepared.raw, prepared.launched, cancel).await?;
         output.stderr = scrub_credentials(&output.stderr_text()).into_bytes();
         Ok(output)
+    }
+
+    /// The raw outcome: the exit code is kept and a non-zero exit is not an error. A child
+    /// that never ran is.
+    pub async fn outcome(&self, cancel: &CancellationToken, cwd: &Path, args: &[&str], options: &RunOptions) -> Result<ExecOutput, ScmFailure> {
+        let prepared = self.prepare_outcome(cancel, cwd, args, options).await?;
+        self.run_prepared(cancel, prepared).await
     }
 
     /// stdout of a command that must exit 0; a failure carries the scrubbed stderr.
