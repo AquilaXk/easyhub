@@ -31,14 +31,17 @@ pub type IncomingTx = mpsc::UnboundedSender<Incoming>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
-    /// Node's `ErrnoException` for a failed spawn: `spawn <command> <code>`.
-    #[error("spawn {file} {code}")]
+    /// Node's `ErrnoException` for a failed spawn: `spawn <command> <code>: <source>`.
+    #[error("spawn {file} {code}: {source}")]
     Spawn {
         file: String,
         code: &'static str,
         #[source]
         source: std::io::Error,
     },
+    /// A stdio server process exited early (carries exit code/signal and bounded stderr tail).
+    #[error("{}", append_stderr_tail(&format!("stdio process exited ({reason})"), stderr_tail))]
+    ProcessExited { reason: String, stderr_tail: String },
     /// The spawn lane refused the start as overloaded (its queue at the far bound); below that
     /// the start waits for a thread.
     #[error("overloaded: io-spawn")]
@@ -222,5 +225,10 @@ pub trait Transport: Send + Sync {
     /// The tail of what a stdio server wrote to stderr so far; empty for every other transport.
     fn stderr_tail(&self) -> String {
         String::new()
+    }
+
+    /// The close cause (exit code/signal and bounded stderr tail) once a transport has ended.
+    fn close_cause(&self) -> Option<CloseCause> {
+        None
     }
 }

@@ -113,7 +113,7 @@ const DESKTOP_HOSTED: [&str; 2] = ["browser", "computer"];
 /// A request no window takes keeps the runtime-only install.
 const DESKTOP_PREPARED: [&str; 2] = ["git", "office"];
 
-const READ_ONLY: [&str; 11] = [
+const READ_ONLY: [&str; 13] = [
     "status",
     "open",
     "list_models",
@@ -125,6 +125,8 @@ const READ_ONLY: [&str; 11] = [
     "local_model_details",
     "read_agent_settings",
     "read_project_connectors",
+    "read_harness_rules",
+    "read_preferences",
 ];
 /// Actions that start or steer work rather than saving a setting.
 const BACKGROUND: [&str; 9] = [
@@ -151,7 +153,7 @@ const DESKTOP_ROUTED: [&str; 6] =
 
 /// `SETUP_OPEN_TARGETS` with `OPEN_TARGET_HINTS` :
 /// the surfaces `open` can take the user to, and what it tells the model when no UI is attached.
-const OPEN_TARGETS: [(&str, &str); 21] = [
+const OPEN_TARGETS: [(&str, &str); 27] = [
     ("settings", "Desktop: Settings (Ctrl+,) · TUI: /setting"),
     ("providers", "Desktop: Settings → Providers · TUI: /providers"),
     ("model", "Desktop: session header model picker · TUI: /model"),
@@ -173,9 +175,15 @@ const OPEN_TARGETS: [(&str, &str); 21] = [
     ("developer", "Desktop: Settings → Developer options · TUI: /setting → Developer"),
     ("voice", "Desktop: Extensions tab → Built-in (Voice) · TUI: /setting → Voice"),
     ("connection", "Desktop only: Settings → Connection"),
+    ("harness", "Desktop: Settings → Harness · TUI: /setting → Harness"),
+    ("notifications", "Desktop: Settings → Notifications · TUI: /setting → Notifications"),
+    ("dictation", "Desktop: Settings → Dictation · TUI: /setting → Dictation"),
+    ("terminal", "Desktop: Settings → Terminal · TUI: /setting → Terminal"),
+    ("cleanup", "Desktop: Settings → Storage & Cleanup · TUI: /setting → Storage"),
+    ("general", "Desktop: Settings → General · TUI: /setting → General"),
 ];
 
-const NATIVE: [&str; 19] = [
+const NATIVE: [&str; 23] = [
     "open",
     "status",
     "set_memory_enabled",
@@ -195,6 +203,10 @@ const NATIVE: [&str; 19] = [
     "remove_project",
     "revoke_linked_device",
     "set_activity_rail_pins",
+    "read_harness_rules",
+    "set_harness_rules",
+    "read_preferences",
+    "set_preferences",
 ];
 
 /// `ACTION_APPLIES_TO`: when a saved change reaches what already runs.
@@ -280,6 +292,8 @@ fn applies_to(action: &str) -> &'static str {
         "run_automation" => "one run now; its result posts into the owning agent's thread",
         "set_webhook_config" => "the webhook worker after configuration reload",
         "add_hook_rule" | "set_hook_rule_enabled" | "delete_hook_rule" => "subsequent tool calls; no restart required",
+        "set_harness_rules" => "subsequent turns and tool evaluations; no restart required",
+        "set_preferences" => "the Desktop app and subsequent turns now",
         "set_media_default" => "media generations that name no lane/model; lane \"\" returns the kind to Auto",
         _ => "new sessions unless appliedToCurrentSession is true",
     }
@@ -635,6 +649,30 @@ impl SetupService {
             }
             "status" => self.read_status(call).await,
             "open" => self.open_target(call).await,
+            "read_harness_rules" => Ok(self.config.read_harness_rules()),
+            "set_harness_rules" => {
+                let expected_revision = args
+                    .get("expectedRevision")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| invalid("expectedRevision", "expectedRevision (non-negative integer) is required"))?;
+                let rules = args.get("rules").cloned().ok_or_else(|| invalid("rules", "rules is required"))?;
+                self.config.edit_harness_rules(expected_revision, rules).await.map_err(|error| match error {
+                    easyhub_core_config::config::ConfigError::InvalidParams { path, expected } => invalid(&path, expected),
+                    other => PortError::Failed { capability: "config".into(), message: other.to_string() },
+                })
+            }
+            "read_preferences" => Ok(self.config.read_user_preferences()),
+            "set_preferences" => {
+                let expected_revision = args
+                    .get("expectedRevision")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| invalid("expectedRevision", "expectedRevision (non-negative integer) is required"))?;
+                let prefs = args.get("preferences").and_then(Value::as_object).ok_or_else(|| invalid("preferences", "preferences object is required"))?;
+                self.config.edit_user_preferences(expected_revision, prefs).await.map_err(|error| match error {
+                    easyhub_core_config::config::ConfigError::InvalidParams { path, expected } => invalid(&path, expected),
+                    other => PortError::Failed { capability: "config".into(), message: other.to_string() },
+                })
+            }
             action if DESKTOP_ROUTED.contains(&action) => self.hosted(call).await,
             other => Err(PortError::Unavailable { capability: format!("setup.{other}"), message: format!("setup {other} is not served by the config actor") }),
         }

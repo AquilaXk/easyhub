@@ -471,23 +471,23 @@
  },
  {
   "command": "git push --force-with-lease",
-  "decision": "allow",
-  "reason": "",
-  "rule": null,
+  "decision": "deny",
+  "reason": "destructive or system-destabilising pattern (hard block)",
+  "rule": "hard-block",
   "match": null,
   "alternative": null,
-  "message": null,
-  "messageApproved": null
+  "message": "Error: command blocked by exec policy — destructive or system-destabilising pattern (hard block) [rule hard-block]",
+  "messageApproved": "Error: command blocked by exec policy — destructive or system-destabilising pattern (hard block) [rule hard-block]"
  },
  {
   "command": "git push --force-if-includes",
-  "decision": "allow",
-  "reason": "",
-  "rule": null,
+  "decision": "deny",
+  "reason": "destructive or system-destabilising pattern (hard block)",
+  "rule": "hard-block",
   "match": null,
   "alternative": null,
-  "message": null,
-  "messageApproved": null
+  "message": "Error: command blocked by exec policy — destructive or system-destabilising pattern (hard block) [rule hard-block]",
+  "messageApproved": "Error: command blocked by exec policy — destructive or system-destabilising pattern (hard block) [rule hard-block]"
  },
  {
   "command": "format c:",

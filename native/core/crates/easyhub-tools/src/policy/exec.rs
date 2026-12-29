@@ -1916,7 +1916,9 @@ mod classify {
             raw_targets.push(decoded);
         }
         let executable_targets: Vec<String> = raw_targets.iter().map(|t| strip_quoted_and_heredoc(t)).collect();
-        if executable_targets.iter().any(|t| is_blocked_command(t)) || raw_targets.iter().any(|raw| peeled_raw_is_blocked(raw)) {
+        if executable_targets.iter().any(|t| is_blocked_command(t))
+            || raw_targets.iter().any(|raw| peeled_raw_is_blocked(raw) || super::super::shell_guard::is_git_force_push(raw))
+        {
             return ExecVerdict::Deny(ExecFinding {
                 reason: "destructive or system-destabilising pattern (hard block)".into(),
                 rule: Some("hard-block".into()),
@@ -2207,6 +2209,12 @@ mod tests {
         for cmd in [
             "git push --force origin main",
             "git push origin main --force",
+            "git push -f origin main",
+            "git push -uf origin main",
+            "git push --force-with-lease",
+            "git push --force-if-includes",
+            "git push origin +main",
+            "git push origin +HEAD:main",
             "format c:",
             "shutdown /s",
             "mkfs.ext4 /dev/sda1",
@@ -2226,8 +2234,8 @@ mod tests {
             assert!(matches!(verdict(cmd), ExecVerdict::Deny(_)), "{cmd}: {:?}", verdict(cmd));
         }
         for cmd in [
-            "git push --force-with-lease",
-            "git push --force-if-includes",
+            "git push origin main",
+            "git push --no-force-with-lease origin main",
             "dd if=/dev/zero of=file",
             "dd if=a of=/dev/null",
             "rm -rf build",

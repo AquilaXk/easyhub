@@ -24,6 +24,7 @@ pub mod pipeline;
 pub mod reviewer;
 pub mod run_policy;
 pub mod session_grants;
+pub mod shell_guard;
 pub mod surface;
 pub mod typesafe;
 
@@ -57,4 +58,9 @@ pub use pipeline::Withdrawal;
 pub use run_policy::RunKind;
 pub use session_grants::SessionGrantRegistry;
 pub use session_grants::SessionGrants;
+pub use shell_guard::GhApprovalFinding;
+pub use shell_guard::GhRisk;
+pub use shell_guard::GhShellDecision;
+pub use shell_guard::classify_gh_shell_command;
+pub use shell_guard::is_git_force_push;
 pub use surface::SessionSurface;

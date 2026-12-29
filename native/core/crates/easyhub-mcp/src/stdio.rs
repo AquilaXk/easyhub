@@ -61,6 +61,7 @@ pub struct StdioTransport {
     shutdown: CancellationToken,
     stopped: CancellationToken,
     tail: Arc<Mutex<String>>,
+    close_cause: Arc<Mutex<Option<CloseCause>>>,
 }
 
 /// The `cmd.exe /d /s /c "<line>"` of a command cross-spawn hands to the shell: the line is already
@@ -225,6 +226,7 @@ impl StdioTransport {
         // Raised by the stop once it has listed the tree, which then is still whole.
         let close_stdin = CancellationToken::new();
         let tail = Arc::new(Mutex::new(String::new()));
+        let close_cause = Arc::new(Mutex::new(None));
 
         if let Some(stdin) = stdin {
             easyhub_rt::spawn("mcp.stdio.write", TaskClass::Work, write_loop(stdin, outgoing_rx, close_stdin.clone()));
@@ -236,19 +238,27 @@ impl StdioTransport {
         });
         let stopped = CancellationToken::new();
         let stopped_on_exit = stopped.clone().drop_guard();
-        let supervising =
-            supervise(child, containment, (io, shutdown.clone(), close_stdin), spec.shutdown_grace, (reader, stderr_reader), tail.clone(), incoming_tx);
+        let supervising = supervise(
+            child,
+            containment,
+            (io, shutdown.clone(), close_stdin),
+            spec.shutdown_grace,
+            (reader, stderr_reader),
+            (tail.clone(), close_cause.clone()),
+            incoming_tx,
+        );
         easyhub_rt::spawn("mcp.stdio.supervise", TaskClass::Work, async move {
             let _stopped_on_exit = stopped_on_exit;
             supervising.await;
         });
-        Ok((Self { outgoing, shutdown, stopped, tail }, incoming_rx))
+        Ok((Self { outgoing, shutdown, stopped, tail, close_cause }, incoming_rx))
     }
 }
 
 /// Writes what is sent until `close` is raised, which ends a write in progress too: a server that reads its stdin then
-/// reaches its end after what the pipe holds. Whatever ends the writing first, stdin is held until then, so the stop has
-/// listed the tree before the server can see the end.
+/// reaches its end after what the pipe holds. On a broken pipe (the child exited early), the receiver is closed
+/// immediately so callers see the exit error instead of queueing silently into a dead process; stdin itself stays held
+/// until `close` only when the sender side dropped cleanly before stop listed the tree.
 async fn write_loop(mut stdin: tokio::process::ChildStdin, mut rx: mpsc::UnboundedReceiver<Vec<u8>>, close: CancellationToken) {
     loop {
         let line = tokio::select! {
@@ -256,7 +266,11 @@ async fn write_loop(mut stdin: tokio::process::ChildStdin, mut rx: mpsc::Unbound
             () = close.cancelled() => return,
             line = rx.recv() => line,
         };
-        let Some(line) = line else { break };
+        let Some(line) = line else {
+            // Transport dropped: hold stdin until stop has listed the process tree.
+            close.cancelled().await;
+            return;
+        };
         let written = tokio::select! {
             biased;
             () = close.cancelled() => return,
@@ -266,10 +280,13 @@ async fn write_loop(mut stdin: tokio::process::ChildStdin, mut rx: mpsc::Unbound
             } => written,
         };
         if written.is_err() {
-            break;
+            // Child stdin closed/exited: close the send queue cleanly at once.
+            rx.close();
+            drop(rx);
+            close.cancelled().await;
+            return;
         }
     }
-    close.cancelled().await;
 }
 
 /// Line buffer capacity kept between reads; anything larger is returned to the allocator after the line is parsed.
@@ -490,11 +507,13 @@ async fn supervise(
     (io, shutdown, close_stdin): (SpawnIo, CancellationToken, CancellationToken),
     grace: Duration,
     (reader, stderr_reader): (Option<tokio::task::JoinHandle<()>>, Option<tokio::task::JoinHandle<()>>),
-    tail: Arc<Mutex<String>>,
+    (tail, close_cause): (Arc<Mutex<String>>, Arc<Mutex<Option<CloseCause>>>),
     tx: IncomingTx,
 ) {
     let _stdin_closes_when_supervised = close_stdin.clone().drop_guard();
     let exited = await_leader_exit(&mut child, &containment, io, &shutdown, &close_stdin, grace).await;
+    // Close the send queue cleanly as soon as the supervisor observes the child exit.
+    close_stdin.cancel();
     // A wrapper that exits promptly leaves its descendants behind: the tree ends with the connection (`shutdownStdioChild`).
     // On Unix this runs before the leader is reaped, while its zombie still holds the group id.
     if let Some(signalable) = exited {
@@ -518,7 +537,9 @@ async fn supervise(
     drop(child);
     drain_readers(reader, stderr_reader, grace).await;
     let stderr_tail = tail.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let _ = tx.send(Incoming::Closed(CloseCause { reason, stderr_tail }));
+    let cause = CloseCause { reason, stderr_tail };
+    *close_cause.lock().unwrap_or_else(|e| e.into_inner()) = Some(cause.clone());
+    let _ = tx.send(Incoming::Closed(cause));
 }
 
 /// `Some(group may be signalled)` once the leader exited; `None`: it outlived its kill. A requested stop is taken even when
@@ -657,9 +678,22 @@ impl Drop for StdioTransport {
 #[async_trait]
 impl Transport for StdioTransport {
     async fn send(&self, message: Value, _liveness: Liveness) -> Result<(), TransportError> {
+        if let Some(cause) = self.close_cause() {
+            return Err(TransportError::ProcessExited { reason: cause.reason, stderr_tail: cause.stderr_tail });
+        }
         let mut bytes = serde_json::to_vec(&message).map_err(|e| TransportError::Request(e.to_string()))?;
         bytes.push(b'\n');
-        self.outgoing.send(bytes).map_err(|_| TransportError::Closed)
+        if self.outgoing.send(bytes).is_err() {
+            if let Some(cause) = self.close_cause() {
+                return Err(TransportError::ProcessExited { reason: cause.reason, stderr_tail: cause.stderr_tail });
+            }
+            let stderr_tail = self.stderr_tail();
+            if !stderr_tail.trim().is_empty() {
+                return Err(TransportError::ProcessExited { reason: "stdio process closed".to_owned(), stderr_tail });
+            }
+            return Err(TransportError::Closed);
+        }
+        Ok(())
     }
 
     async fn close(&self) {
@@ -669,6 +703,10 @@ impl Transport for StdioTransport {
 
     fn stderr_tail(&self) -> String {
         self.tail.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn close_cause(&self) -> Option<CloseCause> {
+        self.close_cause.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -1200,5 +1238,32 @@ mod tests {
             .await
             .expect("the child of a failed attach ended in 30 s, not left suspended")
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn early_exit_closes_send_queue_and_surfaces_exit_status_and_stderr_tail() {
+        let (transport, mut incoming) = sh_server("echo fatal-startup-error >&2; exit 42").await;
+        // Wait for the supervisor to observe the early exit and publish Closed.
+        let cause = easyhub_rt::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match incoming.recv().await {
+                    Some(Incoming::Closed(cause)) => break cause,
+                    Some(Incoming::Message(_)) => {}
+                    None => panic!("incoming ended without Closed"),
+                }
+            }
+        })
+        .await
+        .expect("early exit reported in 10 s");
+        assert!(cause.reason.contains("42"), "expected exit code 42 in reason: {:?}", cause.reason);
+        assert!(cause.stderr_tail.contains("fatal-startup-error"), "{:?}", cause.stderr_tail);
+
+        // Sending after early exit must surface exit status + stderr tail, never generic "transport closed".
+        let err = transport.send(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}), Liveness::unary(Duration::from_secs(5))).await.unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("42"), "send error missing exit code: {text}");
+        assert!(text.contains("fatal-startup-error"), "send error missing stderr tail: {text}");
+        assert_ne!(text, "transport closed");
     }
 }

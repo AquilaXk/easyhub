@@ -4,9 +4,14 @@
 //! File state is dropped in maintenance-lane jobs, best effort as Node's hooks are; each hook
 //! returns once its job has run, so the delete completes after every effect has landed.
 
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::LazyLock;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 
 use async_trait::async_trait;
 use easyhub_agent::agent_tool::board::CancelAll;
@@ -343,6 +348,49 @@ impl PurgeHooks {
     }
 }
 
+// WHY: cap tracked recorded deletions per process so abandoned entries can never grow unboundedly.
+const MAX_TRACKED_RECORDED_DELETIONS: usize = 16_384;
+
+/// Tracks session IDs whose deletion tombstone was durably recorded for a [`SessionDeletion`]
+/// instance, keyed by the address of its `deleted` handle. Conversation memory/search purge
+/// runs when and only when a matching durable deletion was recorded.
+static RECORDED_DELETIONS: LazyLock<Mutex<HashMap<usize, HashSet<String>>>> = LazyLock::new(Default::default);
+
+fn deletion_instance_key(deleted: &Arc<super::thread_edges::ThreadDeletions>) -> usize {
+    Arc::as_ptr(deleted) as usize
+}
+
+fn record_durable_deletion(key: usize, session_id: &str) {
+    if session_id.is_empty() {
+        return;
+    }
+    let mut map = RECORDED_DELETIONS.lock().unwrap_or_else(PoisonError::into_inner);
+    let set = map.entry(key).or_default();
+    if set.len() >= MAX_TRACKED_RECORDED_DELETIONS {
+        set.clear();
+    }
+    set.insert(session_id.to_owned());
+}
+
+fn take_durable_deletion(key: usize, session_id: &str) -> bool {
+    let mut map = RECORDED_DELETIONS.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(set) = map.get_mut(&key) else {
+        return false;
+    };
+    let removed = set.remove(session_id);
+    if set.is_empty() {
+        map.remove(&key);
+    }
+    removed
+}
+
+impl Drop for SessionDeletion {
+    fn drop(&mut self) {
+        let key = deletion_instance_key(&self.deleted);
+        RECORDED_DELETIONS.lock().unwrap_or_else(PoisonError::into_inner).remove(&key);
+    }
+}
+
 /// [`DeleteSeams`] over the process's services.
 pub struct SessionDeletion {
     /// `thread/deleted` on the app feed, with what ends when a conversation leaves the catalog.
@@ -450,6 +498,7 @@ impl DeleteSeams for SessionDeletion {
     }
 
     fn tombstoned(&self, thread: &ThreadId) {
+        record_durable_deletion(deletion_instance_key(&self.deleted), thread.as_str());
         self.deleted.tell(thread);
     }
 
@@ -510,6 +559,10 @@ impl DeleteSeams for SessionDeletion {
     }
 
     fn forget_session_search(&self, session_id: &str) {
+        if !take_durable_deletion(deletion_instance_key(&self.deleted), session_id) {
+            tracing::warn!(session = %session_id, "session delete: skipping conversation memory/search purge because deletion was not durably recorded");
+            return;
+        }
         let Some(search) = self.search.as_ref() else { return };
         // The memory runtime owns the removal (its stop drains or revokes it, and refuses it once stopping).
         search.forget_session_owned(session_id);
@@ -523,5 +576,25 @@ impl DeleteSeams for SessionDeletion {
 
     fn thread_deleted(&self, thread: &ThreadId) {
         self.deleted.publish(thread);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_purge_runs_when_and_only_when_deletion_is_durably_recorded() {
+        let key_a = 0x1000_0001usize;
+        let key_b = 0x1000_0002usize;
+
+        // Unrecorded session must NOT trigger memory purge.
+        assert!(!take_durable_deletion(key_a, "sess_unrecorded"));
+
+        // Recording a durable deletion enables exactly one purge for that session & instance.
+        record_durable_deletion(key_a, "sess_recorded");
+        assert!(!take_durable_deletion(key_b, "sess_recorded"), "isolated per deletion owner");
+        assert!(take_durable_deletion(key_a, "sess_recorded"), "durably recorded deletion permits purge");
+        assert!(!take_durable_deletion(key_a, "sess_recorded"), "consumed once so stale calls do not re-trigger");
     }
 }

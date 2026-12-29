@@ -890,13 +890,24 @@ impl McpServerConfig {
                 out.extend(url.query_pairs().map(|(_, v)| v.into_owned()).filter(|v| utf16_len(v) >= 4));
             }
             // Every value of a credential-named variable, however short: it is the server's own secret, not a URL part.
+            // Skip boolean feature-toggle flag values (`0`, `1`, `true`, `false`, `yes`, `no`, `on`, `off`) inherited from
+            // process environments (e.g. `ENABLE_AUTH=1`, `DISABLE_OAUTH_FALLBACK=0`) so ordinary counts and line numbers
+            // in tool outputs are never corrupted.
             TransportConfig::Stdio { env, .. } => {
-                out.extend(env.iter().filter(|(name, value)| CREDENTIAL_NAME.is_match(name) && !value.is_empty()).map(|(_, value)| value.clone()));
+                out.extend(
+                    env.iter()
+                        .filter(|(name, value)| CREDENTIAL_NAME.is_match(name) && !value.is_empty() && !is_boolean_flag_value(value))
+                        .map(|(_, value)| value.clone()),
+                );
             }
             TransportConfig::AutoDetect(_) => {}
         }
         out
     }
+}
+
+fn is_boolean_flag_value(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "1" | "true" | "false" | "yes" | "no" | "on" | "off")
 }
 
 /// `text` with every one of `secrets` replaced by `[redacted]`, and the credential shapes of a URL (user info, secret query
@@ -1245,15 +1256,29 @@ mod tests {
         assert_eq!(default_runtime_root(tmp.path()), isolated, "a dead daemon");
     }
 
-    /// A stdio server's credential-named variables are its secrets; its other settings are not.
+    /// A stdio server's credential-named variables are its secrets; its other settings and boolean toggles are not.
     #[test]
     fn a_stdio_servers_credential_variables_are_its_secrets() {
-        let entry = json!({"command": "c", "env_vars": [], "env": {"OPENAI_API_KEY": "sk-abcdef", "GITHUB_TOKEN": "ghp_123456", "PG_PASSWORD": "pw", "MODE": "production"}});
+        let entry = json!({
+            "command": "c",
+            "env_vars": [],
+            "env": {
+                "OPENAI_API_KEY": "sk-abcdef",
+                "GITHUB_TOKEN": "ghp_123456",
+                "PG_PASSWORD": "pw",
+                "ENABLE_AUTH": "1",
+                "DISABLE_OAUTH_FALLBACK": "0",
+                "REQUIRE_AUTH": "true",
+                "MODE": "production"
+            }
+        });
         let secrets = McpServerConfig::from_entry("s", &entry, &env(&[])).unwrap().secret_values();
         for secret in ["sk-abcdef", "ghp_123456", "pw"] {
             assert!(secrets.contains(&secret.to_owned()), "{secret:?} of every length is a secret: {secrets:?}");
         }
-        assert!(!secrets.contains(&"production".to_owned()), "{secrets:?}");
+        for non_secret in ["production", "1", "0", "true"] {
+            assert!(!secrets.contains(&non_secret.to_owned()), "{non_secret:?} must not be treated as a secret: {secrets:?}");
+        }
     }
 
     #[test]

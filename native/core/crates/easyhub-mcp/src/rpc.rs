@@ -91,6 +91,7 @@ async fn write_notices(transport: Arc<dyn Transport>, mut queue: mpsc::Receiver<
 struct Pending {
     tx: oneshot::Sender<Result<Value, RpcError>>,
     progress: Arc<Notify>,
+    progress_ticks: Arc<AtomicU64>,
     forward: Option<Arc<dyn Fn(Value) + Send + Sync>>,
 }
 
@@ -215,8 +216,14 @@ impl RpcClient {
             "notifications/progress" => {
                 let token = message.pointer("/params/progressToken").and_then(Value::as_u64);
                 if let Some(token) = token {
-                    let progress = self.pending.lock().unwrap_or_else(|e| e.into_inner()).get(&token).map(|p| (Arc::clone(&p.progress), p.forward.clone()));
-                    if let Some((progress, forward)) = progress {
+                    let progress = self
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&token)
+                        .map(|p| (Arc::clone(&p.progress), Arc::clone(&p.progress_ticks), p.forward.clone()));
+                    if let Some((progress, ticks, forward)) = progress {
+                        ticks.fetch_add(1, Ordering::Release);
                         progress.notify_one();
                         if let Some(forward) = forward {
                             forward(message["params"].clone());
@@ -284,7 +291,11 @@ impl RpcClient {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, mut rx) = oneshot::channel();
         let progress = Arc::new(Notify::new());
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, Pending { tx, progress: Arc::clone(&progress), forward });
+        let progress_ticks = Arc::new(AtomicU64::new(0));
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, Pending { tx, progress: Arc::clone(&progress), progress_ticks: Arc::clone(&progress_ticks), forward });
         if let Some(cause) = self.closed.borrow().as_ref() {
             self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             return Err(RpcError::Closed(cause.stderr_tail.clone()));
@@ -299,7 +310,7 @@ impl RpcClient {
         }
         let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
 
-        let outcome = self.drive(message, &mut rx, &progress, options).await;
+        let outcome = self.drive(message, &mut rx, &progress, &progress_ticks, options).await;
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
         if matches!(outcome, Err(RpcError::IdleTimeout | RpcError::TotalTimeout | RpcError::Cancelled)) {
             let reason = match &outcome {
@@ -316,6 +327,7 @@ impl RpcClient {
         message: Value,
         rx: &mut oneshot::Receiver<Result<Value, RpcError>>,
         progress: &Notify,
+        progress_ticks: &AtomicU64,
         options: RequestOptions<'_>,
     ) -> Result<Value, RpcError> {
         let idle_for = options.idle_timeout.unwrap_or(FOREVER);
@@ -323,19 +335,21 @@ impl RpcClient {
         tokio::pin!(idle);
         let total = easyhub_rt::time::sleep(options.max_total.unwrap_or(FOREVER));
         tokio::pin!(total);
+        let mut seen_ticks = progress_ticks.load(Ordering::Acquire);
 
         let target = *self.notice_queued.lock().unwrap_or_else(|e| e.into_inner());
         if *self.notice_done.borrow() < target {
             let mut done = self.notice_done.subscribe();
             while *done.borrow_and_update() < target {
                 tokio::select! {
+                    biased;
+                    result = &mut *rx => {
+                        return result.unwrap_or_else(|_| Err(RpcError::Closed(String::new())));
+                    }
                     changed = done.changed() => {
                         if changed.is_err() {
                             break;
                         }
-                    }
-                    result = &mut *rx => {
-                        return result.unwrap_or_else(|_| Err(RpcError::Closed(String::new())));
                     }
                     () = cancelled(options.cancel) => return Err(RpcError::Cancelled),
                     () = &mut idle => return Err(RpcError::IdleTimeout),
@@ -349,19 +363,52 @@ impl RpcClient {
         let mut sent = false;
         loop {
             tokio::select! {
+                biased;
+                result = &mut *rx => {
+                    return result.unwrap_or_else(|_| Err(RpcError::Closed(String::new())));
+                }
+                () = progress.notified() => {
+                    seen_ticks = progress_ticks.load(Ordering::Acquire);
+                    idle.as_mut().reset(Instant::now() + idle_for);
+                }
                 result = &mut send, if !sent => {
                     sent = true;
                     if let Err(error) = result {
                         return Err(RpcError::Transport(error.to_string(), error.os_code()));
                     }
                 }
-                result = &mut *rx => {
-                    return result.unwrap_or_else(|_| Err(RpcError::Closed(String::new())));
-                }
                 () = cancelled(options.cancel) => return Err(RpcError::Cancelled),
-                () = progress.notified() => idle.as_mut().reset(Instant::now() + idle_for),
-                () = &mut idle => return Err(RpcError::IdleTimeout),
-                () = &mut total => return Err(RpcError::TotalTimeout),
+                () = &mut idle => {
+                    // On busy machines a response or progress notification may already be queued
+                    // right at the idle timer boundary; check and yield once so the reader task
+                    // can deliver it before tearing down a healthy in-flight call.
+                    if let Ok(result) = rx.try_recv() {
+                        return result;
+                    }
+                    let now_ticks = progress_ticks.load(Ordering::Acquire);
+                    if now_ticks != seen_ticks {
+                        seen_ticks = now_ticks;
+                        idle.as_mut().reset(Instant::now() + idle_for);
+                        continue;
+                    }
+                    tokio::task::yield_now().await;
+                    if let Ok(result) = rx.try_recv() {
+                        return result;
+                    }
+                    let after_yield_ticks = progress_ticks.load(Ordering::Acquire);
+                    if after_yield_ticks != seen_ticks {
+                        seen_ticks = after_yield_ticks;
+                        idle.as_mut().reset(Instant::now() + idle_for);
+                        continue;
+                    }
+                    return Err(RpcError::IdleTimeout);
+                }
+                () = &mut total => {
+                    if let Ok(result) = rx.try_recv() {
+                        return result;
+                    }
+                    return Err(RpcError::TotalTimeout);
+                }
             }
         }
     }
@@ -487,5 +534,50 @@ mod tests {
         let cancel_at = sent.iter().position(|m| m == "notifications/cancelled").expect("cancel reached the wire");
         let second_at = sent.iter().rposition(|m| m == "tools/call").expect("second request reached the wire");
         assert!(cancel_at < second_at, "later request overtook cancel on the wire: {sent:?}");
+    }
+
+    struct PassiveTransport;
+
+    #[async_trait]
+    impl Transport for PassiveTransport {
+        async fn send(&self, _message: Value, _liveness: Liveness) -> Result<(), TransportError> {
+            Ok(())
+        }
+        async fn close(&self) {}
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_progress_and_response_at_idle_boundary_are_accepted() {
+        let _runtime = easyhub_rt::testing::tokens();
+        let (incoming_tx, incoming) = tokio::sync::mpsc::unbounded_channel();
+        let client = RpcClient::start(Arc::new(PassiveTransport), incoming);
+        let options = RequestOptions { idle_timeout: Some(Duration::from_secs(5)), max_total: Some(Duration::from_secs(30)), cancel: None };
+
+        let call = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.request("tools/call", json!({"name": "slow"}), options).await }
+        });
+
+        // Advance right up to the idle boundary and enqueue a progress notification in the same tick.
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let _ = incoming_tx.send(Incoming::Message(json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/progress",
+            "params": {"progressToken": 1, "progress": 50, "total": 100}
+        })));
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        assert!(!call.is_finished(), "progress at idle boundary must keep call alive");
+
+        // Advance to the next idle boundary and deliver the response at the boundary.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let _ = incoming_tx.send(Incoming::Message(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"ok": "delivered-at-boundary"}
+        })));
+        let res = call.await.unwrap();
+        assert_eq!(res, Ok(json!({"ok": "delivered-at-boundary"})));
     }
 }

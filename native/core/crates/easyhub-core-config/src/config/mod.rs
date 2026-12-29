@@ -43,6 +43,7 @@ mod browser_permissions;
 mod channel_follow;
 mod desktop;
 pub mod durable_context;
+pub mod harness_prefs;
 pub mod hidden_agents;
 mod network_proxy_store;
 mod notifications;

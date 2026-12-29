@@ -52,7 +52,12 @@ use super::reviewer::{PreApprovalReviewer, ReviewOutcome, ReviewRequest, ReviewV
 use super::run_policy::RUN_FORBIDDEN_REASON;
 use super::run_policy::forbidden_in_run;
 use super::session_grants::SessionGrants;
+use super::shell_guard::GhShellDecision;
+use super::shell_guard::classify_gh_shell_command;
 use super::surface::SessionSurface;
+
+/// Tool names that execute shell command strings checked for `gh` CLI mutations.
+const SHELL_COMMAND_TOOLS: [&str; 6] = ["shell", "bash", "sh", "zsh", "powershell", "pwsh"];
 
 /// `ask_user` and `handoff_user` are themselves the user prompt; they never
 /// go through the ordinary approval gate.
@@ -221,7 +226,9 @@ fn not_approved(name: &str, detail: &str, ask_reason: &str) -> ToolError {
     let detail = if detail.is_empty() { "not approved" } else { detail };
     ToolError::new(
         ToolErrorCode::PermissionDenied,
-        format!("Error: tool \"{name}\" was not approved: {detail}. Do not retry it or reach the same result another way; report it."),
+        format!(
+            "Error: tool \"{name}\" was not approved for this request: {detail}. Do not retry it or reach the same result another way for this request; report it. This denial applies only to the current request unless the user explicitly asks again."
+        ),
     )
 }
 
@@ -367,7 +374,23 @@ impl ToolPolicy {
         }
         let account = bound.as_ref().map(|bound| bound.label.as_str()).or_else(|| rq.account.filter(|_| call_name == name));
 
-        let kind = rq.tools.resolve(rq.surface.mcp_scope.as_deref(), &call_name).and_then(|tool| tool.outbound_kind(&call_args));
+        let mut kind = rq.tools.resolve(rq.surface.mcp_scope.as_deref(), &call_name).and_then(|tool| tool.outbound_kind(&call_args));
+        let mut effective_hook = decision.action;
+        let mut effective_hook_reason = decision.reason.clone();
+        let mut identity = self.connectors.tool_identity(&call_name);
+        if SHELL_COMMAND_TOOLS.iter().any(|shell_name| call_name.eq_ignore_ascii_case(shell_name))
+            && let Some(command) = call_args.get("command").and_then(Value::as_str)
+            && let GhShellDecision::RequiresApproval(finding) = classify_gh_shell_command(command)
+        {
+            kind = Some(finding.action_kind);
+            if effective_hook != HookAction::Ask {
+                effective_hook = HookAction::Ask;
+                effective_hook_reason = Some(finding.reason);
+            } else if effective_hook_reason.as_deref().is_none_or(|r| r.trim().is_empty()) {
+                effective_hook_reason = Some(finding.reason);
+            }
+            identity = format!("shell:gh:{}", finding.risk.grant_suffix());
+        }
         let cx = GateCx {
             facts: rq.facts,
             settings: rq.settings,
@@ -376,10 +399,9 @@ impl ToolPolicy {
             enricher: self.enricher.as_deref(),
             mcp_scope: rq.surface.mcp_scope.as_deref(),
         };
-        let identity = self.connectors.tool_identity(&call_name);
         let verdict = decide(
             &cx,
-            &GateCall { name: &call_name, identity: &identity, args: &call_args, kind, hook: decision.action, hook_reason: decision.reason.as_deref() },
+            &GateCall { name: &call_name, identity: &identity, args: &call_args, kind, hook: effective_hook, hook_reason: effective_hook_reason.as_deref() },
         )
         .await
         .map_err(|error| check_failed(name, &error.0))?;
@@ -1003,7 +1025,7 @@ mod tests {
         assert_eq!(err.code, ToolErrorCode::PermissionDenied);
         assert_eq!(
             err.message_for_model,
-            "Error: tool \"github\" was not approved: This sends or posts on your behalf; it needs your approval. Do not retry it or reach the same result another way; report it."
+            "Error: tool \"github\" was not approved for this request: This sends or posts on your behalf; it needs your approval. Do not retry it or reach the same result another way for this request; report it. This denial applies only to the current request unless the user explicitly asks again."
         );
         assert_eq!(h.store.mode_for("mailer", &GrantKey::Kind(ActionKind::Comment), false).await, Ok(PermissionMode::Ask));
     }
@@ -1545,5 +1567,38 @@ mod tests {
             .expect_err("non-interactive schedule run must fail closed on TypeSafe 500 -> Ask");
         assert_eq!(err.code, ToolErrorCode::DeniedByPolicy { rule: "approval-reviewer".into() });
         assert!(err.message_for_model.contains("interactive approval unavailable in non-interactive run"), "{}", err.message_for_model);
+    }
+
+    #[tokio::test]
+    async fn gh_shell_write_and_delete_commands_require_scoped_approval_while_read_only_passes() {
+        let tools = Tools::default().with("shell", None);
+        let h = Harness::new(tools);
+        let lead = SessionFacts { agent_id: "lead".into(), life: Some("life".into()), ..SessionFacts::default() };
+        let policy = h.policy(None);
+
+        // Verified read-only `gh api` piped into `jq` passes without prompting.
+        h.run(&policy, &lead, "shell", json!({"command": "gh api repos/o/r/pulls | jq '.[].title'"})).await.expect("read-only gh api passes");
+        assert!(h.asks().is_empty());
+
+        // `gh pr merge` prompts with merge wording and separate grant key.
+        h.answer(decided(true, None));
+        h.run(&policy, &lead, "shell", json!({"command": "gh pr merge 12 --squash"})).await.expect("approved merge");
+        assert_eq!(h.asks().len(), 1);
+        assert!(h.asks()[0].reason.as_deref().unwrap_or_default().contains("merges"));
+        assert_eq!(h.asks()[0].payload["grantAction"], "tool:shell:gh:merge");
+
+        // `gh repo delete` prompts with permanent delete wording and is NEVER rememberable (`remember` empty = Once only).
+        h.answer(decided(true, Some(ApprovalRemember::Always)));
+        h.run(&policy, &lead, "shell", json!({"command": "gh repo delete o/r --yes"})).await.expect("approved delete once");
+        assert_eq!(h.asks().len(), 2);
+        assert_eq!(h.asks()[1].action_kind, Some(ActionKind::Delete));
+        assert!(h.asks()[1].reason.as_deref().unwrap_or_default().contains("permanently deletes"));
+        assert!(h.asks()[1].remember.is_empty(), "permanent delete must offer only Once");
+
+        // Denied approval carries current-request-only denial scope.
+        h.answer(decided(false, None));
+        let denied_err = h.run(&policy, &lead, "shell", json!({"command": "gh api -X POST repos/o/r/issues -f title=hi"})).await.expect_err("denied");
+        assert!(denied_err.message_for_model.contains("for this request"));
+        assert!(denied_err.message_for_model.contains("unless the user explicitly asks again"));
     }
 }

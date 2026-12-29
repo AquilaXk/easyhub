@@ -78,15 +78,16 @@ pub async fn run_mcp_tool_handler(
         }
         // A tool that reports `isError` answers its `Error:` text as the handler's stdout (Node's
         // `executeMcpTool` returns it, never throws), so the output parser reads it like any text.
-        Ok(Err(CallError::Reported(reported))) => HandlerRun { exit_code: 0, stdout: limit_text(reported.text), ..HandlerRun::default() },
+        // Always scrub server secrets BEFORE truncating to the hook output budget.
+        Ok(Err(CallError::Reported(reported))) => HandlerRun { exit_code: 0, stdout: limit_text(server.scrub(&reported.text)), ..HandlerRun::default() },
         Ok(Err(error)) => {
-            let message = error.to_string();
+            let message = server.scrub(&error.to_string());
             let timed_out = message.to_ascii_lowercase().contains("timed out");
             HandlerRun::failed(message, timed_out)
         }
         Ok(Ok(output)) => {
             let text: Vec<&str> = output.parts.iter().filter_map(|p| if let ToolPart::Text(t) = p { Some(t.as_str()) } else { None }).collect();
-            HandlerRun { exit_code: 0, stdout: limit_text(text.join("\n")), ..HandlerRun::default() }
+            HandlerRun { exit_code: 0, stdout: limit_text(server.scrub(&text.join("\n"))), ..HandlerRun::default() }
         }
     }
 }

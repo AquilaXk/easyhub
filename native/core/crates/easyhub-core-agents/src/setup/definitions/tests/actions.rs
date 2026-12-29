@@ -10,19 +10,23 @@ use serde_json::json;
 
 use super::*;
 
-/// The workflow and skills services: a canned world, every call logged.
+/// The workflow and skills services: a canned world, every call logged (method, params, op_id).
 struct Services {
     workflows: Value,
     skills: Value,
-    log: Mutex<Vec<(String, Value)>>,
+    log: Mutex<Vec<(String, Value, Option<String>)>>,
 }
 
 impl Services {
     fn calls(&self) -> Vec<String> {
-        self.log.lock().unwrap().iter().map(|(method, _)| method.clone()).collect()
+        self.log.lock().unwrap().iter().map(|(method, _, _)| method.clone()).collect()
     }
     fn last(&self) -> (String, Value) {
-        self.log.lock().unwrap().last().cloned().unwrap()
+        let (method, params, _) = self.log.lock().unwrap().last().cloned().unwrap();
+        (method, params)
+    }
+    fn op_ids(&self) -> Vec<(String, Option<String>)> {
+        self.log.lock().unwrap().iter().map(|(method, _, op)| (method.clone(), op.clone())).collect()
     }
 }
 
@@ -38,7 +42,8 @@ impl DomainService for Services {
 
     async fn call(&self, req: CoreRequest) -> Result<Reply, CoreError> {
         let p = req.params.clone();
-        self.log.lock().unwrap().push((req.method.as_str().to_owned(), p.clone()));
+        let op = req.op.as_ref().map(|id| id.as_str().to_owned());
+        self.log.lock().unwrap().push((req.method.as_str().to_owned(), p.clone(), op));
         let text = |key: &str| p[key].as_str().unwrap_or_default().to_owned();
         let value = match req.method.as_str() {
             "config/getWorkflowPack" => {
@@ -327,4 +332,32 @@ async fn a_built_in_skill_accepts_only_its_tool_dependencies() {
         rig.services.last(),
         ("skills/saveSkill".to_owned(), json!({ "input": { "originalName": "tidy", "dependenciesOnly": true, "toolDependencies": ["a"] } }))
     );
+}
+
+#[tokio::test]
+async fn workflow_and_skill_mutations_each_receive_an_independent_operation_id() {
+    let rig = rig().await;
+    act(&rig, TASK, json!({ "action": "create_definition", "definitionKind": "workflow", "definition": { "name": "wf1", "body": "b1" } })).await.unwrap();
+    act(&rig, TASK, json!({ "action": "save_definition", "definitionKind": "workflow", "definition": { "id": "mine", "body": "b2" } })).await.unwrap();
+    act(&rig, TASK, json!({ "action": "delete_definition", "definitionKind": "workflow", "name": "mine" })).await.unwrap();
+    act(&rig, TASK, json!({ "action": "create_definition", "definitionKind": "skill", "definition": { "name": "sk1", "body": "sb1", "description": "d" } }))
+        .await
+        .unwrap();
+    act(&rig, TASK, json!({ "action": "save_definition", "definitionKind": "skill", "definition": { "name": "mine", "body": "sb2" } })).await.unwrap();
+    act(&rig, TASK, json!({ "action": "save_definition", "definitionKind": "skill", "definition": { "name": "tidy", "toolDependencies": ["shell"] } }))
+        .await
+        .unwrap();
+
+    let mutations: Vec<String> = rig
+        .services
+        .op_ids()
+        .into_iter()
+        .filter(|(method, _)| {
+            matches!(method.as_str(), "config/createWorkflow" | "config/saveWorkflowPack" | "config/deleteWorkflow" | "skills/addSkill" | "skills/saveSkill")
+        })
+        .map(|(method, op)| op.unwrap_or_else(|| panic!("missing independent op_id for {method}")))
+        .collect();
+    assert_eq!(mutations.len(), 6);
+    let unique: std::collections::HashSet<&String> = mutations.iter().collect();
+    assert_eq!(unique.len(), mutations.len(), "every mutation must carry a distinct op_id: {mutations:?}");
 }

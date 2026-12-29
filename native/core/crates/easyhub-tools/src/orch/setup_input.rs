@@ -138,7 +138,7 @@ pub fn validate(args: &Value, schema: &Value) -> Result<(), ToolError> {
     if let Some(route) = object.get("route").and_then(Value::as_object) {
         check_route(action, route)?;
     }
-    for field in ["desktop", "appearance", "webhook", "compaction", "providerAccount", "worktree", "networkProxy"] {
+    for field in ["desktop", "appearance", "webhook", "compaction", "providerAccount", "worktree", "networkProxy", "preferences"] {
         if object.get(field).and_then(Value::as_object).is_some_and(Map::is_empty) {
             return Err(refuse(format!("{field} requires at least one setting")));
         }
@@ -253,6 +253,9 @@ mod tests {
                 "activityRailPins" => json!(["sessions"]),
                 "hookRule" => json!({"action": "ask"}),
                 "ruleIndex" => json!(0),
+                "expectedRevision" => json!(1),
+                "rules" => json!([]),
+                "preferences" => json!({"autoCleanup": true}),
                 other => panic!("add minimal sample for required setup field `{other}` (action `{action}`)"),
             }
         };

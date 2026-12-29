@@ -108,7 +108,11 @@
           "add_hook_rule",
           "set_hook_rule_enabled",
           "delete_hook_rule",
-          "set_media_default"
+          "set_media_default",
+          "read_harness_rules",
+          "set_harness_rules",
+          "read_preferences",
+          "set_preferences"
         ],
         "description": "Pass only fields for this action."
       },
@@ -176,7 +180,13 @@
           "context",
           "developer",
           "voice",
-          "connection"
+          "connection",
+          "harness",
+          "notifications",
+          "dictation",
+          "terminal",
+          "cleanup",
+          "general"
         ],
         "description": "open target surface."
       },
@@ -1338,6 +1348,18 @@
       "riskAccepted": {
         "type": "boolean",
         "description": "User accepted developer option warning (allowAllActions is desktop-only)."
+      },
+      "expectedRevision": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "Config revision from a prior read_harness_rules or read_preferences call for optimistic concurrency."
+      },
+      "rules": {
+        "description": "Harness configuration rules document (array or object)."
+      },
+      "preferences": {
+        "type": "object",
+        "description": "User preferences patch (notifications, notificationVolume, dictationVocabulary, startupView, sessionTabs, nextMessageSuggestions, terminalScrollback, autoCleanup, sessionAutoArchiveDays, sessionAutoDeleteDays)."
       }
     }
   }

@@ -14,6 +14,7 @@ use easyhub_core_api::CoreRequest;
 use easyhub_core_api::Reply;
 use easyhub_core_api::call::CallContext;
 use easyhub_core_api::ids::Method;
+use easyhub_core_api::ids::OpId;
 use easyhub_core_api::service::DomainService;
 use easyhub_tools::orch::util::PortError;
 use serde_json::Map;
@@ -47,6 +48,17 @@ fn message_of(error: CoreError) -> String {
 /// `rt.<method>(..)` over a service: its answer, or the message of its failure.
 async fn service_call(service: &dyn DomainService, method: &'static str, params: Value) -> Result<Value, String> {
     let request = CoreRequest { method: Method(method), params, op: None, ctx: CallContext::internal("setup") };
+    match service.call(request).await.map_err(message_of)? {
+        Reply::Value(value) => Ok(value),
+        _ => Err(format!("{method} did not answer a value")),
+    }
+}
+
+/// Mutating `rt.<method>(..)` over a service: assigns a fresh, independent `OpId` so every
+/// create/save/delete call on workflows or skills has its own idempotency identity.
+async fn service_call_mut(service: &dyn DomainService, method: &'static str, params: Value) -> Result<Value, String> {
+    let op_id = OpId::from(format!("setup-def-{}", uuid::Uuid::new_v4().simple()));
+    let request = CoreRequest { method: Method(method), params, op: Some(op_id), ctx: CallContext::internal("setup") };
     match service.call(request).await.map_err(message_of)? {
         Reply::Value(value) => Ok(value),
         _ => Err(format!("{method} did not answer a value")),
@@ -149,14 +161,14 @@ impl DefinitionSetup {
                 payload.insert("id".into(), current.as_ref().map(|c| c["id"].clone()).unwrap_or_default());
                 ("config/saveWorkflowPack", Value::Object(payload))
             };
-            return service_call(self.workflow.as_ref(), method, json!({ "payload": payload })).await;
+            return service_call_mut(self.workflow.as_ref(), method, json!({ "payload": payload })).await;
         }
         if kind == "skill" {
             return if creating {
-                service_call(self.skills.as_ref(), "skills/addSkill", json!({ "input": next })).await
+                service_call_mut(self.skills.as_ref(), "skills/addSkill", json!({ "input": next })).await
             } else {
                 next.insert("originalName".into(), current.as_ref().map(|c| c["originalName"].clone()).unwrap_or_default());
-                service_call(self.skills.as_ref(), "skills/saveSkill", json!({ "input": next })).await
+                service_call_mut(self.skills.as_ref(), "skills/saveSkill", json!({ "input": next })).await
             };
         }
         if creating && truthy(input.get("id")) {
@@ -196,7 +208,7 @@ impl DefinitionSetup {
             "dependenciesOnly": true,
             "toolDependencies": input["toolDependencies"],
         } });
-        service_call(self.skills.as_ref(), "skills/saveSkill", params).await
+        service_call_mut(self.skills.as_ref(), "skills/saveSkill", params).await
     }
 
     async fn delete(&self, kind: &str, call: &SetupCall<'_>) -> Result<Value, String> {
@@ -207,7 +219,7 @@ impl DefinitionSetup {
         self.read_kind(kind, &name).await?;
         let (mut result, recovery) = if kind == "workflow" {
             (
-                service_call(self.workflow.as_ref(), "config/deleteWorkflow", json!({ "workflowId": name })).await?,
+                service_call_mut(self.workflow.as_ref(), "config/deleteWorkflow", json!({ "workflowId": name })).await?,
                 "User-authored definition files are deleted. A built-in override may revert to its built-in definition.",
             )
         } else {

@@ -320,7 +320,55 @@ async fn open_navigates_an_attached_ui_and_otherwise_tells_where_to_go() {
 
     let error = settings_call_on(&service, "sess_a", &json!({ "action": "open", "target": "bogus" })).await.unwrap_err();
     assert!(error.starts_with("target must be one of settings, providers, model, websearch"), "{error}");
-    assert!(error.ends_with("voice, connection"), "{error}");
+    assert!(error.ends_with("harness, notifications, dictation, terminal, cleanup, general"), "{error}");
+
+    // New Settings page targets resolve cleanly.
+    for target in ["harness", "notifications", "dictation", "terminal", "cleanup", "general"] {
+        let res = settings_call_on(&service, "sess_a", &json!({ "action": "open", "target": target })).await.unwrap();
+        assert_eq!(res["target"], target);
+    }
+
+    // Revision-checked Harness rules and user preferences read/edit through setup.
+    let read_rules = settings_call_on(&service, "sess_a", &json!({ "action": "read_harness_rules" })).await.unwrap();
+    let rev0 = read_rules["revision"].as_u64().unwrap();
+    let saved_rules = settings_call_on(
+        &service,
+        "sess_a",
+        &json!({ "action": "set_harness_rules", "expectedRevision": rev0, "rules": [{ "id": "rule-1", "effect": "ask" }] }),
+    )
+    .await
+    .unwrap();
+    let rev1 = saved_rules["revision"].as_u64().unwrap();
+    assert!(rev1 > rev0);
+    let stale_rules = settings_call_on(&service, "sess_a", &json!({ "action": "set_harness_rules", "expectedRevision": rev0, "rules": [] })).await.unwrap_err();
+    assert!(stale_rules.contains("stale revision"), "{stale_rules}");
+
+    let read_prefs = settings_call_on(&service, "sess_a", &json!({ "action": "read_preferences" })).await.unwrap();
+    let pref_rev = read_prefs["revision"].as_u64().unwrap();
+    let saved_prefs = settings_call_on(
+        &service,
+        "sess_a",
+        &json!({
+            "action": "set_preferences",
+            "expectedRevision": pref_rev,
+            "preferences": {
+                "startupView": "sessions",
+                "sessionTabs": "single",
+                "nextMessageSuggestions": false,
+                "terminalScrollback": 8000,
+                "autoCleanup": false,
+                "dictationVocabulary": ["EasyHub"]
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved_prefs["preferences"]["startupView"], "sessions");
+    assert_eq!(saved_prefs["preferences"]["sessionTabs"], "single");
+    assert_eq!(saved_prefs["preferences"]["nextMessageSuggestions"], false);
+    assert_eq!(saved_prefs["preferences"]["terminalScrollback"], 8000);
+    assert_eq!(saved_prefs["preferences"]["autoCleanup"], false);
+    assert_eq!(saved_prefs["preferences"]["dictationVocabulary"], json!(["EasyHub"]));
 }
 
 // ---- status ---------------------------------------------------------------------------------

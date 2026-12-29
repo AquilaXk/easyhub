@@ -40,7 +40,7 @@ use crate::plugin_admin::truthy;
 use crate::result::OutputPolicy;
 use crate::result::ReportedError;
 use crate::result::Spiller;
-use crate::result::map_call_result;
+use crate::result::map_call_result_redacted;
 use crate::rpc::RequestOptions;
 use crate::rpc::RpcClient;
 use crate::rpc::RpcError;
@@ -1181,9 +1181,15 @@ impl McpServer {
             crate::config::mark_service_unreachable(advert);
         }
         // A failed handshake carries what the server wrote to stderr (`runBoundedHandshake`), read once the
-        // closed transport's stream ended, its last unterminated line included.
+        // closed transport's stream ended, its last unterminated line included, plus the stdio exit code/signal.
         if let Some(client) = client {
             client.close().await;
+            if let Some(cause) = client.transport().close_cause().or_else(|| client.closed().borrow().clone())
+                && cause.reason.starts_with("process ")
+                && !message.contains(&cause.reason)
+            {
+                message = format!("{message} ({})", cause.reason);
+            }
             message = append_stderr_tail(&message, &client.transport().stderr_tail());
         }
         scrub(&message, &self.secrets)
@@ -1325,9 +1331,15 @@ impl McpServer {
                     () = client.tools_changed(), if follows => server.relist(generation, &client).await,
                 }
             }
-            // `getMcpServerStatus`: a dead connection reads `MCP server "<name>" closed` and the stderr tail.
-            let tail = closed.borrow().as_ref().map(|c| c.stderr_tail.clone()).unwrap_or_default();
-            let cause = append_stderr_tail(&format!("MCP server \"{}\" closed", server.name()), &tail);
+            // `getMcpServerStatus`: a dead connection reads `MCP server "<name>" closed` (plus process exit reason
+            // for stdio child exits) and the stderr tail.
+            let closed_info = closed.borrow().clone();
+            let tail = closed_info.as_ref().map(|c| c.stderr_tail.clone()).unwrap_or_default();
+            let header = match closed_info.as_ref().map(|c| c.reason.as_str()).filter(|r| r.starts_with("process ")) {
+                Some(reason) => format!("MCP server \"{}\" closed ({reason})", server.name()),
+                None => format!("MCP server \"{}\" closed", server.name()),
+            };
+            let cause = append_stderr_tail(&header, &tail);
             let cause = scrub(&cause, &server.secrets);
             // One step with the check: the connection still the state's (same generation, same client) is the one that
             // died, and its end is published; one a claim retired meanwhile is no longer the state's.
@@ -1838,7 +1850,7 @@ impl McpServer {
     }
 
     async fn map_output(&self, result: &Value) -> Result<ToolOutput, CallError> {
-        map_call_result(result, self.policy, &self.spiller).await.map_err(|mut reported| {
+        map_call_result_redacted(result, self.policy, &self.spiller, &self.secrets).await.map_err(|mut reported| {
             reported.text = scrub(&reported.text, &self.secrets);
             CallError::Reported(reported)
         })
