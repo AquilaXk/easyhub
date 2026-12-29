@@ -10,6 +10,7 @@ import { persistAgentChatRoute } from './agent-chat-route';
 import { errorMessageText } from './ErrorNotice';
 import { showDesktopToast } from './notifications';
 import { DictationButton, SendButton } from './composer-surfaces';
+import { ComposerSendMenu } from './composer-send-menu';
 import { ReadoutLayoutContext } from './composer-usage-readout';
 import { useConnectionLink } from './connection-link-store';
 import { t } from './i18n';
@@ -189,6 +190,9 @@ export function ComposerFooter({
   stopOnly,
   voiceSend,
   sendable,
+  turnBusy = false,
+  onInsertNow,
+  onRunAfterTask,
   onStop,
   agentMode = false,
   sessionId,
@@ -233,6 +237,9 @@ export function ComposerFooter({
    *  picks are queued. The footer takes this derived flag, never the draft,
    *  so typing does not re-render the controls it carries. */
   sendable: boolean;
+  turnBusy?: boolean;
+  onInsertNow?: () => void;
+  onRunAfterTask?: () => void;
   onStop: () => void;
 }) {
   // The memoized controls below get fixed callback identities that run the
@@ -248,6 +255,11 @@ export function ComposerFooter({
   const openSkillSettings = useStableCallback(() => onOpenSettings('skills'));
   const stop = useStableCallback(() => onStop());
   const stopDictationAndSend = useStableCallback(() => void dictation.stopDictationAndSend());
+  const insertNow = useStableCallback(() => onInsertNow?.());
+  const runAfterTask = useStableCallback(() => onRunAfterTask?.());
+  const sendMenuEnabled = Boolean(
+    turnBusy && sendable && !stopOnly && !voiceSend && !transitioning && onInsertNow && onRunAfterTask
+  );
   return (
     <div className="composer-footer">
       <input
@@ -295,17 +307,19 @@ export function ComposerFooter({
             onToggle={() => void dictation.toggleDictation()}
           />
         )}
-        <SendButton
-          stopOnly={stopOnly}
-          voiceSend={voiceSend}
-          submitting={submitting}
-          transitioning={transitioning}
-          hasConversation={hasConversation}
-          dictationState={dictation.dictationState}
-          sendable={sendable}
-          onStop={stop}
-          onStopDictationAndSend={stopDictationAndSend}
-        />
+        <ComposerSendMenu enabled={sendMenuEnabled} onInsertNow={insertNow} onRunAfterTask={runAfterTask}>
+          <SendButton
+            stopOnly={stopOnly}
+            voiceSend={voiceSend}
+            submitting={submitting}
+            transitioning={transitioning}
+            hasConversation={hasConversation}
+            dictationState={dictation.dictationState}
+            sendable={sendable}
+            onStop={stop}
+            onStopDictationAndSend={stopDictationAndSend}
+          />
+        </ComposerSendMenu>
       </span>
     </div>
   );

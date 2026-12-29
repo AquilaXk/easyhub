@@ -1,4 +1,5 @@
 import { registerThemeAppearanceOverride, reapplyDesktopThemePreference } from '../desktop-theme';
+import { findPresetTheme, isPresetThemeId, listPresetThemes, type PresetTheme } from './preset-themes';
 import {
   type Appearance,
   builtinThemeFile,
@@ -43,21 +44,31 @@ function saveThemes(themes: StoredTheme[]): void {
   safeLocalStorage()?.setItem(THEMES_KEY, JSON.stringify(themes));
 }
 
+export { isPresetThemeId, listPresetThemes, type PresetTheme };
+
 export function getActiveUserThemeId(): string | null {
   const id = safeLocalStorage()?.getItem(ACTIVE_KEY) || null;
-  return id && listUserThemes().some((entry) => entry.id === id) ? id : null;
+  if (!id) return null;
+  if (isPresetThemeId(id)) return id;
+  return listUserThemes().some((entry) => entry.id === id) ? id : null;
 }
 
 type Active =
-  | { stored: StoredTheme; theme: ParsedTheme; warnings: ThemeProblem[] }
-  | { stored: StoredTheme; error: ThemeProblem };
+  | { stored: StoredTheme; theme: ParsedTheme; warnings: ThemeProblem[]; preset: boolean }
+  | { stored: StoredTheme; error: ThemeProblem; preset: boolean };
 
 function activeTheme(): Active | null {
   const id = getActiveUserThemeId();
-  const stored = id ? listUserThemes().find((entry) => entry.id === id) : undefined;
+  if (!id) return null;
+  const preset = findPresetTheme(id);
+  const stored: StoredTheme | undefined = preset
+    ? { id: preset.id, name: preset.name, source: preset.source }
+    : listUserThemes().find((entry) => entry.id === id);
   if (!stored) return null;
   const result = parseThemeFile(stored.source);
-  return result.ok ? { stored, theme: result.theme, warnings: result.warnings } : { stored, error: result.error };
+  return result.ok
+    ? { stored, theme: result.theme, warnings: result.warnings, preset: Boolean(preset) }
+    : { stored, error: result.error, preset: Boolean(preset) };
 }
 
 function appMode(): Appearance {
@@ -165,14 +176,18 @@ export function importUserTheme(source: string): ImportResult {
   };
 }
 
-/** Turn an imported theme on, or back to the built-in theme with null. */
+/** Turn an imported or built-in preset theme on, or back to the default theme with null. */
 export function setActiveUserTheme(id: string | null): void {
-  if (id && listUserThemes().some((entry) => entry.id === id)) safeLocalStorage()?.setItem(ACTIVE_KEY, id);
-  else safeLocalStorage()?.removeItem(ACTIVE_KEY);
+  if (id && (isPresetThemeId(id) || listUserThemes().some((entry) => entry.id === id))) {
+    safeLocalStorage()?.setItem(ACTIVE_KEY, id);
+  } else {
+    safeLocalStorage()?.removeItem(ACTIVE_KEY);
+  }
   changed();
 }
 
 export function removeUserTheme(id: string): void {
+  if (isPresetThemeId(id)) return;
   saveThemes(listUserThemes().filter((entry) => entry.id !== id));
   if (safeLocalStorage()?.getItem(ACTIVE_KEY) === id) safeLocalStorage()?.removeItem(ACTIVE_KEY);
   changed();

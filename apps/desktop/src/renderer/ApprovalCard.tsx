@@ -68,6 +68,7 @@ export {
   approvalChainLabel,
   approvalReasonText,
   connectorToolLabel,
+  isDestructiveApproval,
   sessionAllowScope,
 } from './approval-card-model';
 
@@ -200,9 +201,10 @@ function ToolApprovalCard({
     );
   };
 
-  const clickOnly = approvalAllowIsPointerOnly(approval);
+  const destructive = model.destructive;
+  const clickOnly = approvalAllowIsPointerOnly(approval) || destructive;
   const permission = permissionChoices(model.kind === 'permission' ? model.scopes : []);
-  const { buttons, denyDecision } = cardButtons(rows, { clickOnly, permission, activate });
+  const { buttons, denyDecision } = cardButtons(rows, { clickOnly, destructive, permission, activate });
   let onDeny: ((reason: string) => void) | undefined;
   if (denyDecision && typeof denyDecision === 'object') {
     onDeny = (reason) => void decide(reason ? { ...denyDecision, reason } : denyDecision);

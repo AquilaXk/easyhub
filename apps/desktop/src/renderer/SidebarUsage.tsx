@@ -1,6 +1,14 @@
-import { Info, Plus } from 'lucide-react';
+import { Eye, EyeOff, Info, Plus } from 'lucide-react';
 import { SidebarUsageMenu } from './SidebarUsageMenu';
-import { useEffect, useState, useSyncExternalStore, type KeyboardEvent, type RefObject } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type DragEvent,
+  type KeyboardEvent,
+  type RefObject,
+} from 'react';
 import { invalidateSidebarReferenceForMutation } from './sidebar-reference-cache';
 import { showErrorToast } from './desktop-toasts';
 
@@ -45,6 +53,17 @@ import {
 } from './usage-pin-entries';
 import { expandableAccounts, useUsageAccountPools, type UsageAccount } from './usage-account-pools';
 import { useCodexResetCredit } from './use-codex-reset-credit';
+import {
+  applySharedProviderOrder,
+  clearHiddenUsageProviders,
+  getHiddenUsageProviders,
+  getSharedProviderOrder,
+  reorderSharedProviderOrder,
+  setUsageProviderHidden,
+  subscribeUsageProviderPrefs,
+} from './usage-provider-order';
+
+const USAGE_PROVIDER_DRAG_MIME = 'application/x-easyhub-usage-provider';
 
 export { usagePinEntries, type UsageRailBars, type UsageRailSlots } from './usage-pin-entries';
 
@@ -388,6 +407,39 @@ export function SidebarUsage({
     return undefined;
   }, [api, sidebarOpen, statsAvailable, clearReset]);
   const { creditSwitch, toggleCredits } = useCreditSwitch(api);
+  const prefsSignature = () => `${getSharedProviderOrder().join(',')}|${getHiddenUsageProviders().join(',')}`;
+  useSyncExternalStore(subscribeUsageProviderPrefs, prefsSignature, prefsSignature);
+  const sharedOrder = getSharedProviderOrder();
+  const hiddenProviders = new Set(getHiddenUsageProviders());
+  const orderedSubscriptions = applySharedProviderOrder(
+    SUBSCRIPTIONS.map((sub) => sub.provider),
+    sharedOrder
+  )
+    .map((providerId) => SUBSCRIPTIONS.find((sub) => sub.provider === providerId))
+    .filter((sub): sub is (typeof SUBSCRIPTIONS)[number] => Boolean(sub));
+  const draggedProviderRef = useRef<string | null>(null);
+  const connectedSubscriptions = orderedSubscriptions.filter((subscription) =>
+    subscriptionConnected(subscriptionRow(dashboard, subscription))
+  );
+  const hiddenConnectedCount = connectedSubscriptions.filter((sub) => hiddenProviders.has(sub.key)).length;
+  const visibleSubscriptions = connectedSubscriptions.filter((sub) => !hiddenProviders.has(sub.key));
+  const onProviderDragStart = (providerId: string) => (event: DragEvent<HTMLDivElement>) => {
+    draggedProviderRef.current = providerId;
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData(USAGE_PROVIDER_DRAG_MIME, providerId);
+  };
+  const onProviderDrop = (targetProviderId: string) => (event: DragEvent<HTMLDivElement>) => {
+    const source = draggedProviderRef.current || event.dataTransfer.getData(USAGE_PROVIDER_DRAG_MIME);
+    draggedProviderRef.current = null;
+    if (!source || source === targetProviderId) return;
+    event.preventDefault();
+    reorderSharedProviderOrder(
+      orderedSubscriptions.map((sub) => sub.provider),
+      source,
+      targetProviderId,
+      'before'
+    );
+  };
   return (
     <section className="sidebar-usage" aria-label={t('Usage')}>
       {/* Same title-row grammar as the rail panels (Sessions/Projects…):
@@ -437,8 +489,8 @@ export function SidebarUsage({
         <div className="sidebar-usage-content">
           <div id="sidebar-usage-list" className="sidebar-usage-list">
             {/* Flat roster: header (icon · name · soonest reset) with
-            EVERY quota window inline beneath — nothing left to drill into. */}
-            {SUBSCRIPTIONS.map((subscription) => {
+            EVERY quota window inline beneath — drag to reorder (shared with Settings → Providers) or hide individual limits. */}
+            {visibleSubscriptions.map((subscription) => {
               const row = subscriptionRow(dashboard, subscription);
               const windows = quotaWindows(row);
               const credits = creditsOf(row);
@@ -446,15 +498,28 @@ export function SidebarUsage({
               const pool = accountPools.get(subscription.provider);
               const listedAccounts = expandableAccounts(pool);
               const emptyUsageLabel = checking ? t('Loading usage…') : t('No usage limits to show');
-              // Only connected providers are listed, so a row here always
-              // reads as connected and never as a first-load placeholder.
-              if (!subscriptionConnected(row)) return null;
               return (
+                // biome-ignore lint/a11y/noStaticElementInteractions: draggable provider container; inner actions use native buttons
                 <div
                   className="sidebar-usage-row"
                   key={subscription.key}
                   data-usage-provider={subscription.key}
                   aria-busy={checking}
+                  draggable
+                  onDragStart={onProviderDragStart(subscription.provider)}
+                  onDragOver={(event) => {
+                    if (
+                      draggedProviderRef.current ||
+                      Array.from(event.dataTransfer.types).includes(USAGE_PROVIDER_DRAG_MIME)
+                    ) {
+                      event.preventDefault();
+                      event.dataTransfer.dropEffect = 'move';
+                    }
+                  }}
+                  onDrop={onProviderDrop(subscription.provider)}
+                  onDragEnd={() => {
+                    draggedProviderRef.current = null;
+                  }}
                 >
                   <span className="sidebar-usage-line">
                     <span className="sidebar-usage-provider-icon">
@@ -483,6 +548,18 @@ export function SidebarUsage({
                       />
                     )}
                     {windows.length === 0 && !checking && <small>{t('Connected')}</small>}
+                    <button
+                      type="button"
+                      className="sidebar-usage-hide-toggle"
+                      aria-label={t('Hide {{provider}} limits', { provider: subscription.label })}
+                      data-tooltip={t('Hide limits')}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        setUsageProviderHidden(subscription.key, true);
+                      }}
+                    >
+                      <EyeOff size={12} aria-hidden="true" />
+                    </button>
                   </span>
                   {listedAccounts.length > 0 && accountsExpanded ? (
                     listedAccounts.map((account) => {
@@ -558,6 +635,14 @@ export function SidebarUsage({
               );
             })}
           </div>
+          {hiddenConnectedCount > 0 && (
+            <div className="sidebar-usage-hidden-bar" data-hidden-usage-count={hiddenConnectedCount}>
+              <button type="button" className="sidebar-usage-show-hidden" onClick={clearHiddenUsageProviders}>
+                <Eye size={12} aria-hidden="true" />{' '}
+                {t('Show {{count}} hidden limits', { count: hiddenConnectedCount })}
+              </button>
+            </div>
+          )}
           {/* Every provider comes back as a row, connected or not: no row at all is a read that failed. */}
           {rowsPresent && !anyConnected && (
             <div className="utility-dock-empty mx-empty-state">

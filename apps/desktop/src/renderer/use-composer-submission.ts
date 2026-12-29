@@ -243,8 +243,15 @@ interface ComposerSubmissionOptions {
   identityScope?: string;
   /** Agent mode: a leading `/` is text, except the room's /compact and /clear. */
   plainText?: boolean;
-  /** The composer's route has no model: a message send opens the model picker. */
+  /** The composer's route has no model: a message send opens the model picker
+   *  (or falls back to an available/default model on a New task first send). */
   modelMissing?: boolean;
+  /** Optional fallback model resolver used on a New task when no Main model is saved yet. */
+  resolveFallbackModel?: () => void;
+  /** Optional pre-send title entered on a New task before its first message. */
+  draftTitle?: string;
+  /** Called once a New task first message with a custom title is accepted. */
+  onDraftTitleSubmitted?: (title: string) => void;
 }
 
 export function useComposerSubmission({
@@ -283,6 +290,9 @@ export function useComposerSubmission({
   identityScope = '',
   plainText = false,
   modelMissing = false,
+  resolveFallbackModel,
+  draftTitle = '',
+  onDraftTitleSubmitted,
 }: ComposerSubmissionOptions) {
   // A send is working out its retry key (it awaits chip digests).
   const keyingRef = useRef(false);
@@ -374,10 +384,16 @@ export function useComposerSubmission({
         })
       )
         return;
-      // No model is never auto-picked: open the model picker and keep the
-      // draft. An unanswered request (no picker on this surface) falls through
-      // so the runtime's model-required error surfaces.
-      if (!slashCommand && modelMissing && requestOpenModelPicker()) return;
+      // On a New task with no saved Main model yet, fall back to the first
+      // available model (or let the backend pick its default) instead of
+      // silently blocking the first send. Existing sessions keep the picker prompt.
+      if (!slashCommand && modelMissing) {
+        if (draftMode) {
+          resolveFallbackModel?.();
+        } else if (requestOpenModelPicker()) {
+          return;
+        }
+      }
       reportComposerAction({
         kind: 'composer-action',
         action: 'submit',
@@ -502,6 +518,8 @@ export function useComposerSubmission({
           if (hasFeedback && sessionId) consumeVisualizeFeedback(sessionId, feedback);
           registerSentAttachments(submissionId, sentAttachmentData(committedAttachments));
           if (selectedSkill) onSkillSubmitted?.(selectedSkill);
+          const trimmedTitle = draftTitle.trim();
+          if (draftMode && trimmedTitle) onDraftTitleSubmitted?.(trimmedTitle);
           resolveComposerSubmissionRecovery(submissionId);
           if (submissionRetryRef.current?.id === submissionId) submissionRetryRef.current = null;
           rememberPrompt(expandedText, committedAttachments);
@@ -553,6 +571,9 @@ export function useComposerSubmission({
       sessionId,
       plainText,
       modelMissing,
+      resolveFallbackModel,
+      draftTitle,
+      onDraftTitleSubmitted,
     ]
   );
 

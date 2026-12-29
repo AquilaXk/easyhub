@@ -955,6 +955,9 @@ interface ComposerIslandProps {
   flash?: ComposerIslandFlash | null;
   /** A waiting auto-resume: a pill segment that expands into its panel. */
   quotaResume?: ComposerIslandQuotaResume | null;
+  /** Optional pre-send title shown on the New task island before the first message. */
+  draftTitle?: string;
+  onDraftTitleChange?: (title: string) => void;
   /** The height of the dock chrome this island replaces at mount (the draft's
    *  context bar on its first submit): an empty island holds it instead of
    *  closing in that frame. Read once, at mount. */
@@ -984,6 +987,8 @@ export const ComposerIsland = memo(function ComposerIsland({
   approval,
   flash,
   quotaResume,
+  draftTitle,
+  onDraftTitleChange,
   heldHeight = 0,
   carriedHeight = 0,
   carriedAdvances,
@@ -1061,6 +1066,17 @@ export const ComposerIsland = memo(function ComposerIsland({
               className="composer-island-pill"
               hidden={mode === 'approval' || mode === 'flash' || ownPanel}
             >
+              {onDraftTitleChange && (
+                <input
+                  type="text"
+                  className="composer-island-draft-title"
+                  value={draftTitle ?? ''}
+                  maxLength={120}
+                  aria-label={t('Task title')}
+                  placeholder={t('Name this task (optional)')}
+                  onChange={(event) => onDraftTitleChange(event.currentTarget.value)}
+                />
+              )}
               {quotaResume && (
                 <ResumeSegment
                   resume={quotaResume}

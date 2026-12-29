@@ -10,6 +10,13 @@ import {
 import type { DesktopApi, DesktopEditorSettings } from '../../shared/contract';
 import { DEFAULT_DESKTOP_EDITOR_SETTINGS } from '../../shared/editor-settings';
 import { getLinkPreview, setLinkPreview, subscribeLinkPreview } from '../link-preview-preference';
+import { getSingleTabMode, setSingleTabMode, subscribeSingleTabMode } from '../single-tab-preference';
+import {
+  getFileLinkOpenMode,
+  setFileLinkOpenMode,
+  subscribeFileLinkOpenMode,
+  type FileLinkOpenMode,
+} from '../file-link-preference';
 import { getQuestionConfirm, setQuestionConfirm, subscribeQuestionConfirm } from '../question-confirm-preference';
 import {
   getNextMessageSuggestion,
@@ -107,6 +114,38 @@ function LinkPreviewToggle({ pending }: Pick<PanelContext, 'pending'>) {
       checked={enabled}
       disabled={Boolean(pending)}
       onChange={setLinkPreview}
+    />
+  );
+}
+
+/** Single-tab mode preference (off by default to keep multi-tab behavior). */
+function SingleTabToggle({ pending }: Pick<PanelContext, 'pending'>) {
+  const enabled = useSyncExternalStore(subscribeSingleTabMode, getSingleTabMode, () => false);
+  return (
+    <ToggleRow
+      title={t('Single tab mode')}
+      description={t('Keep one active conversation tab per pane and guard Ctrl+W/Ctrl+Q from closing the window.')}
+      checked={enabled}
+      disabled={Boolean(pending)}
+      onChange={setSingleTabMode}
+    />
+  );
+}
+
+/** Choose whether clicked file links open inside the app or in the OS default app. */
+function FileLinkOpenChoice({ pending }: Pick<PanelContext, 'pending'>) {
+  const mode = useSyncExternalStore(subscribeFileLinkOpenMode, getFileLinkOpenMode, () => 'in-app' as FileLinkOpenMode);
+  return (
+    <SelectRow
+      title={t('Open file links in')}
+      description={t('Executable, macro, and network files still ask before launching outside the app.')}
+      value={mode}
+      disabled={Boolean(pending)}
+      options={[
+        { value: 'in-app', label: t('In-app viewer') },
+        { value: 'os-default', label: t('Default OS app') },
+      ]}
+      onChange={(next) => setFileLinkOpenMode(next as FileLinkOpenMode)}
     />
   );
 }
@@ -283,7 +322,9 @@ export function DisplayPanel({ pending }: PanelContext) {
       <Group title={t('Windows and panels')}>
         {isNativeDesktopWindow() && <StartupViewChoice pending={pending} />}
         <SidePanelChoices pending={pending} />
+        <SingleTabToggle pending={pending} />
         <LinkPreviewToggle pending={pending} />
+        <FileLinkOpenChoice pending={pending} />
         {!remoteSurface && <MarkdownDefaultViewChoice pending={pending} />}
       </Group>
       <ComposerStyleGroup pending={pending} />
@@ -303,9 +344,7 @@ function ImportConversationsRow({ pending }: Pick<PanelContext, 'pending'>) {
       <div className="easyhub-settings__row">
         <div className="easyhub-settings__copy">
           <span className="easyhub-settings__row-title">{t('Import conversations from other apps')}</span>
-          <span className="easyhub-settings__row-desc">
-            {t('Continue Codex, Claude Code, or Cowork chats here.')}
-          </span>
+          <span className="easyhub-settings__row-desc">{t('Continue Codex, Claude Code, or Cowork chats here.')}</span>
         </div>
         <div className="settings-row-control">
           <ActionButton disabled={Boolean(pending)} onClick={() => setOpen(true)}>

@@ -6,7 +6,8 @@ import type { SessionSnapshot } from '../shared/contract';
 interface TurnAttentionHooks {
   isFocused(): boolean;
   flashFrame(flag: boolean): void;
-  bounceDock?(): void;
+  bounceDock?(): unknown;
+  cancelBounce?(bounceId: number): void;
   /** This PC's taskbar-flash switch, quiet hours and the session's
    *  conversation mute (notification-decision.ts allowsTaskbarFlash). */
   allows(sessionId: string): boolean;
@@ -25,12 +26,17 @@ export function turnInProgress(snapshot: SessionSnapshot): boolean {
 
 export function createTurnAttention(hooks: TurnAttentionHooks): TurnAttention {
   let wasBusy = false;
+  let lastSessionId = '';
   let signaled = false;
+  let dockBounceId: number | null = null;
   return {
     onSnapshot(snapshot) {
+      const sessionId = String(snapshot?.sessionId ?? '');
       const busy = turnInProgress(snapshot);
-      const finished = wasBusy && !busy;
+      const sameSession = !lastSessionId || !sessionId || sessionId === lastSessionId;
+      const finished = wasBusy && !busy && sameSession;
       wasBusy = busy;
+      lastSessionId = sessionId;
       if (!finished) return;
       let focused = true;
       try {
@@ -38,7 +44,7 @@ export function createTurnAttention(hooks: TurnAttentionHooks): TurnAttention {
       } catch {
         return;
       }
-      if (focused || !hooks.allows(String(snapshot?.sessionId ?? ''))) return;
+      if (focused || !hooks.allows(sessionId)) return;
       signaled = true;
       try {
         hooks.flashFrame(true);
@@ -46,7 +52,10 @@ export function createTurnAttention(hooks: TurnAttentionHooks): TurnAttention {
         /* window is going away */
       }
       try {
-        hooks.bounceDock?.();
+        const bounceResult = hooks.bounceDock?.();
+        if (typeof bounceResult === 'number' && Number.isFinite(bounceResult)) {
+          dockBounceId = bounceResult;
+        }
       } catch {
         /* dock unavailable */
       }
@@ -54,10 +63,19 @@ export function createTurnAttention(hooks: TurnAttentionHooks): TurnAttention {
     onFocus() {
       if (!signaled) return;
       signaled = false;
+      const bounceId = dockBounceId;
+      dockBounceId = null;
       try {
         hooks.flashFrame(false);
       } catch {
         /* window is going away */
+      }
+      if (bounceId !== null) {
+        try {
+          hooks.cancelBounce?.(bounceId);
+        } catch {
+          /* dock unavailable */
+        }
       }
     },
   };

@@ -2624,7 +2624,8 @@ html form.composer.composer[data-card] {
 /* The PC dock's floor gap is the line under the composer (agent-chat.css keeps
    the region's own at 2px); the "simple" card has no line, so the region keeps
    the gap itself rather than hug the window edge. */
-html:not([data-easyhub-mobile-tabs]) .composer-region:has(> form.composer[data-card]):not(:has(> .composer-model-line)) {
+html:not([data-easyhub-mobile-tabs])
+  .composer-region:has(> form.composer[data-card]):not(:has(> .composer-model-line)) {
   padding-bottom: 12px;
 }
 html form.composer.composer[data-card] > .composer-input-row {
@@ -4260,4 +4261,221 @@ html[data-easyhub-mobile-tabs] .composer-quote-remove {
 /* In the transcript the question card and its answered record span the reply column like the turn-changes card, not a 560px strip. */
 .transcript-virtual-row-content :is(.question-card:not([data-agent-mode]), .ask-user-record) {
   width: 100%;
+}
+
+/* ── Send button context / long-press menu ── */
+.composer-send-menu-host {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.composer-send-menu {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 40;
+  min-width: 220px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  background: var(--mx-popup-bg, var(--mx-bg-base));
+  border: 1px solid var(--mx-border-strong);
+  border-radius: var(--mx-radius-sheet, 12px);
+  box-shadow: var(--mx-shadow-floating, 0 8px 24px rgb(0 0 0 / 28%));
+}
+.composer-send-menu-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: var(--mx-radius-md, 8px);
+  background: transparent;
+  color: var(--mx-text);
+  font-family: var(--mx-font-ui);
+  font-size: var(--mx-font-ui);
+  text-align: left;
+  cursor: pointer;
+}
+.composer-send-menu-item:hover,
+.composer-send-menu-item:focus-visible {
+  background: var(--mx-hover);
+  outline: 0;
+}
+.composer-send-menu-label {
+  font-weight: 500;
+}
+.composer-send-menu-desc {
+  font-size: var(--mx-font-micro);
+  color: var(--mx-text-muted);
+}
+
+/* ── Waiting-command interactive stdin card & "may be asking" pill ── */
+.composer-waiting-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+  padding: 8px 12px;
+  background: var(--mx-bg-base);
+  border: 1px solid var(--mx-border-strong);
+  border-radius: var(--mx-radius-sheet, 12px);
+}
+.composer-waiting-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.composer-waiting-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.composer-waiting-pill {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--mx-warning-bg);
+  color: var(--mx-warning);
+  font-size: var(--mx-font-micro);
+  font-weight: 600;
+  line-height: 1.4;
+}
+.composer-waiting-summary {
+  font-size: var(--mx-font-meta);
+  color: var(--mx-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.composer-waiting-dismiss {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: var(--mx-radius-md, 6px);
+  background: transparent;
+  color: var(--mx-text-muted);
+  cursor: pointer;
+}
+.composer-waiting-dismiss:hover,
+.composer-waiting-dismiss:focus-visible {
+  background: var(--mx-hover);
+  color: var(--mx-text);
+  outline: 0;
+}
+.composer-waiting-prompt {
+  margin: 0;
+  padding: 4px 8px;
+  border-radius: var(--mx-radius-sm, 6px);
+  background: var(--mx-code-surface, var(--mx-bg-layer-1));
+  color: var(--mx-code-ink, var(--mx-text));
+  font-family: var(--mx-font-mono);
+  font-size: var(--mx-font-micro);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.composer-waiting-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.composer-waiting-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--mx-border);
+  border-radius: var(--mx-radius-md, 8px);
+  background: var(--mx-bg-layer-1);
+  color: var(--mx-text);
+  font-family: var(--mx-font-ui);
+  font-size: var(--mx-font-meta);
+}
+.composer-waiting-input:focus-visible {
+  outline: 1px solid var(--mx-focus);
+}
+.composer-waiting-send {
+  flex: none;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: var(--mx-radius-md, 8px);
+  background: var(--mx-accent-bg);
+  color: var(--mx-accent-fg);
+  font-size: var(--mx-font-meta);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+/* ── Optional pre-send New task title ── */
+.composer-draft-title-row {
+  display: flex;
+  align-items: center;
+  padding: 4px 12px 0;
+}
+.composer-draft-title-input,
+.composer-island-draft-title {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--mx-text);
+  font-family: var(--mx-font-ui);
+  font-size: var(--mx-font-meta);
+  font-weight: 500;
+  padding: 2px 0;
+}
+.composer-draft-title-input::placeholder,
+.composer-island-draft-title::placeholder {
+  color: var(--mx-text-muted);
+  font-weight: 400;
+}
+.composer-draft-title-input:focus-visible,
+.composer-island-draft-title:focus-visible {
+  outline: 0;
+}
+
+/* ── Branch menu New worktree checkbox ── */
+.branch-menu-worktree-option {
+  padding: 6px 10px;
+  border-top: 1px solid var(--mx-border-muted, var(--mx-border));
+}
+.branch-menu-worktree-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--mx-text);
+  font-family: var(--mx-font-ui);
+  font-size: var(--mx-font-meta);
+  cursor: pointer;
+  user-select: none;
+}
+.branch-menu-worktree-check:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.branch-menu-worktree-box {
+  width: 14px;
+  height: 14px;
+  display: inline-grid;
+  place-items: center;
+  border: 1px solid var(--mx-border-strong);
+  border-radius: 3px;
+  font-size: 11px;
+  line-height: 1;
+}
+.branch-menu-worktree-check[aria-checked="true"] .branch-menu-worktree-box {
+  border-color: var(--mx-accent-bg);
+  background: var(--mx-accent-bg);
+  color: var(--mx-accent-fg);
 }

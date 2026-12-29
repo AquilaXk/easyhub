@@ -29,6 +29,7 @@ const ROLE_TOKENS: Record<ThemeRole, TokenRule[]> = {
   sidebar: [{ token: '--mx-window-band', owner: 'skin' }],
   text: [{ token: '--mx-text', owner: 'skin' }],
   'text-muted': [{ token: '--mx-text-muted', owner: 'skin' }],
+  'reply-bold': [{ token: '--mx-reply-bold', owner: 'skin' }],
   border: [
     { token: '--mx-border', owner: 'skin' },
     { token: '--mx-border-muted', value: (c) => mix(c.border, 72, 'transparent'), owner: 'skin' },

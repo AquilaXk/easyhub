@@ -78,6 +78,7 @@ html[data-easyhub-skin] {
 :root[data-easyhub-skin][data-easyhub-skin-plate] {
   --mx-text: var(--mx-skin-ink);
   --mx-text-muted: var(--mx-skin-chrome-muted);
+  --mx-reply-bold: var(--mx-skin-ink);
   /* The tokens derived from the ink resolve where they are DECLARED (the
      root, in 01-tokens.css), so inside the plate scope they are declared
      again from the plate's ink; otherwise row titles, icons and the rail
@@ -154,7 +155,9 @@ html[data-easyhub-skin] {
    paper, White's deep ones as poorly on a dark plate. The tinted plate
    follows the theme, so it keeps the theme's. (0,4,0): over the theme
    blocks and an imported theme's base tokens. */
-:root[data-easyhub-skin][data-easyhub-theme="dark"][data-easyhub-skin-plate="light"] {
+/* Light skin plates always enforce >= 4.5:1 semantic inks (danger, warning,
+   success, accent/badge text) regardless of the underlying app theme. */
+:root[data-easyhub-skin][data-easyhub-theme][data-easyhub-skin-plate="light"] {
   --mx-text-accent: var(--mx-tone-light-text-accent);
   --mx-md-code: var(--mx-text-accent);
   --mx-danger-bg: var(--mx-tone-light-danger-bg);

@@ -18,6 +18,7 @@ import { acknowledgeLeadRoute } from './sidebar-reference-cache';
 import { useSidebarPanelDismiss } from './sidebar-panel-surface';
 import { routeWithEditedFallbacks } from './RouteChainEditor';
 import { useEditorModelCatalog } from './use-editor-model-catalog';
+import { listedModels } from './model-visibility';
 import type { useSidebarCapabilityRunner } from './use-sidebar-capability-runner';
 import { AgentEditorDialog, RouteEditorDialog, type RouteEditorTarget, WorkflowEditorDialog } from './workflow-dialogs';
 import { ownRoute } from './workflows-agent-rows';
@@ -139,7 +140,9 @@ export function useWorkflowEditors({
             : submitted;
         // setModelRoute discards route/set's value. Read the preset from the
         // write itself, including the chain retained when fallbacks were omitted.
-        const result = await api!.invokeCapability!<RecordValue>({
+        const invoke = api?.invokeCapability;
+        if (!invoke) return;
+        const result = await invoke<RecordValue>({
           capability: 'setRoute',
           args: [modelRouteWrite(selection as unknown as DesktopModelSelection)],
         });
@@ -249,14 +252,16 @@ export function WorkflowEditorDialogs({
   error: ScreenNotice;
 }) {
   const { editor, agentEditor, routeEditor, loadingEditor } = editors;
-  // Opening a model editor reads the current catalog, as Settings does.
-  const { models, providerNames } = useEditorModelCatalog(
+  // Opening a model editor reads the current catalog, as Settings does,
+  // honoring Model management visibility filters.
+  const { models: catalogModels, providerNames } = useEditorModelCatalog(
     api,
     Boolean(agentEditor || routeEditor),
     panelModels,
     providerSetup,
     panelProviderNames
   );
+  const models = listedModels(catalogModels, catalogModels, providerSetup);
   return (
     <>
       {loadingEditor && (

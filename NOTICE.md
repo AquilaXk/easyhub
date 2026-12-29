@@ -636,3 +636,20 @@ Clean-room pure-Rust readers and `.hwpx` editor in
 the public Hancom HWP 5.0 file format specification and KS X 6101 (OWPML/HWPX)
 standard under EasyHub's Apache-2.0 license. No third-party GPL/AGPL code or
 font tables are included.
+
+## MIT Color Theme Palettes
+
+Built-in desktop color theme presets in
+`apps/desktop/src/renderer/appearance/preset-themes.ts` adopt color palettes
+published under the MIT License (`LICENSES/MIT.txt`):
+
+- **Catppuccin (Mocha, Latte)** — Copyright (c) 2021 Catppuccin (<https://github.com/catppuccin/catppuccin>), MIT License
+- **Dracula & Alucard** — Copyright (c) Dracula Theme (<https://github.com/dracula/dracula-theme>), MIT License
+- **Everforest (Dark, Light)** — Copyright (c) 2019 sainnhe (<https://github.com/sainnhe/everforest>), MIT License
+- **Gruvbox (Dark, Light)** — Copyright (c) 2012 Pavel Pertsev (<https://github.com/morhetz/gruvbox>), MIT License
+- **Kanagawa** — Copyright (c) 2021 Tommaso Laurenzi (<https://github.com/rebelot/kanagawa.nvim>), MIT License
+- **Nord** — Copyright (c) 2016-present Arctic Ice Studio (<https://github.com/nordtheme/nord>), MIT License
+- **One Dark & One Light** — Copyright (c) GitHub Inc. / Atom (<https://github.com/atom/one-dark-syntax>, <https://github.com/atom/one-light-syntax>), MIT License
+- **Rosé Pine** — Copyright (c) 2021 Rosé Pine (<https://github.com/rose-pine/rose-pine-theme>), MIT License
+- **Solarized (Dark, Light)** — Copyright (c) 2011 Ethan Schoonover (<https://github.com/altercation/solarized>), MIT License
+- **Tokyo Night** — Copyright (c) 2021 Folke Lemaitre (<https://github.com/folke/tokyonight.nvim>), MIT License

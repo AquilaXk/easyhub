@@ -23,6 +23,8 @@ import { writeDesktopStatus } from './desktop-status-cache';
 import { useDesktopStatus } from './use-desktop-status';
 import { DisplayPanel, GeneralPanel, WorkPanel } from './general-panel';
 import { DelegationPanel, InstructionBadges, useInstructionEditor } from './instruction-editor';
+import { HarnessPanel } from './harness-panel';
+import { StoragePanel } from './storage-panel';
 import { SkinPanel } from './skin-panel';
 import { BotsPanel } from './desktop-pet-toggle';
 import { NotificationsPanel } from './notification-panel';
@@ -52,6 +54,8 @@ export { OAuthControl } from './provider-panel';
 
 export function CategoryPanel({ category, context }: { category: CapabilityCategory; context: PanelContext }) {
   if (category === 'builtins') return <BuiltInFeaturesPanel {...context} />;
+  if (category === 'harness') return <HarnessPanel {...context} />;
+  if (category === 'storage') return <StoragePanel {...context} />;
   if (category === 'output-style') return <OutputStylePanel {...context} />;
   if (category === 'providers') return <ProvidersPanel {...context} />;
   if (category === 'models') return <ModelManagementPanel {...context} />;
@@ -387,11 +391,7 @@ function UpdatePanel({
         updaterState.status === 'installing') && (
         <ResourceRow
           title={
-            manualDownload
-              ? t('Download update')
-              : onHost
-                ? t('Install update on host computer')
-                : t('Install update')
+            manualDownload ? t('Download update') : onHost ? t('Install update on host computer') : t('Install update')
           }
           meta={
             manualDownload

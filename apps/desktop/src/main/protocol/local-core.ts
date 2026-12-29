@@ -13,6 +13,7 @@ import {
 } from '../../../../../packages/protocol-client/src/launch/ensure-core.mjs';
 import type { BootFailure, LaunchAttempt } from '../core-port/boot-progress';
 import { readLocalDiscovery } from './discovery';
+import { type VerifyServingCoreOptions, verifyServingCoreDiscovery, wrapDiscoveryWithStalePidGuard } from './stale-pid';
 import type { WsEndpoint } from './ws-connector';
 
 /** The core binary: the packaged one beside the app's resources, `EASYHUBD_BIN` in development. */
@@ -540,7 +541,8 @@ export function resolveLocalCore({
   launches,
   retireLegacy,
   quitting = () => false,
-  readDiscovery = () => readCoreState(runtimeRoot),
+  readDiscovery,
+  verifyServing,
   now = Date.now,
   sleep = (ms) => new Promise((done) => setTimeout(done, ms)),
 }: {
@@ -572,6 +574,11 @@ export function resolveLocalCore({
   quitting?: () => boolean;
   /** The discovery file; tests pass their own. */
   readDiscovery?: () => Promise<CoreState>;
+  /** Verifies that a `serving` discovery record's PID is a live EasyHub core rather than a reused PID. */
+  verifyServing?: (
+    discovery: CoreState,
+    options: VerifyServingCoreOptions
+  ) => Promise<{ valid: boolean; reason: string }>;
   /** The clock and the wait of the relaunch delay; tests pass their own. */
   now?: () => number;
   sleep?: (ms: number) => Promise<unknown>;
@@ -661,6 +668,23 @@ export function resolveLocalCore({
   // One fact for every attempt (the main link's and each window's): the earlier daemon is asked once, and an attempt that sees only
   // the core blocked on it waits with the others, or acts on it through its own endpoint.
   const retirement = legacyRetirement(retireLegacy && ((discovery) => retireLegacy(discovery as CoreState)));
+  // Guard real filesystem discovery (or callers supplying an explicit verifier) against stale `serving` records
+  // whose PID was reused by an unrelated process so ensureCore launches a fresh core cleanly.
+  const baseReadDiscovery = readDiscovery ?? (() => readCoreState(runtimeRoot));
+  const guardedReadDiscovery =
+    readDiscovery === undefined || verifyServing !== undefined
+      ? wrapDiscoveryWithStalePidGuard(baseReadDiscovery, {
+          runtimeRoot,
+          isOwnedLivePid: (pid) => Boolean(live && running(live.child) && live.child.pid === pid),
+          verify: verifyServing
+            ? (discovery, opts) =>
+                verifyServing(discovery, opts).then((res) => ({
+                  valid: res.valid,
+                  reason: res.valid ? 'control-verified' : 'pid-reused-control-failed',
+                }))
+            : verifyServingCoreDiscovery,
+        })
+      : baseReadDiscovery;
   return async () => {
     await environmentReady();
     const attempt = reports?.attempt();
@@ -670,7 +694,7 @@ export function resolveLocalCore({
         await relaunchPause();
         try {
           served = await ensure({
-            readDiscovery,
+            readDiscovery: guardedReadDiscovery,
             launch,
             readyTimeoutMs: Number(process.env.EASYHUB_DAEMON_READY_TIMEOUT_MS) || DESKTOP_CORE_READY_TIMEOUT_MS,
             ...(attempt ? { onProgress: attempt.progress } : {}),

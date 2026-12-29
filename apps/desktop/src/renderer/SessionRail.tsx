@@ -1,7 +1,7 @@
 // The session panel's body: the session's state and actions as categories,
 // each a section of its own in the order the user arranged, drawn into the
 // pane's panel (SessionRailCard) from the conversation.
-import { Fragment, type ReactNode, useRef } from 'react';
+import { Fragment, type ReactNode, type RefObject, useLayoutEffect, useRef } from 'react';
 import type { DesktopProjectSummary, DesktopSessionWorkspace } from '../shared/contract';
 import { roomIdOfSession } from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-room.mjs';
 import type { ComposerIslandFlash } from './ComposerIsland';
@@ -65,17 +65,83 @@ export type SessionRailProps = {
 
 const flashToast = (flash: ComposerIslandFlash) => showDesktopToast(flash.text, 'info');
 
+const FLIP_DURATION_MS = 200;
+const FLIP_EASING = 'cubic-bezier(0.2, 0, 0, 1)';
+
+/** Computes vertical FLIP deltas for surviving category cards between two layout snapshots. */
+export function computeFlipDeltas(
+  previousTops: ReadonlyMap<string, number>,
+  nextTops: ReadonlyMap<string, number>
+): Map<string, number> {
+  const deltas = new Map<string, number>();
+  for (const [key, nextTop] of nextTops) {
+    const prevTop = previousTops.get(key);
+    if (prevTop === undefined) continue;
+    const deltaY = prevTop - nextTop;
+    if (Math.abs(deltaY) >= 1) deltas.set(key, deltaY);
+  }
+  return deltas;
+}
+
+/** Lightweight FLIP glide transition when session categories move vertically,
+ *  respecting prefers-reduced-motion and skipping initial/session-switch hydration. */
+export function useSessionRailFlipGlide(
+  content: RefObject<HTMLElement | null>,
+  session: string,
+  settling: boolean,
+  orderKey: string
+): void {
+  const prevTopsRef = useRef<Map<string, number>>(new Map());
+  const prevSessionRef = useRef(session);
+  const prevOrderRef = useRef(orderKey);
+
+  useLayoutEffect(() => {
+    const root = content.current;
+    prevOrderRef.current = orderKey;
+    if (!root) return;
+    const nextTops = new Map<string, number>();
+    const nodes = new Map<string, HTMLElement>();
+    for (const child of Array.from(root.children)) {
+      const element = child as HTMLElement;
+      const category = element.dataset?.category;
+      if (!category || element.hasAttribute('data-leaving')) continue;
+      nextTops.set(category, element.getBoundingClientRect().top);
+      nodes.set(category, element);
+    }
+    const sessionChanged = prevSessionRef.current !== session;
+    prevSessionRef.current = session;
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches === true;
+    if (!sessionChanged && !settling && !reduced && prevTopsRef.current.size > 0) {
+      const deltas = computeFlipDeltas(prevTopsRef.current, nextTops);
+      for (const [category, deltaY] of deltas) {
+        const node = nodes.get(category);
+        if (!node) continue;
+        if (typeof node.animate === 'function') {
+          node.animate([{ transform: `translateY(${deltaY}px)` }, { transform: 'translateY(0)' }], {
+            duration: FLIP_DURATION_MS,
+            easing: FLIP_EASING,
+          });
+        }
+      }
+    }
+    prevTopsRef.current = nextTops;
+  }, [content, session, settling, orderKey]);
+}
+
 function SessionRailContent({
   session,
   settling,
+  orderKey = '',
   children,
 }: {
   session: string;
   settling: boolean;
+  orderKey?: string;
   children: ReactNode;
 }) {
   const content = useRef<HTMLDivElement>(null);
   useSessionRailMotion(content, session, settling);
+  useSessionRailFlipGlide(content, session, settling, orderKey);
   return (
     // A section let go between two sections is still a drop: the order it was dragged to stays.
     // biome-ignore lint/a11y/noStaticElementInteractions: drag-and-drop drop target for rail section reordering
@@ -192,7 +258,7 @@ function SessionRailCategories(props: SessionRailProps) {
     git: !agentMode && <GitSection {...fold('git')} sessionId={activeSessionId} cwd={gitCwd} />,
   };
   return (
-    <SessionRailContent session={activeSessionId} settling={settling}>
+    <SessionRailContent session={activeSessionId} settling={settling} orderKey={order.join(',')}>
       {order.map((category) => (
         <Fragment key={category}>{sections[category]}</Fragment>
       ))}

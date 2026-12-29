@@ -404,7 +404,7 @@ test('statistics open with the last 24 hours, four cards, and no sessions or inf
   );
   assert.deepEqual(
     [...document.querySelectorAll('.stats-card small')].map((node) => node.textContent),
-    ['Est. value', 'API cost', 'Tokens', 'Requests'].map((label) => t(label))
+    ['API value', 'API cost', 'Tokens', 'Requests'].map((label) => t(label))
   );
   assert.equal(document.querySelector('.stats-controls [role="img"]'), null);
   assert.equal(button('Sessions'), undefined);
@@ -453,7 +453,7 @@ test('models start expanded, request counts lead numeric columns, and cache hits
   await render({ data: { getUsageStats: stats }, request: async () => stats });
   assert.deepEqual(
     [...document.querySelectorAll('thead th')].map((th) => th.textContent),
-    ['Provider', 'Share', 'Requests', 'tok/s', 'Input', 'Output', 'Cache hits', 'Hit rate', 'Tokens', 'Cost'].map(
+    ['Provider', 'Share', 'Requests', 'tok/s', 'Input', 'Output', 'Cache hits', 'Hit rate', 'Tokens', 'API value'].map(
       (key) => t(key)
     )
   );

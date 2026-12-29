@@ -1,14 +1,28 @@
 // IME composition lifecycle for the composer textarea. Chromium does not
 // report `KeyboardEvent.isComposing` consistently across every IME event
-// ordering, so the explicit composition events are tracked too.
+// ordering (especially Korean Hangul IMEs), so explicit composition events,
+// keyCode 229, and Process key states are tracked together without clobbering
+// caret position during composition.
 import { useEffect, useRef, type Dispatch, type MutableRefObject, type RefObject, type SetStateAction } from 'react';
 import { isMobileRemoteSurface } from './mobile-surface';
 
 const composingElements = new WeakSet<Element>();
 
+/** Window (ms) after compositionend where a trailing synthetic Enter/229 keydown
+ *  from Korean/CJK IMEs must not prematurely submit or jump history. */
+export const IME_POST_COMPOSITION_GUARD_MS = 32;
+
 /** True while an IME composition is open in this composer textarea. */
 export function isComposerComposing(element: Element): boolean {
   return composingElements.has(element);
+}
+
+/** True when a keyboard event belongs to an active IME composition (Korean Hangul, CJK, etc.). */
+export function isImeComposingEvent(
+  event: Pick<KeyboardEvent, 'isComposing' | 'keyCode' | 'key'>,
+  composingRef: { current: boolean }
+): boolean {
+  return composingRef.current || Boolean(event.isComposing) || event.keyCode === 229 || event.key === 'Process';
 }
 
 /** Commits the IME composition still open in the focused field before a send
@@ -51,10 +65,17 @@ export function useComposerIme({
     if (!element) return undefined;
     let reconcileFrame = 0;
     const onCompositionStart = () => {
+      window.cancelAnimationFrame?.(reconcileFrame);
+      composingRef.current = true;
+      composingElements.add(element);
+    };
+    const onCompositionUpdate = () => {
       composingRef.current = true;
       composingElements.add(element);
     };
     const onBlur = () => {
+      window.cancelAnimationFrame?.(reconcileFrame);
+      composingRef.current = false;
       composingElements.delete(element);
       newlineRef.current = { pending: null, done: false };
     };
@@ -65,22 +86,30 @@ export function useComposerIme({
       composingRef.current = false;
       composingElements.delete(element);
       const committed = element.value;
-      draftRef.current = committed;
-      setDraft((current) => (current === committed ? current : committed));
-      setCaretOffset(element.selectionStart);
+      const caret = element.selectionStart;
+      if (draftRef.current !== committed) {
+        draftRef.current = committed;
+        setDraft((current) => (current === committed ? current : committed));
+      }
+      if (typeof caret === 'number') setCaretOffset(caret);
       const newline = newlineRef.current.pending;
       if (newline) {
         newlineRef.current = { pending: null, done: true };
         newline();
       }
-      window.cancelAnimationFrame(reconcileFrame);
-      reconcileFrame = window.requestAnimationFrame(() => {
-        if (composingRef.current || textarea.current !== element) return;
-        const value = element.value;
-        draftRef.current = value;
-        setDraft((current) => (current === value ? current : value));
-        setCaretOffset(element.selectionStart);
-      });
+      window.cancelAnimationFrame?.(reconcileFrame);
+      if (typeof window.requestAnimationFrame === 'function') {
+        reconcileFrame = window.requestAnimationFrame(() => {
+          // Never overwrite value or caret if a new Korean syllable started composing in the next frame.
+          if (composingRef.current || composingElements.has(element) || textarea.current !== element) return;
+          const value = element.value;
+          if (draftRef.current !== value) {
+            draftRef.current = value;
+            setDraft((current) => (current === value ? current : value));
+          }
+          if (typeof element.selectionStart === 'number') setCaretOffset(element.selectionStart);
+        });
+      }
     };
     const onBeforeInput = (event: InputEvent) => {
       // A composing Enter commits the IME candidate; it is not a request for a
@@ -98,6 +127,7 @@ export function useComposerIme({
       }
     };
     element.addEventListener('compositionstart', onCompositionStart);
+    element.addEventListener('compositionupdate', onCompositionUpdate);
     element.addEventListener('compositionend', onCompositionEnd);
     element.addEventListener('beforeinput', onBeforeInput);
     element.addEventListener('blur', onBlur);
@@ -106,8 +136,9 @@ export function useComposerIme({
       composingElements.delete(element);
       element.removeEventListener('blur', onBlur);
       element.removeEventListener('keyup', onKeyUp);
-      window.cancelAnimationFrame(reconcileFrame);
+      window.cancelAnimationFrame?.(reconcileFrame);
       element.removeEventListener('compositionstart', onCompositionStart);
+      element.removeEventListener('compositionupdate', onCompositionUpdate);
       element.removeEventListener('compositionend', onCompositionEnd);
       element.removeEventListener('beforeinput', onBeforeInput);
     };

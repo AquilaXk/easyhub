@@ -91,10 +91,21 @@ function reasonRemedy(reason: unknown): string | undefined {
 }
 
 function providerKind(entry: RecordValue): string {
+  if (entry.runner === 'acp' || entry.group === 'acp') return t('ACP');
   if (entry.custom === true) return t('Custom provider');
   if (entry.group === 'oauth') return t('OAuth');
   if (entry.group === 'local') return t('Local');
   return t('API key');
+}
+
+export function providerCountLabel(
+  provider: Pick<ManagedProvider, 'loading' | 'unloaded' | 'catalogError' | 'shown' | 'models'>
+): string {
+  if (provider.loading) return t('Loading…');
+  if (provider.models.length === 0 && (provider.catalogError != null || provider.unloaded)) {
+    return t('Failed to load');
+  }
+  return shownLabel(provider.shown, provider.models.length);
 }
 
 /** Connected providers with their models (newest first) and saved states.
@@ -113,7 +124,19 @@ export function modelManagementProviders(data: Record<string, unknown>): Managed
     const index = order.indexOf(String(entry.id || entry.provider || ''));
     return index < 0 ? order.length : index;
   };
-  const connected = connectedProviderEntries(setup).sort((a, b) => rank(a) - rank(b));
+  const connected: RecordValue[] = [...connectedProviderEntries(setup)].sort((a, b) => rank(a) - rank(b));
+  const seenProviders = new Set(connected.map((entry) => String(entry.id || entry.provider || '')));
+  // Include ACP agent providers present in the catalog so ACP models have
+  // full favorites and visibility toggles alongside API/OAuth/Local providers.
+  const acpProviders = new Set<string>();
+  for (const option of catalog) {
+    if (option.runner === 'acp' && option.provider && !seenProviders.has(option.provider)) {
+      acpProviders.add(option.provider);
+    }
+  }
+  for (const acpId of acpProviders) {
+    connected.push({ id: acpId, provider: acpId, group: 'acp', runner: 'acp' });
+  }
   return connected.map((entry) => {
     const id = String(entry.id || entry.provider || '');
     const hiddenFavorites = new Set(Array.isArray(entry.hiddenFavoriteModels) ? entry.hiddenFavoriteModels : []);
@@ -258,7 +281,17 @@ export function ModelManagementPanel({ api, data, snapshot, run, openCategory }:
                 </small>
               )}
             </span>
-            <span className="model-mgmt-provider-count">{shownLabel(provider.shown, provider.models.length)}</span>
+            <span
+              className="model-mgmt-provider-count"
+              data-loading={provider.loading ? 'true' : undefined}
+              data-failed={
+                provider.models.length === 0 && (provider.catalogError != null || provider.unloaded)
+                  ? 'true'
+                  : undefined
+              }
+            >
+              {providerCountLabel(provider)}
+            </span>
             <ChevronRight size={16} aria-hidden="true" />
           </button>
         ))}

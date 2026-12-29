@@ -96,6 +96,7 @@ export type SettingsCategory =
   | 'skin'
   | 'bots'
   | 'notifications'
+  | 'harness'
   | 'context'
   | 'output-style'
   | 'providers'
@@ -106,6 +107,7 @@ export type SettingsCategory =
   | 'mcp'
   | 'plugins'
   | 'skills'
+  | 'storage'
   | 'system'
   | 'developer'
   | 'shortcuts'
@@ -159,6 +161,12 @@ export const SETTINGS_CATEGORIES = [
     label: 'Display',
     group: 'Basics',
     items: ['link-preview'],
+  },
+  {
+    value: 'harness',
+    label: 'Harness',
+    group: 'AI behavior',
+    items: [],
   },
   {
     value: 'output-style',
@@ -240,6 +248,12 @@ export const SETTINGS_CATEGORIES = [
     label: 'Plugins',
     group: 'Integrations',
     items: ['plugins'],
+  },
+  {
+    value: 'storage',
+    label: 'Storage',
+    group: 'Support',
+    items: [],
   },
   {
     value: 'system',

@@ -9,6 +9,7 @@ import { ActionButton, CompactSwitch, ListEmpty, ResourceRow } from './capabilit
 import { DialogCloseGlyphs } from '../ui/primitives';
 import { providerLabel, type PanelContext, type RecordValue } from './capability-data';
 import { record, rows } from '../record-utils';
+import { applySharedProviderOrder, getSharedProviderOrder } from '../usage-provider-order';
 import { useMobileBack } from '../mobile-back';
 import { acquireTitleBarDim } from '../titlebar-dim';
 import { CustomModelEditor } from './custom-model-editor';
@@ -53,12 +54,13 @@ export function providerPageGroups(setup: RecordValue) {
   };
 }
 
-/** Provider ids in the Providers page's order. */
+/** Provider ids in the Providers page's order (honoring shared drag order). */
 export function providerPageOrder(setup: RecordValue): string[] {
   const groups = providerPageGroups(setup);
-  return [...groups.oauth, ...groups.otherApi, ...groups.custom, ...groups.local].map((provider) =>
+  const baseOrder = [...groups.oauth, ...groups.otherApi, ...groups.custom, ...groups.local].map((provider) =>
     String(provider.id || provider.provider || '')
   );
+  return applySharedProviderOrder(baseOrder, getSharedProviderOrder());
 }
 
 // Effective model rows: the provider row's `models` and the discovery result's.

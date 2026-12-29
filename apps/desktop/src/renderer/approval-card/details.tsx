@@ -375,14 +375,22 @@ export function SecretFields({
   );
 }
 
-/** The card's buttons in reading order: the full-width rows, deny, the choices, then the primary. */
+/** The card's buttons in reading order: the full-width rows, deny, at most one
+ *  persistent choice, then the allow button. Destructive actions never get
+ *  primary emphasis or persistent allow choices. */
 export function cardButtons(
   rows: CardRow[],
   {
     clickOnly,
+    destructive = false,
     permission,
     activate,
-  }: { clickOnly: boolean; permission: ReturnType<typeof permissionChoices>; activate: (row: CardRow) => void }
+  }: {
+    clickOnly: boolean;
+    destructive?: boolean;
+    permission: ReturnType<typeof permissionChoices>;
+    activate: (row: CardRow) => void;
+  }
 ): { buttons: ApprovalButton[]; denyDecision: CardRow['decision'] | undefined } {
   const denyRow = rows.find(
     (row) =>
@@ -409,14 +417,27 @@ export function cardButtons(
     onClick: () => activate(row),
   });
   const denyButton = denyRow && denyRow !== primary ? [{ ...toButton(denyRow), deny: true }] : [];
-  const primaryButton: ApprovalButton = clickOnly
-    ? { ...toButton(primary, 'primary'), hint: t('Allowing takes a click; Enter does not allow.') }
-    : toButton(primary, 'primary');
+  // Destructive actions must never be visually highlighted as primary.
+  const primaryTone: ApprovalButton['tone'] = destructive ? undefined : 'primary';
+  const primaryButton: ApprovalButton =
+    clickOnly || destructive
+      ? { ...toButton(primary, primaryTone), hint: t('Allowing takes a click; Enter does not allow.') }
+      : toButton(primary, primaryTone);
   const ownRow = (row: CardRow) => row.decision === 'open' || row.decision === 'reimport';
   const rowButtons = ['open', 'reimport'].flatMap((decision) =>
     others.filter((row) => row.decision === decision).map((row) => ({ ...toButton(row), wide: true }))
   );
-  const choices = others.filter((row) => row !== denyRow && !ownRow(row)).map((row) => toButton(row));
+  // Present at most ONE persistent allow option (and zero for destructive actions).
+  let persistentBudget = destructive || isAlways(primary) ? 0 : 1;
+  const choices: ApprovalButton[] = [];
+  for (const row of others) {
+    if (row === denyRow || ownRow(row)) continue;
+    if (isAlways(row)) {
+      if (persistentBudget <= 0) continue;
+      persistentBudget -= 1;
+    }
+    choices.push(toButton(row));
+  }
   const buttons: ApprovalButton[] = [...rowButtons, ...denyButton, ...choices, primaryButton];
   return { buttons, denyDecision: denyRow?.decision };
 }

@@ -19,6 +19,8 @@ import {
   exportThemeFile,
   getActiveUserThemeId,
   importUserTheme,
+  isPresetThemeId,
+  listPresetThemes,
   listUserThemes,
   removeUserTheme,
   resolvedUserTheme,
@@ -117,6 +119,21 @@ export function ThemeFilesGroup() {
   const fileInput = useRef<HTMLInputElement>(null);
   const resolved = resolvedUserTheme();
   const appearance = activeUserThemeAppearance();
+  const presets = listPresetThemes();
+  const canRemoveActive = Boolean(active && !isPresetThemeId(active));
+  const themeOptions = [
+    { value: BUILTIN, label: t('Built-in') },
+    ...presets.map((entry, index) => ({
+      value: entry.id,
+      label: entry.name,
+      ...(index === 0 ? { separatorBefore: true } : {}),
+    })),
+    ...themes.map((entry, index) => ({
+      value: entry.id,
+      label: entry.name,
+      ...(index === 0 ? { separatorBefore: true } : {}),
+    })),
+  ];
 
   const importFile = async (file: File) => {
     let text: string;
@@ -142,23 +159,17 @@ export function ThemeFilesGroup() {
       <SelectRow
         title={t('Color theme')}
         value={active ?? BUILTIN}
-        options={[
-          { value: BUILTIN, label: t('Built-in') },
-          ...themes.map((entry) => ({ value: entry.id, label: entry.name })),
-        ]}
+        options={themeOptions}
         onChange={(value) => {
           setError('');
           setActiveUserTheme(value === BUILTIN ? null : value);
         }}
       />
-      <SkinRow
-        title={t('Theme files')}
-        description={t('Export the current or built-in theme to edit.')}
-      >
+      <SkinRow title={t('Theme files')} description={t('Export the current or built-in theme to edit.')}>
         <div className="appearance-actions">
           <ActionButton onClick={() => fileInput.current?.click()}>{t('Import theme file')}</ActionButton>
           <ActionButton onClick={exportFile}>{t('Export theme file')}</ActionButton>
-          {active && (
+          {canRemoveActive && active && (
             <ActionButton danger onClick={() => removeUserTheme(active)}>
               {t('Remove theme')}
             </ActionButton>
@@ -296,10 +307,7 @@ export function FontsGroup() {
   const uiPercent = Math.round(fonts.uiScale * 100);
   const codePx = `${fonts.codeSize}px`;
   return (
-    <Group
-      title={t('Fonts')}
-      description={t('Choose an installed font; missing characters use built-in.')}
-    >
+    <Group title={t('Fonts')} description={t('Choose an installed font; missing characters use built-in.')}>
       <SkinRow title={t('UI font')}>
         <FontField label={t('UI font')} value={fonts.ui} fonts={installed} onCommit={(ui) => setFontSettings({ ui })} />
       </SkinRow>
@@ -311,10 +319,7 @@ export function FontsGroup() {
           onCommit={(mono) => setFontSettings({ mono })}
         />
       </SkinRow>
-      <SkinRow
-        title={t('UI size')}
-        description={t('Scales app text (Ctrl/⌘ +, −, 0 to reset).')}
-      >
+      <SkinRow title={t('UI size')} description={t('Scales app text (Ctrl/⌘ +, −, 0 to reset).')}>
         <div className="skin-slider">
           <input
             type="range"
@@ -344,10 +349,7 @@ export function FontsGroup() {
           <output className="skin-slider-value">{codePx}</output>
         </div>
       </SkinRow>
-      <SkinRow
-        title={t('Code ligatures')}
-        description={t('Combines symbols like => and != in supported fonts.')}
-      >
+      <SkinRow title={t('Code ligatures')} description={t('Combines symbols like => and != in supported fonts.')}>
         <CompactSwitch
           label={t('Code ligatures')}
           checked={fonts.ligatures}

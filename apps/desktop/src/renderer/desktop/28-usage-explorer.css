@@ -582,6 +582,43 @@ html[data-easyhub-mobile-tabs] .stats-custom-range > button {
   justify-content: space-between;
   gap: 8px;
 }
+/* Local cost breakdown (by conversation / by agent) & responsive narrow tables. */
+.stats-local-breakdown {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.stats-local-breakdown-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.stats-local-breakdown-head h4 {
+  margin: 0;
+  color: var(--mx-text);
+  font-size: var(--mx-font-ui);
+  font-weight: var(--mx-weight-semibold);
+}
+.stats-breakdown-name {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-width: 680px) {
+  .stats-table .stats-optional,
+  .stats-table .stats-breakdown,
+  .stats-table .stats-share-col,
+  .stats-table .stats-share-cell {
+    display: none;
+  }
+  .stats-breakdown-name {
+    max-width: 140px;
+  }
+}
+
 .stats-mix header {
   min-height: 1lh;
 }

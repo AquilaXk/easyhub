@@ -50,3 +50,28 @@ test('a focused window neither flashes nor asks', () => {
   assert.deepEqual(a.flashes, []);
   assert.deepEqual(a.asked, []);
 });
+
+test('commandBusy finish triggers attention, switching sessions does not falsely flash, and dock bounce cancels on focus', () => {
+  const flashes = [];
+  const cancelledBounces = [];
+  const instance = createTurnAttention({
+    isFocused: () => false,
+    flashFrame: (flag) => flashes.push(flag),
+    bounceDock: () => 42,
+    cancelBounce: (id) => cancelledBounces.push(id),
+    allows: () => true,
+  });
+
+  // Switching from busy s1 to idle s2 must NOT trigger a false turn-finished flash for s2.
+  instance.onSnapshot({ sessionId: 's1', busy: true });
+  instance.onSnapshot({ sessionId: 's2', busy: false });
+  assert.deepEqual(flashes, []);
+
+  // Finishing commandBusy in the same session flashes and records bounce ID, cleared on focus.
+  instance.onSnapshot({ sessionId: 's2', commandBusy: true });
+  instance.onSnapshot({ sessionId: 's2', commandBusy: false });
+  assert.deepEqual(flashes, [true]);
+  instance.onFocus();
+  assert.deepEqual(flashes, [true, false]);
+  assert.deepEqual(cancelledBounces, [42]);
+});

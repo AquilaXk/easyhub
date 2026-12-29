@@ -431,10 +431,19 @@ test('Ctrl+[ / ] walks history in the app and the composer but stays with the br
 
 test('mouse buttons 3/4 walk back/forward, including over the code editor, except over the browser page and terminal', async (t) => {
   const { host, composer, surfaces, calls } = await mountHistorySurfaces(t);
-  const click = async (target, button) => {
-    const event = new window.MouseEvent('mouseup', { button, bubbles: true, cancelable: true });
-    await act(async () => target.dispatchEvent(event));
-    return event.defaultPrevented;
+  const origHasFocus = document.hasFocus;
+  document.hasFocus = () => true;
+  t.after(() => {
+    document.hasFocus = origHasFocus;
+  });
+  const click = async (target, button, coords = { clientX: 100, clientY: 100 }) => {
+    const down = new window.MouseEvent('mousedown', { button, bubbles: true, cancelable: true, ...coords });
+    const up = new window.MouseEvent('mouseup', { button, bubbles: true, cancelable: true, ...coords });
+    await act(async () => {
+      target.dispatchEvent(down);
+      target.dispatchEvent(up);
+    });
+    return up.defaultPrevented;
   };
   assert.equal(await click(host, 3), true);
   assert.equal(await click(composer, 4), true);
@@ -452,6 +461,94 @@ test('mouse buttons 3/4 walk back/forward, including over the code editor, excep
     assert.equal(await click(target, 4), false, name);
   }
   assert.deepEqual(calls, []);
+});
+
+test('mouse buttons 3/4 are ignored when unfocused, outside window bounds, or without an in-window mousedown', async (t) => {
+  const { host, calls } = await mountHistorySurfaces(t);
+  const origHasFocus = document.hasFocus;
+  let focused = false;
+  document.hasFocus = () => focused;
+  t.after(() => {
+    document.hasFocus = origHasFocus;
+  });
+
+  // Unfocused window: ignored.
+  await act(async () => {
+    host.dispatchEvent(
+      new window.MouseEvent('mousedown', { button: 3, bubbles: true, cancelable: true, clientX: 50, clientY: 50 })
+    );
+    host.dispatchEvent(
+      new window.MouseEvent('mouseup', { button: 3, bubbles: true, cancelable: true, clientX: 50, clientY: 50 })
+    );
+  });
+  assert.deepEqual(calls, []);
+
+  // Focused, but mouseup without mousedown inside the window: ignored.
+  focused = true;
+  await act(async () => {
+    host.dispatchEvent(
+      new window.MouseEvent('mouseup', { button: 3, bubbles: true, cancelable: true, clientX: 50, clientY: 50 })
+    );
+  });
+  assert.deepEqual(calls, []);
+
+  // Focused, but pointer outside window bounds: ignored.
+  for (const bad of [
+    { clientX: -10, clientY: 50 },
+    { clientX: window.innerWidth + 10, clientY: 50 },
+    { clientX: 50, clientY: -5 },
+    { clientX: 50, clientY: window.innerHeight + 5 },
+  ]) {
+    await act(async () => {
+      host.dispatchEvent(
+        new window.MouseEvent('mousedown', { button: 4, bubbles: true, cancelable: true, clientX: 50, clientY: 50 })
+      );
+      host.dispatchEvent(new window.MouseEvent('mouseup', { button: 4, bubbles: true, cancelable: true, ...bad }));
+    });
+  }
+  assert.deepEqual(calls, []);
+
+  // Focused, mousedown inside then blur before mouseup: ignored.
+  await act(async () => {
+    host.dispatchEvent(
+      new window.MouseEvent('mousedown', { button: 3, bubbles: true, cancelable: true, clientX: 50, clientY: 50 })
+    );
+    window.dispatchEvent(new window.Event('blur'));
+    host.dispatchEvent(
+      new window.MouseEvent('mouseup', { button: 3, bubbles: true, cancelable: true, clientX: 50, clientY: 50 })
+    );
+  });
+  assert.deepEqual(calls, []);
+});
+
+test('Ctrl+W and Ctrl+Q close active tab by default and are guarded in single-tab mode', async (t) => {
+  const plain = document.createElement('div');
+  await mountKeymap(t, {}, [plain]);
+  let closes = 0;
+  const onClose = () => {
+    closes += 1;
+  };
+  window.addEventListener('easyhub:close-active-tab', onClose);
+  t.after(() => {
+    window.removeEventListener('easyhub:close-active-tab', onClose);
+    window.localStorage.removeItem('easyhub.desktop.single-tab.v1');
+  });
+
+  const press = async (key) => {
+    const event = new window.KeyboardEvent('keydown', { key, ctrlKey: true, bubbles: true, cancelable: true });
+    await act(async () => plain.dispatchEvent(event));
+    return event.defaultPrevented;
+  };
+
+  window.localStorage.removeItem('easyhub.desktop.single-tab.v1');
+  assert.equal(await press('w'), true);
+  assert.equal(await press('q'), true);
+  assert.equal(closes, 2, 'default multi-tab mode dispatches close-active-tab');
+
+  window.localStorage.setItem('easyhub.desktop.single-tab.v1', 'true');
+  assert.equal(await press('w'), true, 'Ctrl+W is guarded in single-tab mode');
+  assert.equal(await press('q'), true, 'Ctrl+Q is guarded in single-tab mode');
+  assert.equal(closes, 2, 'single-tab mode does not close the active tab');
 });
 
 test('Ctrl+Alt+N starts a task without a project; Ctrl+N is unchanged; AltGr is not claimed', async (t) => {

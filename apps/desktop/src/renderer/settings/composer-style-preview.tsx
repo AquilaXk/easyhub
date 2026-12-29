@@ -9,10 +9,39 @@ import {
   type ComposerStyle,
 } from '../composer-style-preference';
 import { t } from '../i18n';
-import { Group } from './capability-controls';
+import { ActionButton, Group } from './capability-controls';
 import type { PanelContext } from './capability-data';
+import {
+  COMPOSER_LAYOUT_CHIPS,
+  getComposerLayoutPreferences,
+  moveComposerLayoutChip,
+  resetComposerLayoutSurface,
+  subscribeComposerLayout,
+  toggleComposerLayoutChip,
+  type ComposerLayoutChipId,
+  type ComposerLayoutSurface,
+} from './composer-layout-store';
 import { Segmented } from './skin-panel';
 import './composer-style-preview.css';
+
+const CHIP_LABELS: Record<ComposerLayoutChipId, string> = {
+  usage: 'Usage',
+  context: 'Context',
+  time: 'Time',
+  project: 'Project',
+  'other-conversations': 'Other conversations',
+  pr: 'PR',
+  outputs: 'Outputs',
+  schedules: 'Schedules',
+  studio: 'Studio',
+};
+
+const SURFACE_OPTIONS: ReadonlyArray<{ value: ComposerLayoutSurface; label: string }> = [
+  { value: 'pc-new', label: 'PC · New task' },
+  { value: 'pc-chat', label: 'PC · Chat' },
+  { value: 'phone-new', label: 'Phone · New task' },
+  { value: 'phone-chat', label: 'Phone · Chat' },
+];
 
 // Sample figures: the preview shows the layout, not this device's usage.
 const SAMPLE_USAGE = '27.4M · 87 tok/s · 98.1%';
@@ -115,7 +144,93 @@ function ComposerStylePreview({ style }: { style: ComposerStyle }) {
   );
 }
 
-/** The Composer group: the preview, then the style row. Saved on this device. */
+function ComposerLayoutChipsEditor({ pending }: { pending?: string }) {
+  const layout = useSyncExternalStore(
+    subscribeComposerLayout,
+    getComposerLayoutPreferences,
+    getComposerLayoutPreferences
+  );
+  const [surface, setSurface] = useState<ComposerLayoutSurface>('pc-chat');
+  const activeChips = layout[surface];
+  const disabled = Boolean(pending);
+
+  return (
+    <div className="composer-layout-editor" data-composer-layout-surface={surface}>
+      <div className="easyhub-settings__row">
+        <div className="easyhub-settings__copy">
+          <span className="easyhub-settings__row-title">{t('Composer chips')}</span>
+          <span className="easyhub-settings__row-desc">
+            {t('Customize visible chips separately for PC, phone, New task, and active chat.')}
+          </span>
+        </div>
+        <div className="settings-row-control">
+          <ActionButton disabled={disabled} onClick={() => resetComposerLayoutSurface(surface)}>
+            {t('Reset')}
+          </ActionButton>
+        </div>
+      </div>
+      <div className="composer-layout-surfaces" role="tablist" aria-label={t('Composer layout context')}>
+        {SURFACE_OPTIONS.map((option) => (
+          <button
+            key={option.value}
+            type="button"
+            role="tab"
+            aria-selected={surface === option.value}
+            className={surface === option.value ? 'active' : undefined}
+            onClick={() => setSurface(option.value)}
+          >
+            {t(option.label)}
+          </button>
+        ))}
+      </div>
+      <section className="composer-layout-preview" aria-label={t('Active composer chips preview')}>
+        {activeChips.length > 0 ? (
+          activeChips.map((chip, index) => (
+            <span key={chip} className="composer-layout-preview-chip" data-chip={chip}>
+              <span>{t(CHIP_LABELS[chip])}</span>
+              <button
+                type="button"
+                disabled={disabled || index === 0}
+                aria-label={t('Move {{chip}} left', { chip: t(CHIP_LABELS[chip]) })}
+                onClick={() => moveComposerLayoutChip(surface, chip, -1)}
+              >
+                ←
+              </button>
+              <button
+                type="button"
+                disabled={disabled || index === activeChips.length - 1}
+                aria-label={t('Move {{chip}} right', { chip: t(CHIP_LABELS[chip]) })}
+                onClick={() => moveComposerLayoutChip(surface, chip, 1)}
+              >
+                →
+              </button>
+            </span>
+          ))
+        ) : (
+          <span className="composer-layout-preview-empty">{t('No chips selected')}</span>
+        )}
+      </section>
+      <div className="composer-layout-chip-toggles">
+        {COMPOSER_LAYOUT_CHIPS.map((chip) => {
+          const checked = activeChips.includes(chip);
+          return (
+            <label key={chip} className="composer-layout-chip-toggle">
+              <input
+                type="checkbox"
+                checked={checked}
+                disabled={disabled}
+                onChange={() => toggleComposerLayoutChip(surface, chip)}
+              />
+              <span>{t(CHIP_LABELS[chip])}</span>
+            </label>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+/** The Composer group: the preview, then the style row and chip layout editor. Saved on this device. */
 export function ComposerStyleGroup({ pending }: Pick<PanelContext, 'pending'>) {
   const style = useSyncExternalStore<ComposerStyle>(subscribeComposerStyle, getComposerStyle, () => 'detail');
   const [hover, setHover] = useState<ComposerStyle | null>(null);
@@ -125,9 +240,7 @@ export function ComposerStyleGroup({ pending }: Pick<PanelContext, 'pending'>) {
       <div className="easyhub-settings__row">
         <div className="easyhub-settings__copy">
           <span className="easyhub-settings__row-title">{t('Composer style')}</span>
-          <span className="easyhub-settings__row-desc">
-            {t('Choose how many controls appear in the composer.')}
-          </span>
+          <span className="easyhub-settings__row-desc">{t('Choose how many controls appear in the composer.')}</span>
         </div>
         <div className="settings-row-control">
           <Segmented<ComposerStyle>
@@ -144,6 +257,7 @@ export function ComposerStyleGroup({ pending }: Pick<PanelContext, 'pending'>) {
           />
         </div>
       </div>
+      <ComposerLayoutChipsEditor pending={pending} />
     </Group>
   );
 }

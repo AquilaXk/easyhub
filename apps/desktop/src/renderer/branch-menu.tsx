@@ -39,6 +39,34 @@ export function clearBranchMenuCache(): void {
   clearBranchMenuReads();
 }
 
+function BranchWorktreeCheckbox({
+  intent,
+  disabled,
+  unavailable,
+  onToggle,
+}: {
+  intent: boolean;
+  disabled: boolean;
+  unavailable?: boolean;
+  onToggle(): void;
+}) {
+  const isDisabled = disabled || Boolean(unavailable);
+  return (
+    <div className="branch-menu-worktree-option">
+      <label className="branch-menu-worktree-check">
+        <input
+          type="checkbox"
+          checked={intent}
+          disabled={isDisabled}
+          data-worktree-checkbox="true"
+          onChange={onToggle}
+        />
+        <span>{t('New worktree')}</span>
+      </label>
+    </div>
+  );
+}
+
 /** The New Task chip's popup: search · branches, then "New branch" ·
  *  "New worktree" · "Clean up". */
 function BranchMenuPanel({
@@ -78,6 +106,14 @@ function BranchMenuPanel({
     >
       {sheet && <BranchSheetHead contents={contents} />}
       <BranchMenuContents {...contents} autoFocusSearch={!touchPrimaryPointer()} onCreateFromSearch={onCreateBranch} />
+      {!contents.worktreeBound && (
+        <BranchWorktreeCheckbox
+          intent={contents.intent}
+          disabled={contents.busy || Boolean(contents.locked)}
+          unavailable={contents.worktreeUnavailable}
+          onToggle={contents.onPickWorktree}
+        />
+      )}
       <BranchMenuFoot contents={contents} pruneAtEnd={!sheet} onCreate={onCreateBranch} />
     </div>
   );
@@ -142,6 +178,14 @@ export function BranchIslandPanel({
           onCreateFromSearch={worktreeActions ? undefined : onCreateBranch}
         />
       </div>
+      {!worktreeActions && !contents.worktreeBound && (
+        <BranchWorktreeCheckbox
+          intent={contents.intent}
+          disabled={contents.busy || Boolean(contents.locked)}
+          unavailable={contents.worktreeUnavailable}
+          onToggle={contents.onPickWorktree}
+        />
+      )}
       <BranchMenuFoot contents={contents} actions={worktreeActions} pruneAtEnd={!sheet} onCreate={onCreateBranch} />
     </section>
   );

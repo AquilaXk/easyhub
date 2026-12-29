@@ -44,6 +44,7 @@ import { disabledMentionedSkills, useComposerSkillHighlight, useSkillCatalog } f
 import { createSlashExecutor } from './composer-slash-executor';
 import { ATTACHMENT_ACCEPT, COMPOSER_PLACEHOLDERS } from './composer-support';
 import { AttachmentChips, composerPlaceholder, DictationOverlay } from './composer-surfaces';
+import { ComposerWaitingCommandCard, type WaitingCommandState } from './composer-waiting-command';
 import type { PendingPromptItem } from './conversation-prompt-items';
 import { useConversationReleaseHold } from './conversation-release';
 import { t } from './i18n';
@@ -67,7 +68,7 @@ import { useComposerDictation, withTranscript } from './use-composer-dictation';
 import { useComposerExternalDraft } from './use-composer-external-draft';
 import { useComposerFocus } from './use-composer-focus';
 import { useComposerHistory } from './use-composer-history';
-import { useComposerIme } from './use-composer-ime';
+import { isImeComposingEvent, useComposerIme } from './use-composer-ime';
 import { useComposerKeyboard } from './use-composer-keyboard';
 import { useComposerMessageSelector } from './use-composer-message-selector';
 import { useComposerNotice } from './use-composer-notice';
@@ -166,6 +167,13 @@ export type ComposerProps = {
    *  read-only under it; `/` and `$` are plain text, and `@` tags the room
    *  member who answers. */
   agentMode?: boolean;
+  /** Optional pre-send title for a New task draft before its first message. */
+  draftTitle?: string;
+  onDraftTitleChange?: (title: string) => void;
+  onDraftTitleSubmit?: (title: string) => void;
+  /** Active shell command waiting for interactive stdin input. */
+  waitingCommand?: WaitingCommandState | null;
+  onSendWaitingCommandInput?: (id: string, line: string) => unknown;
 };
 
 export const Composer = memo(function Composer(props: ComposerProps) {
@@ -217,9 +225,25 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     placeholderOverride,
     agentMode = false,
     bare = false,
+    draftTitle,
+    onDraftTitleChange,
+    onDraftTitleSubmit,
+    waitingCommand = null,
+    onSendWaitingCommandInput,
   } = props;
   // A page reloaded or relaunched while a prompt was half-typed opens with it.
   const [draft, setDraft] = useState(() => stashedComposerDraft(identityScope));
+  const [localDraftTitle, setLocalDraftTitle] = useState('');
+  const [dismissedWaitingId, setDismissedWaitingId] = useState('');
+  const [queuedAfterTask, setQueuedAfterTask] = useState<string | null>(null);
+  const effectiveDraftTitle = draftTitle ?? localDraftTitle;
+  const setEffectiveDraftTitle = useCallback(
+    (next: string) => {
+      if (onDraftTitleChange) onDraftTitleChange(next);
+      else setLocalDraftTitle(next);
+    },
+    [onDraftTitleChange]
+  );
   const [submitting, setSubmitting] = useState(false);
   const [submissionRecoveryVersion, setSubmissionRecoveryVersion] = useState(0);
   const submittingRef = useRef(false);
@@ -393,6 +417,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   const agentRoute = useAgentRoute(provider, model);
   const palettes = useComposerPalettes({
     draft,
+    identityScope,
     projectScope,
     paneActive,
     transitioning,
@@ -474,6 +499,14 @@ export const Composer = memo(function Composer(props: ComposerProps) {
       setDraggingFiles,
     });
     dictation.moveTo(identityScope, promoted);
+    setLocalDraftTitle('');
+    setQueuedAfterTask(null);
+    // Keep palette triggers active when the textarea retains DOM focus across a
+    // New task -> active session transition (so `/` and `@` open right away).
+    if (document.activeElement === textarea.current) {
+      setComposerFocused(true);
+      setCaretOffset(textarea.current?.selectionStart ?? 0);
+    }
   }, [identityScope, resetAttachments, clearNotice, palettes.reset, palettes.invalidateSearch, selector.reset]);
   useLayoutEffect(() => setRecoveryDrainScope(recoveryScope), [recoveryScope]);
   // A relay surface whose link is down (the connection line above says so) keeps the draft but sends nothing.
@@ -599,6 +632,26 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     }).catch(() => {});
   }, [agentMode, sessionId, provider, model, effort, effortAuto]);
 
+  const resolveFallbackModel = useCallback(() => {
+    if (!draftMode || (provider && model)) return;
+    const first = readCachedModelCatalog().models.find((entry) => !entry.savedHidden && entry.provider && entry.model);
+    if (!first) return;
+    onDraftModelSelection?.({
+      provider: first.provider,
+      model: first.model,
+      ...(first.defaultEffort ? { effort: first.defaultEffort } : {}),
+    });
+  }, [draftMode, model, onDraftModelSelection, provider]);
+
+  const handleDraftTitleSubmitted = useCallback(
+    (title: string) => {
+      onDraftTitleSubmit?.(title);
+      window.dispatchEvent(new window.CustomEvent('easyhub:draft-title-submit', { detail: { identityScope, title } }));
+      setEffectiveDraftTitle('');
+    },
+    [identityScope, onDraftTitleSubmit, setEffectiveDraftTitle]
+  );
+
   const {
     send: sendNow,
     stop,
@@ -639,6 +692,9 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     sessionId,
     plainText: agentMode,
     modelMissing: !(provider && model),
+    resolveFallbackModel,
+    draftTitle: effectiveDraftTitle,
+    onDraftTitleSubmitted: handleDraftTitleSubmitted,
   });
   useComposerSteerHandoff({
     held,
@@ -744,13 +800,16 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     const value = event.currentTarget.value;
     draftRef.current = value;
     setDraft(value);
+    if (!composerFocused && document.activeElement === event.currentTarget) setComposerFocused(true);
     escapeClearAtRef.current = 0;
     clearNotice();
-    setCaretOffset(event.currentTarget.selectionStart);
-    if (slash.dismissed) slash.setDismissed('');
-    if (mention.dismissed) mention.setDismissed('');
-    if (skillMention.dismissed) skillMention.setDismissed('');
-    history.navigation.current = { index: -1, seed: '' };
+    if (!composingRef.current) {
+      setCaretOffset(event.currentTarget.selectionStart);
+      if (slash.dismissed) slash.setDismissed('');
+      if (mention.dismissed) mention.setDismissed('');
+      if (skillMention.dismissed) skillMention.setDismissed('');
+      history.navigation.current = { index: -1, seed: '' };
+    }
   };
   const onTextareaBlur = () => {
     composingRef.current = false;
@@ -758,7 +817,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     setComposerFocused(false);
   };
   const onTextareaKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    const composing = composingRef.current || event.nativeEvent.isComposing || event.keyCode === 229;
+    const composing = isImeComposingEvent(event.nativeEvent, composingRef);
     const removeSkill = shouldRemoveSelectedSkill({
       selected: skillSelection.name,
       key: event.key,
@@ -815,10 +874,60 @@ export const Composer = memo(function Composer(props: ComposerProps) {
     onRoutePreferenceApplied,
     sessionChoices,
   };
+  const handleInsertNow = useCallback(() => {
+    void send('', 'form-submit');
+  }, [send]);
+
+  const handleRunAfterTask = useCallback(() => {
+    const text = (textarea.current?.value ?? draftRef.current).trim();
+    if (!text) return;
+    setQueuedAfterTask(text);
+    draftRef.current = '';
+    setDraft('');
+    showComposerNotice(t('Queued to run after this task'), 'info');
+  }, [showComposerNotice]);
+
+  useEffect(() => {
+    if (turnBusy || !queuedAfterTask) return;
+    const next = queuedAfterTask;
+    setQueuedAfterTask(null);
+    void send('', 'form-submit', {
+      draft: next,
+      settle: () => {},
+      cancelled: () => false,
+    });
+  }, [turnBusy, queuedAfterTask, send]);
+
+  const activeWaitingCommand = waitingCommand && waitingCommand.id !== dismissedWaitingId ? waitingCommand : null;
+
+  const handleSendWaitingInput = useCallback(
+    async (id: string, line: string) => {
+      if (onSendWaitingCommandInput) {
+        await onSendWaitingCommandInput(id, line);
+        return;
+      }
+      await invokeResult(() =>
+        window.easyhubDesktop?.invokeCapability?.({
+          capability: 'sendShellInput' as never,
+          args: [id, `${line}\n`],
+          ...(sessionId ? { sessionId } : {}),
+        })
+      );
+    },
+    [invokeResult, onSendWaitingCommandInput, sessionId]
+  );
+
   return (
     <>
       <ComposerBanners draggingFiles={draggingFiles} transitioning={transitioning} dropTarget={dropTargetRef.current} />
       {btw.card && <BtwCard card={btw.card} onClose={btw.close} onRetry={btw.retry} onFollowUp={btw.followUp} />}
+      {activeWaitingCommand && (
+        <ComposerWaitingCommandCard
+          waiting={activeWaitingCommand}
+          onSendLine={handleSendWaitingInput}
+          onDismiss={setDismissedWaitingId}
+        />
+      )}
       {/* The phone's pickers line keeps its height after the first message,
           so the card below it never moves when the chat starts. */}
       {phone && !agentMode && <div className="composer-context-line">{contextBar}</div>}
@@ -880,6 +989,21 @@ export const Composer = memo(function Composer(props: ComposerProps) {
             onCancel={() => dictation.cancelDictation()}
           />
         )}
+        {draftMode && !agentMode && !hasConversation && (
+          <div className="composer-draft-title-row">
+            <input
+              type="text"
+              className="composer-draft-title-input"
+              data-draft-title-input=""
+              value={effectiveDraftTitle}
+              maxLength={120}
+              disabled={transitioning}
+              aria-label={t('Task title')}
+              placeholder={t('Name this task (optional)')}
+              onChange={(event) => setEffectiveDraftTitle(event.currentTarget.value)}
+            />
+          </div>
+        )}
         <ComposerInputRow
           askTargets={askTargets}
           tags={tags}
@@ -935,6 +1059,9 @@ export const Composer = memo(function Composer(props: ComposerProps) {
           stopOnly={stopOnly}
           voiceSend={voiceSend}
           sendable={sendable && !sendBlocked}
+          turnBusy={turnBusy}
+          onInsertNow={handleInsertNow}
+          onRunAfterTask={handleRunAfterTask}
           onStop={() => void stop()}
           sessionId={sessionId}
           onOpenSettings={onOpenSettings}

@@ -30,12 +30,7 @@ import {
 import type { RemoteControllerKeyRecord, RemoteControllerKeysOwed } from '../shared/remote-controller-key';
 import type { VisualizeHostEvent } from '../shared/visualize';
 import { AgentAwakeService } from './agent-awake';
-import {
-  adoptLoginShellEnvironment,
-  enableMainCompileCache,
-  initializePostLockBootstrap,
-  watchHiddenWindowQuitFile,
-} from './app/bootstrap-env';
+import { adoptLoginShellEnvironment, enableMainCompileCache, initializePostLockBootstrap } from './app/bootstrap-env';
 import {
   createEventLoopMonitor,
   createGpuCrashHandler,
@@ -104,9 +99,16 @@ import { BootReports } from './core-port/boot-progress';
 import { watchRecovery } from './core-port/failure-recovery';
 import { CorePortRelay } from './core-port/relay';
 import { watchCrashHandler } from './crash-handler-watch';
+import {
+  parseDeepLinkUrl,
+  parseLaunchArgs,
+  registerDeepLinkProtocolClient,
+  registerLinuxAppImageDesktopEntry,
+} from './deep-link';
 import type { DesktopDiagnostics } from './desktop-diagnostics';
 import { desktopIdentity } from './desktop-identity';
 import { createDesktopPet, type DesktopPet, type PetWindow } from './desktop-pet-window';
+import { DetachedWindowManager } from './detached-windows';
 import { displayExitCode } from './desktop-service-client';
 import { errorDiagnosticFields } from './diagnostic-error';
 import { createComputerSwitch } from './host/computer-scope';
@@ -114,6 +116,7 @@ import { HOST_CAPABILITIES } from './host/connection';
 import { readHostWindowDisplayPreferences } from './host-display-preferences';
 import { notifyHostListsChanged } from './host-lists-changed';
 import type { IdleReclaim } from './idle-reclaim';
+import { disposeSharedImageWorker } from './image-worker';
 import { LAUNCH_VERSION_FILE, recordLaunchVersion } from './launch-version';
 import { isUnsignedMacApp, primeMacCodeSignature } from './macos-code-signature';
 import type { MacNotificationPanelManager } from './macos-notification-panel';
@@ -153,6 +156,7 @@ import { adoptProfileIfBehind } from './protocol/profile-adopt';
 import { onProtocolAttached } from './protocol/screen-sessions-publish';
 import { createVisualizePublisher } from './protocol/visualize-publish';
 import type { WsEndpoint } from './protocol/ws-connector';
+import { type QuitFileWatcherHandle, watchQuitRequestFile } from './quit-file-watch';
 import { createDesktopQuitSequence, stopCoreForQuit } from './quit-sequence';
 import { watchHostListsFeed } from './remote-hosts';
 import { inlineBootScriptHash, withInlineBootScript } from './renderer-csp';
@@ -213,8 +217,19 @@ if (process.env.EASYHUB_DESKTOP_USER_DATA) {
 // probes must never register electron.exe under the installed sender identity.
 const desktopBrand = desktopIdentity(app.isPackaged ? 'installed' : 'development');
 const desktopUserData = app.getPath('userData');
-// With no window to close, a start check ends the app by creating this file in its profile.
-if (desktopWindowHeldHidden) watchHiddenWindowQuitFile(desktopUserData, noteQuitCause);
+// With no window to close, a start check ends the app by creating this file in its profile
+// (watched off the main thread via async fs.watch + async stat fallback).
+let quitFileWatcher: QuitFileWatcherHandle | null = null;
+if (desktopWindowHeldHidden) {
+  quitFileWatcher = watchQuitRequestFile({
+    directory: desktopUserData,
+    onQuitRequest: () => {
+      noteQuitCause('quit-request-file');
+      app.quit();
+    },
+  });
+}
+const initialLaunchArgs = parseLaunchArgs(process.argv);
 app.setName(desktopBrand.name);
 app.setPath('userData', desktopUserData);
 
@@ -1219,9 +1234,33 @@ const deferredServices = createDeferredServicesController({
 
 // Windows vanish the moment a quit begins; detach, daemon stop and the
 // PostgreSQL behind it finish in this still-running main process afterwards.
+const detachedWindows = new DetachedWindowManager({
+  screen,
+  getAllWindows: () => BrowserWindow.getAllWindows(),
+  createWindow: (spec, clampedBounds) =>
+    new BrowserWindow({
+      ...DESKTOP_WINDOW_OPTIONS,
+      ...initialTitleBarWindowOverrides(),
+      ...clampedBounds,
+      title: spec.title ?? `EasyHub — ${spec.kind}`,
+    }),
+  onError: (event, error) =>
+    diagnostics?.write(event, {
+      ...errorDiagnosticFields(error),
+    }),
+});
+
 const quitSequence = createDesktopQuitSequence({
   windows: () => BrowserWindow.getAllWindows(),
+  quitFileWatch: {
+    stop: () => {
+      quitFileWatcher?.stop();
+      quitFileWatcher = null;
+    },
+  },
   teardown: async () => {
+    detachedWindows.disposeAll();
+    disposeSharedImageWorker();
     for (const removeWindowIpc of windowIpcDisposers.values()) removeWindowIpc();
     windowIpcDisposers.clear();
     await disposeDesktopResources();
@@ -1448,11 +1487,27 @@ function createDesktopPetController(): DesktopPet {
 }
 
 if (holdsSingleInstanceLock) {
-  app.on('second-instance', () => {
+  if (initialLaunchArgs.deepLink) {
+    primaryActivation.activate(initialLaunchArgs.deepLink.sessionId);
+  }
+
+  app.on('open-url', (event, rawUrl) => {
+    event.preventDefault();
+    const target = parseDeepLinkUrl(rawUrl);
+    if (!target) return;
+    primaryActivation.activate(target.sessionId);
+  });
+
+  app.on('second-instance', (_event, argv) => {
     // During a quit's teardown this instance still holds the lock: the new
     // launch exits, and this one relaunches the app on its way out.
     if (quitSequence.secondInstance()) {
       diagnostics?.write('second-instance-during-quit-relaunch', {});
+      return;
+    }
+    const launched = parseLaunchArgs(argv);
+    if (launched.deepLink) {
+      primaryActivation.activate(launched.deepLink.sessionId);
       return;
     }
     activatePrimaryWindow();
@@ -1465,6 +1520,16 @@ if (holdsSingleInstanceLock) {
     .whenReady()
     .then(async () => {
       const appReadyAt = Date.now();
+      // Register easyhub:// deep links (with `--` argument isolation on Windows/dev) and Linux AppImage .desktop handler.
+      registerDeepLinkProtocolClient(app);
+      void registerLinuxAppImageDesktopEntry().then((result) => {
+        if (result.status === 'failed') {
+          diagnostics?.write('deep-link-linux-desktop-entry-failed', {
+            path: result.path,
+            error: result.error,
+          });
+        }
+      });
       // Separate shell registrations keep dev/test Electron shortcuts from
       // replacing the installed EasyHub name and icon.
       if (process.platform === 'win32') {
@@ -1627,6 +1692,8 @@ app.on('before-quit', (event) => {
   // the flag lets a window hidden to the tray close for real.
   quitApproved = true;
   // The handler outlives a quitting main process; its normal exit is not a loss.
+  quitFileWatcher?.stop();
+  quitFileWatcher = null;
   stopCrashHandlerWatch?.();
   stopCrashHandlerWatch = null;
   for (const reporter of userInputReporters) reporter.stop();

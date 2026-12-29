@@ -1,8 +1,11 @@
-import { useLayoutEffect, useState, type RefObject } from 'react';
+import { useLayoutEffect, useRef, useState, type RefObject } from 'react';
 
 /** Free width the one-line layout needs beyond its items before the card gives
  *  the line back; without it a width on the boundary would flip every resize. */
 export const CARD_RETURN_ROOM = 24;
+/** Maximum rapid layout flips allowed within OSCILLATION_WINDOW_MS before latching to card layout. */
+export const MAX_LAYOUT_TRANSITIONS = 4;
+export const OSCILLATION_WINDOW_MS = 250;
 // The route label's divider: 1px plus its 2px margins.
 const ROUTE_DIVIDER = 5;
 
@@ -11,6 +14,64 @@ const ROUTE_DIVIDER = 5;
  *  fit with CARD_RETURN_ROOM to spare. */
 export function wantsCard(required: number, available: number, card: boolean): boolean {
   return required + (card ? CARD_RETURN_ROOM : 0) > available;
+}
+
+export interface LayoutOscillationGuard {
+  /** Decides the next card-layout boolean while breaking infinite boundary-width oscillation. */
+  next(required: number, available: number, currentCard: boolean, now?: number): boolean;
+  /** True when the breaker latched into card mode to stop oscillation. */
+  isLatched(): boolean;
+  /** Clears transition history and any active oscillation latch. */
+  reset(): void;
+}
+
+/** Guards one-line/card transitions against infinite resize oscillation at boundary widths.
+ *  When rapid back-and-forth transitions hit MAX_LAYOUT_TRANSITIONS inside OSCILLATION_WINDOW_MS,
+ *  the guard latches to `card = true` until `available` grows meaningfully past the latched width. */
+export function createLayoutOscillationGuard({
+  maxTransitions = MAX_LAYOUT_TRANSITIONS,
+  windowMs = OSCILLATION_WINDOW_MS,
+  returnRoom = CARD_RETURN_ROOM,
+}: {
+  maxTransitions?: number;
+  windowMs?: number;
+  returnRoom?: number;
+} = {}): LayoutOscillationGuard {
+  let timestamps: number[] = [];
+  let latchedWidth: number | null = null;
+
+  return {
+    next(required, available, currentCard, now = performance.now()) {
+      if (!Number.isFinite(required) || !Number.isFinite(available) || available <= 0) {
+        return currentCard;
+      }
+      if (latchedWidth !== null) {
+        // Stay latched in card layout until the container genuinely grows beyond the hysteresis margin.
+        if (available > latchedWidth + returnRoom && !wantsCard(required, available, true)) {
+          latchedWidth = null;
+          timestamps = [];
+          return false;
+        }
+        return true;
+      }
+      const desired = wantsCard(required, available, currentCard);
+      if (desired === currentCard) return currentCard;
+      timestamps = timestamps.filter((at) => now - at <= windowMs);
+      timestamps.push(now);
+      if (timestamps.length >= maxTransitions) {
+        latchedWidth = available;
+        return true;
+      }
+      return desired;
+    },
+    isLatched() {
+      return latchedWidth !== null;
+    },
+    reset() {
+      timestamps = [];
+      latchedWidth = null;
+    },
+  };
 }
 
 const width = (element: Element | null | undefined) => element?.getBoundingClientRect().width ?? 0;
@@ -46,11 +107,18 @@ const LINE_PADDING = 16;
 
 /** Whether a PC composer's one-line layout cannot show every item in full, so
  *  the card (Composer.tsx) is the layout. Measured from the items' natural
- *  widths in either layout, so the answer does not depend on the layout shown. */
+ *  widths in either layout, with hysteresis and an oscillation breaker so a
+ *  boundary width can never loop infinitely. */
 export function useOneLineOverflow(form: RefObject<HTMLElement | null>, active: boolean, layoutKey?: unknown): boolean {
   const [overflow, setOverflow] = useState(false);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: overflow and layoutKey re-bind observers and re-measure synchronously on handoff/reveal
+  const guardRef = useRef<LayoutOscillationGuard | null>(null);
+  if (!guardRef.current) guardRef.current = createLayoutOscillationGuard();
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: layoutKey intentionally resets and re-measures on handoff/reveal; overflow is deliberately excluded to prevent synchronous tear-down/re-observe oscillation loops
   useLayoutEffect(() => {
+    const guard = guardRef.current;
+    if (!guard) return;
+    guard.reset();
     if (!active) {
       setOverflow(false);
       return undefined;
@@ -80,7 +148,8 @@ export function useOneLineOverflow(form: RefObject<HTMLElement | null>, active: 
         const style = window.getComputedStyle(line);
         available = line.clientWidth - Number.parseFloat(style.paddingLeft) - Number.parseFloat(style.paddingRight);
       }
-      setOverflow((card) => wantsCard(oneLineItemsWidth(element, line ?? element), available, card));
+      const required = oneLineItemsWidth(element, line ?? element);
+      setOverflow((card) => guard.next(required, available, card));
     };
     // The form exists in every layout and is as wide as the line, so a line
     // that comes or goes never orphans the resize observation.
@@ -119,6 +188,6 @@ export function useOneLineOverflow(form: RefObject<HTMLElement | null>, active: 
       siblings?.disconnect();
       document.fonts?.removeEventListener('loadingdone', measure);
     };
-  }, [form, active, overflow, layoutKey]);
+  }, [form, active, layoutKey]);
   return active && overflow;
 }

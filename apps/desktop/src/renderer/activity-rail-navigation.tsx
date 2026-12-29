@@ -1,5 +1,6 @@
-import { MoreHorizontal } from 'lucide-react';
+import { MoreHorizontal, RotateCcw } from 'lucide-react';
 import { useCallback, useRef, useState, type DragEvent } from 'react';
+import { DEFAULT_ACTIVITY_RAIL_PINS } from '../shared/activity-rail-pins';
 import { ScmContextMenu } from './ScmContextMenu';
 import { t } from './i18n';
 import { useActivityRailPins } from './use-activity-rail-pins';
@@ -80,10 +81,18 @@ export function ActivityRailNavigation({
   const { pins, savePins } = useActivityRailPins();
   const [point, setPoint] = useState<{ x: number; y: number } | null>(null);
   const { drop, railDropProps, pinDragProps } = usePinReorder(pins, savePins);
+  const [moreDropActive, setMoreDropActive] = useState(false);
   const moreRef = useRef<HTMLButtonElement>(null);
   const close = useCallback(() => setPoint(null), []);
   const togglePin = (id: WorkbenchSideViewId) => {
     savePins(pins.includes(id) ? pins.filter((pin) => pin !== id) : [...pins, id]);
+  };
+  const resetDefaultLayout = () => {
+    savePins([...DEFAULT_ACTIVITY_RAIL_PINS]);
+  };
+  const tuckUnderMore = (sourceId: string) => {
+    if (!sourceId || !pins.includes(sourceId)) return;
+    savePins(pins.filter((pin) => pin !== sourceId));
   };
   const descriptors = new Map(entries.map((entry) => [entry.id, entry]));
   const activeInMenu = activeId !== null && !pins.includes(activeId);
@@ -124,11 +133,28 @@ export function ActivityRailNavigation({
         ref={moreRef}
         className={point || activeInMenu ? 'active selected' : ''}
         data-activity-more
+        data-drop-tuck={moreDropActive ? 'true' : undefined}
         aria-label={t('More')}
         aria-haspopup="menu"
         aria-expanded={point !== null}
         aria-current={activeInMenu ? 'page' : undefined}
         data-tooltip={t('More')}
+        onDragOver={(event) => {
+          if (!Array.from(event.dataTransfer.types).includes(PIN_DRAG_MIME)) return;
+          event.preventDefault();
+          event.stopPropagation();
+          event.dataTransfer.dropEffect = 'move';
+          setMoreDropActive(true);
+        }}
+        onDragLeave={() => setMoreDropActive(false)}
+        onDrop={(event) => {
+          const source = event.dataTransfer.getData(PIN_DRAG_MIME);
+          setMoreDropActive(false);
+          if (!source) return;
+          event.preventDefault();
+          event.stopPropagation();
+          tuckUnderMore(source);
+        }}
         onClick={(event) => {
           const bounds = event.currentTarget.getBoundingClientRect();
           setPoint((current) => (current ? null : { x: bounds.right + 4, y: bounds.top }));
@@ -143,19 +169,28 @@ export function ActivityRailNavigation({
           point && {
             ...point,
             label: t('Sidebar'),
-            items: entries.map((entry) => {
-              const Icon = entry.icon;
-              return {
-                id: entry.id,
-                label: entry.tooltip || entry.label,
-                icon: <Icon size={16} aria-hidden="true" />,
-                active: entry.id === activeId,
-                pinned: pins.includes(entry.id),
-                onSelect: () => onSelect(entry.id),
-                onPrefetch: entry.onPrefetch,
-                onTogglePin: () => togglePin(entry.id),
-              };
-            }),
+            items: [
+              ...entries.map((entry) => {
+                const Icon = entry.icon;
+                return {
+                  id: entry.id,
+                  label: entry.tooltip || entry.label,
+                  icon: <Icon size={16} aria-hidden="true" />,
+                  active: entry.id === activeId,
+                  pinned: pins.includes(entry.id),
+                  onSelect: () => onSelect(entry.id),
+                  onPrefetch: entry.onPrefetch,
+                  onTogglePin: () => togglePin(entry.id),
+                };
+              }),
+              {
+                id: 'reset-default-layout',
+                label: t('Reset to default layout'),
+                icon: <RotateCcw size={16} aria-hidden="true" />,
+                separatorBefore: true,
+                onSelect: resetDefaultLayout,
+              },
+            ],
           }
         }
       />

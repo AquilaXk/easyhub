@@ -71,6 +71,8 @@ export interface DesktopQuitSequenceOptions {
    *  unbounded. */
   teardownTimeoutMs?: number;
   onTeardownTimeout?(): void | Promise<void>;
+  /** Optional off-main-thread quit-file watcher stopped cleanly when quit begins. */
+  quitFileWatch?: { stop(): void };
 }
 
 export interface DesktopQuitSequence {
@@ -91,6 +93,11 @@ export function createDesktopQuitSequence(options: DesktopQuitSequenceOptions): 
     },
     begin() {
       if (running) return running;
+      try {
+        options.quitFileWatch?.stop();
+      } catch (error) {
+        options.onError?.(error);
+      }
       for (const window of options.windows()) {
         try {
           if (!window.isDestroyed()) window.hide();

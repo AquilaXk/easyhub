@@ -618,7 +618,7 @@ export function moveMenuFocus(event: React.KeyboardEvent, panel: HTMLElement | n
   if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
   const stops = Array.from(
     panel?.querySelectorAll<HTMLElement>(
-      ':is(input, .branch-menu-item, .branch-menu-group-toggle, .branch-menu-foot button):not([aria-disabled="true"])'
+      ':is(input:not([type="checkbox"]), .branch-menu-item, .branch-menu-group-toggle, .branch-menu-foot button):not([aria-disabled="true"])'
     ) ?? []
   );
   const index = stops.indexOf(document.activeElement as HTMLElement);

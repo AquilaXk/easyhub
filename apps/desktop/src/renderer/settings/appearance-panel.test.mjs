@@ -62,12 +62,35 @@ test('importing a theme file applies it live and lists it in the picker; Built-i
   assert.ok(document.querySelector('.appearance-swatches [data-role="background"]'));
   await act(async () => document.querySelector('[aria-label="Color theme"]').click());
   const options = [...document.querySelectorAll('[role="option"]')].map((option) => option.textContent.trim());
-  assert.deepEqual(options, ['Built-in', 'Harbor']);
+  assert.equal(options[0], 'Built-in');
+  assert.ok(options.includes('Catppuccin Mocha'), 'built-in presets are listed');
+  assert.ok(options.includes('Tokyo Night'), 'built-in presets are listed');
+  assert.equal(options.at(-1), 'Harbor', 'imported theme is listed');
   const builtin = [...document.querySelectorAll('[role="option"]')].find((o) => o.textContent.trim() === 'Built-in');
   await act(async () => builtin.click());
   assert.equal(html.dataset.easyhubUserTheme, undefined);
   assert.equal(theme.getActiveUserThemeId(), null);
   assert.equal(theme.listUserThemes().length, 1, 'the import stays available');
+  await act(async () => root.render(null));
+});
+
+test('built-in preset themes can be selected and exported, but cannot be removed', async (t) => {
+  const { document, root, saved, theme, button } = await mountPanel(t);
+  await act(async () => document.querySelector('[aria-label="Color theme"]').click());
+  const dracula = [...document.querySelectorAll('[role="option"]')].find((o) => o.textContent.trim() === 'Dracula');
+  assert.ok(dracula);
+  await act(async () => dracula.click());
+  assert.equal(theme.getActiveUserThemeId(), 'preset:dracula');
+  assert.equal(document.documentElement.dataset.easyhubUserTheme, 'preset:dracula');
+  assert.match(document.getElementById('easyhub-user-theme').textContent, /--mx-reply-bold:/);
+  assert.equal(button('Remove theme'), undefined, 'built-in preset cannot be removed');
+  theme.removeUserTheme('preset:dracula');
+  assert.equal(theme.getActiveUserThemeId(), 'preset:dracula', 'removeUserTheme ignores built-in presets');
+  await act(async () => button('Export theme file').click());
+  assert.equal(saved[0].name, 'dracula.easyhub-theme.json');
+  const exported = JSON.parse(decodeURIComponent(saved[0].source.slice(saved[0].source.indexOf(',') + 1)));
+  assert.equal(exported.name, 'Dracula');
+  assert.ok(exported.roles['reply-bold']);
   await act(async () => root.render(null));
 });
 

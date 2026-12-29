@@ -44,6 +44,15 @@ export class AgentAwakeService {
     private readonly now: () => number = Date.now
   ) {}
 
+  get active(): boolean {
+    if (this.blockerId === null) return false;
+    try {
+      return this.blocker.isStarted(this.blockerId);
+    } catch {
+      return false;
+    }
+  }
+
   setEnabled(enabled: boolean): void {
     if (this.enabled === enabled) return;
     this.enabled = enabled;

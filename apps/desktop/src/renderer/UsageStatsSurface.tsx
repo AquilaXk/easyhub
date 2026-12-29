@@ -308,6 +308,80 @@ function ProviderRows({
   );
 }
 
+function LocalBreakdownSection({ conversations, agents }: { conversations: readonly Row[]; agents: readonly Row[] }) {
+  const [tab, setTab] = useState<'conversations' | 'agents'>(conversations.length > 0 ? 'conversations' : 'agents');
+  if (conversations.length === 0 && agents.length === 0) return null;
+  const activeRows = tab === 'conversations' ? conversations : agents;
+  return (
+    <section className="stats-local-breakdown" data-local-usage-breakdown>
+      <header className="stats-local-breakdown-head">
+        <h4>{t('Local breakdown')}</h4>
+        <div className="stats-grains" role="tablist" aria-label={t('Breakdown view')}>
+          <button
+            type="button"
+            role="tab"
+            className="stats-range"
+            aria-selected={tab === 'conversations'}
+            onClick={() => setTab('conversations')}
+          >
+            {t('By conversation')}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className="stats-range"
+            aria-selected={tab === 'agents'}
+            onClick={() => setTab('agents')}
+          >
+            {t('By agent')}
+          </button>
+        </div>
+      </header>
+      <div className="usage-table-shell">
+        <table className="usage-table stats-table stats-breakdown-table" aria-label={t('Local cost breakdown')}>
+          <thead>
+            <tr>
+              <th scope="col">{tab === 'conversations' ? t('Conversation') : t('Agent')}</th>
+              <th scope="col">{t('Requests')}</th>
+              <th scope="col" className="stats-total-cell">
+                {t('Tokens')}
+              </th>
+              <th scope="col" className="stats-cost-cell">
+                {t('API value')}
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {activeRows.length === 0 ? (
+              <tr>
+                <td colSpan={4} className="usage-empty">
+                  {t('No local entries for this period.')}
+                </td>
+              </tr>
+            ) : (
+              activeRows.slice(0, 25).map((entry, index) => {
+                const label = String(
+                  entry.title || entry.name || entry.agent || entry.sessionId || entry.id || `#${index + 1}`
+                );
+                return (
+                  <tr key={String(entry.id || entry.sessionId || entry.agent || index)}>
+                    <td className="stats-breakdown-name" title={label}>
+                      {label}
+                    </td>
+                    <td>{statsCount(entry.turns)}</td>
+                    <td className="stats-total-cell">{statsTokens(entry.tokens)}</td>
+                    <td className="stats-cost-cell">{statsMoney(entry)}</td>
+                  </tr>
+                );
+              })
+            )}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}
+
 export function UsageStatsBody({
   data,
   request,
@@ -345,6 +419,8 @@ export function UsageStatsBody({
   const daily = rows(stats.daily);
   const hourly = rows(stats.hourly);
   const providerRows = rows(stats.providers);
+  const conversationRows = rows(stats.conversations ?? stats.sessions);
+  const agentRows = rows(stats.agents);
   const providers = [...providerRows].sort((a, b) => statsNumber(b[sort]) - statsNumber(a[sort]));
   // Traffic determines band order. Provider identity owns its fixed colour.
   const providerOrder = [...providerRows]
@@ -402,15 +478,15 @@ export function UsageStatsBody({
       />
       <div className="stats-cards">
         <StatCard
-          label={t('Est. value')}
+          label={t('API value')}
           value={moneyFor(subscriptionRows)}
-          detail={t('OAuth values use list prices. API costs may be estimates; neither is an invoice.')}
+          detail={t('Estimated list-price API value for subscription usage. Local calculation only; not an invoice.')}
           loading={loading}
         />
         <StatCard
           label={t('API cost')}
           value={moneyFor(apiRows)}
-          detail={t('OAuth values use list prices. API costs may be estimates; neither is an invoice.')}
+          detail={t('Estimated direct API spend for this period. Local calculation only; not an invoice.')}
           loading={loading}
         />
         <StatCard label={t('Tokens')} value={statsTokens(tokens, incomplete)} detail={tokenInfo} loading={loading} />
@@ -461,7 +537,13 @@ export function UsageStatsBody({
                 onSort={setSort}
                 className="stats-total-cell"
               />
-              <SortHeader label={t('Cost')} column="costUsd" sort={sort} onSort={setSort} className="stats-cost-cell" />
+              <SortHeader
+                label={t('API value')}
+                column="costUsd"
+                sort={sort}
+                onSort={setSort}
+                className="stats-cost-cell"
+              />
             </tr>
           </thead>
           {providers.map((provider) => {
@@ -502,6 +584,7 @@ export function UsageStatsBody({
           )}
         </table>
       </div>
+      <LocalBreakdownSection conversations={conversationRows} agents={agentRows} />
     </div>
   );
 }

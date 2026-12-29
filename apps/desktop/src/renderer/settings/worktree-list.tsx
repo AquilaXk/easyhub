@@ -194,6 +194,7 @@ export function WorktreeList({ active = true }: { active?: boolean }) {
   const { settings, rows, readError, reading, shownEpoch, readEpoch, action, refresh } = useWorktreeRows(active);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
+  const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set());
 
   /** The action's receipt and the read error are independent. */
   const run = async (work: (signal: AbortSignal) => Promise<string | null>) => {
@@ -253,6 +254,54 @@ export function WorktreeList({ active = true }: { active?: boolean }) {
       return deletedWorktreeMessage(deleted, name);
     });
 
+  const removableRows = (rows ?? []).filter((row) => !row.ownerLive);
+  const selectedRemovable = removableRows.filter((row) => selectedIds.has(row.id));
+  const toggleSelected = (id: string) =>
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  const toggleSelectAll = () => {
+    if (selectedRemovable.length === removableRows.length && removableRows.length > 0) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(removableRows.map((row) => row.id)));
+    }
+  };
+  const bulkDelete = () => {
+    if (selectedRemovable.length === 0) return;
+    return run(async (signal) => {
+      const count = selectedRemovable.length;
+      const confirmed = await confirmAction(
+        t('Delete {{count}} selected worktrees?\nTheir folders are permanently deleted.', { count }),
+        { danger: true, confirmLabel: t('Delete selected'), key: 'worktree-bulk-delete', signal }
+      );
+      if (!confirmed || signal.aborted) return null;
+      let deletedCount = 0;
+      const failures: string[] = [];
+      for (const row of selectedRemovable) {
+        if (signal.aborted) break;
+        try {
+          await invokeWorktree<DeletedWorktree>('deleteWorktree', [{ entryId: row.id }]);
+          deletedCount += 1;
+        } catch (reason) {
+          failures.push(`${row.branch || row.id}: ${worktreeFailureText(worktreeFailure(reason))}`);
+        }
+      }
+      setSelectedIds(new Set());
+      if (failures.length === 0) {
+        return t('Deleted {{count}} worktrees.', { count: deletedCount });
+      }
+      return t('Deleted {{deleted}} of {{total}} worktrees. Failed: {{errors}}', {
+        deleted: deletedCount,
+        total: count,
+        errors: failures.join('; '),
+      });
+    });
+  };
+
   const projects = [...new Set((rows ?? []).map((row) => row.projectPath))];
   const destructiveDisabled = !active || busy || shownEpoch !== readEpoch.current;
   const title =
@@ -273,6 +322,11 @@ export function WorktreeList({ active = true }: { active?: boolean }) {
             >
               <RefreshCw size={14} aria-hidden="true" />
             </ExtensionAction>
+            {selectedRemovable.length > 0 && (
+              <ActionButton danger disabled={destructiveDisabled} onClick={() => void bulkDelete()}>
+                {t('Delete selected ({{count}})', { count: selectedRemovable.length })}
+              </ActionButton>
+            )}
             <ActionButton disabled={destructiveDisabled} onClick={() => void prune()}>
               {t('Clean up now')}
             </ActionButton>
@@ -294,6 +348,15 @@ export function WorktreeList({ active = true }: { active?: boolean }) {
           <table className="worktree-table" aria-label={title}>
             <thead>
               <tr>
+                <th className="worktree-select-col">
+                  <input
+                    type="checkbox"
+                    checked={removableRows.length > 0 && selectedRemovable.length === removableRows.length}
+                    disabled={destructiveDisabled || removableRows.length === 0}
+                    aria-label={t('Select all removable worktrees')}
+                    onChange={toggleSelectAll}
+                  />
+                </th>
                 <th>{t('Branch')}</th>
                 <th>{t('Session')}</th>
                 <th>{t('State')}</th>
@@ -305,7 +368,7 @@ export function WorktreeList({ active = true }: { active?: boolean }) {
               <tbody key={project}>
                 {projects.length > 1 && (
                   <tr className="worktree-table-project">
-                    <th colSpan={5} scope="rowgroup" title={project}>
+                    <th colSpan={6} scope="rowgroup" title={project}>
                       {projectName(project)}
                     </th>
                   </tr>
@@ -317,8 +380,10 @@ export function WorktreeList({ active = true }: { active?: boolean }) {
                       key={row.id}
                       row={row}
                       settings={settings}
+                      selected={selectedIds.has(row.id)}
                       busy={busy || reading || readError !== null}
                       deleteDisabled={destructiveDisabled}
+                      onToggleSelect={() => toggleSelected(row.id)}
                       onDelete={() => void remove(row)}
                     />
                   ))}
@@ -334,14 +399,18 @@ export function WorktreeList({ active = true }: { active?: boolean }) {
 function WorktreeRow({
   row,
   settings,
+  selected,
   busy,
   deleteDisabled,
+  onToggleSelect,
   onDelete,
 }: {
   row: DesktopManagedWorktreeRow;
   settings: DesktopWorktreeSettings | null;
+  selected: boolean;
   busy: boolean;
   deleteDisabled: boolean;
+  onToggleSelect(): void;
   onDelete(): void;
 }) {
   const state = worktreeRowState(row, settings);
@@ -352,6 +421,15 @@ function WorktreeRow({
   const owner = row.retained ? row.ownerSessionId : null;
   return (
     <tr>
+      <td className="worktree-select-col">
+        <input
+          type="checkbox"
+          checked={selected}
+          disabled={deleteDisabled || row.ownerLive}
+          aria-label={t('Select worktree {{branch}}', { branch: row.branch || row.id })}
+          onChange={onToggleSelect}
+        />
+      </td>
       <td className="worktree-branch" title={row.path}>
         {row.branch || row.id}
       </td>

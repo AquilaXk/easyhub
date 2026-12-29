@@ -89,6 +89,11 @@ export function nativeMica(
   };
 }
 
+/** Returns true when native Mica bindings are loaded and usable. */
+export function isMicaNativeAvailable(native: MicaNative | undefined): boolean {
+  return Boolean(native && native.available !== false);
+}
+
 /** Keep a Mica window's backdrop visually active without changing input focus.
  *  The caller limits this to supported Windows Mica windows.
  *  The window's messages never pass through a JavaScript window procedure:
@@ -96,10 +101,11 @@ export function nativeMica(
  *  title-bar move and resize loops run Chromium's tasks inside it, where a V8
  *  garbage collection aborts the whole app (issue #325). The native library's
  *  window procedure keeps deactivations from painting at all; without it each
- *  one is repainted active right after it, a brief inactive blink. */
-export function installMicaActiveAppearance(window: MicaWindow, native: MicaNative): void {
+ *  one is repainted active right after it, a brief inactive blink.
+ *  Returns true when hooks/native procedures were installed, false when unavailable. */
+export function installMicaActiveAppearance(window: MicaWindow, native: MicaNative): boolean {
   // Without the module nothing can paint the frame active: the window keeps the plain backdrop.
-  if (native.available === false) return;
+  if (!isMicaNativeAvailable(native)) return false;
   // Both supported Windows architectures (x64 and arm64) have 64-bit HWNDs.
   const handle = window.getNativeWindowHandle().readBigUInt64LE();
   let pending: NodeJS.Immediate | undefined;
@@ -133,4 +139,5 @@ export function installMicaActiveAppearance(window: MicaWindow, native: MicaNati
     if (nativeActive) native.release(handle);
   });
   schedule();
+  return true;
 }

@@ -79,6 +79,16 @@ export function DesktopTitlebar() {
   // Band-height consumers (floating side sheet, backdrop, dialogs) read
   // --titlebar-height; the root marker zeroes it while no band renders.
   useLayoutEffect(() => {
+    const isMacElectron =
+      isElectronRenderer() &&
+      typeof navigator !== 'undefined' &&
+      /Mac/i.test(navigator.platform || navigator.userAgent || '');
+    if (!isMacElectron) return undefined;
+    const root = document.documentElement;
+    root.setAttribute('data-easyhub-platform', 'darwin');
+    return () => root.removeAttribute('data-easyhub-platform');
+  }, []);
+  useLayoutEffect(() => {
     if (!bandless) return undefined;
     const root = document.documentElement;
     root.setAttribute('data-easyhub-titlebar', 'hidden');

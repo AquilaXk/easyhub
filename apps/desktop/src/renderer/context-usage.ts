@@ -37,3 +37,19 @@ export function resolveContextDisplayUsage(input: ContextDisplayUsageInput) {
     estimated: false;
   };
 }
+
+/** Formats measured context usage cleanly without an approximate `~` prefix. */
+export function formatMeasuredContextDetail(used: number | null, limit: number): string {
+  const fmt = (tokens: number): string => {
+    if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
+    if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}K`;
+    return String(Math.round(tokens));
+  };
+  if (used === null || !Number.isFinite(used)) {
+    return limit > 0 ? `0 / ${fmt(limit)}` : '—';
+  }
+  const safeUsed = Math.max(0, used);
+  if (limit <= 0) return fmt(safeUsed);
+  const pct = Math.min(100, Math.round((safeUsed / limit) * 100));
+  return `${fmt(safeUsed)} / ${fmt(limit)} (${pct}%)`;
+}

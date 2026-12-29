@@ -192,7 +192,12 @@ export function useUsageAccountPools(
   return enabled ? current : EMPTY;
 }
 
-/** Providers listing every account: only a roster of two or more expands. */
+/** Providers listing every account: only a roster of two or more expands,
+ *  with the active (`selectedId`) account always listed first. */
 export function expandableAccounts(pool: UsageAccountPool | undefined): UsageAccount[] {
-  return pool && pool.accounts.length >= 2 ? pool.accounts : [];
+  if (!pool || pool.accounts.length < 2) return [];
+  if (!pool.selectedId) return pool.accounts;
+  const active = pool.accounts.find((account) => account.id === pool.selectedId);
+  if (!active) return pool.accounts;
+  return [active, ...pool.accounts.filter((account) => account.id !== pool.selectedId)];
 }

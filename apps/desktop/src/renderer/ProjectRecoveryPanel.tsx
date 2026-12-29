@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { recoveryFailureCode, type RecoveryErrorCode } from '../shared/project-recovery';
 import { uiFormatLocale } from './i18n';
+import { formatStorageBytes } from './settings/storage-model';
 import { timeFormatOptions } from './time-format-preference';
 import type {
   ProjectRecoveryDetail,
@@ -25,6 +26,7 @@ export interface ProjectRecoveryLabels {
   busy: string;
   observationWarning: string;
   failure: string;
+  clearAll?: string;
   failures?: Partial<Record<RecoveryErrorCode, string>>;
   phases: Record<ProjectRecoverySummary['phase'], string>;
   statuses: Record<ProjectRecoveryFileStatus, string>;
@@ -33,8 +35,11 @@ export interface ProjectRecoveryLabels {
 export interface ProjectRecoveryPanelProps {
   projectPath: string;
   initialRecordId?: string;
+  storageBytes?: number;
   request(projectPath: string, request: ProjectRecoveryRequest): Promise<ProjectRecoveryResponse>;
   confirm(action: 'restore' | 'discard', detail: ProjectRecoveryDetail): Promise<boolean>;
+  confirmClearAll?(): Promise<boolean>;
+  onClearAll?(projectPath: string): Promise<void>;
   openFile(projectPath: string, relPath: string): void;
   labels: ProjectRecoveryLabels;
 }
@@ -50,8 +55,11 @@ export function recoveryMayRestore(detail: ProjectRecoveryDetail): boolean {
 export function ProjectRecoveryPanel({
   projectPath,
   initialRecordId,
+  storageBytes,
   request,
   confirm,
+  confirmClearAll,
+  onClearAll,
   openFile,
   labels,
 }: ProjectRecoveryPanelProps) {
@@ -147,13 +155,63 @@ export function ProjectRecoveryPanel({
     }
   };
 
+  const totalBytes =
+    typeof storageBytes === 'number'
+      ? storageBytes
+      : records.reduce((sum, entry) => {
+          const bytes = Number(
+            (entry as unknown as { sizeBytes?: unknown; bytes?: unknown }).sizeBytes ??
+              (entry as unknown as { bytes?: unknown }).bytes ??
+              0
+          );
+          return sum + (Number.isFinite(bytes) && bytes > 0 ? bytes : 0);
+        }, 0);
+
+  const handleClearAll = async (): Promise<void> => {
+    if (!onClearAll || pending || lock.current || records.length === 0) return;
+    lock.current = true;
+    const ownEpoch = ++epoch.current;
+    setPending(true);
+    setFailure(null);
+    try {
+      const approved = confirmClearAll ? await confirmClearAll() : true;
+      if (epoch.current !== ownEpoch || currentProject.current !== projectPath || !approved) return;
+      await onClearAll(projectPath);
+      if (epoch.current !== ownEpoch || currentProject.current !== projectPath) return;
+      setRecords([]);
+      setDetail(null);
+    } catch (error) {
+      if (epoch.current === ownEpoch) setFailure(error ?? new Error());
+    } finally {
+      if (epoch.current === ownEpoch) {
+        lock.current = false;
+        setPending(false);
+      }
+    }
+  };
+
   return (
     <section aria-label={labels.title} aria-busy={pending}>
       <header>
         <h3>{labels.title}</h3>
+        {(typeof storageBytes === 'number' || totalBytes > 0) && (
+          <span className="project-recovery-storage" data-checkpoints-storage-size>
+            {formatStorageBytes(totalBytes)}
+          </span>
+        )}
         <button type="button" disabled={pending} onClick={() => void invoke({ action: 'list' })}>
           {labels.refresh}
         </button>
+        {onClearAll && (
+          <button
+            type="button"
+            disabled={pending || records.length === 0}
+            data-checkpoints-clear-all
+            onClick={() => void handleClearAll()}
+          >
+            {labels.clearAll ?? 'Clear all'}
+          </button>
+        )}
       </header>
       {pending && (
         <p

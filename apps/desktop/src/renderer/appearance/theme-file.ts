@@ -16,6 +16,7 @@ export const THEME_ROLES = [
   'sidebar',
   'text',
   'text-muted',
+  'reply-bold',
   'border',
   'border-strong',
   'accent',
@@ -50,6 +51,7 @@ export const BUILTIN_ROLES: Readonly<Record<Appearance, Readonly<Record<ThemeRol
     sidebar: '#18181b',
     text: '#e9e9e9',
     'text-muted': '#a8a8a8',
+    'reply-bold': '#ffffff',
     border: '#ffffff20',
     'border-strong': '#ffffff3d',
     accent: '#5bb0ff',
@@ -78,6 +80,7 @@ export const BUILTIN_ROLES: Readonly<Record<Appearance, Readonly<Record<ThemeRol
     sidebar: '#f7f7f7',
     text: '#222222',
     'text-muted': '#606060',
+    'reply-bold': '#111111',
     border: '#14141426',
     'border-strong': '#1414144d',
     accent: '#0a5fd1',
@@ -106,6 +109,7 @@ export const BUILTIN_ROLES: Readonly<Record<Appearance, Readonly<Record<ThemeRol
 const ROLE_FALLBACK: Partial<Record<ThemeRole, ThemeRole>> = {
   'accent-fill': 'accent',
   link: 'accent',
+  'reply-bold': 'text',
   'code-text': 'text',
   'focus-ring': 'border-strong',
 };
@@ -114,6 +118,7 @@ const ROLE_FALLBACK: Partial<Record<ThemeRole, ThemeRole>> = {
 const CONTRAST_PAIRS: ReadonlyArray<readonly [ThemeRole, readonly ThemeRole[]]> = [
   ['text', ['background', 'surface', 'surface-raised', 'sidebar', 'user-bubble']],
   ['text-muted', ['background', 'surface', 'sidebar']],
+  ['reply-bold', ['background', 'surface', 'user-bubble']],
   ['accent', ['background']],
   ['link', ['background', 'user-bubble']],
   ['accent-text', ['accent-fill']],

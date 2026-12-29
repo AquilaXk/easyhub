@@ -5,6 +5,7 @@ import type { DesktopApi } from '../shared/contract';
 import { t } from './i18n';
 import { InitialSurface } from './InitialSurface';
 import { customProviderDisplayNames, filterConfiguredModels } from './model-catalog';
+import { listedModels } from './model-visibility';
 import { routeOption } from './model-route-utils';
 import { normalizeModelOptions } from './provider-display';
 import { ScmContextMenu, type ScmContextMenuState } from './ScmContextMenu';
@@ -32,7 +33,13 @@ type WorkflowsApi = Partial<
   Pick<DesktopApi, 'invokeCapability' | 'listProviderModels' | 'getSnapshot' | 'setModelRoute'>
 >;
 
-export function WorkflowsPane({ api = window.easyhubDesktop, active = true }: { api?: WorkflowsApi; active?: boolean }) {
+export function WorkflowsPane({
+  api = window.easyhubDesktop,
+  active = true,
+}: {
+  api?: WorkflowsApi;
+  active?: boolean;
+}) {
   // App pre-mounts rail destinations while idle, and boot prewarms these keys,
   // so a normal first click is already a warm, atomic reveal.
   const { values, loading, completeMutation } = useSidebarReferences(api, WORKFLOW_REFERENCE_KEYS, active);
@@ -40,15 +47,18 @@ export function WorkflowsPane({ api = window.easyhubDesktop, active = true }: { 
   const agents = values.agents;
   const webSearchRoute = values.webSearchRoute;
   const providerSetup = values.providerSetup;
-  const models = useMemo(
-    () => filterConfiguredModels(normalizeModelOptions(values.quickProviderModels), providerSetup),
-    [values.quickProviderModels, providerSetup]
-  );
+  const models = useMemo(() => {
+    const configured = filterConfiguredModels(normalizeModelOptions(values.quickProviderModels), providerSetup);
+    return listedModels(configured, configured, providerSetup);
+  }, [values.quickProviderModels, providerSetup]);
   const providerNames = useMemo(() => customProviderDisplayNames(providerSetup), [providerSetup]);
-  const webSearchModels = useMemo(
-    () => filterConfiguredModels(normalizeModelOptions(values.webSearchModels.map(routeOption)), providerSetup),
-    [values.webSearchModels, providerSetup]
-  );
+  const webSearchModels = useMemo(() => {
+    const configured = filterConfiguredModels(
+      normalizeModelOptions(values.webSearchModels.map(routeOption)),
+      providerSetup
+    );
+    return listedModels(configured, configured, providerSetup);
+  }, [values.webSearchModels, providerSetup]);
   const { pending, error, setError, run } = useSidebarCapabilityRunner({
     api,
     completeMutation,
@@ -139,10 +149,11 @@ export function WorkflowsPane({ api = window.easyhubDesktop, active = true }: { 
     );
   };
 
-  // Built-in shared-service agents (explore, maintainer): route-only rows.
+  // Built-in agents (explore, maintainer): allow editing instructions and personas alongside model routes.
   const renderDefaultAgentRow = (agent: AgentSummary, row: RecordValue | undefined) => {
     const disabled = row?.disabled === true;
     const route = ownRoute(row);
+    const openEditor = () => void openAgentEditor(agent.id, agent.label, false);
     const openRoute = () =>
       editors.openRoute({
         id: agent.id,
@@ -153,10 +164,11 @@ export function WorkflowsPane({ api = window.easyhubDesktop, active = true }: { 
         modelKind: 'agent',
         description:
           agent.description && !agent.custom && !agent.userOverride ? t(agent.description) : agent.description,
-        readOnlyDefinition: true,
+        readOnlyDefinition: false,
       });
     const menuItems: ScmContextMenuState['items'] = [
-      { id: 'settings', label: t('Agent settings'), onSelect: later(openRoute) },
+      { id: 'edit', label: t('Edit'), onSelect: later(openEditor) },
+      { id: 'settings', label: t('Model route'), onSelect: later(openRoute) },
       agentToggleItem(agent.id, disabled, route),
     ];
     return (
@@ -169,7 +181,7 @@ export function WorkflowsPane({ api = window.easyhubDesktop, active = true }: { 
         builtIn
         order={defaultAgentOrder.orderedIds.indexOf(agent.id)}
         reorderProps={defaultAgentOrder.getReorderProps(agent.id)}
-        onOpen={openRoute}
+        onOpen={openEditor}
         onOpenMenu={(point) => openRowMenu(agent.label, point, menuItems)}
       />
     );

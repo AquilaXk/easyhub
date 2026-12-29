@@ -87,6 +87,7 @@ function useMentionRecentFiles(
 
 export function useComposerPalettes({
   draft,
+  identityScope = '',
   projectScope,
   paneActive,
   transitioning,
@@ -104,6 +105,8 @@ export function useComposerPalettes({
   /** Agent mode: `/`, `@` files and `$` open nothing; the text is sent as typed. */
   plain?: boolean;
   draft: string;
+  /** Conversation identity (draft:<id> or session id): changing it clears dismissed/trigger state cleanly. */
+  identityScope?: string;
   projectScope: string;
   paneActive: boolean;
   transitioning: boolean;
@@ -179,6 +182,26 @@ export function useComposerPalettes({
       skillDismissed !== skillSignature
   );
   useMobileBack(skillOpen, () => setSkillDismissed(skillSignature));
+  // Clearing the draft (e.g. right after submitting the first message) or switching
+  // from a draft to an active session clears any prior dismissal so `/` and `@` open reliably.
+  useEffect(() => {
+    if (draft === '') {
+      setSlashDismissed('');
+      setMentionDismissed('');
+      setSkillDismissed('');
+    }
+  }, [draft]);
+  const prevIdentityRef = useRef(identityScope);
+  useEffect(() => {
+    if (prevIdentityRef.current === identityScope) return;
+    prevIdentityRef.current = identityScope;
+    setSlashDismissed('');
+    setMentionDismissed('');
+    setSkillDismissed('');
+    setSlashIndex(0);
+    setMentionIndex(0);
+    setSkillIndex(0);
+  }, [identityScope]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: draft is the trigger that resets the highlighted slash row
   useEffect(() => setSlashIndex(0), [draft]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: the mention query is the trigger that resets the highlighted row

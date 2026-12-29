@@ -5,6 +5,7 @@ import type { ToolApprovalDecision } from '../shared/contract';
 import { connectorById } from '../shared/desktop-runtime/runtime/shared/connector-catalog.mjs';
 import { loginSiteLabel } from '../shared/login-site';
 import { approveClickDecision, permissionAllowDecision, permissionChoices } from '../shared/approval-enter-rule';
+import { isDestructiveCommand } from './command-description';
 import type { Approval } from './desktop-types';
 import { t, uiFormatLocale } from './i18n';
 import { asRecord, textOf } from './text-format';
@@ -231,6 +232,21 @@ export type CardRow = {
   disabled?: boolean;
 };
 
+/** True when an approval triggers a destructive or irreversible action
+ *  (permanent delete, payment, office rollback/discard, or destructive shell command). */
+export function isDestructiveApproval(approval: Approval, detail: string, action: string, office: boolean): boolean {
+  if (action === 'delete' || action === 'payment') return true;
+  const args = asRecord(approval.args);
+  const officeAction = String(args?.action || '').toLowerCase();
+  if (office && (officeAction === 'rollback' || officeAction === 'discard')) return true;
+  const rawCommand =
+    (typeof args?.command === 'string' && args.command) ||
+    (typeof args?.cmd === 'string' && args.cmd) ||
+    (typeof args?.script === 'string' && args.script) ||
+    detail;
+  return Boolean(rawCommand && isDestructiveCommand(rawCommand));
+}
+
 /** Everything a request kind shows, derived from the request alone. */
 export function approvalCardModel(approval: Approval) {
   const kind = String(approval.kind || 'approval');
@@ -320,6 +336,12 @@ export function approvalCardModel(approval: Approval) {
     /** The external agent offers no single-call option: approval is always lasting. */
     lastingOnly: kind === 'approval' && approval.lastingOnly === true,
     detail: outbound || office || kind !== 'approval' ? '' : approvalDetail(approval.args, text),
+    destructive: isDestructiveApproval(
+      approval,
+      outbound || office || kind !== 'approval' ? '' : approvalDetail(approval.args, text),
+      action,
+      office
+    ),
     // A secret's site is its title; its target is never repeated under it.
     target: String(outbound?.target || ''),
     account: String(outbound?.account || ''),
@@ -517,7 +539,9 @@ export function approvalCardRows(
       ? [
           {
             label: t('Allow for this agent'),
-            desc: categoryName ? agentAllowCategoryScope(agentName, categoryName) : agentAllowToolScope(agentName, toolName),
+            desc: categoryName
+              ? agentAllowCategoryScope(agentName, categoryName)
+              : agentAllowToolScope(agentName, toolName),
             decision: { approved: true, remember: 'agent' as const },
             edits: true,
           },

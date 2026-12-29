@@ -9,6 +9,21 @@ import { zoomTargetClaimsKey } from './zoom-target';
 
 /** Surfaces with their own back/forward or word motion: the in-app browser and the terminal. */
 const OWN_HISTORY_SURFACES = '.browser-pane, .browser-isolated-view, .xterm';
+export const SINGLE_TAB_STORAGE_KEY = 'easyhub.desktop.single-tab.v1';
+
+export function isSingleTabMode(): boolean {
+  try {
+    return window.localStorage?.getItem(SINGLE_TAB_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function isPointerInsideWindow(event: Pick<MouseEvent, 'clientX' | 'clientY'>): boolean {
+  const { clientX, clientY } = event;
+  if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return false;
+  return clientX >= 0 && clientY >= 0 && clientX <= window.innerWidth && clientY <= window.innerHeight;
+}
 
 interface WorkspaceShortcutActions {
   tabs: WorkspaceTab[];
@@ -136,7 +151,10 @@ function resolveShortcut(event: globalThis.KeyboardEvent, actionsRef: ActionsRef
     if (inEditor || target?.closest?.('.xterm')) return null;
     return toggleToolActivityExpandAll;
   }
-  if (key === 'w' || key === 'q') return closeActiveTab;
+  if (key === 'w' || key === 'q') {
+    // In single-tab mode, guard Ctrl+W / Ctrl+Q so they never close the active tab or window.
+    return isSingleTabMode() ? () => {} : closeActiveTab;
+  }
   return null;
 }
 
@@ -187,15 +205,35 @@ export function useWorkspaceShortcuts(actions: WorkspaceShortcutActions) {
     };
     window.addEventListener('easyhub:navigate-history', onNavigateHistory);
     // Electron's `app-command` misses presses over page content and cannot be cancelled.
+    // Ignore side buttons (3/4) when unfocused, outside the window bounds, or when
+    // mousedown did not originate inside the focused window.
+    const pressedSideButtons = new Set<number>();
+    const onMouseDownNavigate = (event: globalThis.MouseEvent) => {
+      if (event.button !== 3 && event.button !== 4) return;
+      if (document.hasFocus() && isPointerInsideWindow(event)) {
+        pressedSideButtons.add(event.button);
+      } else {
+        pressedSideButtons.delete(event.button);
+      }
+    };
+    const onWindowBlur = () => {
+      pressedSideButtons.clear();
+    };
     const onMouseNavigate = (event: globalThis.MouseEvent) => {
       if (event.button !== 3 && event.button !== 4) return;
+      const startedInside = pressedSideButtons.delete(event.button);
+      if (!startedInside || !document.hasFocus() || !isPointerInsideWindow(event)) return;
       const target = event.target as Partial<Element> | null;
       if (target?.closest?.(OWN_HISTORY_SURFACES) || modalDialogPresented()) return;
       event.preventDefault();
       window.dispatchEvent(new window.CustomEvent('easyhub:navigate-history', { detail: event.button === 3 ? -1 : 1 }));
     };
+    window.addEventListener('mousedown', onMouseDownNavigate, true);
+    window.addEventListener('blur', onWindowBlur);
     window.addEventListener('mouseup', onMouseNavigate, true);
     return () => {
+      window.removeEventListener('mousedown', onMouseDownNavigate, true);
+      window.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('mouseup', onMouseNavigate, true);
       window.removeEventListener('keydown', onShortcutCapture, true);
       window.removeEventListener('easyhub:cycle-tab', onCycle);

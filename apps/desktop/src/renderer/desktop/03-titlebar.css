@@ -134,6 +134,12 @@ html[data-easyhub-remote] body {
   background: var(--mx-window-band);
   -webkit-app-region: drag;
 }
+/* macOS hiddenInset title bar places native traffic-light window buttons on
+   the leading edge (~74px wide); reserve clearance so the host selector never
+   overlaps close/minimize/zoom controls. */
+html[data-easyhub-platform="darwin"] .topbar {
+  padding-left: max(78px, calc(5px + env(titlebar-area-x, 0px)));
+}
 /* A plain browser tab renders no title band (titlebar.tsx marks the root):
    every band-height consumer collapses to zero and the shell starts at y=0. */
 html[data-easyhub-titlebar="hidden"] {

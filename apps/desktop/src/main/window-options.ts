@@ -10,6 +10,7 @@ import {
 } from '../shared/window-layout';
 import {
   installMicaActiveAppearance,
+  isMicaNativeAvailable,
   type MicaNative,
   type MicaReport,
   micaLibraryPath,
@@ -22,9 +23,27 @@ export const DESKTOP_BACKGROUND_COLOR = '#18181b';
 export const DESKTOP_LIGHT_BACKGROUND_COLOR = '#f7f7f7';
 export const DESKTOP_TITLEBAR_HEIGHT = 35;
 
-/* Windows 11 22H2+ (build 22621) draws the Mica system backdrop behind a
-   clear window; older builds and other platforms keep the opaque band. */
-const DESKTOP_WINDOW_MICA = process.platform === 'win32' && Number(release().split('.')[2]) >= 22621;
+export type DesktopWindowMaterial = 'mica' | 'standard';
+
+/** Windows 11 22H2+ (build 22621) supports the native Mica backdrop. Windows 10,
+ *  macOS, and Linux use the standard opaque material so skin images display cleanly
+ *  without a broken transparent window frame. */
+export function isMicaSupported(platform: NodeJS.Platform = process.platform, osRelease: string = release()): boolean {
+  if (platform !== 'win32') return false;
+  const build = Number(osRelease.split('.')[2]);
+  return Number.isFinite(build) && build >= 22621;
+}
+
+/** Resolves the effective window material for the current platform/build and native module availability. */
+export function resolveWindowMaterial(
+  options: { platform?: NodeJS.Platform; osRelease?: string; nativeAvailable?: boolean } = {}
+): DesktopWindowMaterial {
+  const supported = isMicaSupported(options.platform, options.osRelease);
+  if (!supported || options.nativeAvailable === false) return 'standard';
+  return 'mica';
+}
+
+const DESKTOP_WINDOW_MICA = isMicaSupported();
 /* Windows and Linux draw min/max/close through Electron's titleBarOverlay
    (Window Controls Overlay); macOS keeps its native traffic lights. */
 const HAS_TITLEBAR_OVERLAY = process.platform === 'win32' || process.platform === 'linux';
@@ -118,11 +137,13 @@ export function configureTitleBarThemePersistence(path: string): void {
 }
 
 /** Constructor overrides for the product window: the Mica backdrop where
- *  Windows supports it, and the persisted theme (empty when dark/unknown and
- *  no Mica). The capture harness builds from DESKTOP_WINDOW_OPTIONS alone, so
- *  its evidence stays on the opaque band. */
-export function initialTitleBarWindowOverrides(): Partial<BrowserWindowConstructorOptions> {
-  const material: Partial<BrowserWindowConstructorOptions> = DESKTOP_WINDOW_MICA
+ *  Windows 11 22H2+ supports it, and an opaque fallback band on Windows 10,
+ *  macOS, and Linux so skin images render cleanly without a transparent frame. */
+export function initialTitleBarWindowOverrides(
+  options: { platform?: NodeJS.Platform; osRelease?: string } = {}
+): Partial<BrowserWindowConstructorOptions> {
+  const useMica = resolveWindowMaterial(options) === 'mica';
+  const material: Partial<BrowserWindowConstructorOptions> = useMica
     ? { backgroundMaterial: 'mica', backgroundColor: CLEAR_BACKGROUND_COLOR }
     : {};
   if (!titleBarThemePersistPath) return material;
@@ -144,12 +165,18 @@ export function initialTitleBarWindowOverrides(): Partial<BrowserWindowConstruct
   };
 }
 
-/** Binds a window built with initialTitleBarWindowOverrides() to its Mica
- *  backdrop: theme changes keep its background clear, and every loaded page
- *  gets html[data-window-material="mica"] so the renderer opens the
- *  titlebar and rail to the material (03-titlebar.css). `report` receives
- *  a failure to load the native window library. */
-export function installDesktopWindowMaterial(window: BrowserWindow, report: MicaReport): void {
+function applyWindowMaterialDataset(window: Pick<BrowserWindow, 'webContents'>, material: DesktopWindowMaterial): void {
+  const script = `document.documentElement.dataset.windowMaterial = '${material}'`;
+  window.webContents.on('dom-ready', () => {
+    void window.webContents.executeJavaScript(script).catch(() => undefined);
+  });
+}
+
+/** Binds a window built with initialTitleBarWindowOverrides() to its backdrop:
+ *  Windows 11 22H2+ with native Mica gets html[data-window-material="mica"];
+ *  Windows 10, macOS, Linux, or missing native Mica cleanly fall back to
+ *  html[data-window-material="standard"] with an opaque background so skins display cleanly. */
+export function installDesktopWindowMaterial(window: BrowserWindow, report: MicaReport): DesktopWindowMaterial {
   if (process.platform === 'linux') {
     // GTK restyles the native controls on focus changes and drops back to its
     // own (light, dim when unfocused) palette; re-assert ours on every change.
@@ -159,8 +186,10 @@ export function installDesktopWindowMaterial(window: BrowserWindow, report: Mica
     window.on('focus', reapply);
     window.on('blur', reapply);
   }
-  if (!DESKTOP_WINDOW_MICA) return;
-  micaWindows.add(window);
+  if (!DESKTOP_WINDOW_MICA) {
+    applyWindowMaterialDataset(window, 'standard');
+    return 'standard';
+  }
   micaNative ??= nativeMica(
     micaLibraryPath({
       isPackaged: electron.app.isPackaged,
@@ -169,10 +198,16 @@ export function installDesktopWindowMaterial(window: BrowserWindow, report: Mica
     }),
     report
   );
+  if (!isMicaNativeAvailable(micaNative)) {
+    micaWindows.delete(window);
+    setWindowTitleBarBand(window, titleBarThemes.get(window) ?? false);
+    applyWindowMaterialDataset(window, 'standard');
+    return 'standard';
+  }
+  micaWindows.add(window);
   installMicaActiveAppearance(window, micaNative);
-  window.webContents.on('dom-ready', () => {
-    void window.webContents.executeJavaScript("document.documentElement.dataset.windowMaterial = 'mica'");
-  });
+  applyWindowMaterialDataset(window, 'mica');
+  return 'mica';
 }
 
 function nativeThemePrefersDark(): boolean {
