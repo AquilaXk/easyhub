@@ -21,10 +21,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
+use futures::Stream;
+use futures::StreamExt;
 use secret_service::EncryptionType;
 use secret_service::SecretService;
-use zbus::export::futures_core::Stream;
-use zbus::export::futures_util::StreamExt;
 
 use super::SERVICE;
 use super::SecretError;
@@ -70,7 +70,7 @@ fn zbus_means_no_provider(error: &zbus::Error) -> bool {
     use zbus::Error as Zbus;
     match error {
         Zbus::Address(_) => true,
-        Zbus::InputOutput(io) => matches!(io.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused),
+        Zbus::InputOutput(io) | Zbus::Connection(io, _) => matches!(io.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused),
         Zbus::MethodError(name, _, _) => dbus_error_means_no_provider(name.as_str()),
         Zbus::FDO(inner) => fdo_means_no_provider(inner),
         _ => false,
@@ -149,7 +149,7 @@ mod tests {
         for lost in [Error::Unavailable, Error::Crypto("the session key does not decrypt"), Error::Zbus(broken)] {
             assert_eq!(client_loss(&lost), Some(Loss::Unknown), "{lost}");
         }
-        let reply = zbus::Message::method("/org/freedesktop/secrets", "GetSecret").unwrap().build(&()).unwrap();
+        let reply = zbus::Message::method_call("/org/freedesktop/secrets", "GetSecret").unwrap().build(&()).unwrap();
         let no_session = zbus::Error::MethodError(zbus::names::ErrorName::try_from(NO_SESSION).unwrap().into(), None, reply);
         assert_eq!(client_loss(&Error::Zbus(no_session)), Some(Loss::Unmade));
     }
@@ -169,7 +169,7 @@ mod tests {
         let connect = move || async move { Ok::<_, ()>(connections.fetch_add(1, Ordering::SeqCst)) };
         let read = || held.run(Kind::Read, connect, |_: &()| None, |client: Arc<usize>| async move { Ok(*client) });
         let (changes, received) = tokio::sync::mpsc::unbounded_channel();
-        let received = zbus::export::futures_util::stream::unfold(received, |mut received| async move { received.recv().await.map(|left| (left, received)) });
+        let received = futures::stream::unfold(received, |mut received| async move { received.recv().await.map(|left| (left, received)) });
         let watching = AtomicBool::new(true);
         let watch = follow_owner(&held, &watching, received);
         let mut watch = std::pin::pin!(watch);
@@ -192,7 +192,7 @@ mod tests {
     /// subscribes, and a provider leaving later still drops the held client.
     #[tokio::test]
     async fn a_watch_whose_subscription_was_cancelled_is_started_by_the_next_connect() {
-        use zbus::export::futures_util::FutureExt;
+        use futures::FutureExt;
 
         let watching = AtomicBool::new(false);
         let cancelled = subscribe_once(&watching, std::future::pending::<Result<(), ()>>()).now_or_never();
@@ -200,7 +200,7 @@ mod tests {
         assert!(!watching.load(Ordering::SeqCst));
 
         let (changes, received) = tokio::sync::mpsc::unbounded_channel();
-        let received = zbus::export::futures_util::stream::unfold(received, |mut received| async move { received.recv().await.map(|left| (left, received)) });
+        let received = futures::stream::unfold(received, |mut received| async move { received.recv().await.map(|left| (left, received)) });
         let subscribed = subscribe_once(&watching, async { Ok::<_, ()>(received) }).await.unwrap().expect("the next connect subscribes");
         assert!(watching.load(Ordering::SeqCst));
         assert_eq!(subscribe_once(&watching, async { Ok::<_, ()>(()) }).await, Ok(None), "one watch at a time");
@@ -338,10 +338,10 @@ fn client_loss(error: &secret_service::Error) -> Option<Loss> {
         return Some(Loss::Unknown);
     }
     match error {
-        secret_service::Error::Crypto(_) => Some(Loss::Unknown),
+        secret_service::Error::Crypto(_) | secret_service::Error::PromptDisconnected => Some(Loss::Unknown),
         secret_service::Error::Zbus(inner) | secret_service::Error::ZbusFdo(zbus::fdo::Error::ZBus(inner)) => match inner {
             zbus::Error::MethodError(name, _, _) if name.as_str() == NO_SESSION => Some(Loss::Unmade),
-            zbus::Error::InputOutput(_) => Some(Loss::Unknown),
+            zbus::Error::InputOutput(_) | zbus::Error::Connection(_, _) => Some(Loss::Unknown),
             _ => None,
         },
         _ => None,
@@ -384,7 +384,7 @@ async fn subscribe_once<S, E>(watching: &AtomicBool, subscribe: impl Future<Outp
 }
 
 /// The changes of [`PROVIDER`]'s owner, subscribed (the bus's match rule in place) before it returns.
-async fn owner_changes() -> zbus::Result<zbus::fdo::NameOwnerChangedStream<'static>> {
+async fn owner_changes() -> zbus::Result<zbus::fdo::NameOwnerChangedStream> {
     let bus = zbus::Connection::session().await?;
     zbus::fdo::DBusProxy::new(&bus).await?.receive_name_owner_changed_with_args(&[(0, PROVIDER)]).await
 }
