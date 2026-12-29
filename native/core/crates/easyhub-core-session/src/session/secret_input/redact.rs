@@ -128,9 +128,33 @@ pub(super) fn redact_before_truncate(text: &str, secrets: &[String], max_bytes: 
     redacted[..cut].to_owned()
 }
 
-/// Streaming chunk redactor with a bounded overlap buffer so secrets split across arbitrary
-/// chunk boundaries (including short secrets awaiting their right-hand token boundary) cannot
-/// leak partially.
+/// Finds non-overlapping secret matches in `window` honoring longest-first ordering (`secrets`
+/// must be sorted longest-first) and non-alphanumeric token boundaries for short secrets.
+fn find_non_overlapping_secret_ranges(window: &str, secrets: &[String]) -> Vec<(usize, usize)> {
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for secret in secrets {
+        if secret.is_empty() {
+            continue;
+        }
+        let require_boundary = secret.chars().count() < SHORT_SECRET_BOUNDARY_CHARS;
+        let mut from = 0usize;
+        while let Some(found) = window[from..].find(secret.as_str()) {
+            let start = from + found;
+            let end = start + secret.len();
+            let valid_boundary = !require_boundary || is_token_boundary(window, start, end);
+            if valid_boundary && !ranges.iter().any(|&(rs, re)| rs < end && start < re) {
+                ranges.push((start, end));
+            }
+            from = start + window[start..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    ranges.sort_by_key(|&(start, _)| start);
+    ranges
+}
+
+/// Streaming chunk redactor with a bounded raw overlap buffer so secrets split across arbitrary
+/// chunk boundaries (including short secrets awaiting their right-hand token boundary or prefixes
+/// of longer secrets) cannot leak partially or corrupt ordinary words.
 pub(super) struct StreamingSecretRedactor {
     secrets: Vec<String>,
     marker: String,
@@ -144,13 +168,15 @@ impl StreamingSecretRedactor {
         secrets.retain(|s| !s.is_empty());
         secrets.sort_by_key(|s| std::cmp::Reverse(easyhub_js::utf16_len(s)));
         let max_len = secrets.iter().map(String::len).max().unwrap_or(0);
-        // Keep enough trailing bytes to hold any partial secret plus 1 UTF-8 char (up to 4 bytes)
-        // for token-boundary verification on short secrets.
-        let overlap_bytes = if max_len == 0 { 0 } else { max_len.saturating_add(4) };
+        // Retain at least `2 * max(max_len, SHORT_SECRET_BOUNDARY_CHARS) + 4` raw bytes so any
+        // match starting before the cut (and any longer overlapping secret plus its right-hand
+        // UTF-8 boundary char) is completely visible before redacting.
+        let overlap_bytes = if max_len == 0 { 0 } else { max_len.max(SHORT_SECRET_BOUNDARY_CHARS).saturating_mul(2).saturating_add(4) };
         Self { secrets, marker: marker.into(), overlap_bytes, pending: String::new(), prev_char: None }
     }
 
     /// Feeds the next streamed chunk and returns the safe, already-redacted prefix ready to emit.
+    /// `self.pending` ALWAYS retains unredacted raw bytes until their full lookahead is present.
     pub(super) fn push(&mut self, chunk: &str) -> String {
         if self.secrets.is_empty() {
             return chunk.to_owned();
@@ -162,8 +188,9 @@ impl StreamingSecretRedactor {
         if self.pending.len() <= self.overlap_bytes {
             return String::new();
         }
-        // Prefix one sentinel char from `prev_char` when available so short-secret left boundaries
-        // remain exact across emitted cuts.
+
+        // Prefix one sentinel char from `prev_char` so short-secret left boundaries remain exact
+        // across emitted cuts without mutating any retained raw tail bytes.
         let mut window = String::with_capacity(self.pending.len() + 4);
         let prefix_len = if let Some(ch) = self.prev_char {
             window.push(ch);
@@ -173,41 +200,36 @@ impl StreamingSecretRedactor {
         };
         window.push_str(&self.pending);
 
-        // Compute the safe cut point in `self.pending` leaving at least `overlap_bytes` buffered,
-        // and never cutting inside an alphanumeric run (which could split a short-secret boundary).
-        let raw_cut = self.pending.len().saturating_sub(self.overlap_bytes);
-        let mut cut = self.pending.floor_char_boundary(raw_cut);
-        while cut > 0 && self.pending[..cut].chars().next_back().is_some_and(char::is_alphanumeric) {
-            let ch = self.pending[..cut].chars().next_back().expect("cut > 0");
-            cut -= ch.len_utf8();
-        }
-        if cut == 0 {
+        let raw_limit = self.pending.floor_char_boundary(self.pending.len().saturating_sub(self.overlap_bytes));
+        if raw_limit == 0 {
             return String::new();
         }
 
-        // Redact the full window first so any secret starting before `cut` and ending inside the
-        // overlap tail is caught whole before emitting.
-        let full_redacted = redact_secrets(&window, &self.secrets, &self.marker);
-        let without_prefix = &full_redacted[prefix_len.min(full_redacted.len())..];
+        // Only finalize matches starting strictly before `raw_limit`: because at least
+        // `overlap_bytes` raw bytes follow `raw_limit`, every competing longer secret and
+        // right-hand boundary character for those matches is already present in `window`.
+        let applied: Vec<(usize, usize)> = find_non_overlapping_secret_ranges(&window, &self.secrets)
+            .into_iter()
+            .filter(|&(start, _)| start >= prefix_len && start < prefix_len + raw_limit)
+            .map(|(start, end)| (start - prefix_len, end - prefix_len))
+            .collect();
 
-        // If redaction shrank or shifted text across `cut`, keep `overlap_bytes` from the redacted
-        // buffer and emit the safe head.
-        if without_prefix.len() <= self.overlap_bytes {
-            self.pending = without_prefix.to_owned();
-            return String::new();
+        let emit_raw_end = applied.last().map_or(raw_limit, |&(_, end)| raw_limit.max(end));
+        let mut emitted = String::with_capacity(emit_raw_end);
+        let mut cursor = 0usize;
+        for &(start, end) in &applied {
+            emitted.push_str(&self.pending[cursor..start]);
+            emitted.push_str(&self.marker);
+            cursor = end;
         }
-        let mut safe_emit = without_prefix.floor_char_boundary(without_prefix.len().saturating_sub(self.overlap_bytes));
-        while safe_emit > 0 && without_prefix[..safe_emit].chars().next_back().is_some_and(char::is_alphanumeric) {
-            let ch = without_prefix[..safe_emit].chars().next_back().expect("safe_emit > 0");
-            safe_emit -= ch.len_utf8();
-        }
-        if safe_emit == 0 {
-            self.pending = without_prefix.to_owned();
-            return String::new();
-        }
-        let emitted = without_prefix[..safe_emit].to_owned();
-        self.prev_char = emitted.chars().next_back();
-        self.pending = without_prefix[safe_emit..].to_owned();
+        emitted.push_str(&self.pending[cursor..emit_raw_end]);
+
+        self.prev_char = if applied.last().is_some_and(|&(_, end)| end == emit_raw_end) {
+            self.marker.chars().next_back()
+        } else {
+            self.pending[..emit_raw_end].chars().next_back()
+        };
+        self.pending = self.pending[emit_raw_end..].to_owned();
         emitted
     }
 
@@ -422,6 +444,32 @@ mod tests {
             assert!(!out.contains("sk-live"), "leaked for chunk_size={chunk_size}: {out:?}");
             assert!(out.contains("spin42x"), "corrupted word for chunk_size={chunk_size}: {out:?}");
         }
+    }
+
+    #[test]
+    fn streaming_redactor_preserves_raw_overlap_tail_without_leaks_or_word_corruption() {
+        // Case (a): short secret prefix of a longer secret split right after the short prefix must
+        // never prematurely rewrite the overlap tail and leak the suffix of the longer secret.
+        let secrets = vec!["tok".to_owned(), "tok_live_1234567890".to_owned()];
+        let chunks = ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa tok", "_live_1234567890 tail"];
+        let mut stream = StreamingSecretRedactor::new(secrets, REDACTED_MARKER);
+        let mut out = String::new();
+        for c in chunks {
+            out.push_str(&stream.push(c));
+        }
+        out.push_str(&stream.finish());
+        assert_eq!(out, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa [redacted] tail");
+        assert!(!out.contains("_live_1234567890"), "suffix leaked: {out:?}");
+
+        // Case (b): short secret sitting at the end of chunk 1 that continues into an ordinary
+        // word in chunk 2 must never be corrupted into `[redacted]apple`.
+        let short_only = vec!["pin".to_owned()];
+        let mut word_stream = StreamingSecretRedactor::new(short_only, REDACTED_MARKER);
+        let mut word_out = String::new();
+        word_out.push_str(&word_stream.push("hello 12345678901234 pin"));
+        word_out.push_str(&word_stream.push("eapple and pin!"));
+        word_out.push_str(&word_stream.finish());
+        assert_eq!(word_out, "hello 12345678901234 pineapple and [redacted]!");
     }
 
     #[test]

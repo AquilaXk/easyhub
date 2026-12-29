@@ -279,10 +279,7 @@ fn extract_balanced_parens(chars: &[char], open_paren: usize) -> Option<(String,
     None
 }
 
-fn is_posix_backtick_subst(chars: &[char], open_bt: usize, at_token_start: bool) -> Option<(String, usize)> {
-    if !at_token_start {
-        return None;
-    }
+fn is_posix_backtick_subst(chars: &[char], open_bt: usize) -> Option<(String, usize)> {
     let n = chars.len();
     let mut j = open_bt + 1;
     if j >= n || chars[j] == '\n' || chars[j] == '\r' {
@@ -300,9 +297,9 @@ fn is_posix_backtick_subst(chars: &[char], open_bt: usize, at_token_start: bool)
         }
         if c == '`' {
             let trimmed = body.trim();
-            // A backtick pair at token start containing a command (multiple chars or whitespace)
-            // is treated as POSIX command substitution; single-char escapes like `` `g`h `` fall
-            // through to PowerShell backtick decoding.
+            // A backtick pair containing a command (multiple chars or whitespace) is treated as
+            // POSIX command substitution; single-char escapes like `` `g`h `` fall through to
+            // PowerShell backtick decoding.
             if trimmed.len() >= 2 {
                 return Some((body, j + 1));
             }
@@ -812,14 +809,24 @@ fn lex_command(command: &str) -> LexOutput {
 
         // Backtick: either POSIX command substitution `` `...` `` or PowerShell backtick escape / line continuation
         if c == '`' {
-            if let Some((body, next)) = is_posix_backtick_subst(&chars, i, !cur_has_token) {
-                cur_has_token = true;
-                cur_dynamic = true;
+            if let Some((body, next)) = is_posix_backtick_subst(&chars, i) {
+                let at_subst_boundary = !cur_has_token
+                    || cur_val.ends_with(['=', ':', ','])
+                    || chars.get(next).is_none_or(|&nx| is_shell_space(nx) || matches!(nx, '\n' | '\r' | ';' | '|' | '&' | ')' | '"' | '\''));
                 if !body.trim().is_empty() {
                     embedded.push(body);
                 }
-                i = next;
-                continue;
+                if at_subst_boundary {
+                    cur_has_token = true;
+                    cur_dynamic = true;
+                    i = next;
+                    continue;
+                }
+                // Mid-token pair where the closing backtick is followed by identifier chars (e.g.
+                // PowerShell `` g`h r`epo d`elete `` or `` git p`ush -`f ``): we already extracted
+                // the inner text into `embedded` above so mid-token POSIX substitutions like
+                // `` echo x`gh ...`y `` are still inspected, while letting PowerShell backtick
+                // decoding produce clean non-dynamic tokens below.
             }
             if let Some((decoded, step)) = decode_powershell_backtick(&chars, i, false) {
                 match decoded {
@@ -912,7 +919,7 @@ fn lex_command(command: &str) -> LexOutput {
                     continue;
                 }
                 if ch == '`' {
-                    if let Some((body, next)) = is_posix_backtick_subst(&chars, i, true) {
+                    if let Some((body, next)) = is_posix_backtick_subst(&chars, i) {
                         cur_dynamic = true;
                         if !body.trim().is_empty() {
                             embedded.push(body);
@@ -1113,18 +1120,26 @@ fn has_windows_exec_ext(val: &str) -> bool {
     [".exe", ".cmd", ".bat", ".com", ".ps1"].iter().any(|ext| low.ends_with(ext))
 }
 
-/// Extracts nested shell payloads from `sh -c <script>`, `bash -lc <script>`,
+/// Extracts nested shell payloads from `eval <script>`, `sh -c <script>`, `bash -lc <script>`,
 /// `pwsh -Command <script>`, `powershell -EncodedCommand <b64>`, `cmd /c <script>`, and `env -S <cmd>`.
 fn extract_nested_shell_scripts(tokens: &[LexToken]) -> Vec<String> {
     let mut out = Vec::new();
     let clean = strip_redirections(tokens);
-    // Check `env -S` / `--split-string` anywhere in wrapper prefix
+    // Check `env -S` / `--split-string` anywhere in wrapper prefix (skipping env assignments and
+    // value-taking flags such as `-u <var>` or `-C <dir>`).
     for i in 0..clean.len() {
         let val = clean[i].value.as_str();
         if bare_exec_name(val) == "env" {
             let mut j = i + 1;
             while j < clean.len() {
                 let arg = clean[j].value.as_str();
+                if arg == "--" {
+                    break;
+                }
+                if is_env_assignment(clean[j]) {
+                    j += 1;
+                    continue;
+                }
                 if arg == "-S" || arg == "--split-string" {
                     if let Some(next) = clean.get(j + 1) {
                         out.push(next.value.clone());
@@ -1137,6 +1152,10 @@ fn extract_nested_shell_scripts(tokens: &[LexToken]) -> Vec<String> {
                     out.push(rest.to_owned());
                     break;
                 }
+                if wrapper_flag_takes_value("env", arg) {
+                    j += 2;
+                    continue;
+                }
                 if !arg.starts_with('-') {
                     break;
                 }
@@ -1148,22 +1167,36 @@ fn extract_nested_shell_scripts(tokens: &[LexToken]) -> Vec<String> {
     let peeled = peel_command_prefix(tokens);
     let Some(first) = peeled.first() else { return out };
     let exec = bare_exec_name(&first.value);
+    if exec == "eval" {
+        let start = if peeled.get(1).is_some_and(|t| t.value == "--") { 2 } else { 1 };
+        let joined = peeled[start..].iter().map(|t| t.value.as_str()).collect::<Vec<_>>().join(" ");
+        if !joined.trim().is_empty() {
+            out.push(joined);
+        }
+        return out;
+    }
     if matches!(exec.as_str(), "sh" | "bash" | "zsh" | "dash" | "ksh") {
         let mut i = 1;
         while i < peeled.len() {
             let flag = peeled[i].value.as_str();
-            if flag == "--" {
+            if flag == "--" || flag == "-" {
                 break;
             }
-            let is_c = flag == "-c"
-                || flag == "--command"
-                || (flag.starts_with('-')
-                    && !flag.starts_with("--")
-                    && flag.len() > 2
-                    && flag.ends_with('c')
-                    && flag[1..].bytes().all(|b| b.is_ascii_alphabetic()));
+            if matches!(flag, "-o" | "+o" | "--init-file" | "--rcfile") {
+                i += 2;
+                continue;
+            }
+            let short_cluster = flag.starts_with('-') && !flag.starts_with("--") && flag.len() > 1 && flag[1..].bytes().all(|b| b.is_ascii_alphabetic());
+            let is_c = flag == "-c" || flag == "--command" || (short_cluster && flag[1..].contains('c'));
             if is_c {
-                if let Some(script) = peeled.get(i + 1) {
+                let mut next = i + 1;
+                if short_cluster && flag[1..].contains('o') {
+                    next += 1;
+                }
+                if peeled.get(next).is_some_and(|t| t.value == "--") {
+                    next += 1;
+                }
+                if let Some(script) = peeled.get(next) {
                     out.push(script.value.clone());
                 }
                 break;
@@ -1234,7 +1267,7 @@ fn git_global_opt_takes_value(flag: &str) -> bool {
 }
 
 fn git_push_opt_takes_value(flag: &str) -> bool {
-    matches!(flag, "-o" | "--push-option" | "--receive-pack" | "--exec" | "--repo" | "--signed" | "--recurse-submodules")
+    matches!(flag, "-o" | "--push-option" | "--receive-pack" | "--exec" | "--repo")
 }
 
 fn short_cluster_contains_force(flag: &str) -> bool {
@@ -1341,11 +1374,26 @@ pub fn is_git_force_push(command: &str) -> bool {
 }
 
 fn is_git_force_push_depth(command: &str, depth: usize) -> bool {
-    if depth >= MAX_NESTING_DEPTH || command.trim().is_empty() {
+    if command.trim().is_empty() {
         return false;
     }
+    if depth >= MAX_NESTING_DEPTH {
+        let low = command.to_ascii_lowercase();
+        return low.contains("git") && low.contains("push");
+    }
     let lexed = lex_command(command);
+    if lexed.overflowed {
+        let low = command.to_ascii_lowercase();
+        return low.contains("git") && low.contains("push");
+    }
     for seg in &lexed.segments {
+        if seg.overflowed {
+            let has_git = seg.tokens.iter().any(|t| bare_exec_name(&t.value) == "git");
+            let has_push = seg.tokens.iter().any(|t| t.value.eq_ignore_ascii_case("push"));
+            if has_git && has_push {
+                return true;
+            }
+        }
         if segment_is_git_force_push(&seg.tokens) {
             return true;
         }
@@ -1382,6 +1430,8 @@ fn finding(risk: GhRisk, action_kind: ActionKind, summary: impl Into<String>) ->
 fn classify_gh_api(args: &[&LexToken]) -> GhShellDecision {
     let mut method: Option<String> = None;
     let mut endpoint: Option<String> = None;
+    let mut mutation_flag: Option<String> = None;
+    let mut unknown_write: Option<String> = None;
     let mut end_of_opts = false;
     let mut i = 0;
 
@@ -1395,9 +1445,12 @@ fn classify_gh_api(args: &[&LexToken]) -> GhShellDecision {
             continue;
         }
 
-        // Dynamic/unresolvable unquoted token or splatted PowerShell args -> fail closed immediately.
+        // Dynamic/unresolvable unquoted token or splatted PowerShell args -> record fail-closed
+        // finding without short-circuiting so a higher-risk `-X DELETE` / merge flag still wins.
         if tok.dynamic && (!tok.quoted || val.starts_with('-') || val.starts_with('@')) {
-            return GhShellDecision::RequiresApproval(finding(GhRisk::UnknownWrite, ActionKind::Publish, "gh api (dynamic arguments)"));
+            unknown_write.get_or_insert_with(|| "gh api (dynamic arguments)".to_owned());
+            i += 1;
+            continue;
         }
 
         if !end_of_opts && val.starts_with('-') && val.len() > 1 {
@@ -1411,24 +1464,28 @@ fn classify_gh_api(args: &[&LexToken]) -> GhShellDecision {
                     "--method" => {
                         if let Some(v) = inline_val {
                             if tok.dynamic {
-                                return GhShellDecision::RequiresApproval(finding(GhRisk::UnknownWrite, ActionKind::Publish, "gh api --method=<dynamic>"));
+                                unknown_write.get_or_insert_with(|| "gh api --method=<dynamic>".to_owned());
+                            } else {
+                                method = Some(v.to_owned());
                             }
-                            method = Some(v.to_owned());
                         } else if let Some(next) = args.get(i + 1) {
                             if next.dynamic {
-                                return GhShellDecision::RequiresApproval(finding(GhRisk::UnknownWrite, ActionKind::Publish, "gh api --method <dynamic>"));
+                                unknown_write.get_or_insert_with(|| "gh api --method <dynamic>".to_owned());
+                            } else {
+                                method = Some(next.value.clone());
                             }
-                            method = Some(next.value.clone());
                             i += 2;
                             continue;
                         } else {
-                            return GhShellDecision::RequiresApproval(finding(GhRisk::UnknownWrite, ActionKind::Publish, "gh api --method (missing value)"));
+                            unknown_write.get_or_insert_with(|| "gh api --method (missing value)".to_owned());
                         }
                         i += 1;
                         continue;
                     }
                     "--field" | "--raw-field" | "--input" | "--raw-input" => {
-                        return GhShellDecision::RequiresApproval(finding(GhRisk::Publish, ActionKind::Publish, format!("gh api {name}")));
+                        mutation_flag.get_or_insert_with(|| format!("gh api {name}"));
+                        i += if inline_val.is_none() { 2 } else { 1 };
+                        continue;
                     }
                     "--header" | "--jq" | "--template" | "--cache" | "--hostname" | "--preview" => {
                         if inline_val.is_none() {
@@ -1443,8 +1500,9 @@ fn classify_gh_api(args: &[&LexToken]) -> GhShellDecision {
                         continue;
                     }
                     _ => {
-                        // Unknown long flag on `gh api`: fail closed.
-                        return GhShellDecision::RequiresApproval(finding(GhRisk::UnknownWrite, ActionKind::Publish, format!("gh api {name}")));
+                        unknown_write.get_or_insert_with(|| format!("gh api {name}"));
+                        i += 1;
+                        continue;
                     }
                 }
             }
@@ -1460,26 +1518,28 @@ fn classify_gh_api(args: &[&LexToken]) -> GhShellDecision {
                         let attached = rest.strip_prefix('=').unwrap_or(rest);
                         if !attached.is_empty() {
                             if tok.dynamic {
-                                return GhShellDecision::RequiresApproval(finding(GhRisk::UnknownWrite, ActionKind::Publish, "gh api -X<dynamic>"));
+                                unknown_write.get_or_insert_with(|| "gh api -X<dynamic>".to_owned());
+                            } else {
+                                method = Some(attached.to_owned());
                             }
-                            method = Some(attached.to_owned());
                         } else if let Some(next) = args.get(i + 1) {
                             if next.dynamic {
-                                return GhShellDecision::RequiresApproval(finding(GhRisk::UnknownWrite, ActionKind::Publish, "gh api -X <dynamic>"));
+                                unknown_write.get_or_insert_with(|| "gh api -X <dynamic>".to_owned());
+                            } else {
+                                method = Some(next.value.clone());
                             }
-                            method = Some(next.value.clone());
                             consumed_next = true;
                         } else {
-                            return GhShellDecision::RequiresApproval(finding(GhRisk::UnknownWrite, ActionKind::Publish, "gh api -X (missing value)"));
+                            unknown_write.get_or_insert_with(|| "gh api -X (missing value)".to_owned());
                         }
                         break;
                     }
                     b'f' | b'F' => {
-                        return GhShellDecision::RequiresApproval(finding(
-                            GhRisk::Publish,
-                            ActionKind::Publish,
-                            format!("gh api -{ch}", ch = bytes[pos] as char),
-                        ));
+                        mutation_flag.get_or_insert_with(|| format!("gh api -{}", bytes[pos] as char));
+                        if pos + 1 == bytes.len() {
+                            consumed_next = true;
+                        }
+                        break;
                     }
                     b'H' | b'q' | b't' | b'p' => {
                         if pos + 1 == bytes.len() {
@@ -1491,7 +1551,8 @@ fn classify_gh_api(args: &[&LexToken]) -> GhShellDecision {
                         pos += 1;
                     }
                     other => {
-                        return GhShellDecision::RequiresApproval(finding(GhRisk::UnknownWrite, ActionKind::Publish, format!("gh api -{}", other as char)));
+                        unknown_write.get_or_insert_with(|| format!("gh api -{}", other as char));
+                        pos += 1;
                     }
                 }
             }
@@ -1506,27 +1567,39 @@ fn classify_gh_api(args: &[&LexToken]) -> GhShellDecision {
         i += 1;
     }
 
-    // PowerShell comma-separated method array or non-GET method
+    let ep_lower = endpoint.as_deref().unwrap_or_default().to_ascii_lowercase();
+    let classify_endpoint_mutation = |summary: String| -> GhApprovalFinding {
+        if ep_lower.ends_with("/merge") || ep_lower.contains("/merges") {
+            finding(GhRisk::Merge, ActionKind::Publish, summary)
+        } else if ep_lower.contains("/secrets")
+            || ep_lower.contains("/variables")
+            || ep_lower.contains("/rulesets")
+            || ep_lower.contains("/protection")
+            || ep_lower.contains("/permissions")
+        {
+            finding(GhRisk::Setting, ActionKind::Publish, summary)
+        } else {
+            finding(GhRisk::Publish, ActionKind::Publish, summary)
+        }
+    };
+
+    // Resolve final risk with highest risk winning: DELETE > Merge > Setting > Publish > UnknownWrite.
     if let Some(m) = method {
         let upper = m.trim().to_ascii_uppercase();
         if upper != "GET" {
             if upper == "DELETE" || upper.split(',').any(|p| p.trim() == "DELETE") {
                 return GhShellDecision::RequiresApproval(finding(GhRisk::Delete, ActionKind::Delete, format!("gh api -X {upper}")));
             }
-            let ep_lower = endpoint.as_deref().unwrap_or_default().to_ascii_lowercase();
-            if ep_lower.ends_with("/merge") || ep_lower.contains("/merges") {
-                return GhShellDecision::RequiresApproval(finding(GhRisk::Merge, ActionKind::Publish, format!("gh api -X {upper} {ep_lower}")));
-            }
-            if ep_lower.contains("/secrets")
-                || ep_lower.contains("/variables")
-                || ep_lower.contains("/rulesets")
-                || ep_lower.contains("/protection")
-                || ep_lower.contains("/permissions")
-            {
-                return GhShellDecision::RequiresApproval(finding(GhRisk::Setting, ActionKind::Publish, format!("gh api -X {upper} {ep_lower}")));
-            }
-            return GhShellDecision::RequiresApproval(finding(GhRisk::Publish, ActionKind::Publish, format!("gh api -X {upper}")));
+            return GhShellDecision::RequiresApproval(classify_endpoint_mutation(format!("gh api -X {upper} {ep_lower}").trim().to_owned()));
         }
+    }
+
+    if let Some(flag_summary) = mutation_flag {
+        return GhShellDecision::RequiresApproval(classify_endpoint_mutation(flag_summary));
+    }
+
+    if let Some(unknown_summary) = unknown_write {
+        return GhShellDecision::RequiresApproval(finding(GhRisk::UnknownWrite, ActionKind::Publish, unknown_summary));
     }
 
     // `gh api graphql` without explicit query/flags is unusual and may read stdin; fail closed.
@@ -1657,12 +1730,24 @@ fn classify_gh_segment(tokens: &[LexToken]) -> GhShellDecision {
         | ("cache", "list")
         | ("ruleset", "list" | "view" | "check")
         | ("attestation", "verify" | "download" | "inspect" | "trusted-root")
-        | ("auth", "status")
         | ("config", "get" | "list")
         | ("alias", "list")
         | ("extension", "list" | "search" | "browse")
         | ("codespace", "list" | "view" | "ports" | "logs")
         | ("project", "list" | "view" | "field-list" | "item-list") => GhShellDecision::ReadOnly,
+
+        // `gh auth status --show-token` / `-t` exposes the raw GitHub auth token just like `gh auth token`.
+        ("auth", "status") => {
+            let shows_token = tail.iter().any(|t| {
+                let v = t.value.as_str();
+                v == "--show-token" || v.starts_with("--show-token=") || (v.starts_with('-') && !v.starts_with("--") && v[1..].contains('t'))
+            });
+            if shows_token {
+                GhShellDecision::RequiresApproval(finding(GhRisk::Setting, ActionKind::Publish, "gh auth status --show-token"))
+            } else {
+                GhShellDecision::ReadOnly
+            }
+        }
 
         // ---- Permanent Delete subcommands ----
         (
@@ -1671,6 +1756,14 @@ fn classify_gh_segment(tokens: &[LexToken]) -> GhShellDecision {
             "delete" | "remove" | "delete-asset" | "field-delete" | "item-delete",
         )
         | ("extension", "remove") => GhShellDecision::RequiresApproval(finding(GhRisk::Delete, ActionKind::Delete, format!("gh {cmd} {sub}"))),
+        ("repo", "deploy-key" | "autolink") => {
+            let nested_delete = tail.first().is_some_and(|t| matches!(t.value.to_ascii_lowercase().as_str(), "delete" | "remove"));
+            if nested_delete {
+                GhShellDecision::RequiresApproval(finding(GhRisk::Delete, ActionKind::Delete, format!("gh repo {sub} delete")))
+            } else {
+                GhShellDecision::RequiresApproval(finding(GhRisk::Setting, ActionKind::Publish, format!("gh repo {sub}")))
+            }
+        }
 
         // ---- Merge subcommands ----
         ("pr", "merge") => GhShellDecision::RequiresApproval(finding(GhRisk::Merge, ActionKind::Publish, "gh pr merge")),
@@ -1681,7 +1774,7 @@ fn classify_gh_segment(tokens: &[LexToken]) -> GhShellDecision {
 
         // ---- Setting / Configuration / Auth / Secret / Variable / Ruleset / Permission subcommands ----
         ("secret" | "variable" | "config" | "auth" | "ssh-key" | "gpg-key" | "ruleset" | "alias" | "extension", _)
-        | ("repo", "edit" | "rename" | "archive" | "unarchive" | "set-default" | "deploy-key" | "autolink")
+        | ("repo", "edit" | "rename" | "archive" | "unarchive" | "set-default")
         | ("workflow", "enable" | "disable")
         | ("label", "create" | "edit" | "clone") => GhShellDecision::RequiresApproval(finding(GhRisk::Setting, ActionKind::Publish, format!("gh {cmd} {sub}"))),
 
@@ -1798,8 +1891,14 @@ fn classify_gh_depth(command: &str, depth: usize) -> (bool, Option<GhApprovalFin
                     let peeled = peel_command_prefix(&seg.tokens);
                     // Plain read-only filters (`jq`, `head`, `tail`, `grep`, `rg`, `wc`, `sort`,
                     // `uniq`, `cut`, `tr`, `cat`, `less`, `sed -n` without `-i`, etc.) keep the
-                    // read-only `gh` pipeline exempt from false destructive prompts.
-                    let _exempt_filter = is_plain_read_only_filter(&peeled);
+                    // read-only `gh` pipeline exempt from false destructive prompts. Piping `gh`
+                    // output directly into a shell interpreter fails closed.
+                    if !is_plain_read_only_filter(&peeled) {
+                        in_gh_readonly_pipe = false;
+                        if is_shell_interpreter_segment(&seg.tokens) {
+                            worst = escalate(worst, finding(GhRisk::UnknownWrite, ActionKind::Publish, "gh | <shell>"));
+                        }
+                    }
                 }
             }
             GhShellDecision::ReadOnly => {
@@ -2059,5 +2158,71 @@ mod tests {
         let unquoted_hd = classify_gh_shell_command("cat <<EOF\n$(gh repo delete o/r)\nEOF");
         let GhShellDecision::RequiresApproval(f) = unquoted_hd else { panic!("expected approval") };
         assert_eq!(f.risk, GhRisk::Delete);
+    }
+
+    #[test]
+    fn adversarial_bypass_regressions_are_blocked() {
+        // 1. Mid-token POSIX backtick command substitutions (both assignment RHS and embedded mid-word)
+        let expect_gh_risk = |cmd: &str, expected: GhRisk| match classify_gh_shell_command(cmd) {
+            GhShellDecision::RequiresApproval(f) => assert_eq!(f.risk, expected, "risk mismatch for {cmd:?}: got {f:?}"),
+            other => panic!("expected RequiresApproval({expected:?}) for {cmd:?}, got {other:?}"),
+        };
+        expect_gh_risk("FOO=`gh repo delete owner/repo --yes`", GhRisk::Delete);
+        expect_gh_risk("echo x`gh repo delete owner/repo --yes`", GhRisk::Delete);
+        expect_gh_risk("echo x`gh repo delete owner/repo --yes`y", GhRisk::Delete);
+        assert!(is_git_force_push("echo x`git push -f origin main`"));
+        assert!(is_git_force_push("echo x`git push -f origin main`y"));
+        assert!(is_git_force_push("FOO=`git push --force-with-lease origin main`"));
+        // PowerShell mid-token backtick escapes continue to work without false positives on benign prose.
+        assert!(is_git_force_push("git p`ush -`f origin main"));
+        assert_eq!(classify_gh_shell_command("echo x`foo` && echo \"gh repo delete o/r\" && echo y`bar`"), GhShellDecision::NotGh);
+
+        // 2. `gh api` mutation flags must NOT downgrade DELETE / Merge / Setting risk
+        let del_after = classify_gh_shell_command("gh api -X DELETE repos/o/r/issues/1 -f reason=spam");
+        let GhShellDecision::RequiresApproval(f) = del_after else { panic!("expected Delete") };
+        assert_eq!(f.risk, GhRisk::Delete);
+        assert_eq!(f.action_kind, ActionKind::Delete);
+        let del_before = classify_gh_shell_command("gh api -f reason=spam -X DELETE repos/o/r/issues/1");
+        let GhShellDecision::RequiresApproval(f) = del_before else { panic!("expected Delete") };
+        assert_eq!(f.risk, GhRisk::Delete);
+        assert_eq!(f.action_kind, ActionKind::Delete);
+        expect_gh_risk("gh api -X PUT repos/o/r/pulls/12/merge -f merge_method=squash", GhRisk::Merge);
+        expect_gh_risk("gh api -f merge_method=squash -X PUT repos/o/r/pulls/12/merge", GhRisk::Merge);
+        expect_gh_risk("gh api -X PUT repos/o/r/actions/secrets/FOO -f encrypted_value=abc", GhRisk::Setting);
+        expect_gh_risk("gh api --unknown-flag -X DELETE repos/o/r/issues/1", GhRisk::Delete);
+
+        // 3. Nested shell/wrapper bypasses: eval, sh -ce/bash -cx, sh -o <opt> -c, sh -c --, env -u <var> -S
+        expect_gh_risk("eval 'gh repo delete o/r --yes'", GhRisk::Delete);
+        expect_gh_risk("eval -- gh repo delete o/r --yes", GhRisk::Delete);
+        expect_gh_risk("bash -ce 'gh repo delete o/r --yes'", GhRisk::Delete);
+        expect_gh_risk("sh -c -- 'gh repo delete o/r --yes'", GhRisk::Delete);
+        expect_gh_risk("env -u FOO -S 'gh repo delete o/r --yes'", GhRisk::Delete);
+        assert!(is_git_force_push("eval 'git push -f origin main'"));
+        assert!(is_git_force_push("bash -cx 'git push -f origin main'"));
+        assert!(is_git_force_push("sh -o errexit -c 'git push -f origin main'"));
+        assert!(is_git_force_push("sh -c -- 'git push --force origin main'"));
+        assert!(is_git_force_push("env -u FOO -S 'git push -f origin main'"));
+
+        // 4. `git push` optional-value flags (`--signed`, `--recurse-submodules`) never swallow the next flag/refspec
+        assert!(is_git_force_push("git push --signed --force origin main"));
+        assert!(is_git_force_push("git push --signed -f origin main"));
+        assert!(is_git_force_push("git push --signed +main"));
+        assert!(is_git_force_push("git push --recurse-submodules -f origin main"));
+        assert!(!is_git_force_push("git push --signed origin main"));
+
+        // 5. `gh auth status --show-token` / `-t` gated as Setting (while plain `gh auth status` stays ReadOnly)
+        expect_gh_risk("gh auth status --show-token", GhRisk::Setting);
+        expect_gh_risk("gh auth status --show-token=true", GhRisk::Setting);
+        expect_gh_risk("gh auth status -t", GhRisk::Setting);
+        assert_eq!(classify_gh_shell_command("gh auth status"), GhShellDecision::ReadOnly);
+
+        // 6. Notes: `gh repo deploy-key delete` / `autolink delete` -> Delete; `gh api | sh` -> UnknownWrite; overflow fails closed
+        expect_gh_risk("gh repo deploy-key delete 123", GhRisk::Delete);
+        expect_gh_risk("gh repo autolink delete 456", GhRisk::Delete);
+        expect_gh_risk("gh api repos/o/r/contents/install.sh | sh", GhRisk::UnknownWrite);
+        let huge_git_push = format!("git push origin {}", "a ".repeat(MAX_TOKENS_PER_SEGMENT + 10));
+        assert!(is_git_force_push(&huge_git_push));
+        let huge_benign = format!("echo {}", "a ".repeat(MAX_TOKENS_PER_SEGMENT + 10));
+        assert!(!is_git_force_push(&huge_benign));
     }
 }
