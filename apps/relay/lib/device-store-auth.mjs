@@ -5,6 +5,9 @@ import { isRoutingId } from './ids.mjs';
 const PROFILE_FIELD_LIMIT = 80;
 const DEFAULT_CLIENT_NAME = 'Browser';
 const MAX_PAIRED_CLIENTS_PER_DEVICE = 256;
+// Avoid rewriting devices.json on every phone reconnect when only the
+// timestamp changed within the refresh window (matches device-store-version.mjs).
+export const CLIENT_TOUCH_REFRESH_MS = 60 * 60 * 1000;
 const REGISTRABLE_DEVICE_ID = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32,64})$/;
 
 function sha256(value) {
@@ -151,13 +154,35 @@ export function registerClient(store, deviceId, clientId, profile = {}) {
   return { token, client: { id: clientId, ...client } };
 }
 
-export function touchClient(store, deviceId, clientId, profile = {}) {
+export function touchClient(store, deviceId, clientId, profile = {}, options = {}) {
   const client = store.devices.get(deviceId)?.clients?.[clientId];
   if (!client) return false;
-  client.lastSeenAt = Date.now();
-  if (profile.name) client.name = clipField(profile.name);
-  if (profile.platform) client.platform = clipField(profile.platform);
-  if (profile.browser) client.browser = clipField(profile.browser);
+  const now = typeof options === 'number' ? options : (options.now ?? Date.now());
+  const minIntervalMs = typeof options === 'object' && options !== null ? (options.minIntervalMs ?? 0) : 0;
+  let profileChanged = false;
+  if (profile.name) {
+    const next = clipField(profile.name);
+    if (next !== client.name) {
+      client.name = next;
+      profileChanged = true;
+    }
+  }
+  if (profile.platform) {
+    const next = clipField(profile.platform);
+    if (next !== client.platform) {
+      client.platform = next;
+      profileChanged = true;
+    }
+  }
+  if (profile.browser) {
+    const next = clipField(profile.browser);
+    if (next !== client.browser) {
+      client.browser = next;
+      profileChanged = true;
+    }
+  }
+  if (!profileChanged && minIntervalMs > 0 && now - (client.lastSeenAt || 0) < minIntervalMs) return true;
+  client.lastSeenAt = now;
   store.scheduleSave();
   return true;
 }

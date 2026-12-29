@@ -23,6 +23,7 @@ import {
   relayCapabilities,
   releaseIngressLeg,
   releaseLeg,
+  releasePhoneUplink,
   signalDesktopOversize,
   signalPhoneDesktopGone,
   trackLegIngress,
@@ -65,8 +66,13 @@ function releaseDesktopLeg(liveDesktops, deviceId, entry, socket, nativeBindings
   if (liveDesktops.get(deviceId)?.socket !== socket) return;
   failMediaPending(entry);
   // Parked phones keep answering their own pings, so without a word from here
-  // they look connected while every call goes nowhere.
-  for (const phone of entry.clients.values()) signalPhoneDesktopGone(phone);
+  // they look connected while every call goes nowhere. Release any stale uplink
+  // accounting tied to the closed desktop socket so phones resume cleanly once
+  // the desktop returns.
+  for (const phone of entry.clients.values()) {
+    releasePhoneUplink(phone);
+    signalPhoneDesktopGone(phone);
+  }
   // Keep browser legs parked at the relay during transient desktop/VPS
   // outages. New RPCs cannot reach a closed desktop socket, but the next
   // desktop leg rekeys and resumes all existing clients in place.

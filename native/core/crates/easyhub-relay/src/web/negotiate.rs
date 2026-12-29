@@ -118,7 +118,7 @@ fn precompressed_sibling<P: ReadProof>(proof: &P, target: &Path, encoding: Encod
     }
     let mut expected = easyhub_fsio::canonicalize(proof, target).ok()?.into_os_string();
     expected.push(encoding.suffix());
-    if easyhub_fsio::canonicalize(proof, &sibling).ok()? != PathBuf::from(expected) {
+    if easyhub_fsio::canonicalize(proof, &sibling).ok()?.as_os_str() != expected.as_os_str() {
         return None;
     }
     easyhub_fsio::metadata(proof, &sibling).ok()?.is_file().then_some(sibling)

@@ -39,7 +39,7 @@ fn alphabet_value(byte: u8) -> Option<u32> {
 /// `/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/`: whole groups of four, the last of them possibly padded
 /// with one or two `=`. Trailing bits of a padded group are not checked, as the expression does not.
 fn is_strict_base64(text: &[u8]) -> bool {
-    if text.len() % 4 != 0 {
+    if !text.len().is_multiple_of(4) {
         return false;
     }
     let padding = if text.ends_with(b"==") { 2 } else { usize::from(text.ends_with(b"=")) };

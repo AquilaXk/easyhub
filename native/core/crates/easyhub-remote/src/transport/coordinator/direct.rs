@@ -233,6 +233,33 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
         }
     }
 
+    /// ICE upgraded an already-open TURN-relayed peer connection to a direct (non-relayed) candidate pair.
+    /// Transitions the live path from TURN to direct immediately without dropping the session.
+    pub fn peer_pair_upgraded(&mut self, connection_id: &str, pair: CandidatePair) {
+        if !self.live(connection_id) || pair.path() == CandidatePath::Relay {
+            return;
+        }
+        let at = self.host.now();
+        let generation = {
+            let Some(direct) = self.direct.as_mut() else { return };
+            if !direct.open || !direct.relayed {
+                return;
+            }
+            direct.relayed = false;
+            direct.monitor.reset(at);
+            direct.generation
+        };
+        let selected = selected_at_open(Some(&pair));
+        let line = format!("{} path=direct reason=direct-upgrade generation={generation} pair={selected}", self.label);
+        self.host.log(&line);
+        if self.current_direct {
+            self.sender.carrier_failed(RELAY_ID, at, 0.0);
+            self.receiver.carrier_changed(at);
+            self.flush_ack(at);
+            self.wake();
+        }
+    }
+
     /// The peer is gone: the channel closed or failed, ICE failed, DTLS or the fingerprint check
     /// failed, or the host is unavailable. Never fired after the coordinator closed it.
     pub fn peer_closed(&mut self, connection_id: &str, reason: CloseReason) {

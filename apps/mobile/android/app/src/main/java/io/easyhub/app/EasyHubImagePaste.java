@@ -25,7 +25,7 @@ import org.json.JSONObject;
  */
 final class EasyHubImagePaste {
   static final String EVENT = "easyhubnativeimage";
-  private static final String[] TYPES = {"image/*"};
+  private static final String[] TYPES = {"image/*", "audio/*", "video/*"};
 
   /** Runs a script in the page (EasyHubNativeHost.evaluate). */
   interface Page {
@@ -57,11 +57,14 @@ final class EasyHubImagePaste {
     reader.shutdown();
   }
 
-  /** Whether the clipboard holds an image. Reads its description alone: nothing is pasted. */
+  /** Whether the clipboard holds a supported media item (image, audio, or video). */
   boolean clipboardHasImage() {
     ClipboardManager clipboard = activity.getSystemService(ClipboardManager.class);
     ClipDescription description = clipboard == null ? null : clipboard.getPrimaryClipDescription();
-    return description != null && description.hasMimeType("image/*");
+    return description != null
+        && (description.hasMimeType("image/*")
+            || description.hasMimeType("audio/*")
+            || description.hasMimeType("video/*"));
   }
 
   /** The clipboard's images go to the page; false when it holds none. */
@@ -71,9 +74,14 @@ final class EasyHubImagePaste {
     return clip != null && deliver(clip);
   }
 
+  private static boolean isSupportedMediaType(String type) {
+    return type != null
+        && (type.startsWith("image/") || type.startsWith("audio/") || type.startsWith("video/"));
+  }
+
   /**
-   * Each image of `clip` is opened here, while the grant that came with it holds, and read off the
-   * UI thread. False when none of its items is an image that opens.
+   * Each media item (image, audio, video) of `clip` is opened here, while the grant that came with
+   * it holds, and read off the UI thread. False when none of its items opens.
    */
   private boolean deliver(ClipData clip) {
     ContentResolver resolver = activity.getContentResolver();
@@ -81,7 +89,7 @@ final class EasyHubImagePaste {
     for (int i = 0; i < clip.getItemCount(); i++) {
       Uri uri = clip.getItemAt(i).getUri();
       String type = uri == null ? null : resolver.getType(uri);
-      if (type == null || !type.startsWith("image/")) continue;
+      if (!isSupportedMediaType(type)) continue;
       InputStream stream;
       try {
         stream = resolver.openInputStream(uri);
@@ -95,29 +103,37 @@ final class EasyHubImagePaste {
     return any;
   }
 
-  // WHY: Matches desktop/composer 12 MiB image attachment cap; rejects oversized clipboard images fail-closed before buffering/base64-encoding.
+  // WHY: Matches desktop/composer 12 MiB image cap and 25 MiB audio/video cap; rejects oversized clipboard media fail-closed before buffering/base64-encoding.
   private static final int MAX_IMAGE_BYTES = 12 * 1024 * 1024;
+  private static final int MAX_MEDIA_BYTES = 25 * 1024 * 1024;
+
+  private static String defaultNameForType(String type) {
+    String extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(type);
+    if (type.startsWith("audio/")) return "audio." + (extension == null ? "m4a" : extension);
+    if (type.startsWith("video/")) return "video." + (extension == null ? "mp4" : extension);
+    return "image." + (extension == null ? "png" : extension);
+  }
 
   private void send(InputStream stream, String type) {
+    int limit = type.startsWith("image/") ? MAX_IMAGE_BYTES : MAX_MEDIA_BYTES;
     try (InputStream in = stream) {
       ByteArrayOutputStream bytes = new ByteArrayOutputStream();
       byte[] block = new byte[64 * 1024];
       int total = 0;
       for (int read = in.read(block); read != -1; read = in.read(block)) {
-        if (total + read > MAX_IMAGE_BYTES) return;
+        if (total + read > limit) return;
         bytes.write(block, 0, read);
         total += read;
       }
-      String extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(type);
       JSONObject detail =
           new JSONObject()
-              .put("name", "image." + (extension == null ? "png" : extension))
+              .put("name", defaultNameForType(type))
               .put("type", type)
               .put("data", Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP));
       page.evaluate(
           "window.dispatchEvent(new CustomEvent('" + EVENT + "',{detail:" + detail + "}))");
     } catch (Exception ignored) {
-      // The image could not be read: nothing is attached.
+      // The media could not be read: nothing is attached.
     }
   }
 }

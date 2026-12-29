@@ -396,6 +396,7 @@ async fn carrier_connects_orders_events_and_moves_binary_both_ways() {
                         assert!(opened, "no message before open");
                         messages_on_carrier.push((channel, data));
                     }
+                    CarrierEvent::PairUpgraded { .. } => {}
                     CarrierEvent::Sent { .. } | CarrierEvent::Buffered { .. } => log.push("report"),
                     CarrierEvent::Failed(fault) => panic!("carrier failed: {fault}"),
                 },

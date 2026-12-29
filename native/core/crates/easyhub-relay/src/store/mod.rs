@@ -27,7 +27,7 @@ pub use auth::{
     ClientProfile, Credentials, DEFAULT_CLIENT_NAME, MAX_PAIRED_CLIENTS_PER_DEVICE, MIN_SECRET_LEN, PROFILE_FIELD_LIMIT, ProfileInput, client_profile,
     client_token_usable, leg_credentials_usable, read_device_credentials, registrable_device_id, sha256_hex, sha256_hex_parsed,
 };
-pub use devices::{BrowserClient, ClientAccess, ListedClient};
+pub use devices::{BrowserClient, CLIENT_TOUCH_REFRESH_MS, ClientAccess, ListedClient};
 pub use version::{DeviceVersion, SEEN_REFRESH_MS, is_desktop_version, is_shell_version};
 
 use devices::{Change, Devices};
@@ -299,13 +299,27 @@ impl DeviceStore {
 
     /// `touchClient`: the browser was seen now; a profile field that is set replaces the stored one. Persisted on the debounced beat.
     pub fn touch_client(&self, device_id: &str, client_id: &str, profile: &ProfileInput) -> bool {
+        self.touch_client_throttled_at(device_id, client_id, profile, now_ms(), 0)
+    }
+
+    /// Like [`Self::touch_client`], skipping the debounced disk write when the profile is unchanged and
+    /// `lastSeenAt` was updated within `min_interval_ms`.
+    pub fn touch_client_throttled(&self, device_id: &str, client_id: &str, profile: &ProfileInput, min_interval_ms: i64) -> bool {
+        self.touch_client_throttled_at(device_id, client_id, profile, now_ms(), min_interval_ms)
+    }
+
+    /// [`Self::touch_client_throttled`] at an explicit timestamp.
+    pub fn touch_client_throttled_at(&self, device_id: &str, client_id: &str, profile: &ProfileInput, now: i64, min_interval_ms: i64) -> bool {
         let mut state = self.inner.state();
-        if !state.devices.touch_client(device_id, client_id, profile, now_ms()) {
-            return false;
+        match state.devices.touch_client_with_interval(device_id, client_id, profile, now, min_interval_ms) {
+            None => false,
+            Some(false) => true,
+            Some(true) => {
+                state.dirty += 1;
+                schedule_save(&self.inner, &mut state);
+                true
+            }
         }
-        state.dirty += 1;
-        schedule_save(&self.inner, &mut state);
-        true
     }
 
     /// `hasClient`.
@@ -373,5 +387,11 @@ impl DeviceStore {
     /// Whether a debounced write is pending.
     pub fn save_pending(&self) -> bool {
         self.inner.state().timer.is_some()
+    }
+
+    /// Whether in-memory client activity has not yet been flushed to disk.
+    pub fn has_unsaved_changes(&self) -> bool {
+        let state = self.inner.state();
+        state.timer.is_some() || state.dirty > state.saved
     }
 }

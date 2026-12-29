@@ -88,8 +88,8 @@ export class DeviceStore {
     return registerClient(this, deviceId, clientId, profile);
   }
 
-  touchClient(deviceId, clientId, profile = {}) {
-    return touchClient(this, deviceId, clientId, profile);
+  touchClient(deviceId, clientId, profile = {}, options = {}) {
+    return touchClient(this, deviceId, clientId, profile, options);
   }
 
   hasClient(deviceId, clientId) {

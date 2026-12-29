@@ -4,7 +4,7 @@
 use easyhub_rt::InteractiveIo;
 
 use super::files::{StaticOptions, StaticResolution, send_device_manifest, send_static_file};
-use super::headers::device_cookie_headers;
+use super::headers::{ResponseHeaders, device_cookie_headers, merge_cookie_headers, pairing_cookie_headers};
 use crate::http1::util::end_text;
 use crate::http1::{HeaderError, Request, ResponseWriter};
 use crate::ids::is_routing_id;
@@ -43,9 +43,15 @@ pub async fn serve_device_route(
     resolution: StaticResolution,
     request: &Request,
     response: &mut ResponseWriter,
+    query: Option<&str>,
+    persist_query_token: Option<&str>,
 ) -> Result<(), HeaderError> {
     if route.redirect {
-        response.write_head(301, &[("Location", format!("/d/{}/", route.device_id).as_str())])?;
+        let location = match query {
+            Some(q) if !q.is_empty() => format!("/d/{}/?{q}", route.device_id),
+            _ => format!("/d/{}/", route.device_id),
+        };
+        response.write_head(301, &[("Location", location.as_str())])?;
         response.end(None);
         return Ok(());
     }
@@ -59,7 +65,9 @@ pub async fn serve_device_route(
     }
     match resolution {
         StaticResolution::Found(target) => {
-            let cookies = device_cookie_headers(&route.device_id, request.encrypted);
+            let persisted = persist_query_token.map_or_else(ResponseHeaders::new, |token| pairing_cookie_headers(token, request.encrypted));
+            let device = device_cookie_headers(&route.device_id, request.encrypted);
+            let cookies = merge_cookie_headers(&[&persisted, &device]);
             send_static_file(io, request, response, &target, &cookies, StaticOptions::default()).await;
             Ok(())
         }

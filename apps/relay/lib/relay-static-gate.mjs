@@ -75,11 +75,16 @@ function resolveStaticAccess(store, request, url, pathname) {
 // `/d/<deviceId>/...`: the shell scoped to one desktop. The install captures
 // start_url, so the manifest under a device route must point back at that
 // same route.
-function serveDeviceRoute(rendererDir, route, request, response) {
+function serveDeviceRoute(rendererDir, route, access, url, request, response) {
   if (route.redirect) {
-    response.writeHead(301, { Location: `/d/${route.deviceId}/` }).end();
+    const search = url?.search || '';
+    response.writeHead(301, { Location: `/d/${route.deviceId}/${search}` }).end();
     return;
   }
+  const cookies = mergeCookieHeaders(
+    access.persistQueryToken ? pairingCookieHeaders(access.queryToken, request) : {},
+    deviceCookieHeaders(route.deviceId, request)
+  );
   if (route.rest === '/manifest.webmanifest') {
     const manifest = resolveStaticTarget(rendererDir, route.rest);
     if (manifest.status === 200 && sendDeviceManifest(request, response, manifest.target, route.deviceId)) return;
@@ -91,7 +96,7 @@ function serveDeviceRoute(rendererDir, route, request, response) {
     response.writeHead(scoped.status === 403 ? 403 : 404).end();
     return;
   }
-  sendStaticFile(request, response, scoped.target, deviceCookieHeaders(route.deviceId, request));
+  sendStaticFile(request, response, scoped.target, cookies);
 }
 
 /** `renderer` is a plain directory (one release) or a catalog that picks the
@@ -131,7 +136,11 @@ function sendUnavailableShell(request, response) {
       'Cache-Control': 'no-store',
       'Content-Type': 'text/html; charset=utf-8',
       'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'Cross-Origin-Resource-Policy': 'same-origin',
+      'Referrer-Policy': 'no-referrer',
       'X-Content-Type-Options': 'nosniff',
+      'X-Frame-Options': 'DENY',
     })
     .end(
       request.method === 'HEAD'
@@ -174,7 +183,7 @@ export function serveStatic(renderer, store, unauthorizedLimiter, request, respo
   }
   const rest = access.route?.rest ?? pathname;
   if (access.route?.redirect) {
-    serveDeviceRoute(rendererDir, access.route, request, response);
+    serveDeviceRoute(rendererDir, access.route, access, url, request, response);
     return;
   }
   const classify = selected === null || (access.route && isNativeAppRequest(request));
@@ -185,12 +194,12 @@ export function serveStatic(renderer, store, unauthorizedLimiter, request, respo
     sendUnavailableShell(request, response);
     return;
   }
-  if (!rendererDir || (selected === null && !PUBLIC_APP_ASSETS.has(pathname) && !WORKER_SCRIPTS.has(pathname))) {
+  if (!rendererDir || (selected === null && !PUBLIC_APP_ASSETS.has(rest) && !WORKER_SCRIPTS.has(rest))) {
     response.writeHead(resolved.status === 403 ? 403 : 404, { 'Cache-Control': 'no-store' }).end();
     return;
   }
   if (access.route) {
-    serveDeviceRoute(rendererDir, access.route, request, response);
+    serveDeviceRoute(rendererDir, access.route, access, url, request, response);
     return;
   }
   serveResolvedAsset(rendererDir, pathname, access, request, response, typeof renderer !== 'string');

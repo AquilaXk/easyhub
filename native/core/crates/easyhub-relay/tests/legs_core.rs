@@ -1162,3 +1162,72 @@ async fn the_desktop_name_is_cleaned_and_the_lanes_it_declares_are_read_strictly
     let info = rig.hub.desktop_info("dev").expect("an entry");
     assert!(info.media_lane && info.pair_v2 && info.open && info.clients == 0);
 }
+
+#[tokio::test]
+async fn desktop_supersession_releases_paused_phone_uplink_and_ignores_stale_flushes() {
+    let mut cfg = patient(config());
+    cfg.max_frame_bytes = 4 * MIB;
+    cfg.uplink_capacity_ceiling = 8 * MIB;
+    cfg.max_inflight_bytes = 32 * MIB;
+    let rig = rig(cfg).await;
+    let (desktop_a, handle_a) = desktop(&rig.hub, "dev");
+    send(&handle_a, &json!({ "type": "desktop-lanes", "maxPayloadBytes": 8 * MIB, "textFrames": 1 })).await;
+    let (phone_sock, phone_handle) = phone(&rig.hub, "dev", Some("phone-1"));
+    // Hold writes on desktop A so the phone exceeds the 2 MiB uplink pause mark.
+    desktop_a.inner().holding = true;
+    phone_handle.frame(Bytes::from(vec![b'a'; 2 * MIB + 64 * 1024]), true);
+    assert!(phone_sock.inner().uplink_held, "phone reads should pause while >2 MiB is queued to desktop A");
+
+    // Supersede desktop A with desktop B: phone uplink pause must lift immediately and old charge released.
+    let (_desktop_b, _handle_b) = desktop(&rig.hub, "dev");
+    assert!(!phone_sock.inner().uplink_held, "supersession must release paused phone uplink reads");
+    assert_eq!(desktop_a.closed().map(|(code, _)| code), Some(SUPERSEDED));
+
+    // Flushing desktop A's stale callbacks afterwards must not corrupt new session accounting.
+    let stale: Vec<_> = desktop_a.inner().held.drain(..).collect();
+    for (_, cb) in stale {
+        if let Some(cb) = cb {
+            cb(Ok(()));
+        }
+    }
+    assert!(!phone_sock.inner().uplink_held);
+}
+
+#[tokio::test]
+async fn hub_shutdown_closes_sockets_with_restart_code_and_jitter_reason() {
+    let rig = rig(patient(config())).await;
+    let (desk, _desk_handle) = desktop(&rig.hub, "dev");
+    let (phone_sock, _phone_handle) = phone(&rig.hub, "dev", Some("phone-1"));
+    rig.hub.shutdown();
+    for sock in [desk, phone_sock] {
+        let (code, reason) = sock.closed().expect("socket closed on shutdown");
+        assert_eq!(code, easyhub_relay::close_codes::RELAY_RESTART);
+        assert!(reason.starts_with("relay restart; reconnect_jitter_ms="), "reason={reason}");
+    }
+}
+
+#[tokio::test]
+async fn throttled_touch_client_skips_redundant_writes_within_window() {
+    let rig = rig(patient(config())).await;
+    assert!(rig.hub.store().authenticate(DEVICE, SECRET).await);
+    let registered = rig.hub.store().register_client(DEVICE, "bbbbbbbb", &ProfileInput::default()).await.expect("registered");
+    let base_time = registered.client.last_seen_at as i64;
+    // Unchanged touch within 1 hour skips scheduling a write.
+    assert!(rig.hub.store().touch_client_throttled_at(
+        DEVICE,
+        "bbbbbbbb",
+        &ProfileInput::default(),
+        base_time + 5_000,
+        easyhub_relay::store::CLIENT_TOUCH_REFRESH_MS
+    ));
+    assert!(!rig.hub.store().save_pending());
+    // Touch past the 1 hour refresh window schedules a write.
+    assert!(rig.hub.store().touch_client_throttled_at(
+        DEVICE,
+        "bbbbbbbb",
+        &ProfileInput::default(),
+        base_time + easyhub_relay::store::CLIENT_TOUCH_REFRESH_MS + 1,
+        easyhub_relay::store::CLIENT_TOUCH_REFRESH_MS,
+    ));
+    assert!(rig.hub.store().save_pending());
+}

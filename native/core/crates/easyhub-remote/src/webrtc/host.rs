@@ -594,7 +594,8 @@ impl LiveHost {
                 Ok(())
             }
             ClientSignal::Close { connection, reason: CloseReason::ViewerLeft, .. } => {
-                if lock(&entry.viewer_attempt).is_none() && entry.viewer.view().connection_id.as_deref() == Some(connection.connection_id.as_str()) {
+                // Stop the viewer (and release PC screen capture immediately) whenever ViewerLeft names the active connection.
+                if entry.viewer.view().connection_id.as_deref() == Some(connection.connection_id.as_str()) {
                     self.stop_viewer(key);
                 }
                 Ok(())
@@ -686,6 +687,14 @@ impl LiveHost {
     /// The client stopped streaming the source (or left the relay).
     pub fn viewer_left(&self, client: &str, source_key: &str) {
         self.stop_viewer(&viewer_key(client, source_key));
+    }
+
+    /// Stops every viewer owned by `client`, releasing PC screen capture immediately when the last viewer leaves.
+    pub fn client_left(&self, client: &str) {
+        let keys: Vec<String> = lock(&self.shared.state).viewers.iter().filter(|(_, entry)| entry.client == client).map(|(key, _)| key.clone()).collect();
+        for key in keys {
+            self.stop_viewer(&key);
+        }
     }
 
     /// A source locked a new geometry generation, or ended (`None`).

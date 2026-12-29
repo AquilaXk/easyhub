@@ -4,8 +4,10 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -19,6 +21,7 @@ final class EasyHubPushStore {
   private static final String PENDING = "pending_actions";
   private static final String LABEL_DENY = "label_deny";
   private static final String LABEL_ALLOW_ONCE = "label_allow_once";
+  private static final String FORGOTTEN_HOSTS = "forgotten_hosts";
 
   private EasyHubPushStore() {}
 
@@ -123,5 +126,27 @@ final class EasyHubPushStore {
 
   static synchronized void ackAction(Context context, String id) {
     save(context, PendingActionQueue.ack(load(context), id));
+  }
+
+  /** Record a forgotten PC so incoming pushes for it stay hidden, and drop its parked actions. */
+  static synchronized void forgetHost(Context context, String hostId) {
+    if (hostId == null || hostId.isEmpty()) return;
+    Set<String> forgotten = new HashSet<>(prefs(context).getStringSet(FORGOTTEN_HOSTS, new HashSet<>()));
+    forgotten.add(hostId);
+    prefs(context).edit().putStringSet(FORGOTTEN_HOSTS, forgotten).apply();
+    save(context, PendingActionQueue.dropForHost(load(context), hostId));
+  }
+
+  static synchronized void clearForgottenHost(Context context, String hostId) {
+    if (hostId == null || hostId.isEmpty()) return;
+    Set<String> forgotten = new HashSet<>(prefs(context).getStringSet(FORGOTTEN_HOSTS, new HashSet<>()));
+    if (forgotten.remove(hostId)) {
+      prefs(context).edit().putStringSet(FORGOTTEN_HOSTS, forgotten).apply();
+    }
+  }
+
+  static synchronized boolean isHostForgotten(Context context, String hostId) {
+    if (hostId == null || hostId.isEmpty()) return false;
+    return prefs(context).getStringSet(FORGOTTEN_HOSTS, new HashSet<>()).contains(hostId);
   }
 }

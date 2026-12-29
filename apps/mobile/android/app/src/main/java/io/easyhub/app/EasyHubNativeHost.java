@@ -84,16 +84,18 @@ public final class EasyHubNativeHost implements WebViewCompat.WebMessageListener
     fireEvent();
   }
 
-  /** The activity left the foreground: the updater's check timer stops. */
+  /** The activity left the foreground: the updater's check timer stops and active dictation preserves partial audio. */
   void onPause() {
     updater.onPause();
+    dictation.interrupt();
   }
 
   /**
-   * The activity went to background or the screen locked: tell the page to suspend the socket at
-   * once.
+   * The activity went to background or the screen locked: preserve any active dictation audio and
+   * tell the page to suspend the socket at once.
    */
   void onBackground() {
+    dictation.interrupt();
     if (backgrounded) return;
     backgrounded = true;
     dispatch(EVENT_BACKGROUND);
@@ -319,9 +321,17 @@ public final class EasyHubNativeHost implements WebViewCompat.WebMessageListener
         case "openHostPicker":
           activity.openHostPicker();
           return "true";
+        case "forgetHost": {
+          String hostId = args.optString("hostId", "");
+          EasyHubPushStore.forgetHost(activity, hostId);
+          EasyHubNotifications.cancelForHost(activity, hostId);
+          return "true";
+        }
         case "hasClipboardImage":
+        case "hasClipboardMedia":
           return imagePaste.clipboardHasImage() ? "true" : "false";
         case "pasteClipboardImage":
+        case "pasteClipboardMedia":
           return imagePaste.pasteClipboard() ? "true" : "false";
         default:
           return "null";

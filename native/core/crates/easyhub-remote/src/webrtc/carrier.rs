@@ -31,6 +31,7 @@ use super::config::BUFFER_HIGH_BYTES;
 use super::config::BUFFER_LOW_BYTES;
 use super::config::Candidate;
 use super::config::CandidatePair;
+use super::config::CandidatePath;
 use super::config::PeerConfig;
 use super::config::PeerFailure;
 use super::config::PeerFault;
@@ -45,6 +46,11 @@ use super::peer::PeerBudget;
 use super::peer::PeerEvent;
 use super::peer::PeerEvents;
 use super::peer::Raw;
+
+/// Interval for checking whether an open TURN-relayed peer has upgraded to a direct candidate pair.
+const DIRECT_UPGRADE_POLL_MS: u64 = 2_000;
+/// Maximum number of upgrade polls on a relayed connection before giving up.
+const DIRECT_UPGRADE_MAX_POLLS: u32 = 30;
 
 /// What may wait to be written to one channel: the owner's own outstanding window, which it
 /// never exceeds while the peer reads or not.
@@ -87,6 +93,10 @@ pub enum CarrierEvent {
     Open {
         max_message_size: Option<u32>,
         pair: Option<CandidatePair>,
+    },
+    /// An open TURN-relayed connection switched to a direct (non-relayed) candidate pair.
+    PairUpgraded {
+        pair: CandidatePair,
     },
     Message {
         channel: CarrierChannel,
@@ -194,6 +204,8 @@ struct Gate {
     app_open: bool,
     control_open: bool,
     opened: bool,
+    relayed: bool,
+    upgrade_polls: u32,
     held: Vec<(CarrierChannel, Bytes)>,
     held_bytes: usize,
     failed: bool,
@@ -251,6 +263,8 @@ async fn run(config: PeerConfig, mut commands: mpsc::UnboundedReceiver<Command>,
     drop(channel_tx);
 
     let mut gate = Gate::default();
+    let mut upgrade_poll = easyhub_rt::time::interval(std::time::Duration::from_millis(DIRECT_UPGRADE_POLL_MS));
+    upgrade_poll.set_missed_tick_behavior(easyhub_rt::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             raw = peer_events.recv() => {
@@ -277,6 +291,15 @@ async fn run(config: PeerConfig, mut commands: mpsc::UnboundedReceiver<Command>,
                     }
                 }
             },
+            _ = upgrade_poll.tick(), if gate.opened && gate.relayed && !gate.failed && gate.upgrade_polls < DIRECT_UPGRADE_MAX_POLLS => {
+                gate.upgrade_polls += 1;
+                if let Ok(Some(pair)) = budget.step("pair upgrade", peer::selected_pair(pc.as_ref())).await
+                    && pair.path() == CandidatePath::Direct
+                {
+                    gate.relayed = false;
+                    emit(CarrierEvent::PairUpgraded { pair });
+                }
+            }
             () = &mut setup, if !gate.opened && !gate.failed => {
                 let reason = if gate.certified { PeerFailure::ChannelFailed } else { PeerFailure::IceFailed };
                 fail(&mut gate, &emit, PeerFault::new(reason, "setup timed out"));
@@ -357,12 +380,15 @@ async fn maybe_open(pc: &Arc<dyn PeerConnection>, gate: &mut Gate, emit: &impl F
         return;
     }
     let pair = peer::selected_pair(pc.as_ref()).await;
+    let relayed = pair.as_ref().is_some_and(|p| p.path() == CandidatePath::Relay);
     let max_message_size = match pc.sctp().await {
         Some(sctp) => sctp.max_message_size().await.ok(),
         None => None,
     };
     emit(CarrierEvent::Open { max_message_size, pair });
     gate.opened = true;
+    gate.relayed = relayed;
+    gate.upgrade_polls = 0;
     gate.held_bytes = 0;
     for (channel, data) in std::mem::take(&mut gate.held) {
         emit(CarrierEvent::Message { channel, data });

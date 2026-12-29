@@ -324,6 +324,20 @@ export type ClientEvent =
   /** The library closed the socket with 1002/1007 because the peer broke an invariant (a feed gap, bad JSON); the ladder follows. */
   | { readonly type: 'protocolViolation'; readonly what: string };
 
+export interface ProgressiveChunkInfo {
+  readonly offset: number;
+  readonly totalBytes: number;
+  readonly done: boolean;
+}
+
+export interface ProgressiveReadOptions extends Pick<CallOptions, 'sent'> {
+  /** Invoked immediately as soon as the first chunk arrives so UI can render progressively. */
+  readonly onFirstChunk?: (chunk: Uint8Array, info: ProgressiveChunkInfo) => void;
+  /** Invoked for every chunk in order, including the first. */
+  readonly onChunk?: (chunk: Uint8Array, info: ProgressiveChunkInfo) => void;
+  readonly signal?: AbortSignal;
+}
+
 export interface CallOptions {
   /** Mutations only: reuse an existing op id (default: a fresh UUIDv7). */
   readonly opId?: OpId;
@@ -431,6 +445,8 @@ export interface ProtocolClient<S = Json> {
 
   /** Reads all pages of a blob (`blob/read`, page ≤ `server.limits.maxBlobPageBytes`). Rejects `blobNotFound`/`blobCorrupt` for this read only. */
   readBlob(ref: BlobRef, options?: Pick<CallOptions, 'sent'>): Promise<Uint8Array>;
+  /** Streams a large blob progressively: delivers the first chunk immediately via callbacks while remaining pages arrive. */
+  readBlobProgressive(ref: BlobRef, options?: ProgressiveReadOptions): Promise<Uint8Array>;
   /** Uploads in raw chunks ≤ `server.limits.maxBlobPutChunkBytes` (`blob/put`, SPEC R1) and returns the ref to put into a request.
    *  `options.sent` is the claim of the upload's LAST chunk: the upload is one message, which has left once its last chunk has. */
   putBlob(

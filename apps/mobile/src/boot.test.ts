@@ -49,7 +49,9 @@ registerHooks({
   },
   load(url, context, next) {
     const stub = STUBS[url.replace('easyhub-stub:', '')];
-    return url.startsWith('easyhub-stub:') ? { format: 'module', source: stub, shortCircuit: true } : next(url, context);
+    return url.startsWith('easyhub-stub:')
+      ? { format: 'module', source: stub, shortCircuit: true }
+      : next(url, context);
   },
 });
 
@@ -59,7 +61,7 @@ interface Boot {
   navigations: string[];
   timers: { fn: () => void; ms: number }[];
   screen: HTMLElement;
-  mx: { requests: string[]; stored?: string };
+  mx: { requests: string[]; stored?: string; nativeCalls: { method: string; args: unknown }[] };
 }
 
 let runs = 0;
@@ -87,10 +89,6 @@ async function boot(options: {
   } as Record<string, unknown>);
   const win = dom.window as unknown as Record<string, unknown>;
   win.setTimeout = (fn: () => void, ms: number) => timers.push({ fn, ms });
-  win.easyhubNative = {
-    platform: 'android',
-    call: async (method: string) => (method === 'getAppUpdate' ? (options.update ?? null) : null),
-  };
   const mx = {
     platform: options.platform ?? 'web',
     saved: options.saved ?? null,
@@ -98,6 +96,14 @@ async function boot(options: {
     presence: options.presence,
     requests: [] as string[],
     stored: undefined as string | undefined,
+    nativeCalls: [] as { method: string; args: unknown }[],
+  };
+  win.easyhubNative = {
+    platform: 'android',
+    call: async (method: string, args?: unknown) => {
+      mx.nativeCalls.push({ method, args });
+      return method === 'getAppUpdate' ? (options.update ?? null) : null;
+    },
   };
   Object.assign(globalThis, { window: dom.window, document: dom.window.document, __mx: mx });
   Object.defineProperty(globalThis, 'navigator', { value: { language: 'en-US', userAgent: '' }, configurable: true });
@@ -138,7 +144,7 @@ test('first run without a saved PC shows the picker and does not navigate', asyn
 
 test('a manage request shows the picker with the saved PC to pick, even with a saved PC', async () => {
   const b = await boot({ saved: SAVED, search: '?manage', settle: (x) => x.actions().length > 0 });
-  assert.deepEqual(b.actions(), ['open-pc', 'scan', 'enter-code']);
+  assert.deepEqual(b.actions(), ['open-pc', 'forget-pc', 'scan', 'enter-code']);
   assert.equal(b.navigations.length, 0);
 });
 
@@ -166,7 +172,7 @@ test('with several saved PCs, an offline last PC lands on the saved-PC list and 
     settle: (x) => x.actions().length > 0,
   });
   assert.equal(b.navigations.length, 0, 'the offline PC is not opened');
-  assert.deepEqual(b.actions(), ['open-pc', 'open-pc', 'scan', 'enter-code']);
+  assert.deepEqual(b.actions(), ['open-pc', 'forget-pc', 'open-pc', 'forget-pc', 'scan', 'enter-code']);
   const rows = [...b.screen.querySelectorAll<HTMLElement>('.mxp-pc')];
   assert.deepEqual(
     rows.map((row) => [row.querySelector('.mxp-pc-name')?.textContent, row.querySelector('.mxp-pc-meta')?.textContent]),
@@ -225,7 +231,7 @@ const pressBack = (b: Boot): string => {
 };
 const click = (b: Boot, action: string) =>
   (b.screen.querySelector(`[data-action="${action}"]`) as HTMLButtonElement).click();
-const LIST = ['open-pc', 'open-pc', 'scan', 'enter-code'];
+const LIST = ['open-pc', 'forget-pc', 'open-pc', 'forget-pc', 'scan', 'enter-code'];
 const offlineList = () =>
   boot({ saved: SAVED_TWO, presence: { [ID]: false, [ID2]: true }, settle: (x) => x.actions().includes('open-pc') });
 
@@ -252,8 +258,9 @@ test('a rapid double tap on the saved-PC list opens only the first-tapped PC', a
   const busy = b.screen.querySelector('.mxp-pc.busy');
   assert.equal(busy?.querySelector('.mxp-pc-meta')?.textContent, 'Connecting…');
   assert.ok([...b.screen.querySelectorAll<HTMLButtonElement>('.mxp-pc')].every((row) => row.disabled));
+  assert.ok([...b.screen.querySelectorAll<HTMLButtonElement>('.mxp-pc-forget')].every((btn) => btn.disabled));
   assert.deepEqual(
-    b.actions().filter((a) => a !== 'open-pc'),
+    b.actions().filter((a) => a !== 'open-pc' && a !== 'forget-pc'),
     ['cancel']
   );
   desk.click();
@@ -270,7 +277,7 @@ test('a saved-PC tap then Cancel never navigates and keeps the previous last PC'
   for (let i = 0; i < 40; i += 1) await new Promise((r) => setImmediate(r));
   assert.equal(b.navigations.length, 0);
   assert.equal(JSON.parse(b.mx.stored ?? '{}').last, HOST, 'the cancelled choice is rolled back');
-  assert.deepEqual(b.actions(), ['open-pc', 'open-pc', 'scan', 'enter-code'], 'the list takes taps again');
+  assert.deepEqual(b.actions(), LIST, 'the list takes taps again');
 });
 
 test('Back from the code step returns to the saved-PC list, and works again next time', async () => {
@@ -368,8 +375,22 @@ test('an automatic download in progress still opens the saved PC', async () => {
 
 test('a saved PC that fails to open falls back to the picker', async () => {
   const b = await boot({ saved: SAVED, saveFails: true, settle: (x) => x.actions().length > 0 });
-  assert.deepEqual(b.actions(), ['open-pc', 'scan', 'enter-code']);
+  assert.deepEqual(b.actions(), ['open-pc', 'forget-pc', 'scan', 'enter-code']);
   assert.equal(b.navigations.length, 0);
+});
+
+test('forgetting a saved PC removes it from storage and notifies the native host bridge', async () => {
+  const b = await boot({ saved: SAVED_TWO, search: '?manage', settle: (x) => x.actions().length > 0 });
+  const forgetBtn = b.screen.querySelector<HTMLButtonElement>('button[data-action="forget-pc"]');
+  assert.ok(forgetBtn);
+  forgetBtn.click();
+  await settleUntil(() => b.mx.nativeCalls.some((c) => c.method === 'forgetHost'));
+  const saved = JSON.parse(b.mx.stored ?? '{}') as { hosts?: { deviceId: string }[] };
+  assert.deepEqual(
+    saved.hosts?.map((h) => h.deviceId),
+    [ID2]
+  );
+  assert.ok(b.mx.nativeCalls.some((c) => c.method === 'forgetHost' && (c.args as { hostId?: string })?.hostId === ID));
 });
 
 test('a refused navigation ends in the retry screen after the 20 s watchdog', async () => {

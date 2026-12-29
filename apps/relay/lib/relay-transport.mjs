@@ -18,6 +18,7 @@ export {
   MAX_INFLIGHT_BYTES,
   relayInflightBytes,
   releaseLeg,
+  releasePhoneUplink,
   sendToPhone,
   sendUplink,
 } from './relay-transport/flow.mjs';

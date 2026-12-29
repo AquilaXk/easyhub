@@ -160,6 +160,16 @@ export function sendToPhone(phone, data, droppable, pressure = 'cut') {
   return true;
 }
 
+/** Release stale uplink accounting and resume reads on a phone leg whose
+ *  target desktop session was superseded or went away. The epoch bump makes
+ *  stale flush callbacks from the previous desktop socket no-ops. */
+export function releasePhoneUplink(phone) {
+  if (!phone) return;
+  phone.uplinkEpoch = (phone.uplinkEpoch || 0) + 1;
+  phone.uplinkBytes = 0;
+  resumeLeg(phone);
+}
+
 /** Phone -> desktop: bytes are charged to the desktop socket, the pause applies to the producing phone leg and is lifted by its flush. */
 export function sendUplink(phone, desktop, payload) {
   if (!desktop || desktop.readyState !== desktop.OPEN) return false;
@@ -176,10 +186,12 @@ export function sendUplink(phone, desktop, payload) {
     closeLeg(phone, decision);
     return false;
   }
+  const uplinkEpoch = phone.uplinkEpoch || 0;
   phone.uplinkBytes = queued + size;
   const release = chargeFrame(desktop, size);
   const settle = () => {
     release();
+    if ((phone.uplinkEpoch || 0) !== uplinkEpoch) return;
     phone.uplinkBytes = Math.max(0, (phone.uplinkBytes || 0) - size);
     if ((phone.uplinkBytes || 0) <= UPLINK_PAUSE_BYTES) resumeLeg(phone);
   };

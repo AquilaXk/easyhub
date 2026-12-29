@@ -84,7 +84,7 @@ impl Routes {
             return;
         }
         let page = PageRequest { method: &request.method, user_agent: request.headers.get("user-agent") };
-        if target == "/app" {
+        if target == "/app" || target == "/app/" {
             send_page(&mut response, &self.app.app_page(page));
             return;
         }
@@ -92,7 +92,7 @@ impl Routes {
             send_page(&mut response, &self.app.latest_release(page));
             return;
         }
-        if target == "/connect" {
+        if target == "/connect" || target == "/connect/" {
             send_page(&mut response, &connect_page(page));
             return;
         }

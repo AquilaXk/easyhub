@@ -32,6 +32,15 @@ final class EasyHubNavigationDelegate: NSObject, WKNavigationDelegate {
         inner.webView?(webView, didCommit: navigation)
     }
 
+    /// Re-notify the web app once a page finishes loading so cold-launch notification
+    /// taps and Allow/Deny actions dispatch reliably to the target chat.
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if EasyHubPendingActions.hasPending() {
+            EasyHubNativeBridge.shared.notifyWeb()
+        }
+        inner.webView?(webView, didFinish: navigation)
+    }
+
     func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
@@ -247,6 +256,37 @@ final class EasyHubNativeBridge: NSObject, WKScriptMessageHandlerWithReply, UNUs
         }
     }
 
+    func onSceneForeground() {
+        refreshRegistration()
+        DispatchQueue.main.async { [weak self] in
+            self?.viewController?.webView?.evaluateJavaScript(
+                "window.dispatchEvent(new Event('easyhubnativeforeground'))", completionHandler: nil)
+        }
+        notifyWeb()
+    }
+
+    func onSceneBackground() {
+        DispatchQueue.main.async { [weak self] in
+            self?.viewController?.webView?.evaluateJavaScript(
+                "window.dispatchEvent(new Event('easyhubnativebackground'))", completionHandler: nil)
+        }
+    }
+
+    private func forgetHost(_ hostId: String) {
+        guard !hostId.isEmpty else { return }
+        EasyHubKeychain.forgetHost(hostId)
+        EasyHubPendingActions.clear(hostId: hostId)
+        let center = UNUserNotificationCenter.current()
+        center.getDeliveredNotifications { notifications in
+            let ids = notifications
+                .filter { ($0.request.content.userInfo["mxHostId"] as? String) == hostId }
+                .map { $0.request.identifier }
+            if !ids.isEmpty {
+                center.removeDeliveredNotifications(withIdentifiers: ids)
+            }
+        }
+    }
+
     // MARK: - JS calls
 
     func userContentController(
@@ -292,6 +332,10 @@ final class EasyHubNativeBridge: NSObject, WKScriptMessageHandlerWithReply, UNUs
             replyHandler(true, nil)
         case "openHostPicker":
             openHostPicker()
+            replyHandler(true, nil)
+        case "forgetHost":
+            let args = body?["args"] as? [String: Any]
+            forgetHost(args?["hostId"] as? String ?? "")
             replyHandler(true, nil)
         case "getNativeCapabilities":
             replyHandler(["fileSave": 1], nil)
@@ -376,23 +420,28 @@ final class EasyHubNativeBridge: NSObject, WKScriptMessageHandlerWithReply, UNUs
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
-        let info = response.notification.request.content.userInfo
-        if let sessionId = info["mxSessionId"] as? String, !sessionId.isEmpty {
-            let action: String
-            switch response.actionIdentifier {
-            case "allow": action = "allow"
-            case "deny": action = "deny"
-            default: action = "open"
-            }
-            EasyHubPendingActions.park(
-                id: response.notification.request.identifier + ":" + response.actionIdentifier,
-                action: action,
-                sessionId: sessionId,
-                approvalId: info["mxApprovalId"] as? String,
-                hostId: info["mxHostId"] as? String
-            )
-            notifyWeb()
-        }
+        handleNotificationResponse(response)
         completionHandler()
+    }
+
+    /// Parks a tapped notification or Allow/Deny action and dispatches it to the web app.
+    func handleNotificationResponse(_ response: UNNotificationResponse) {
+        let info = response.notification.request.content.userInfo
+        guard let sessionId = info["mxSessionId"] as? String, !sessionId.isEmpty else { return }
+        let action: String
+        switch response.actionIdentifier {
+        case "allow": action = "allow"
+        case "deny": action = "deny"
+        case UNNotificationDismissActionIdentifier: return
+        default: action = "open"
+        }
+        EasyHubPendingActions.park(
+            id: response.notification.request.identifier + ":" + response.actionIdentifier,
+            action: action,
+            sessionId: sessionId,
+            approvalId: info["mxApprovalId"] as? String,
+            hostId: info["mxHostId"] as? String
+        )
+        notifyWeb()
     }
 }

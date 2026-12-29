@@ -25,7 +25,9 @@ pub const READYZ_CACHE_CONTROL: &str = "no-store";
 pub const READINESS_CACHE_MS: i64 = 2000;
 
 const MAX_DOCUMENT_BYTES: u64 = 128 * 1024;
-const MAX_ASSETS: usize = 128;
+// WHY: Modern code-split renderer builds routinely emit more than 128 hashed chunks and icons;
+// COUPLING: Matches MAX_ASSETS in apps/relay/lib/renderer-readiness.mjs.
+pub const MAX_ASSETS: usize = 256;
 
 static VERSION_META: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r#"<meta name="easyhub-shell-version" content="([a-f0-9]{64})">"#, ""));
 static ASSETS_META: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r#"<meta name="easyhub-shell-assets" content="([^"]+)">"#, ""));

@@ -530,3 +530,50 @@ async fn a_pc_newer_than_every_release_is_told_to_reload_and_the_worker_can_stil
         assert_eq!(reply.text(), format!("// {}", &script[1..]));
     }
 }
+
+#[tokio::test]
+async fn device_route_redirect_preserves_query_and_unavailable_page_sets_security_headers() {
+    let fixture = RecoveryFixture::new();
+    let gate = fixture.gate_reporting("1.2.0", "");
+    let redirect = exchange(&gate, "GET", &format!("/d/{DEVICE}?token=abc123"), &[]).await;
+    assert_eq!(redirect.status, 301);
+    assert_eq!(redirect.header("Location"), Some(format!("/d/{DEVICE}/?token=abc123").as_str()));
+
+    let unavailable = exchange(&gate, "GET", &fixture.route, &[("User-Agent", "Mozilla/5.0")]).await;
+    assert_eq!(unavailable.status, 200);
+    assert_eq!(unavailable.header("X-Frame-Options"), Some("DENY"));
+    assert_eq!(unavailable.header("Referrer-Policy"), Some("no-referrer"));
+    assert_eq!(unavailable.header("Cross-Origin-Opener-Policy"), Some("same-origin"));
+    assert_eq!(unavailable.header("Cross-Origin-Resource-Policy"), Some("same-origin"));
+
+    // Worker script and manifest under the device route still resolve from the default renderer when unmatched.
+    let sw = exchange(&gate, "GET", &format!("/d/{DEVICE}/sw.js"), &[]).await;
+    assert_eq!(sw.status, 200);
+    assert_eq!(sw.text(), "// sw.js");
+    let manifest = exchange(&gate, "GET", &format!("/d/{DEVICE}/manifest.webmanifest"), &[]).await;
+    assert_eq!(manifest.status, 200);
+}
+
+#[test]
+fn renderer_readiness_cap_is_256_assets() {
+    assert_eq!(easyhub_relay::web::readiness::MAX_ASSETS, 256);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut declared = Vec::new();
+    for i in 0..200 {
+        let name = format!("chunk-{i}.js");
+        write(&root.join(&name), format!("// {i}"));
+        declared.push(name);
+    }
+    write(&root.join("boot.js"), "// boot");
+    write(&root.join("sw.js"), "// sw");
+    write(&root.join("manifest.webmanifest"), r#"{"start_url":"/"}"#);
+    let version = "a".repeat(64);
+    let html = format!(
+        "<!doctype html><meta name=\"easyhub-shell-version\" content=\"{version}\"><meta name=\"easyhub-shell-assets\" content=\"{}\">",
+        declared.join(",")
+    );
+    write(&root.join("index.html"), html);
+    let inspected = easyhub_relay::web::readiness::inspect_renderer(root).expect("204 assets fits within 256 cap");
+    assert_eq!(inspected.assets, 204);
+}

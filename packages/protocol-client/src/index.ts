@@ -35,3 +35,5 @@ export {
   SCHEDULING_GAP_MS,
 } from './health.ts';
 export type { HealthHost, HealthOptions } from './health.ts';
+export { classifyControlPriority, PriorityOutboundQueue } from './client/priority.ts';
+export type { ControlPriority, QueuedControlItem } from './client/priority.ts';

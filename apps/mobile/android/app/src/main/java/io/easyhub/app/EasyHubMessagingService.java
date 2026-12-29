@@ -33,6 +33,9 @@ public class EasyHubMessagingService extends FirebaseMessagingService {
               NativePushCrypto.base64UrlDecode(envelope.getString("iv")),
               NativePushCrypto.base64UrlDecode(envelope.getString("ct")));
       JSONObject content = new JSONObject(new String(plain, StandardCharsets.UTF_8));
+      String hostId = content.optString("hostId", "");
+      // Hide notifications arriving for a PC the user explicitly forgot on this phone.
+      if (EasyHubPushStore.isHostForgotten(this, hostId)) return;
       EasyHubNotifications.show(
           this,
           content.getString("title"),
@@ -43,7 +46,7 @@ public class EasyHubMessagingService extends FirebaseMessagingService {
           // Only `true` offers Allow: the PC's card allows this approval once with a bare Enter.
           content.optBoolean("allowOnce", false),
           // Originating host (device id), set by the desktop inside the encrypted payload.
-          content.optString("hostId", ""));
+          hostId);
     } catch (Exception e) {
       // Undecryptable (stale key after reinstall, tampering): say so without content.
       EasyHubNotifications.show(

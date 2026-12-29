@@ -38,7 +38,9 @@ public class MainActivity extends BridgeActivity {
   private static final String BACK_SCRIPT =
       "(function(){var"
           + " w=window;if(w.document.documentElement.hasAttribute('data-easyhub-offline'))return"
-          + " 'offline';if(w.__easyhubBackBusy)return 'web';var"
+          + " 'offline';if(typeof"
+          + " w.__easyhubCloseTopOverlay==='function'&&w.__easyhubCloseTopOverlay())return"
+          + " 'web';if(w.__easyhubBackBusy)return 'web';var"
           + " s=history.state,armed=!!(s&&s.easyhubBack),disarmed=!!s&&s.easyhubBack===false;"
           + "if(armed||disarmed){w.__easyhubBackBusy=true;var"
           + " done=function(){w.__easyhubBackBusy=false};"

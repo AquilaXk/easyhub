@@ -38,6 +38,42 @@ pub const SLOW_PRODUCER_REASON: &str = "slow producer";
 pub const RELAY_BUSY: u16 = 4009;
 pub const RELAY_BUSY_REASON: &str = "relay busy";
 
+/// The relay is shutting down or restarting; peers spread reconnect attempts using the jitter hint.
+pub const RELAY_RESTART: u16 = 1012;
+
+// WHY: Randomizing per-socket reconnect backoff hints prevents thundering-herd storms on relay restart.
+// COUPLING: Matches RECONNECT_JITTER_MIN_MS / RECONNECT_JITTER_MAX_MS in apps/relay/lib/server/lifecycle.mjs.
+pub const RECONNECT_JITTER_MIN_MS: u64 = 250;
+pub const RECONNECT_JITTER_MAX_MS: u64 = 3_000;
+
+/// Draw a randomized reconnect jitter in `[RECONNECT_JITTER_MIN_MS, RECONNECT_JITTER_MAX_MS]`.
+pub fn reconnect_jitter_ms() -> u64 {
+    let span = RECONNECT_JITTER_MAX_MS - RECONNECT_JITTER_MIN_MS + 1;
+    RECONNECT_JITTER_MIN_MS + (rand::random::<u64>() % span)
+}
+
+/// Close reason advertised on graceful relay shutdown/restart.
+pub fn restart_close_reason(jitter_ms: u64) -> String {
+    format!("relay restart; reconnect_jitter_ms={jitter_ms}")
+}
+
 /// The desktop leg left a joining phone's handshake unanswered and failed a liveness probe: the shared leg itself is dead.
 pub const DESKTOP_HANDSHAKE_STALLED: u16 = 4010;
 pub const DESKTOP_HANDSHAKE_STALLED_REASON: &str = "desktop leg unresponsive";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_jitter_stays_within_bounds() {
+        assert_eq!(RELAY_RESTART, 1012);
+        for _ in 0..64 {
+            let jitter = reconnect_jitter_ms();
+            assert!((RECONNECT_JITTER_MIN_MS..=RECONNECT_JITTER_MAX_MS).contains(&jitter));
+            let reason = restart_close_reason(jitter);
+            assert!(reason.starts_with("relay restart; reconnect_jitter_ms="));
+            assert!(reason.len() <= 123);
+        }
+    }
+}

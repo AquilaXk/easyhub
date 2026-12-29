@@ -340,12 +340,12 @@ pub fn is_valid_status_code(code: u16) -> bool {
 
 fn unmask(data: &mut [u8], mask: [u8; 4]) {
     let wide = u64::from_ne_bytes([mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3]]);
-    let mut blocks = data.chunks_exact_mut(8);
-    for block in &mut blocks {
-        let value = u64::from_ne_bytes([block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7]]) ^ wide;
-        block.copy_from_slice(&value.to_ne_bytes());
+    let (blocks, remainder) = data.as_chunks_mut::<8>();
+    for block in blocks {
+        let value = u64::from_ne_bytes(*block) ^ wide;
+        *block = value.to_ne_bytes();
     }
-    for (index, byte) in blocks.into_remainder().iter_mut().enumerate() {
+    for (index, byte) in remainder.iter_mut().enumerate() {
         *byte ^= mask[index % 4];
     }
 }

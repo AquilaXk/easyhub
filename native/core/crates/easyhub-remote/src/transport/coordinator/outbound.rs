@@ -7,6 +7,29 @@ use super::Coordinator;
 use super::state::{Job, Outgoing, call_id_of, record_wire_bytes};
 use super::types::{EndReason, Host, SealFault, SendError, SendOptions, Sent, StreamChannel};
 
+/// Whether an application payload is an interactive control frame (approvals, Stop/interrupt,
+/// typing/input) that should preempt queued unstarted bulk/media transfers.
+pub(crate) fn is_priority_control_payload(payload: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+        return false;
+    };
+    let Some(method) = value.get("method").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    matches!(
+        method,
+        "thread/approval/answer"
+            | "serverRequest/respond"
+            | "turn/interrupt"
+            | "turn/stop"
+            | "session/interrupt"
+            | "thread/input"
+            | "input/typing"
+            | "terminal/input"
+            | "approval/respond"
+    )
+}
+
 impl<C: StreamChannel, H: Host> Coordinator<C, H> {
     // ---- application outbound -------------------------------------------------------------------
 
@@ -243,7 +266,8 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
         }
         self.next_ticket += 1;
         let ticket = self.next_ticket;
-        self.queue.push_back(Outgoing {
+        let priority = options.stream.is_none() && !droppable && is_priority_control_payload(payload);
+        let item = Outgoing {
             pieces,
             index: 0,
             stream: options.stream,
@@ -254,7 +278,21 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
             ticket,
             gate: options.gate,
             sealed: Vec::new(),
-        });
+        };
+        if priority {
+            // Place high-priority control frames ahead of queued unstarted bulk/media items without
+            // disturbing any in-progress head fragment or earlier non-bulk control frames.
+            let insert_at = self
+                .queue
+                .iter()
+                .enumerate()
+                .skip(usize::from(self.pumping))
+                .find(|(_, queued)| queued.stream.is_some() && queued.index == 0 && queued.sealed.is_empty())
+                .map_or(self.queue.len(), |(idx, _)| idx);
+            self.queue.insert(insert_at, item);
+        } else {
+            self.queue.push_back(item);
+        }
         self.pump_outbound();
         Sent::Queued(ticket)
     }
@@ -281,5 +319,19 @@ impl<C: StreamChannel, H: Host> Coordinator<C, H> {
 
     pub fn next_sequence(&self) -> u64 {
         self.sender.next_sequence()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_approvals_stop_and_typing_as_priority_control_frames() {
+        assert!(is_priority_control_payload(r#"{"id":1,"method":"thread/approval/answer","params":{}}"#));
+        assert!(is_priority_control_payload(r#"{"id":2,"method":"turn/interrupt","params":{}}"#));
+        assert!(is_priority_control_payload(r#"{"id":3,"method":"input/typing","params":{}}"#));
+        assert!(!is_priority_control_payload(r#"{"id":4,"method":"blob/read","params":{}}"#));
+        assert!(!is_priority_control_payload("not-json"));
     }
 }

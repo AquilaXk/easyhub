@@ -25,7 +25,7 @@ use crate::http1::util::{browser_socket_origin_allowed, client_ip};
 use crate::http1::{Headers, refusal_bytes};
 use crate::logline;
 use crate::rate_limit::RateLimiter;
-use crate::store::ProfileInput;
+use crate::store::{CLIENT_TOUCH_REFRESH_MS, ProfileInput};
 use crate::ws::{HandshakeRequest, Transport, WebSocket, WebSocketServer, WsEvent, WsEvents};
 
 /// `MAX_PHONE_CONNECTIONS_PER_MINUTE`: the upgrades one device's phones may complete per window, the PC-offline answer included.
@@ -159,7 +159,7 @@ impl PhoneLegs {
         let Some(slot) = self.hub.reserve_phone_slot(&device_id, MAX_PHONE_CLIENTS_PER_DEVICE) else {
             return refuse(429, "Too Many Requests", "client-capacity");
         };
-        self.hub.store().touch_client(&device_id, &client_id, &ProfileInput::default());
+        self.hub.store().touch_client_throttled(&device_id, &client_id, &ProfileInput::default(), CLIENT_TOUCH_REFRESH_MS);
         Decision::Attach { device_id, browser_client_id: client_id, slot, hold_offline }
     }
 

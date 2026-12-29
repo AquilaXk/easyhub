@@ -452,10 +452,10 @@ where
     async fn close_with(&mut self, raw: Option<Vec<u8>>) {
         self.shared.set_idle(false);
         let Some(mut wr) = self.wr.take() else { return };
-        if let Some(raw) = raw {
-            if wr.write_all(&raw).await.is_err() {
-                return;
-            }
+        if let Some(raw) = raw
+            && wr.write_all(&raw).await.is_err()
+        {
+            return;
         }
         let _ = wr.flush().await;
         let _ = wr.shutdown().await;
@@ -538,10 +538,10 @@ where
             None => Gate::Pass,
             Some(expect) if !has_word(expect, "100-continue") => Gate::Refuse(417, &[]),
             Some(_) => {
-                if let Some(wr) = self.wr.as_mut() {
-                    if wr.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.is_err() || wr.flush().await.is_err() {
-                        return Gate::Destroy;
-                    }
+                if let Some(wr) = self.wr.as_mut()
+                    && (wr.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.is_err() || wr.flush().await.is_err())
+                {
+                    return Gate::Destroy;
                 }
                 Gate::Pass
             }

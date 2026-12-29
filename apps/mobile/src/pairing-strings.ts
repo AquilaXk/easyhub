@@ -36,7 +36,8 @@ export const OTHER_STRINGS: Record<string, Strings> = {
     cameraOffSub: '設定で許可するか、コードで接続してください。',
     codeInvalid: 'コードが正しくないか、期限が切れています。',
     codeLimited: '試行回数が多すぎます。{s}秒後にもう一度お試しください。',
-    relayNotConfigured: '接続サーバーが設定されていません。この EasyHub のビルドには既定のサーバーがありません。QRコードで接続するか、自分のサーバーで作成したビルドをインストールしてください。',
+    relayNotConfigured:
+      '接続サーバーが設定されていません。この EasyHub のビルドには既定のサーバーがありません。QRコードで接続するか、自分のサーバーで作成したビルドをインストールしてください。',
     updateGet: 'アップデートをダウンロード',
     updateLater: 'あとで',
     updateAvailable: 'EasyHub {v} を利用できます。',
@@ -59,6 +60,7 @@ export const OTHER_STRINGS: Record<string, Strings> = {
     pcLast: '最後に使用',
     pcOnline: 'オンライン',
     pcOffline: 'オフライン',
+    pcForget: '削除',
   },
   'zh-CN': {
     heading: '连接到电脑',
@@ -94,7 +96,8 @@ export const OTHER_STRINGS: Record<string, Strings> = {
     cameraOffSub: '请在设置中允许，或使用连接码连接。',
     codeInvalid: '代码有误或已过期。',
     codeLimited: '尝试次数过多。请在 {s} 秒后重试。',
-    relayNotConfigured: '未设置连接服务器。此 EasyHub 版本没有默认服务器，请扫描二维码连接，或安装使用自有服务器构建的版本。',
+    relayNotConfigured:
+      '未设置连接服务器。此 EasyHub 版本没有默认服务器，请扫描二维码连接，或安装使用自有服务器构建的版本。',
     updateGet: '下载更新',
     updateLater: '稍后',
     updateAvailable: 'EasyHub {v} 可用。',
@@ -116,6 +119,7 @@ export const OTHER_STRINGS: Record<string, Strings> = {
     pcLast: '上次使用',
     pcOnline: '在线',
     pcOffline: '离线',
+    pcForget: '移除',
   },
   'zh-TW': {
     heading: '連線到電腦',
@@ -151,7 +155,8 @@ export const OTHER_STRINGS: Record<string, Strings> = {
     cameraOffSub: '請在設定中允許，或使用連線碼連線。',
     codeInvalid: '代碼有誤或已過期。',
     codeLimited: '嘗試次數過多。請在 {s} 秒後重試。',
-    relayNotConfigured: '尚未設定連線伺服器。此 EasyHub 版本沒有預設伺服器，請掃描 QR 碼連線，或安裝以自有伺服器建置的版本。',
+    relayNotConfigured:
+      '尚未設定連線伺服器。此 EasyHub 版本沒有預設伺服器，請掃描 QR 碼連線，或安裝以自有伺服器建置的版本。',
     updateGet: '下載更新',
     updateLater: '稍後',
     updateAvailable: 'EasyHub {v} 可用。',
@@ -173,6 +178,7 @@ export const OTHER_STRINGS: Record<string, Strings> = {
     pcLast: '上次使用',
     pcOnline: '線上',
     pcOffline: '離線',
+    pcForget: '移除',
   },
   es: {
     heading: 'Conectar con el PC',
@@ -208,7 +214,8 @@ export const OTHER_STRINGS: Record<string, Strings> = {
     cameraOffSub: 'Permítelo en Ajustes o conéctate con un código.',
     codeInvalid: 'El código es incorrecto o ha caducado.',
     codeLimited: 'Demasiados intentos. Inténtalo de nuevo en {s} segundos.',
-    relayNotConfigured: 'No hay ningún servidor de conexión configurado. Esta compilación de EasyHub no tiene uno predeterminado; conéctate con el código QR o instala una compilación hecha con tu propio servidor.',
+    relayNotConfigured:
+      'No hay ningún servidor de conexión configurado. Esta compilación de EasyHub no tiene uno predeterminado; conéctate con el código QR o instala una compilación hecha con tu propio servidor.',
     updateGet: 'Descargar actualización',
     updateLater: 'Más tarde',
     updateAvailable: 'EasyHub {v} está disponible.',
@@ -230,6 +237,7 @@ export const OTHER_STRINGS: Record<string, Strings> = {
     pcLast: 'Último usado',
     pcOnline: 'En línea',
     pcOffline: 'Sin conexión',
+    pcForget: 'Quitar',
   },
   fr: {
     heading: 'Se connecter au PC',
@@ -265,7 +273,8 @@ export const OTHER_STRINGS: Record<string, Strings> = {
     cameraOffSub: 'Autorisez-le dans les réglages ou connectez-vous avec un code.',
     codeInvalid: 'Le code est incorrect ou a expiré.',
     codeLimited: 'Trop de tentatives. Réessayez dans {s} secondes.',
-    relayNotConfigured: 'Aucun serveur de connexion n\'est configuré. Cette version d\'EasyHub n\'en a pas par défaut ; connectez-vous avec le code QR ou installez une version compilée avec votre propre serveur.',
+    relayNotConfigured:
+      "Aucun serveur de connexion n'est configuré. Cette version d'EasyHub n'en a pas par défaut ; connectez-vous avec le code QR ou installez une version compilée avec votre propre serveur.",
     updateGet: 'Télécharger la mise à jour',
     updateLater: 'Plus tard',
     updateAvailable: 'EasyHub {v} est disponible.',
@@ -287,6 +296,7 @@ export const OTHER_STRINGS: Record<string, Strings> = {
     pcLast: 'Dernier utilisé',
     pcOnline: 'En ligne',
     pcOffline: 'Hors ligne',
+    pcForget: 'Supprimer',
   },
   de: {
     heading: 'Mit dem PC verbinden',
@@ -322,7 +332,8 @@ export const OTHER_STRINGS: Record<string, Strings> = {
     cameraOffSub: 'Erlauben Sie ihn in den Einstellungen oder verbinden Sie sich mit einem Code.',
     codeInvalid: 'Der Code ist falsch oder abgelaufen.',
     codeLimited: 'Zu viele Versuche. Versuchen Sie es in {s} Sekunden erneut.',
-    relayNotConfigured: 'Es ist kein Verbindungsserver eingerichtet. Dieser EasyHub-Build hat keinen Standardserver; verbinden Sie sich per QR-Code oder installieren Sie einen mit Ihrem eigenen Server erstellten Build.',
+    relayNotConfigured:
+      'Es ist kein Verbindungsserver eingerichtet. Dieser EasyHub-Build hat keinen Standardserver; verbinden Sie sich per QR-Code oder installieren Sie einen mit Ihrem eigenen Server erstellten Build.',
     updateGet: 'Update herunterladen',
     updateLater: 'Später',
     updateAvailable: 'EasyHub {v} ist verfügbar.',
@@ -345,6 +356,7 @@ export const OTHER_STRINGS: Record<string, Strings> = {
     pcLast: 'Zuletzt verwendet',
     pcOnline: 'Online',
     pcOffline: 'Offline',
+    pcForget: 'Entfernen',
   },
   it: {
     heading: 'Connettiti al PC',
@@ -380,7 +392,8 @@ export const OTHER_STRINGS: Record<string, Strings> = {
     cameraOffSub: 'Consentilo nelle Impostazioni o connettiti con un codice.',
     codeInvalid: 'Il codice non è corretto o è scaduto.',
     codeLimited: 'Troppi tentativi. Riprova tra {s} secondi.',
-    relayNotConfigured: 'Nessun server di connessione configurato. Questa versione di EasyHub non ne ha uno predefinito; collegati con il codice QR o installa una versione compilata con il tuo server.',
+    relayNotConfigured:
+      'Nessun server di connessione configurato. Questa versione di EasyHub non ne ha uno predefinito; collegati con il codice QR o installa una versione compilata con il tuo server.',
     updateGet: 'Scarica l’aggiornamento',
     updateLater: 'Più tardi',
     updateAvailable: 'EasyHub {v} è disponibile.',
@@ -402,6 +415,7 @@ export const OTHER_STRINGS: Record<string, Strings> = {
     pcLast: 'Ultimo usato',
     pcOnline: 'Online',
     pcOffline: 'Offline',
+    pcForget: 'Rimuovi',
   },
   'pt-BR': {
     heading: 'Conectar ao PC',
@@ -437,7 +451,8 @@ export const OTHER_STRINGS: Record<string, Strings> = {
     cameraOffSub: 'Permita nas Configurações ou conecte-se com um código.',
     codeInvalid: 'O código está incorreto ou expirou.',
     codeLimited: 'Muitas tentativas. Tente novamente em {s} segundos.',
-    relayNotConfigured: 'Nenhum servidor de conexão configurado. Esta versão do EasyHub não tem um padrão; conecte-se pelo código QR ou instale uma versão compilada com o seu próprio servidor.',
+    relayNotConfigured:
+      'Nenhum servidor de conexão configurado. Esta versão do EasyHub não tem um padrão; conecte-se pelo código QR ou instale uma versão compilada com o seu próprio servidor.',
     updateGet: 'Baixar atualização',
     updateLater: 'Mais tarde',
     updateAvailable: 'O EasyHub {v} está disponível.',
@@ -459,6 +474,7 @@ export const OTHER_STRINGS: Record<string, Strings> = {
     pcLast: 'Último usado',
     pcOnline: 'Online',
     pcOffline: 'Offline',
+    pcForget: 'Remover',
   },
   ru: {
     heading: 'Подключение к ПК',
@@ -494,7 +510,8 @@ export const OTHER_STRINGS: Record<string, Strings> = {
     cameraOffSub: 'Разрешите его в настройках или подключитесь с помощью кода.',
     codeInvalid: 'Код неверный или срок его действия истёк.',
     codeLimited: 'Слишком много попыток. Повторите через {s} с.',
-    relayNotConfigured: 'Сервер подключения не настроен. В этой сборке EasyHub нет сервера по умолчанию: подключитесь по QR-коду или установите сборку со своим сервером.',
+    relayNotConfigured:
+      'Сервер подключения не настроен. В этой сборке EasyHub нет сервера по умолчанию: подключитесь по QR-коду или установите сборку со своим сервером.',
     updateGet: 'Скачать обновление',
     updateLater: 'Позже',
     updateAvailable: 'Доступна версия EasyHub {v}.',
@@ -516,6 +533,7 @@ export const OTHER_STRINGS: Record<string, Strings> = {
     pcLast: 'Последний использованный',
     pcOnline: 'В сети',
     pcOffline: 'Не в сети',
+    pcForget: 'Удалить',
   },
   vi: {
     heading: 'Kết nối với PC',
@@ -551,7 +569,8 @@ export const OTHER_STRINGS: Record<string, Strings> = {
     cameraOffSub: 'Hãy cho phép trong Cài đặt hoặc kết nối bằng mã.',
     codeInvalid: 'Mã không đúng hoặc đã hết hạn.',
     codeLimited: 'Quá nhiều lần thử. Hãy thử lại sau {s} giây.',
-    relayNotConfigured: 'Chưa thiết lập máy chủ kết nối. Bản dựng EasyHub này không có máy chủ mặc định; hãy kết nối bằng mã QR hoặc cài bản dựng dùng máy chủ của riêng bạn.',
+    relayNotConfigured:
+      'Chưa thiết lập máy chủ kết nối. Bản dựng EasyHub này không có máy chủ mặc định; hãy kết nối bằng mã QR hoặc cài bản dựng dùng máy chủ của riêng bạn.',
     updateGet: 'Tải bản cập nhật',
     updateLater: 'Để sau',
     updateAvailable: 'Đã có EasyHub {v}.',
@@ -573,5 +592,6 @@ export const OTHER_STRINGS: Record<string, Strings> = {
     pcLast: 'Dùng gần nhất',
     pcOnline: 'Trực tuyến',
     pcOffline: 'Ngoại tuyến',
+    pcForget: 'Xóa',
   },
 };

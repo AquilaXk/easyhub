@@ -28,6 +28,7 @@ import {
   firstOf,
   isSmallPositionedSnapshot,
   jsonKey,
+  nextMacrotask,
   noPace,
   retainWindow,
   standsAtFeed,
@@ -43,6 +44,24 @@ import { EngineBase } from './engine-base.ts';
 let feedEpochOrder = 0;
 
 class Engine extends EngineBase implements ProtocolClient<Json> {
+  /** Coalesces missed section/list-row updates arriving during reconnect replay before liveSeq. */
+  private readonly replaySections = new Map<string, SectionUpdate>();
+  private replayFlushScheduled = false;
+
+  protected override clearReplaySections(): void {
+    this.replaySections.clear();
+    this.replayFlushScheduled = false;
+  }
+
+  private flushReplaySections(): void {
+    this.replayFlushScheduled = false;
+    if (this.replaySections.size === 0) return;
+    const pending = [...this.replaySections.values()];
+    this.replaySections.clear();
+    for (const u of pending) {
+      this.store.emit({ type: 'section', section: u.section, key: u.key ?? null });
+    }
+  }
   protected onNotification(n: JsonRpcNotification): void {
     const gen = this.generation;
     const f = n.feed;
@@ -286,9 +305,30 @@ class Engine extends EngineBase implements ProtocolClient<Json> {
   }
 
   protected foldApp(n: JsonRpcNotification, f: FeedStamp): void {
+    const liveSeq = this.store.liveSeq;
+    const isReplay = liveSeq !== undefined && f.seq < liveSeq;
+    if (isSectionMethod(n.method)) {
+      const update = n.params as unknown as SectionUpdate;
+      if (isReplay) {
+        this.store.app = f;
+        if (putSection(this.store.sectionMap, update)) {
+          this.replaySections.set(`${update.section}\0${update.key ?? ''}`, update);
+          if (!this.replayFlushScheduled) {
+            this.replayFlushScheduled = true;
+            nextMacrotask(() => this.flushReplaySections());
+          }
+        }
+        return;
+      }
+      // Flush coalesced missed updates while appLive() is still false before applying the first live update.
+      this.flushReplaySections();
+      this.store.app = f;
+      this.store.applySection(update);
+      return;
+    }
+    this.flushReplaySections();
     this.store.app = f;
-    if (isSectionMethod(n.method)) this.store.applySection(n.params as unknown as SectionUpdate);
-    else this.emit({ type: 'notification', notification: n });
+    this.emit({ type: 'notification', notification: n });
   }
 
   protected async foldAppSnapshot(

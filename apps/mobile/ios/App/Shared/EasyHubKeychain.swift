@@ -55,4 +55,61 @@ enum EasyHubKeychain {
         guard let key = privateKey() else { return "" }
         return NativePushCrypto.base64URLEncode(key.publicKey.x963Representation)
     }
+
+    // MARK: - Forgotten hosts (shared with NotificationService via Keychain access group)
+
+    private static let forgottenAccount = "forgotten-hosts-v1"
+
+    private static func forgottenQuery() -> [String: Any] {
+        var q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: forgottenAccount,
+        ]
+        if let group = accessGroup, !group.isEmpty { q[kSecAttrAccessGroup as String] = group }
+        return q
+    }
+
+    private static func loadForgottenHosts() -> Set<String> {
+        var req = forgottenQuery()
+        req[kSecReturnData as String] = true
+        req[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: AnyObject?
+        guard SecItemCopyMatching(req as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data,
+              let list = try? JSONSerialization.jsonObject(with: data) as? [String]
+        else { return [] }
+        return Set(list)
+    }
+
+    private static func saveForgottenHosts(_ hosts: Set<String>) {
+        guard let data = try? JSONSerialization.data(withJSONObject: Array(hosts)) else { return }
+        let query = forgottenQuery()
+        let attrs: [String: Any] = [kSecValueData as String: data]
+        let status = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
+        if status == errSecItemNotFound {
+            var item = query
+            item[kSecValueData as String] = data
+            item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            _ = SecItemAdd(item as CFDictionary, nil)
+        }
+    }
+
+    static func forgetHost(_ hostId: String) {
+        guard !hostId.isEmpty else { return }
+        var hosts = loadForgottenHosts()
+        hosts.insert(hostId)
+        saveForgottenHosts(hosts)
+    }
+
+    static func clearForgottenHost(_ hostId: String) {
+        guard !hostId.isEmpty else { return }
+        var hosts = loadForgottenHosts()
+        if hosts.remove(hostId) != nil { saveForgottenHosts(hosts) }
+    }
+
+    static func isHostForgotten(_ hostId: String) -> Bool {
+        guard !hostId.isEmpty else { return false }
+        return loadForgottenHosts().contains(hostId)
+    }
 }

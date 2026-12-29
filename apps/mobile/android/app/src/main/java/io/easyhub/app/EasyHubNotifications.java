@@ -6,6 +6,8 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
+import android.os.Bundle;
+import android.service.notification.StatusBarNotification;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
 import java.util.UUID;
@@ -71,6 +73,8 @@ final class EasyHubNotifications {
     ensureChannel(context);
     // One notification per session: a newer one replaces the older.
     int id = sessionId.hashCode() & 0x3fffffff;
+    Bundle extras = new Bundle();
+    if (hostId != null && !hostId.isEmpty()) extras.putString(EXTRA_HOST, hostId);
     NotificationCompat.Builder builder =
         new NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_easyhub)
@@ -79,6 +83,7 @@ final class EasyHubNotifications {
             .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
+            .addExtras(extras)
             .setContentIntent(open(context, id, "open", sessionId, null, hostId, 0));
     if (REASON_APPROVAL.equals(reason) && approvalId != null && !approvalId.isEmpty()) {
       // The card's order and words: 거절 · 한 번만 허용, in the web app's language.
@@ -95,6 +100,25 @@ final class EasyHubNotifications {
       NotificationManagerCompat.from(context).notify(id, builder.build());
     } catch (SecurityException ignored) {
       // POST_NOTIFICATIONS not granted.
+    }
+  }
+
+  /** Cancel every active Android notification belonging to a forgotten PC. */
+  static void cancelForHost(Context context, String hostId) {
+    if (hostId == null || hostId.isEmpty()) return;
+    NotificationManager manager = context.getSystemService(NotificationManager.class);
+    if (manager == null) return;
+    try {
+      StatusBarNotification[] active = manager.getActiveNotifications();
+      if (active == null) return;
+      for (StatusBarNotification sbn : active) {
+        Bundle extras = sbn.getNotification() == null ? null : sbn.getNotification().extras;
+        if (extras != null && hostId.equals(extras.getString(EXTRA_HOST))) {
+          manager.cancel(sbn.getTag(), sbn.getId());
+        }
+      }
+    } catch (Exception ignored) {
+      // Best-effort cancellation on older OEM builds.
     }
   }
 }

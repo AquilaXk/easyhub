@@ -217,6 +217,22 @@ impl Roster {
         self.persist(lane)
     }
 
+    /// Upserts a newly approved device into the roster immediately so the Connected Devices list
+    /// reflects it without waiting for a reconnect or a relay `list-clients` round trip.
+    pub fn record_approved<L: WriteLane>(&mut self, lane: &InLane<L>, client: ClientInfo) -> Result<(), SecretError> {
+        let Some(mut row) = normalized(&client) else { return Ok(()) };
+        self.revocations.remove(&row.id);
+        self.state.pending_revokes.retain(|id| id != &row.id);
+        if let Some(pos) = self.state.clients.iter().position(|existing| existing.id == row.id) {
+            let previous = self.state.clients.remove(pos);
+            if previous.created_at > 0 && (row.created_at == 0 || previous.created_at < row.created_at) {
+                row.created_at = previous.created_at;
+            }
+        }
+        self.state.clients.insert(0, row);
+        self.persist(lane)
+    }
+
     /// The device identity changed: nothing earlier applies, and damage is answered. Every
     /// mapped controller key is owed first.
     pub fn clear<L: WriteLane>(&mut self, lane: &InLane<L>) -> Result<(), SecretError> {
@@ -307,5 +323,43 @@ impl Roster {
             return Err(error);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod approved_tests {
+    use super::*;
+    use easyhub_rt::LaneToken;
+    use easyhub_rt::exec::RtConfig;
+
+    #[test]
+    fn record_approved_upserts_device_immediately_and_clears_pending_revoke() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_executors, tokens) = easyhub_rt::exec::boot(RtConfig::detect()).unwrap();
+        let handle = tokens
+            .durability_io
+            .submit(&easyhub_rt::CancellationToken::new(), move |lane| {
+                let mut roster = Roster::load(lane, dir.path()).unwrap();
+                roster.queue_revoke(lane, "phone-1").unwrap();
+                assert_eq!(roster.pending(), vec!["phone-1"]);
+                let info = ClientInfo {
+                    id: "phone-1".into(),
+                    name: "Pixel Fold".into(),
+                    platform: "Android".into(),
+                    browser: "EasyHub".into(),
+                    created_at: 1_700_000_000,
+                    last_seen_at: 1_700_000_000,
+                    online: false,
+                    pending_removal: false,
+                };
+                roster.record_approved(lane, info).unwrap();
+                assert!(roster.pending().is_empty());
+                let list = roster.list();
+                assert_eq!(list.len(), 1);
+                assert_eq!(list[0].id, "phone-1");
+                assert_eq!(list[0].name, "Pixel Fold");
+            })
+            .unwrap();
+        futures::executor::block_on(handle).unwrap();
     }
 }

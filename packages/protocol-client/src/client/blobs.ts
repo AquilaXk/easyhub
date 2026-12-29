@@ -7,6 +7,7 @@ import type {
   InitializeResponse,
   Json,
   MethodInfo,
+  ProgressiveReadOptions,
   SentClaim,
 } from '../api.ts';
 import { blobError, detailOf, fail } from './errors.ts';
@@ -44,28 +45,45 @@ export class BlobChannel {
     this.host = host;
   }
 
-  /** `sent` is the first page's frame: the call's own request. */
-  async readPages(blob: BlobDescriptor, stay: boolean, sent?: SentClaim): Promise<Uint8Array> {
+  /** `sent` is the first page's frame: the call's own request. When progressive callbacks are
+   *  supplied, the first chunk is delivered immediately while remaining pages continue streaming. */
+  async readPages(
+    blob: BlobDescriptor,
+    stay: boolean,
+    sent?: SentClaim,
+    progressive?: Pick<ProgressiveReadOptions, 'onFirstChunk' | 'onChunk' | 'signal'>
+  ): Promise<Uint8Array> {
     const page = this.host.server.limits.maxBlobPageBytes;
     const parts: Uint8Array[] = [];
     let offset = 0;
     while (offset < blob.bytes) {
+      if (progressive?.signal?.aborted) {
+        throw fail({ kind: 'requestTimeout', method: 'blob/read', sent: offset > 0 });
+      }
       const params = { digest: blob.digest, offset, length: Math.min(page, blob.bytes - offset) };
       let r: Json;
       try {
         const first = offset === 0 ? sent : undefined;
         r = stay
           ? await this.host.run('blob/read', params, READ_C1, undefined, true, first)
-          : await this.host.bounded('blob/read', undefined, null, (limit) =>
-              this.host.run('blob/read', params, READ_C1, undefined, false, first, limit)
+          : await this.host.bounded(
+              'blob/read',
+              undefined,
+              null,
+              (limit) => this.host.run('blob/read', params, READ_C1, undefined, false, first, limit),
+              progressive?.signal
             );
       } catch (e) {
         throw blobError(e);
       }
       const bytes = fromB64((r as unknown as { bytesB64: string }).bytesB64);
       if (bytes.length === 0) throw fail({ kind: 'protocolViolation', what: 'empty blob page' });
+      const chunkOffset = offset;
       parts.push(bytes);
       offset += bytes.length;
+      const info = { offset: chunkOffset, totalBytes: blob.bytes, done: offset >= blob.bytes };
+      if (chunkOffset === 0) progressive?.onFirstChunk?.(bytes, info);
+      progressive?.onChunk?.(bytes, info);
     }
     const out = new Uint8Array(offset);
     let at = 0;
@@ -77,6 +95,9 @@ export class BlobChannel {
   }
   readBlob(ref: BlobRef, options?: Pick<CallOptions, 'sent'>): Promise<Uint8Array> {
     return this.readPages(ref.blob, false, options?.sent);
+  }
+  readBlobProgressive(ref: BlobRef, options?: ProgressiveReadOptions): Promise<Uint8Array> {
+    return this.readPages(ref.blob, false, options?.sent, options);
   }
 
   async putBlob(

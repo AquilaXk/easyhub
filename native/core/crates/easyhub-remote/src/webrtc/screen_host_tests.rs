@@ -574,3 +574,21 @@ fn a_page_input_and_a_revoke_are_not_a_screens_to_read() {
     );
     assert!(parsed(json!({ "v": 1, "kind": "screen-helper-revoke", "publicKey": controller_key() })).is_err());
 }
+
+#[tokio::test]
+async fn viewer_left_close_with_attempt_and_client_left_stop_screen_capture_immediately() {
+    let (host, log) = host();
+    host.signal(CLIENT, &screen_ready(1), &[]).await.unwrap();
+    let leave = ClientSignal::Close {
+        connection: super::signal::ConnectionRef { source: source(), connection_id: CONNECTION.into(), generation: 1 },
+        reason: super::signal::CloseReason::ViewerLeft,
+        detail: None,
+    };
+    host.signal(CLIENT, &leave, &[]).await.unwrap();
+    assert!(saw(&log, "stop session 1"), "ViewerLeft on active screen connection must stop capture immediately");
+
+    // Starting again and disconnecting the client via client_left also stops capture immediately.
+    host.signal(CLIENT, &screen_ready(2), &[]).await.unwrap();
+    host.client_left(CLIENT);
+    assert_eq!(entries(&log).iter().filter(|event| event.as_str() == "stop session 1").count(), 2);
+}

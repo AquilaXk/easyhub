@@ -377,8 +377,36 @@ impl Pipeline {
     }
 }
 
-fn min_interval(params: &EncodingParams) -> Option<Duration> {
-    params.max_framerate.map(|fps| Duration::from_secs(1) / fps.max(1))
+// WHY: Slow-link bandwidth thresholds throttle remote browser frame rates before packets pile up.
+const SLOW_LINK_LOW_BPS: u32 = 300_000;
+const SLOW_LINK_MED_BPS: u32 = 600_000;
+const SLOW_LINK_HIGH_BPS: u32 = 1_000_000;
+const SLOW_LINK_LOW_FPS: u32 = 10;
+const SLOW_LINK_MED_FPS: u32 = 15;
+const SLOW_LINK_HIGH_FPS: u32 = 24;
+
+/// Adapts the effective capture/encode framerate cap downward on slow links while honoring any
+/// lower caller-configured `max_framerate`.
+pub(crate) fn effective_max_framerate(configured_fps: Option<u32>, target_bps: u32) -> Option<u32> {
+    let adaptive = if target_bps <= SLOW_LINK_LOW_BPS {
+        Some(SLOW_LINK_LOW_FPS)
+    } else if target_bps <= SLOW_LINK_MED_BPS {
+        Some(SLOW_LINK_MED_FPS)
+    } else if target_bps <= SLOW_LINK_HIGH_BPS {
+        Some(SLOW_LINK_HIGH_FPS)
+    } else {
+        None
+    };
+    match (configured_fps, adaptive) {
+        (Some(cfg), Some(cap)) => Some(cfg.min(cap).max(1)),
+        (Some(cfg), None) => Some(cfg.max(1)),
+        (None, Some(cap)) => Some(cap),
+        (None, None) => None,
+    }
+}
+
+fn min_interval(params: &EncodingParams, target_bps: u32) -> Option<Duration> {
+    effective_max_framerate(params.max_framerate, target_bps).map(|fps| Duration::from_secs(1) / fps.max(1))
 }
 
 async fn media_loop(shared: Arc<Shared>, mut frames: watch::Receiver<Option<Shot>>) {
@@ -443,7 +471,7 @@ async fn media_loop(shared: Arc<Shared>, mut frames: watch::Receiver<Option<Shot
                 let newest = shot.frame;
                 // The cap is on the encoder's own clock: encodes are at least one interval apart
                 // however late frames arrive, so load can delay pictures but never exceed the cap.
-                let slot = min_interval(&round.params)
+                let slot = min_interval(&round.params, round.target_bps)
                     .zip(pipeline.last_encode_at)
                     .map(|(interval, last)| last + interval)
                     .filter(|slot| *slot > Instant::now());
@@ -469,5 +497,22 @@ async fn media_loop(shared: Arc<Shared>, mut frames: watch::Receiver<Option<Shot
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod slow_link_tests {
+    use super::*;
+
+    #[test]
+    fn effective_max_framerate_throttles_captures_on_slow_links() {
+        assert_eq!(effective_max_framerate(Some(30), 250_000), Some(10));
+        assert_eq!(effective_max_framerate(Some(30), 500_000), Some(15));
+        assert_eq!(effective_max_framerate(Some(30), 900_000), Some(24));
+        assert_eq!(effective_max_framerate(Some(30), 2_000_000), Some(30));
+        // Honors lower caller-configured fps even on slow links.
+        assert_eq!(effective_max_framerate(Some(5), 200_000), Some(5));
+        assert_eq!(effective_max_framerate(None, 250_000), Some(10));
+        assert_eq!(effective_max_framerate(None, 2_000_000), None);
     }
 }

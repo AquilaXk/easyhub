@@ -12,7 +12,7 @@
 //! and the read-only questions at the end of this file; the desktop leg is [`super::desktop`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -31,8 +31,7 @@ use super::policy::{
     uplink_ceilings,
 };
 use super::watchdog::{HandshakeTiming, Turn, Watch, WatchTarget, await_desktop_turn};
-use crate::close_codes::DESKTOP_OFFLINE;
-use crate::close_codes::DESKTOP_OFFLINE_REASON;
+use crate::close_codes::{DESKTOP_OFFLINE, DESKTOP_OFFLINE_REASON, RELAY_RESTART, reconnect_jitter_ms, restart_close_reason};
 use crate::diagnostics::{DesktopSockets, PhoneSocket};
 use crate::logline;
 use crate::ws::{FlushCallback, Holder, WebSocket};
@@ -327,6 +326,7 @@ impl Drop for PhoneSlot {
 pub(super) struct UplinkFlow {
     socket: SocketRef,
     bytes: AtomicUsize,
+    epoch: AtomicU64,
     state: Mutex<FlowState>,
 }
 
@@ -338,7 +338,11 @@ struct FlowState {
 
 impl UplinkFlow {
     fn new(socket: SocketRef) -> Arc<Self> {
-        Arc::new(Self { socket, bytes: AtomicUsize::new(0), state: Mutex::new(FlowState::default()) })
+        Arc::new(Self { socket, bytes: AtomicUsize::new(0), epoch: AtomicU64::new(0), state: Mutex::new(FlowState::default()) })
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
     }
 
     fn queued(&self) -> usize {
@@ -350,7 +354,11 @@ impl UplinkFlow {
     }
 
     /// One of the phone's frames was flushed (or failed): lift the stop once the backlog is small again.
-    fn settled(&self, size: usize) {
+    /// Callbacks from a superseded desktop epoch are ignored so they cannot corrupt fresh session accounting.
+    fn settled(&self, size: usize, epoch: u64) {
+        if self.epoch.load(Ordering::SeqCst) != epoch {
+            return;
+        }
         let before = match self.bytes.try_update(Ordering::SeqCst, Ordering::SeqCst, |held| Some(held.saturating_sub(size))) {
             Ok(before) | Err(before) => before,
         };
@@ -358,6 +366,13 @@ impl UplinkFlow {
         if !policy::uplink_pause_due(left) {
             self.resume();
         }
+    }
+
+    /// Release stale uplink accounting and resume paused reads when the desktop leg is superseded or closes.
+    pub(super) fn reset_uplink(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.bytes.store(0, Ordering::SeqCst);
+        self.resume();
     }
 
     /// `pauseLeg`: stop reading this phone until its own frames flush. The safety net is a flush that never comes (the peer died
@@ -577,12 +592,13 @@ fn send_uplink(phone: &mut Phone, desktop: &Conn, payload: Uplink) -> bool {
         return false;
     }
     let flow = Arc::clone(&phone.shared.flow);
+    let epoch = flow.epoch();
     flow.add(size);
     let release = desktop.charge.charge(size);
     let settle_flow = Arc::clone(&flow);
     let settle: FlushCallback = Box::new(move |_| {
         release.run();
-        settle_flow.settled(size);
+        settle_flow.settled(size, epoch);
     });
     match payload {
         Uplink::Text(text) => desktop.socket.send_text(Bytes::from(text), Some(settle)),
@@ -943,7 +959,8 @@ impl Hub {
             .collect()
     }
 
-    /// `closeRelay`'s walk over `liveDesktops`: stop the offline timers, terminate every desktop and phone socket, forget the entries.
+    /// `closeRelay`'s walk over `liveDesktops`: stop the offline timers, send 1012 with randomized reconnect jitter
+    /// to open desktop and phone sockets, terminate them, and forget the entries.
     pub fn shutdown(&self) {
         let entries: Vec<Entry> = self.lock().desktops.drain().map(|(_, entry)| entry).collect();
         for entry in entries {
@@ -951,10 +968,52 @@ impl Hub {
                 timer.abort();
             }
             if let Some(conn) = &entry.conn {
+                if conn.socket.is_open() {
+                    let reason = restart_close_reason(reconnect_jitter_ms());
+                    conn.socket.close(RELAY_RESTART, reason.as_bytes());
+                }
                 conn.socket.terminate();
             }
             for phone in &entry.clients {
+                phone.shared.flow.reset_uplink();
+                if phone.shared.socket.is_open() {
+                    let reason = restart_close_reason(reconnect_jitter_ms());
+                    phone.shared.socket.close(RELAY_RESTART, reason.as_bytes());
+                }
                 phone.shared.socket.terminate();
+            }
+        }
+    }
+
+    /// Graceful variant of [`Hub::shutdown`] used during clean relay close: sends 1012 with randomized
+    /// per-socket reconnect jitter, yields briefly so close frames flush, then terminates remaining sockets.
+    pub async fn shutdown_graceful(&self) {
+        let entries: Vec<Entry> = self.lock().desktops.drain().map(|(_, entry)| entry).collect();
+        let mut to_terminate: Vec<SocketRef> = Vec::new();
+        for entry in entries {
+            if let Some(timer) = &entry.offline_timer {
+                timer.abort();
+            }
+            if let Some(conn) = &entry.conn {
+                if conn.socket.is_open() {
+                    let reason = restart_close_reason(reconnect_jitter_ms());
+                    conn.socket.close(RELAY_RESTART, reason.as_bytes());
+                }
+                to_terminate.push(Arc::clone(&conn.socket));
+            }
+            for phone in &entry.clients {
+                phone.shared.flow.reset_uplink();
+                if phone.shared.socket.is_open() {
+                    let reason = restart_close_reason(reconnect_jitter_ms());
+                    phone.shared.socket.close(RELAY_RESTART, reason.as_bytes());
+                }
+                to_terminate.push(Arc::clone(&phone.shared.socket));
+            }
+        }
+        if !to_terminate.is_empty() {
+            sleep_unrefed(Duration::from_millis(25)).await;
+            for socket in to_terminate {
+                socket.terminate();
             }
         }
     }

@@ -12,6 +12,10 @@ use super::auth::{self, MAX_PAIRED_CLIENTS_PER_DEVICE, ProfileInput, clip_field}
 use super::version::{self, DeviceVersion};
 use crate::ids::is_routing_id;
 
+// WHY: Skip redundant devices.json writes on frequent phone reconnects when the profile is unchanged.
+// COUPLING: Matches CLIENT_TOUCH_REFRESH_MS in apps/relay/lib/device-store-auth.mjs.
+pub const CLIENT_TOUCH_REFRESH_MS: i64 = 60 * 60 * 1000;
+
 /// What a mutation did to the rows.
 pub(super) enum Change<R> {
     /// Nothing to persist; the result stands.
@@ -242,25 +246,39 @@ impl Devices {
         Change::Write(Some(registered))
     }
 
-    /// `touchClient`: the browser was seen now, and a profile field that is set replaces the stored one. In memory only: the
-    /// store persists it on its debounced beat.
-    pub(super) fn touch_client(&mut self, device_id: &str, client_id: &str, profile: &ProfileInput, now: i64) -> bool {
-        let Some(client) = self
+    /// `touchClient`: the browser was seen now, and a profile field that is set replaces the stored one. Returns
+    /// `None` when the device or client is unknown, `Some(false)` when nothing changed within `min_interval_ms`
+    /// (avoiding a redundant disk rewrite), and `Some(true)` when the record changed and should be persisted.
+    pub(super) fn touch_client_with_interval(
+        &mut self,
+        device_id: &str,
+        client_id: &str,
+        profile: &ProfileInput,
+        now: i64,
+        min_interval_ms: i64,
+    ) -> Option<bool> {
+        let client = self
             .row_mut(device_id)
             .and_then(|row| row.get_mut("clients"))
             .and_then(Value::as_object_mut)
             .and_then(|clients| clients.get_mut(client_id))
-            .and_then(Value::as_object_mut)
-        else {
-            return false;
-        };
-        client.insert("lastSeenAt".to_owned(), Value::Number(Number::from(now)));
+            .and_then(Value::as_object_mut)?;
+        let mut profile_changed = false;
         for (key, value) in [("name", &profile.name), ("platform", &profile.platform), ("browser", &profile.browser)] {
             if auth::truthy(value) {
-                client.insert(key.to_owned(), Value::String(clip_field(Some(value), "")));
+                let clipped = clip_field(Some(value), "");
+                if text(client, key) != clipped {
+                    client.insert(key.to_owned(), Value::String(clipped));
+                    profile_changed = true;
+                }
             }
         }
-        true
+        let prev_seen = client.get("lastSeenAt").and_then(Value::as_f64);
+        if !profile_changed && min_interval_ms > 0 && prev_seen.is_some_and(|prev| (now as f64) - prev < (min_interval_ms as f64)) {
+            return Some(false);
+        }
+        client.insert("lastSeenAt".to_owned(), Value::Number(Number::from(now)));
+        Some(true)
     }
 
     /// `listClients`: newest `lastSeenAt` first, equal ones in the order of the file.

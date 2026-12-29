@@ -505,6 +505,11 @@ impl TransportSession {
                     c.peer_open(connection_id, max_message_size.map(f64::from), pair);
                 }
             }
+            CarrierEvent::PairUpgraded { pair } => {
+                if c.host_mut().peers.get(connection_id).is_some_and(|peer| peer.certified) {
+                    c.peer_pair_upgraded(connection_id, pair);
+                }
+            }
             CarrierEvent::Message { data, .. } => c.peer_message(connection_id, &data),
             CarrierEvent::Sent { channel, bytes, buffered_amount } => {
                 let drained = c.host_mut().peers.get_mut(connection_id).is_some_and(|peer| {

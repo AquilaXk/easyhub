@@ -9,3 +9,6 @@ export const DESKTOP_OFFLINE_CLOSE = 4002;
 /** The desktop leg left a joining phone's handshake unanswered AND failed a
  *  liveness probe: the shared leg itself is dead, not one slow handshake. */
 export const DESKTOP_HANDSHAKE_STALLED_CLOSE = 4010;
+/** RFC 6455 Service Restart: signals peers to reconnect with randomized jitter
+ *  instead of storming the relay simultaneously after a restart. */
+export const RELAY_RESTART_CLOSE = 1012;

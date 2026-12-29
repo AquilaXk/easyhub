@@ -28,9 +28,37 @@ pub struct ControlRequests {
     pending: Mutex<HashMap<String, oneshot::Sender<Answer>>>,
 }
 
+/// Removes a pending control entry automatically if the waiting future is cancelled or times out.
+struct PendingGuard<'a> {
+    requests: &'a ControlRequests,
+    request_id: String,
+    active: bool,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.requests.pending().remove(&self.request_id);
+        }
+    }
+}
+
 impl ControlRequests {
     fn pending(&self) -> std::sync::MutexGuard<'_, HashMap<String, oneshot::Sender<Answer>>> {
         self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Number of currently awaiting control requests.
+    pub fn pending_len(&self) -> usize {
+        self.pending().len()
+    }
+
+    /// Removes any pending entries whose awaiting receiver has already been dropped.
+    pub fn prune_closed(&self) -> usize {
+        let mut pending = self.pending();
+        let before = pending.len();
+        pending.retain(|_, tx| !tx.is_closed());
+        before - pending.len()
     }
 
     /// Sends `{type, requestId, ...payload}` through `send` and waits for the relay's answer.
@@ -44,21 +72,24 @@ impl ControlRequests {
         let request_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
         self.pending().insert(request_id.clone(), tx);
+        let mut guard = PendingGuard { requests: self, request_id: request_id.clone(), active: true };
         let mut envelope = json!({ "type": kind, "requestId": request_id });
         if let Some(map) = envelope.as_object_mut() {
             map.extend(payload);
         }
         if !send(envelope) {
-            self.pending().remove(&request_id);
             return Err(ControlError::NotConnected);
         }
         match easyhub_rt::time::timeout(timeout, rx).await {
-            Ok(Ok(answer)) => answer,
-            Ok(Err(_)) => Err(ControlError::NotConnected),
-            Err(_) => {
-                self.pending().remove(&request_id);
-                Err(ControlError::TimedOut)
+            Ok(Ok(answer)) => {
+                guard.active = false;
+                answer
             }
+            Ok(Err(_)) => {
+                guard.active = false;
+                Err(ControlError::NotConnected)
+            }
+            Err(_) => Err(ControlError::TimedOut),
         }
     }
 
@@ -87,5 +118,26 @@ impl ControlRequests {
         for (_, waiting) in self.pending().drain() {
             let _ = waiting.send(Err(error.clone()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn timed_out_and_cancelled_control_requests_clear_pending_queue() {
+        let controls = ControlRequests::default();
+        let res = controls.request_with_timeout("list-clients", Map::new(), Duration::from_millis(10), |_| true).await;
+        assert_eq!(res, Err(ControlError::TimedOut));
+        assert_eq!(controls.pending_len(), 0);
+
+        // Dropping an in-flight control request cleans up its pending entry immediately via PendingGuard.
+        let fut = controls.request_with_timeout("list-clients", Map::new(), Duration::from_secs(30), |_| true);
+        tokio::select! {
+            _ = fut => panic!("should not resolve"),
+            () = tokio::task::yield_now() => {}
+        }
+        assert_eq!(controls.pending_len(), 0);
     }
 }

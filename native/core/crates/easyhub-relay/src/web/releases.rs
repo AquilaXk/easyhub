@@ -249,7 +249,7 @@ impl ReleaseIndex {
     /// number there and then fails to build the release path from it.
     pub fn parse(value: &Value) -> Result<Self, ReleaseIndexError> {
         let list = match (value.get("schemaVersion").and_then(Value::as_f64), value.get("releases").and_then(Value::as_array)) {
-            (Some(version), Some(list)) if version == 1.0 => list,
+            (Some(1.0), Some(list)) => list,
             _ => return Err(ReleaseIndexError::Invalid("renderer release index is missing or incompatible")),
         };
         let mut seen = HashSet::new();

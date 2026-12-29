@@ -22,6 +22,22 @@ final class NotificationService: UNNotificationServiceExtension {
            let body = message["body"] as? String,
            let sessionId = message["sessionId"] as? String
         {
+            let hostId = message["hostId"] as? String ?? ""
+            if !hostId.isEmpty, EasyHubKeychain.isHostForgotten(hostId) {
+                // Forgotten PC: silence and blank Notification Center content.
+                content.title = ""
+                content.subtitle = ""
+                content.body = ""
+                content.sound = nil
+                content.badge = nil
+                content.categoryIdentifier = ""
+                content.userInfo = [:]
+                if #available(iOS 15.0, *) {
+                    content.interruptionLevel = .passive
+                }
+                contentHandler(content)
+                return
+            }
             content.title = title
             content.body = body
             content.threadIdentifier = sessionId

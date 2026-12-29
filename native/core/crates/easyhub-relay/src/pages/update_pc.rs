@@ -41,11 +41,16 @@ pub fn update_pc_page(method: &str, current: &str, min: &str) -> PageReply {
 
 /// The shipped worker only retires its stale shell for an OK, no-store document.
 pub fn renderer_unavailable_page(method: &str) -> PageReply {
-    PageReply::html(
+    let mut reply = PageReply::html(
         STATIC_PAGE_CSP,
         "<!doctype html><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Web client unavailable</title>\
          <h1>Web client unavailable</h1><p>The web client for this PC version is unavailable.</p>\
          <button type=\"button\" onclick=\"location.reload()\">Reload page</button>",
         method == "HEAD",
-    )
+    );
+    reply.headers.push(("Cross-Origin-Opener-Policy", "same-origin".to_owned()));
+    reply.headers.push(("Cross-Origin-Resource-Policy", "same-origin".to_owned()));
+    reply.headers.push(("Referrer-Policy", "no-referrer".to_owned()));
+    reply.headers.push(("X-Frame-Options", "DENY".to_owned()));
+    reply
 }

@@ -55,4 +55,14 @@ final class PendingActionQueue {
     for (Map<String, String> entry : queue) if (!entry.get("id").equals(id)) out.add(entry);
     return out;
   }
+
+  /** Drop every parked action belonging to a forgotten host. */
+  static List<Map<String, String>> dropForHost(List<Map<String, String>> queue, String hostId) {
+    if (hostId == null || hostId.isEmpty()) return new ArrayList<>(queue);
+    List<Map<String, String>> out = new ArrayList<>();
+    for (Map<String, String> entry : queue) {
+      if (!hostId.equals(entry.get("hostId"))) out.add(entry);
+    }
+    return out;
+  }
 }

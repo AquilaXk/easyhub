@@ -158,13 +158,15 @@ impl Running {
         // Stop timers and let any in-flight send settle before the process exits.
         close_feedback(&self.feedback).await;
         // The live desktops and the phones attached to them, then the hook legs and the requests parked on them.
-        self.hub.shutdown();
+        self.hub.shutdown_graceful().await;
         for leg in self.hooks.legs() {
             leg.socket().terminate();
         }
         self.hooks.fail_pending_and_clear();
-        // Flush any debounced device registration before the process goes away.
-        self.hub.store().save_or_log().await;
+        // Flush any debounced device registration before the process goes away (skip redundant write when clean).
+        if self.hub.store().has_unsaved_changes() {
+            self.hub.store().save_or_log().await;
+        }
         self.sockets.close().await;
         self.server.close().await;
     }

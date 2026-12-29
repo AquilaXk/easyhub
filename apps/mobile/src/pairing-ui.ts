@@ -64,7 +64,8 @@ export const STRINGS = {
     cameraOffSub: 'Allow it in Settings or connect with a code.',
     codeInvalid: 'The code is wrong or has expired.',
     codeLimited: 'Too many attempts. Try again in {s} seconds.',
-    relayNotConfigured: 'No connection server is set up. This build of EasyHub has no default one; connect by scanning the QR code, or install a build made with your own server.',
+    relayNotConfigured:
+      'No connection server is set up. This build of EasyHub has no default one; connect by scanning the QR code, or install a build made with your own server.',
     updateGet: 'Download update',
     updateLater: 'Later',
     updateAvailable: 'EasyHub {v} is available.',
@@ -86,6 +87,7 @@ export const STRINGS = {
     pcLast: 'Last used',
     pcOnline: 'Online',
     pcOffline: 'Offline',
+    pcForget: 'Remove',
   },
   ko: {
     heading: 'PC에 연결',
@@ -121,7 +123,8 @@ export const STRINGS = {
     cameraOffSub: '설정에서 허용하거나 코드로 연결해 주세요.',
     codeInvalid: '코드가 올바르지 않거나 만료되었습니다.',
     codeLimited: '시도 횟수가 너무 많습니다. {s}초 후에 다시 시도해 주세요.',
-    relayNotConfigured: '연결 서버가 설정되지 않았습니다. 이 EasyHub 빌드에는 기본 서버가 없습니다. QR 코드로 연결하거나 직접 운영하는 서버로 만든 앱을 설치하세요.',
+    relayNotConfigured:
+      '연결 서버가 설정되지 않았습니다. 이 EasyHub 빌드에는 기본 서버가 없습니다. QR 코드로 연결하거나 직접 운영하는 서버로 만든 앱을 설치하세요.',
     updateGet: '업데이트 다운로드',
     updateLater: '나중에',
     updateAvailable: 'EasyHub {v} 버전을 사용할 수 있습니다.',
@@ -143,6 +146,7 @@ export const STRINGS = {
     pcLast: '마지막으로 사용',
     pcOnline: '온라인',
     pcOffline: '오프라인',
+    pcForget: '삭제',
   },
 };
 export type Strings = typeof STRINGS.en;
@@ -379,6 +383,8 @@ export interface Hooks {
   onCodeInput(digits: string): void;
   /** A saved PC was tapped. */
   onOpenHost(url: string): void;
+  /** A saved PC's Remove/Forget action was tapped. */
+  onForgetHost?(url: string): void;
 }
 
 export interface RenderInput {
@@ -481,7 +487,7 @@ function pcMetaText(pc: SavedPc, busy: boolean, s: Strings): string {
   return parts.join(' · ');
 }
 
-function pcRow(doc: Document, pc: SavedPc, input: RenderInput, hooks: Hooks): HTMLButtonElement {
+function pcRow(doc: Document, pc: SavedPc, input: RenderInput, hooks: Hooks): HTMLElement {
   const row = el(doc, 'button', 'mxp-step mxp-pc') as HTMLButtonElement;
   row.type = 'button';
   row.dataset.action = 'open-pc';
@@ -495,7 +501,17 @@ function pcRow(doc: Document, pc: SavedPc, input: RenderInput, hooks: Hooks): HT
   row.append(el(doc, 'span', 'mxp-pc-name', pc.name));
   if (meta) row.append(el(doc, 'span', 'mxp-pc-meta', meta));
   row.addEventListener('click', () => hooks.onOpenHost(pc.url));
-  return row;
+  if (!hooks.onForgetHost) return row;
+  const item = el(doc, 'div', 'mxp-pc-item');
+  const forget = el(doc, 'button', 'mxp-pc-forget', input.strings.pcForget) as HTMLButtonElement;
+  forget.type = 'button';
+  forget.dataset.action = 'forget-pc';
+  forget.dataset.url = pc.url;
+  forget.disabled = Boolean(input.state.opening);
+  forget.setAttribute('aria-label', `${input.strings.pcForget} ${pc.name}`);
+  forget.addEventListener('click', () => hooks.onForgetHost?.(pc.url));
+  item.append(row, forget);
+  return item;
 }
 
 function updateText(update: NonNullable<ScreenState['update']>, s: Strings): string {

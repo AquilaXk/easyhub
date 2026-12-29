@@ -1535,10 +1535,20 @@ impl RemoteRuntime {
         };
         let approving = answer.get("type").and_then(Value::as_str) == Some("claim-approve");
         if approving && let Some(client) = client {
-            // Approving the device again is an explicit re-pair: an unpair still queued for it is
-            // withdrawn (the next drain would revoke the new pairing), before the approval leaves, so
-            // the device's first connection is not refused as unpaired.
-            let _ = self.inner.with_roster(move |roster, lane| roster.repaired(lane, &client)).await;
+            // Approving the device withdraws any queued unpair AND records the approved client in
+            // the roster immediately so the Connected Devices list updates without requiring a reconnect.
+            let approved_at = i64::try_from(now_ms()).unwrap_or(i64::MAX);
+            let approved_row = ClientInfo {
+                id: client,
+                name: pending.request.name.clone(),
+                platform: pending.request.platform.clone(),
+                browser: pending.request.browser.clone(),
+                created_at: approved_at,
+                last_seen_at: approved_at,
+                online: false,
+                pending_removal: false,
+            };
+            let _ = self.inner.with_roster(move |roster, lane| roster.record_approved(lane, approved_row)).await;
         }
         if let Some(live) = &live {
             let state = self.inner.state();

@@ -8,12 +8,15 @@ import {
   emptyHostBook,
   extractPairingLink,
   fetchHostPresence,
+  forgetHost,
   launchTarget,
   parseCodeInput,
+  parsePairingLink,
   redeemCode,
   readHostBook,
   type HostBook,
 } from './hosts.ts';
+import { clearColdStartCacheForHost } from './cold-start-cache.ts';
 import { createNativeFetch } from './native-fetch.ts';
 import { openHostFlow } from './open-host.ts';
 import { originsOfBook } from './origins.ts';
@@ -492,6 +495,26 @@ function onAction(id: Action['id']): void {
   }
 }
 
+/** Remove a saved PC from the picker, clear its encrypted cold-start cache
+ *  and per-host local state, and ask native iOS/Android to cancel/silence its notifications. */
+async function forgetSaved(url: string): Promise<void> {
+  if (previewing || ui.opening || redeeming) return;
+  const link = parsePairingLink(url);
+  book = forgetHost(book, url);
+  presence.delete(url);
+  await saveBook();
+  await syncOrigins();
+  if (link) {
+    clearColdStartCacheForHost(link.deviceId);
+    try {
+      await updateBridge('forgetHost', { hostId: link.deviceId });
+    } catch {
+      // Older native shell without forgetHost handler: local state is already cleared.
+    }
+  }
+  render();
+}
+
 const hooks = {
   onAction,
   onCodeInput(digits: string) {
@@ -499,6 +522,9 @@ const hooks = {
   },
   onOpenHost(url: string) {
     void openSaved(url);
+  },
+  onForgetHost(url: string) {
+    void forgetSaved(url);
   },
 };
 

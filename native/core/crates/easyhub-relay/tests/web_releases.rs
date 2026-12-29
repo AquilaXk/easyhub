@@ -407,11 +407,11 @@ fn the_manifest_and_the_worker_are_checked() {
 }
 
 #[test]
-fn a_document_that_lists_more_than_128_assets_is_refused() {
+fn a_document_that_lists_more_than_256_assets_is_refused() {
     let guard = tempfile::tempdir().expect("a temporary folder");
     let root = guard.path();
     renderer_fixture(root);
-    let names: Vec<String> = (0..130).map(|n| format!("assets/f{n}.js")).collect();
+    let names: Vec<String> = (0..260).map(|n| format!("assets/f{n}.js")).collect();
     for name in &names {
         put(&root.join(name), "x");
     }

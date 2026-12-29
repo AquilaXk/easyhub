@@ -282,7 +282,7 @@ fn is_sha256(text: &str) -> bool {
 /// `validateRendererManifest`.
 pub fn validate_manifest(value: &Value) -> Result<ValidManifest> {
     let files = match (value.get("schemaVersion").and_then(Value::as_f64), value.get("files").and_then(Value::as_array)) {
-        (Some(version), Some(files)) if version == 1.0 => files,
+        (Some(1.0), Some(files)) => files,
         _ => return fail("Renderer manifest is missing or incompatible.".to_owned()),
     };
     let mut seen = HashSet::new();

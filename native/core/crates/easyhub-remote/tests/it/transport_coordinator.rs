@@ -972,6 +972,93 @@ fn a_send_withdrawn_while_it_waits_for_the_window_leaves_no_hole_and_one_half_in
     assert_eq!(view.ended(), [json!("revoked")], "a record of it is in the stream: the session ends rather than leave a hole");
 }
 
+#[test]
+fn turn_relayed_peer_upgrades_to_direct_without_dropping_session() {
+    use easyhub_remote::webrtc::config::{CandidatePair, CandidateType, RelayProtocol, TransportProtocol};
+
+    let log = gated_log();
+    log.borrow_mut().options = json!({ "peerHost": true });
+    let now = Rc::new(Cell::new(1_000));
+    let channel = ChannelFake { log: log.clone(), encrypt_sequence: 0, control_sequence: 0, lanes: HashMap::new(), on_seal: None };
+    let session_id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([9u8; 32]);
+    let mut pc = Coordinator::new(&session_id, channel, HostFake { log: log.clone(), now: now.clone() }, AssemblyPool::default());
+    let _ = pc.send(r#"{"type":"e2ee-ready","version":1}"#, SendOptions { droppable: false, stream: None, meter: None, gate: None });
+    pc.tick();
+    pc.settle();
+    let conn_id = log
+        .borrow()
+        .effects
+        .iter()
+        .find_map(|e| (e["e"] == "peer-create").then(|| e["init"]["connectionId"].as_str().unwrap().to_owned()))
+        .expect("peer created");
+
+    // Open over TURN relay first.
+    let turn_pair = CandidatePair {
+        local_type: CandidateType::Relay,
+        remote_type: CandidateType::Relay,
+        protocol: Some(TransportProtocol::Udp),
+        relay_protocol: Some(RelayProtocol::Udp),
+        current_round_trip_time_ms: None,
+        available_outgoing_bitrate: None,
+    };
+    pc.peer_connected(&conn_id);
+    pc.peer_open(&conn_id, Some(262_144.0), Some(turn_pair));
+    pc.settle();
+    // Answer the validation ping so the TURN path promotes.
+    let ping_id = log
+        .borrow()
+        .effects
+        .iter()
+        .find_map(|e| {
+            (e["e"] == "seal-control" && e["lane"].as_str().is_some_and(|l| l.starts_with("direct:")) && e["message"]["t"] == "ping")
+                .then(|| e["message"]["id"].as_u64().expect("ping id"))
+        })
+        .expect("validation ping sent on direct");
+    let pong = easyhub_remote::transport::control::pong_json(ping_id);
+    let pong_box = make_box(CONTROL_MAGIC, 1, &pong);
+    pc.peer_message(&conn_id, &easyhub_remote::transport::frame::encode_control(&pong_box).unwrap());
+    pc.settle();
+    assert!(log.borrow().effects.iter().any(|e| e["e"] == "log" && e["line"].as_str().unwrap_or("").contains("path=turn")), "initially promoted on TURN");
+
+    // Direct candidates succeed -> upgrade in place without dropping the session.
+    let direct_pair = CandidatePair {
+        local_type: CandidateType::Host,
+        remote_type: CandidateType::Srflx,
+        protocol: Some(TransportProtocol::Udp),
+        relay_protocol: None,
+        current_round_trip_time_ms: None,
+        available_outgoing_bitrate: None,
+    };
+    pc.peer_pair_upgraded(&conn_id, direct_pair);
+    pc.settle();
+    assert!(
+        log.borrow().effects.iter().any(|e| e["e"] == "log" && e["line"].as_str().unwrap_or("").contains("path=direct reason=direct-upgrade")),
+        "upgraded from TURN to direct"
+    );
+    assert!(log.borrow().effects.iter().all(|e| e["e"] != "ended"), "session stayed alive across TURN -> direct upgrade");
+}
+
+#[test]
+fn priority_control_frame_preempts_queued_bulk_media_frames() {
+    let mut view = LiveView::new();
+    let head_bulk = format!(r#"{{"method":"blob/chunk","params":{{"data":"{}"}}}}"#, "a".repeat(6 * 1024 * 1024));
+    let queued_bulk = r#"{"method":"blob/chunk","params":{"seq":2}}"#;
+    let stop_ctrl = r#"{"id":99,"method":"turn/interrupt","params":{"threadId":"t1"}}"#;
+
+    // Fill the sender window with a multi-fragment bulk message, then enqueue a second bulk stream message
+    // and finally a high-priority Stop control message.
+    view.send("head", &head_bulk);
+    let _ = view.coordinator.send(queued_bulk, SendOptions { droppable: false, stream: Some("file-1".into()), meter: None, gate: None });
+    view.coordinator.settle();
+    let _ = view.coordinator.send(stop_ctrl, SendOptions { droppable: false, stream: None, meter: None, gate: None });
+    view.coordinator.settle();
+
+    view.read_all();
+    let stop_pos = view.phone.messages.iter().position(|m| m == stop_ctrl).expect("stop delivered");
+    let bulk_pos = view.phone.messages.iter().position(|m| m == queued_bulk).expect("bulk delivered");
+    assert!(stop_pos < bulk_pos, "priority Stop control frame must preempt queued bulk transfer: stop={stop_pos}, bulk={bulk_pos}");
+}
+
 impl RelayPhone {
     fn new() -> Self {
         Self {

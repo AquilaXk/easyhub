@@ -233,7 +233,7 @@ impl WebPushEndpoint {
             reply(response, 409, &json!({ "error": "unsupported" }));
             return;
         }
-        let result = web_push.registry().bind(device_id, client_id, &endpoint, &sealed);
+        let result = web_push.registry().bind(device_id, client_id, endpoint, &sealed);
         match result {
             Bind::Quota => {
                 reply(response, 409, &json!({ "error": "quota" }));

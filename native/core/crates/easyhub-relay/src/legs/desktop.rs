@@ -126,7 +126,13 @@ fn seat_conn(state: &mut HubState, device_id: &str, conn: Conn, timing: Handshak
             }
             let superseded = entry.conn.as_ref().is_some_and(|old| old.socket.is_open());
             if let Some(old) = &entry.conn {
+                old.charge.release_all();
                 old.socket.close(SUPERSEDED, SUPERSEDED_REASON.as_bytes());
+            }
+            // Release stale phone uplink accounting and resume paused phone reads so the replacement desktop leg
+            // starts clean without inheriting backpressure from the superseded connection.
+            for phone in &entry.clients {
+                phone.shared.flow.reset_uplink();
             }
             let superseded_media = entry.media.take_all();
             // A desktop/VPS redial is a transport event, not a browser-session event: phone sockets stay attached and are
@@ -547,6 +553,7 @@ impl DesktopHandle {
                     let phones = entry.clients.len();
                     let media = entry.media.take_all();
                     for phone in &entry.clients {
+                        phone.shared.flow.reset_uplink();
                         signal_desktop_gone(&phone.shared, false);
                     }
                     if let Some(timer) = entry.offline_timer.take() {

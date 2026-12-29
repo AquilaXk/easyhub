@@ -45,4 +45,13 @@ enum EasyHubPendingActions {
     static func ack(id: String) {
         UserDefaults.standard.set(loadQueue().filter { $0["id"] != id }, forKey: pendingKey)
     }
+
+    static func clear(hostId: String) {
+        guard !hostId.isEmpty else { return }
+        UserDefaults.standard.set(loadQueue().filter { $0["hostId"] != hostId }, forKey: pendingKey)
+    }
+
+    static func hasPending() -> Bool {
+        !loadQueue().isEmpty
+    }
 }

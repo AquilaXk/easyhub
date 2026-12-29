@@ -175,6 +175,7 @@ function startIngressFrame(socket) {
   if (opcode !== 0x0) {
     // A new message starts here; a continuation adds to the one in progress.
     state.pending = 0;
+    state.currentReserved = false;
     state.announced = false;
     state.headLength = 0;
     state.refusalDue = false;
@@ -183,6 +184,7 @@ function startIngressFrame(socket) {
     state.messageBinary = opcode === 0x2;
   }
   state.pending += length;
+  if (state.pending > state.window) state.currentReserved = true;
   // ws destroys the socket (1009) past its own ceiling, so a message over `transport` is refused at declaration, continuations included; anything smaller is refused on delivery.
   if (!state.announced && state.pending > state.transport) {
     state.announced = true;
@@ -206,6 +208,12 @@ function finishIngressFrame(socket) {
   let slot;
   if (state.announcedCount === MAX_ANNOUNCED_QUEUE) {
     slot = state.announcedHead;
+    const droppedWord = slot >>> 5;
+    const droppedBit = 1 << (slot & 31);
+    if ((state.reservedBits[droppedWord] & droppedBit) !== 0) {
+      state.reservedQueued = Math.max(0, state.reservedQueued - 1);
+      state.reservedBits[droppedWord] &= ~droppedBit;
+    }
     state.announcedHead = (state.announcedHead + 1) & (MAX_ANNOUNCED_QUEUE - 1);
   } else {
     slot = (state.announcedHead + state.announcedCount) & (MAX_ANNOUNCED_QUEUE - 1);
@@ -215,7 +223,14 @@ function finishIngressFrame(socket) {
   const bit = 1 << (slot & 31);
   if (state.announced) state.announcedBits[word] |= bit;
   else state.announcedBits[word] &= ~bit;
+  if (state.currentReserved) {
+    state.reservedBits[word] |= bit;
+    state.reservedQueued += 1;
+  } else {
+    state.reservedBits[word] &= ~bit;
+  }
   state.announced = false;
+  state.currentReserved = false;
   // The bytes stop being in flight here; the reservation goes back on delivery.
   state.pending = 0;
 }
@@ -260,11 +275,16 @@ export function trackLegIngress(socket, rawSocket, options = {}) {
   const state = {
     // Application bytes committed to the message currently on the wire.
     pending: 0,
+    currentReserved: false,
     holding: false,
     waiting: false,
     announced: false,
     // One bit per message that completed on the wire, in delivery order (256-slot circular bitset).
     announcedBits: new Uint32Array(MAX_ANNOUNCED_QUEUE >>> 5),
+    // One bit per completed-but-undelivered message that needed a reservation, so an earlier
+    // frame's delivery never drops a reservation held for a subsequent queued or in-flight frame.
+    reservedBits: new Uint32Array(MAX_ANNOUNCED_QUEUE >>> 5),
+    reservedQueued: 0,
     announcedHead: 0,
     announcedCount: 0,
     progressAt: Date.now(),
@@ -329,12 +349,25 @@ export function noteIngressDelivery(socket) {
   const state = socket.ingress;
   if (!state) return false;
   state.progressAt = Date.now();
-  releaseIngressReservation(socket);
-  if (state.announcedCount === 0) return false;
-  const slot = state.announcedHead;
-  state.announcedHead = (state.announcedHead + 1) & (MAX_ANNOUNCED_QUEUE - 1);
-  state.announcedCount -= 1;
-  return (state.announcedBits[slot >>> 5] & (1 << (slot & 31))) !== 0;
+  let wasAnnounced = false;
+  if (state.announcedCount > 0) {
+    const slot = state.announcedHead;
+    state.announcedHead = (state.announcedHead + 1) & (MAX_ANNOUNCED_QUEUE - 1);
+    state.announcedCount -= 1;
+    const word = slot >>> 5;
+    const bit = 1 << (slot & 31);
+    wasAnnounced = (state.announcedBits[word] & bit) !== 0;
+    if ((state.reservedBits[word] & bit) !== 0) {
+      state.reservedBits[word] &= ~bit;
+      state.reservedQueued = Math.max(0, state.reservedQueued - 1);
+    }
+  }
+  // Preserve the reservation if another completed message still queued for delivery
+  // or the next message currently arriving on the wire requires it.
+  if (state.reservedQueued === 0 && !state.currentReserved) {
+    releaseIngressReservation(socket);
+  }
+  return wasAnnounced;
 }
 
 /** A leg that goes away (or is cut) hands its slice of the pool back, and the
@@ -347,6 +380,11 @@ export function releaseIngressLeg(socket) {
     ingressWaiting.delete(socket);
   }
   state.pending = 0;
+  state.currentReserved = false;
+  state.reservedQueued = 0;
+  state.announcedCount = 0;
+  state.announcedHead = 0;
+  state.reservedBits.fill(0);
   socket.legPausedIngress = false;
   applyLegFlow(socket);
   releaseIngressReservation(socket);

@@ -54,7 +54,7 @@ pub(super) fn hashes_match(expected_hex: &str, candidate: &str) -> bool {
 /// `Buffer.from(hex, 'hex')` of a string that is whole hex pairs; anything else cannot be a stored digest.
 fn decode_hex(text: &str) -> Option<Vec<u8>> {
     let digit = |b: u8| char::from(b).to_digit(16).map(|d| d as u8);
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return None;
     }
     text.as_bytes().chunks(2).map(|pair| Some((digit(pair[0])? << 4) | digit(pair[1])?)).collect()

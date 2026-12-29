@@ -85,15 +85,16 @@ function routeRequest(relay, request, response) {
     ).catch(failRequest(request, response, 'pair code'));
     return;
   }
-  if (url.split('?')[0] === '/app') {
+  const target = url.split('?')[0];
+  if (target === '/app' || target === '/app/') {
     sendAppPage(request, response);
     return;
   }
-  if (url.split('?')[0] === '/app/latest.json') {
+  if (target === '/app/latest.json') {
     sendLatestRelease(request, response);
     return;
   }
-  if (url.split('?')[0] === '/connect') {
+  if (target === '/connect' || target === '/connect/') {
     sendConnectPage(request, response);
     return;
   }

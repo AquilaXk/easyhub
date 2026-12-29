@@ -12,6 +12,7 @@ import type {
   JsonRpcErrorBody,
   JsonRpcNotification,
   MethodInfo,
+  ProgressiveReadOptions,
   RequestBook,
   RequestClass,
   RequestId,
@@ -70,6 +71,8 @@ abstract class EngineBase {
   protected connSeq = 0;
   protected nextRequestId = 1;
   protected readonly pending = new Map<RequestId, Pending>();
+  /** Timed-out request ids pruned from `pending` so late server replies do not trigger 1002 violations. */
+  protected readonly timedOutIds = new Set<RequestId>();
   protected generation = 0;
   /** How many pending requests are the health machine's own probes. */
   protected probesOut = 0;
@@ -399,6 +402,8 @@ abstract class EngineBase {
     this.generation++;
     this.recv.clear();
     this.repeated.clear();
+    this.timedOutIds.clear();
+    this.clearReplaySections();
     this.awaitingSnapshot.clear();
     this.replayThrough.clear();
     this.resuming.clear();
@@ -673,6 +678,8 @@ abstract class EngineBase {
   protected terminate(detail: ClientErrorDetail): void {
     this.terminal = detail;
     this.health.stop();
+    this.timedOutIds.clear();
+    this.clearReplaySections();
     for (const p of drain(this.pending)) p.reject(fail(detail));
     this.ops.rejectAll(detail);
     this.feedChains.clear();
@@ -719,12 +726,24 @@ abstract class EngineBase {
     params: Json | undefined,
     cls?: RequestClass,
     sync?: (v: Json) => void,
-    sent?: SentClaim
+    sent?: SentClaim,
+    limit?: CallLimit
   ): Promise<Json> {
     return new Promise<Json>((resolve, reject) => {
       const id = this.nextRequestId++;
+      const cleanupTimeout = (): void => {
+        if (!this.pending.delete(id)) return;
+        this.timedOutIds.add(id);
+        while (this.timedOutIds.size > 1024) {
+          const oldest = this.timedOutIds.values().next().value;
+          if (oldest === undefined) break;
+          this.timedOutIds.delete(oldest);
+        }
+        this.health.requestsChanged();
+      };
       try {
         this.pending.set(id, { cls, resolve, reject, ...(sync ? { sync } : {}) });
+        limit?.ended?.catch(cleanupTimeout);
         this.send(params === undefined ? { id, method } : { id, method, params }, sent);
         this.health.requestsChanged();
       } catch (e) {
@@ -883,6 +902,8 @@ abstract class EngineBase {
     }
     const p = this.pending.get(m.id as RequestId);
     if (!p) {
+      // A response arriving after a caller timed out was pruned cleanly from pending.
+      if (this.timedOutIds.delete(m.id as RequestId)) return;
       this.violation(1002, 'response to unknown request');
       return;
     }
@@ -1124,7 +1145,7 @@ abstract class EngineBase {
       const sent: SentAt = { all: this.responses, byClass: { ...this.classResponses }, feed: this.feedEvents };
       try {
         if (limit) limit.sent = true;
-        return await this.rpc(method, params, info.class, sync, onSent);
+        return await this.rpc(method, params, info.class, sync, onSent, limit);
       } catch (e) {
         const d = detailOf(e);
         if (d.kind === 'rpc' && d.code === -32001) {
@@ -1181,6 +1202,14 @@ abstract class EngineBase {
 
   readBlob(ref: BlobRef, options?: Pick<CallOptions, 'sent'>): Promise<Uint8Array> {
     return this.blobs.readBlob(ref, options);
+  }
+
+  readBlobProgressive(ref: BlobRef, options?: ProgressiveReadOptions): Promise<Uint8Array> {
+    return this.blobs.readBlobProgressive(ref, options);
+  }
+
+  protected clearReplaySections(): void {
+    // Overridden by Engine to clear coalesced replay section updates.
   }
 
   putBlob(

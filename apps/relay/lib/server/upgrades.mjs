@@ -1,3 +1,4 @@
+import { CLIENT_TOUCH_REFRESH_MS } from '../device-store-auth.mjs';
 import { readDeviceCredentials } from '../device-store.mjs';
 import { DESKTOP_OFFLINE_CLOSE } from '../relay-close-codes.mjs';
 import { runHookLeg } from '../relay-hook.mjs';
@@ -11,7 +12,7 @@ import {
 } from '../relay-http.mjs';
 import { runClientLeg, runDesktopLeg, scheduleOfflineGrace } from '../relay-legs.mjs';
 import { failMediaPending } from '../relay-media-proxy.mjs';
-import { newUplinkLeg } from '../relay-transport.mjs';
+import { newUplinkLeg, releaseLeg, releasePhoneUplink } from '../relay-transport.mjs';
 
 // An upgrade answered only with a close code is a socket until the peer
 // acknowledges the close; one that never does is cut after this grace instead
@@ -55,12 +56,16 @@ function attachDesktop(relay, deviceId, socket) {
     previous.offlineTimer = null;
     const superseded = Boolean(previous.socket && previous.socket.readyState === previous.socket.OPEN);
     if (previous.socket) {
+      releaseLeg(previous.socket);
       try {
         previous.socket.close(4000, 'superseded');
       } catch {
         /* already gone */
       }
     }
+    // Release any stale uplink backlog or read pause tied to the superseded
+    // desktop socket so surviving phone legs are immediately ready on the new leg.
+    for (const phone of previous.clients.values()) releasePhoneUplink(phone);
     failMediaPending(previous);
     // A desktop/VPS redial is a transport event, not a browser-session
     // event. Keep phone sockets attached and re-announce them to the new
@@ -213,7 +218,7 @@ function upgradePhoneLeg(relay, request, url, rawSocket, head) {
     refuse(429, 'Too Many Requests', 'client-capacity');
     return;
   }
-  store.touchClient(deviceId, access.clientId);
+  store.touchClient(deviceId, access.clientId, {}, { minIntervalMs: CLIENT_TOUCH_REFRESH_MS });
   wss.handleUpgrade(request, rawSocket, head, (socket) => {
     let target = liveDesktops.get(deviceId);
     if (!holdOffline && !desktopLegOpen(target)) {

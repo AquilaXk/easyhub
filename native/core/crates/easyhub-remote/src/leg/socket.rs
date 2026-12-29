@@ -368,7 +368,7 @@ pub async fn run_leg(config: LegConfig, events: mpsc::Sender<LegEvent>, mut outg
         if validated_relay_url(&config.relay_url).is_err() {
             return;
         }
-        let delay = redial.after_close(code);
+        let delay = redial.after_close_jittered(code, rand::random::<f64>());
         tokio::select! {
             () = cancel.cancelled() => return,
             () = easyhub_rt::time::sleep(delay) => {}
