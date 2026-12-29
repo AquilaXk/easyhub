@@ -152,6 +152,7 @@ mod contained {
             winspawn::Join::BeforeRun,
             &winspawn::Spawn {
                 program: &program,
+                args: None,
                 command_line: &format!("{program} -n {pings} 127.0.0.1"),
                 cwd: None,
                 env: None,

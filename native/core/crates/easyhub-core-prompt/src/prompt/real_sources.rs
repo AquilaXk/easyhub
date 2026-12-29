@@ -866,6 +866,160 @@ impl PromptSources for RealSources<'_> {
     }
 
     fn system_locale(&self) -> String {
-        self.host.locale.to_owned()
+        let lc_all = std::env::var("LC_ALL").ok();
+        let lc_messages = std::env::var("LC_MESSAGES").ok();
+        let lang = std::env::var("LANG").ok();
+        let preferred = macos_preferred_language();
+        resolve_system_locale(self.host.locale, lc_all.as_deref(), lc_messages.as_deref(), lang.as_deref(), preferred)
+    }
+}
+
+fn is_unset_or_posix_locale(value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        None | Some("") | Some("C") | Some("POSIX") => true,
+        Some(v) => v.starts_with("C.") || v.starts_with("POSIX."),
+    }
+}
+
+fn is_default_english_fallback(locale: &str) -> bool {
+    matches!(locale.trim(), "" | "C" | "POSIX" | "en-US" | "en_US" | "en_US_POSIX" | "en")
+}
+
+/// Normalizes a macOS `AppleLanguages` entry (e.g. `"ko-KR"`, `"zh-Hans-CN"`, `"ja_JP"`) into a clean BCP-47 tag.
+pub(crate) fn normalize_apple_language_tag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_unset_or_posix_locale(Some(trimmed)) {
+        return None;
+    }
+    // Strip optional POSIX encoding/modifier suffix and normalize underscores to BCP-47 hyphens.
+    let base = trimmed.split(['.', '@']).next().unwrap_or(trimmed).replace('_', "-");
+    let parts: Vec<&str> = base.split('-').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() || !parts.iter().all(|p| p.len() <= 16 && p.bytes().all(|b| b.is_ascii_alphanumeric())) {
+        return None;
+    }
+    Some(parts.join("-"))
+}
+
+/// Resolves the effective prompt locale: honors explicit `LC_ALL`/`LC_MESSAGES`/`LANG` or non-fallback `host_locale`,
+/// and falls back to `macos_preferred` (`AppleLanguages`) when `LC_ALL` and `LANG` are unset/empty (e.g. macOS Dock launch).
+pub(crate) fn resolve_system_locale(
+    host_locale: &str,
+    lc_all: Option<&str>,
+    lc_messages: Option<&str>,
+    lang: Option<&str>,
+    macos_preferred: Option<&str>,
+) -> String {
+    let env_unset = is_unset_or_posix_locale(lc_all) && is_unset_or_posix_locale(lc_messages) && is_unset_or_posix_locale(lang);
+    if env_unset
+        && is_default_english_fallback(host_locale)
+        && let Some(tag) = macos_preferred.and_then(normalize_apple_language_tag)
+    {
+        return tag;
+    }
+    host_locale.to_owned()
+}
+
+#[cfg(target_os = "macos")]
+fn macos_preferred_language() -> Option<&'static str> {
+    static PREFERRED: OnceLock<Option<String>> = OnceLock::new();
+    PREFERRED.get_or_init(read_macos_preferred_language).as_deref()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_preferred_language() -> Option<&'static str> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_preferred_language() -> Option<String> {
+    use std::ffi::c_void;
+
+    type CfArrayRef = *const c_void;
+    type CfStringRef = *const c_void;
+    type CfTypeRef = *const c_void;
+    type CfIndex = isize;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFLocaleCopyPreferredLanguages() -> CfArrayRef;
+        fn CFArrayGetCount(array: CfArrayRef) -> CfIndex;
+        fn CFArrayGetValueAtIndex(array: CfArrayRef, index: CfIndex) -> CfTypeRef;
+        fn CFStringGetCString(string: CfStringRef, buffer: *mut std::ffi::c_char, buffer_size: CfIndex, encoding: u32) -> u8;
+        fn CFRelease(cf: CfTypeRef);
+    }
+
+    struct CfOwned(CfTypeRef);
+    impl Drop for CfOwned {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was obtained from a CoreFoundation `Copy` rule function and is released once on drop.
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    // SAFETY: `CFLocaleCopyPreferredLanguages` takes no arguments and returns an owned CFArray of CFStrings (or null).
+    let languages = CfOwned(unsafe { CFLocaleCopyPreferredLanguages() });
+    if languages.0.is_null() {
+        return None;
+    }
+    // SAFETY: `languages.0` is a non-null CFArray returned by `CFLocaleCopyPreferredLanguages`.
+    let count = unsafe { CFArrayGetCount(languages.0) };
+    for index in 0..count.min(8) {
+        // SAFETY: `0 <= index < count` within the live CFArray `languages.0`.
+        let entry = unsafe { CFArrayGetValueAtIndex(languages.0, index) };
+        if entry.is_null() {
+            continue;
+        }
+        let mut buf = [0u8; 128];
+        // SAFETY: `entry` is a CFString element of `languages.0`, and `buf` is a 128-byte writable buffer.
+        let ok = unsafe { CFStringGetCString(entry, buf.as_mut_ptr().cast(), buf.len() as CfIndex, K_CF_STRING_ENCODING_UTF8) };
+        if ok != 0 {
+            let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            if let Ok(raw) = std::str::from_utf8(&buf[..nul])
+                && let Some(tag) = normalize_apple_language_tag(raw)
+            {
+                return Some(tag);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod macos_locale_tests {
+    use super::*;
+
+    #[test]
+    fn dock_launch_with_unset_locale_env_uses_macos_preferred_language() {
+        assert_eq!(resolve_system_locale("en-US", None, None, None, Some("ko-KR")), "ko-KR");
+        assert_eq!(resolve_system_locale("", Some(""), None, Some(""), Some("ja_JP")), "ja-JP");
+        assert_eq!(resolve_system_locale("en_US_POSIX", Some("C"), None, Some("POSIX"), Some("zh-Hans-CN")), "zh-Hans-CN");
+    }
+
+    #[test]
+    fn explicit_locale_env_or_non_default_host_locale_takes_precedence() {
+        assert_eq!(resolve_system_locale("en-US", None, None, Some("en_US.UTF-8"), Some("ko-KR")), "en-US");
+        assert_eq!(resolve_system_locale("en-US", Some("fr_FR.UTF-8"), None, None, Some("ko-KR")), "en-US");
+        assert_eq!(resolve_system_locale("de-DE", None, None, None, Some("ko-KR")), "de-DE");
+        assert_eq!(resolve_system_locale("en-US", None, None, None, None), "en-US");
+    }
+
+    #[test]
+    fn apple_language_tag_normalizer_handles_posix_and_rejects_garbage() {
+        assert_eq!(normalize_apple_language_tag("ko_KR.UTF-8"), Some("ko-KR".to_owned()));
+        assert_eq!(normalize_apple_language_tag("zh-Hant-TW"), Some("zh-Hant-TW".to_owned()));
+        assert_eq!(normalize_apple_language_tag("C"), None);
+        assert_eq!(normalize_apple_language_tag(""), None);
+        assert_eq!(normalize_apple_language_tag("ko;rm -rf /"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_core_foundation_reads_preferred_language() {
+        let preferred = read_macos_preferred_language();
+        assert!(preferred.is_some(), "macOS should report at least one preferred language");
     }
 }

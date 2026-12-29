@@ -1516,3 +1516,105 @@ async fn macos_postgres_strips_effective_io_concurrency_and_writes_spotlight_opt
         assert_eq!(std::fs::read_to_string(data.join("postgresql.conf")).unwrap(), format!("{INITDB_CONF}{BASE_145}{v2}{V3_145}{V4_145}{V5_150}"));
     }
 }
+
+/// Arch Linux library/locale paths are preserved and localized (e.g. Russian) message overrides are
+/// pinned to `C` so `initdb` and `pg_ctl` produce deterministic output across distributions.
+#[test]
+fn runtime_env_preserves_arch_linux_library_paths_and_pins_c_messages_for_russian_locale() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime_dir = dir.path().join("pg-runtime");
+    std::fs::create_dir_all(runtime_dir.join("lib")).unwrap();
+    std::fs::create_dir_all(runtime_dir.join("lib64")).unwrap();
+    std::fs::create_dir_all(runtime_dir.join("share").join("locale")).unwrap();
+
+    let linux_env = build_runtime_env(&RuntimeEnvInputs {
+        runtime_dir: &runtime_dir,
+        linux: true,
+        macos: false,
+        existing_ld_library_path: Some("/opt/custom/lib:/usr/lib"),
+        existing_dyld_library_path: None,
+        existing_path: None,
+        existing_lc_all: Some("ru_RU.UTF-8"),
+    });
+    let ld = linux_env.get("LD_LIBRARY_PATH").expect("LD_LIBRARY_PATH set on Linux");
+    let parts: Vec<&str> = ld.split(':').collect();
+    assert_eq!(parts[0], runtime_dir.join("lib").to_string_lossy());
+    assert_eq!(parts[1], runtime_dir.join("lib64").to_string_lossy());
+    assert!(parts.contains(&"/opt/custom/lib"), "existing LD_LIBRARY_PATH preserved: {ld}");
+    assert_eq!(parts.iter().filter(|p| **p == "/usr/lib").count(), 1, "Arch /usr/lib present once: {ld}");
+    assert_eq!(linux_env.get("PGLOCALEDIR").map(String::as_str), Some(runtime_dir.join("share").join("locale").to_string_lossy().as_ref()));
+    assert_eq!(linux_env.get("LC_MESSAGES").map(String::as_str), Some("C"));
+    assert_eq!(linux_env.get("LANGUAGE").map(String::as_str), Some("C"));
+    assert_eq!(linux_env.get("LC_ALL").map(String::as_str), Some("C"), "non-C LC_ALL overridden so LC_MESSAGES takes effect");
+
+    // When LC_ALL is already C/POSIX or unset, it is left untouched.
+    let clean_env = build_runtime_env(&RuntimeEnvInputs {
+        runtime_dir: &runtime_dir,
+        linux: true,
+        macos: false,
+        existing_ld_library_path: None,
+        existing_dyld_library_path: None,
+        existing_path: None,
+        existing_lc_all: None,
+    });
+    assert!(!clean_env.contains_key("LC_ALL"));
+    assert!(clean_env.get("LD_LIBRARY_PATH").unwrap().ends_with(":/usr/lib"));
+
+    // Windows prepends bin to PATH and pins message locale.
+    let win_env = build_runtime_env(&RuntimeEnvInputs {
+        runtime_dir: &runtime_dir,
+        linux: false,
+        macos: false,
+        existing_ld_library_path: None,
+        existing_dyld_library_path: None,
+        existing_path: Some(r"C:\Windows\System32"),
+        existing_lc_all: Some("ru_RU.1251"),
+    });
+    assert!(win_env.get("PATH").unwrap().ends_with(r";C:\Windows\System32"));
+    assert_eq!(win_env.get("LC_ALL").map(String::as_str), Some("C"));
+}
+
+/// When the entire preferred port range is bound or OS-reserved (e.g. Windows Hyper-V/WinNAT),
+/// port selection falls back to an OS-assigned ephemeral port; non-port bind errors are reported
+/// verbatim immediately instead of being masked.
+#[tokio::test]
+async fn port_selection_falls_back_to_ephemeral_when_reserved_and_reports_non_port_errors_verbatim() {
+    let mut probed = Vec::new();
+    let port = select_port_with(
+        55432,
+        3,
+        |p| {
+            probed.push(p);
+            async { Ok(false) }
+        },
+        || async { Ok(49152) },
+    )
+    .await
+    .expect("falls back to ephemeral port");
+    assert_eq!(probed, vec![55432, 55433, 55434, 55435]);
+    assert_eq!(port, 49152);
+
+    let err = select_port_with(
+        55432,
+        3,
+        |p| async move { if p == 55433 { Err(std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "loopback interface disabled")) } else { Ok(false) } },
+        || async { panic!("ephemeral fallback must not mask non-port bind errors") },
+    )
+    .await
+    .expect_err("non-port bind error must fail immediately");
+    assert!(err.message().contains("loopback interface disabled"), "verbatim error preserved: {}", err.message());
+    assert!(err.message().contains("55433"), "failing port included: {}", err.message());
+
+    assert!(is_port_unavailable_error(&std::io::Error::from(std::io::ErrorKind::AddrInUse)));
+    assert!(is_port_unavailable_error(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
+    assert!(!is_port_unavailable_error(&std::io::Error::from(std::io::ErrorKind::AddrNotAvailable)));
+}
+
+/// Russian Cyrillic diagnostic lines from initdb/postmaster logs decode cleanly in UTF-8 without truncation or panics.
+#[test]
+fn russian_utf8_server_log_lines_decode_intact() {
+    let raw = "2026-01-01 00:00:01 MSK [91]: ОШИБКА:  не удалось создать каталог \"/tmp/тест\"\n";
+    let decoded = system_text(raw.as_bytes());
+    assert!(decoded.contains("ОШИБКА"), "{decoded}");
+    assert!(decoded.contains("/tmp/тест"), "{decoded}");
+}

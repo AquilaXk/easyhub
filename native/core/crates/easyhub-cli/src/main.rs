@@ -159,7 +159,153 @@ struct StopArgs {
     version: Option<String>,
 }
 
+// WHY: prevents an infinite re-exec loop if MallocNanoZone=0 cannot take effect or exec fails.
+const MALLOC_NANO_GUARD_ENV: &str = "EASYHUB_MALLOC_NANO_GUARD";
+const MALLOC_NANO_ZONE_ENV: &str = "MallocNanoZone";
+
+/// Decides whether `easyhubd` on macOS should re-exec itself once with `MallocNanoZone=0` to avoid
+/// macOS 15 nano-zone allocator crashes under multi-threaded workloads.
+fn should_reexec_without_nano_zone(malloc_nano_zone: Option<&std::ffi::OsStr>, guard: Option<&std::ffi::OsStr>) -> bool {
+    if guard.is_some_and(|v| v == "1") {
+        return false;
+    }
+    !malloc_nano_zone.is_some_and(|v| v == "0")
+}
+
+fn is_unset_or_posix_locale_env(value: Option<&std::ffi::OsStr>) -> bool {
+    match value.and_then(|v| v.to_str()).map(str::trim) {
+        None | Some("") | Some("C") | Some("POSIX") => true,
+        Some(v) => v.starts_with("C.") || v.starts_with("POSIX."),
+    }
+}
+
+/// Decides whether a macOS GUI/Dock launch lacks an explicit POSIX locale in its environment.
+fn should_apply_macos_preferred_locale(lc_all: Option<&std::ffi::OsStr>, lc_messages: Option<&std::ffi::OsStr>, lang: Option<&std::ffi::OsStr>) -> bool {
+    is_unset_or_posix_locale_env(lc_all) && is_unset_or_posix_locale_env(lc_messages) && is_unset_or_posix_locale_env(lang)
+}
+
+/// Converts a macOS `AppleLanguages` tag (e.g. `"ko-KR"`, `"zh-Hans-CN"`, `"ja"`) into a POSIX UTF-8 `LANG` value.
+fn apple_language_to_posix_lang(tag: &str) -> Option<String> {
+    let trimmed = tag.trim();
+    if trimmed.is_empty() || matches!(trimmed, "C" | "POSIX") {
+        return None;
+    }
+    let base = trimmed.split(['.', '@']).next().unwrap_or(trimmed).replace('-', "_");
+    let parts: Vec<&str> = base.split('_').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() || !parts.iter().all(|p| p.len() <= 16 && p.bytes().all(|b| b.is_ascii_alphanumeric())) {
+        return None;
+    }
+    Some(format!("{}.UTF-8", parts.join("_")))
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_preferred_lang() -> Option<String> {
+    use std::ffi::c_void;
+
+    type CfArrayRef = *const c_void;
+    type CfStringRef = *const c_void;
+    type CfTypeRef = *const c_void;
+    type CfIndex = isize;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFLocaleCopyPreferredLanguages() -> CfArrayRef;
+        fn CFArrayGetCount(array: CfArrayRef) -> CfIndex;
+        fn CFArrayGetValueAtIndex(array: CfArrayRef, index: CfIndex) -> CfTypeRef;
+        fn CFStringGetCString(string: CfStringRef, buffer: *mut std::ffi::c_char, buffer_size: CfIndex, encoding: u32) -> u8;
+        fn CFRelease(cf: CfTypeRef);
+    }
+
+    struct CfOwned(CfTypeRef);
+    impl Drop for CfOwned {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is an owned CoreFoundation object returned by a `Copy` API, released once on drop.
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    // SAFETY: `CFLocaleCopyPreferredLanguages` takes no arguments and returns an owned CFArray (or null).
+    let languages = CfOwned(unsafe { CFLocaleCopyPreferredLanguages() });
+    if languages.0.is_null() {
+        return None;
+    }
+    // SAFETY: `languages.0` is a live CFArray owned by `languages`.
+    let count = unsafe { CFArrayGetCount(languages.0) };
+    for index in 0..count.min(8) {
+        // SAFETY: `0 <= index < count` within the live CFArray `languages.0`.
+        let entry = unsafe { CFArrayGetValueAtIndex(languages.0, index) };
+        if entry.is_null() {
+            continue;
+        }
+        let mut buf = [0u8; 128];
+        // SAFETY: `entry` is a CFString element of `languages.0` and `buf` holds 128 writable bytes.
+        let ok = unsafe { CFStringGetCString(entry, buf.as_mut_ptr().cast(), buf.len() as CfIndex, K_CF_STRING_ENCODING_UTF8) };
+        if ok != 0 {
+            let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            if let Ok(raw) = std::str::from_utf8(&buf[..nul])
+                && let Some(posix) = apple_language_to_posix_lang(raw)
+            {
+                return Some(posix);
+            }
+        }
+    }
+    None
+}
+
+/// Runs at the very start of `main()` on macOS before any background threads exist:
+/// 1. Resolves macOS preferred language when launched from Dock/GUI with empty/unset `LC_ALL`/`LANG`.
+/// 2. Re-execs once with `MallocNanoZone=0` (guarded by `EASYHUB_MALLOC_NANO_GUARD=1`) if unset or non-zero.
+#[cfg(target_os = "macos")]
+fn init_macos_process_guards() {
+    let lc_all = std::env::var_os("LC_ALL");
+    let lc_messages = std::env::var_os("LC_MESSAGES");
+    let lang = std::env::var_os("LANG");
+    let dock_lang =
+        if should_apply_macos_preferred_locale(lc_all.as_deref(), lc_messages.as_deref(), lang.as_deref()) { read_macos_preferred_lang() } else { None };
+
+    let nano_zone = std::env::var_os(MALLOC_NANO_ZONE_ENV);
+    let guard = std::env::var_os(MALLOC_NANO_GUARD_ENV);
+    if should_reexec_without_nano_zone(nano_zone.as_deref(), guard.as_deref())
+        && let Ok(exe) = std::env::current_exe()
+    {
+        let mut cmd = easyhub_spawn::command::Command::new(exe);
+        cmd.args(std::env::args_os().skip(1)).env(MALLOC_NANO_ZONE_ENV, "0").env(MALLOC_NANO_GUARD_ENV, "1");
+        if let Some(ref resolved) = dock_lang {
+            if lc_all.is_some() {
+                cmd.env_remove("LC_ALL");
+            }
+            if lc_messages.is_some() {
+                cmd.env_remove("LC_MESSAGES");
+            }
+            cmd.env("LANG", resolved);
+        }
+        // Only returns on failure; fall through cleanly rather than aborting startup.
+        let _ = cmd.exec();
+    }
+
+    if let Some(resolved) = dock_lang {
+        // SAFETY: invoked at process entry in `main()` before any background threads are spawned.
+        unsafe {
+            if lc_all.is_some() {
+                std::env::remove_var("LC_ALL");
+            }
+            if lc_messages.is_some() {
+                std::env::remove_var("LC_MESSAGES");
+            }
+            std::env::set_var("LANG", resolved);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn init_macos_process_guards() {}
+
 fn main() -> ExitCode {
+    init_macos_process_guards();
     easyhub_rt::abort_on_panic();
     let cli = Cli::parse();
     match cli.command {
@@ -419,7 +565,11 @@ fn serve(desktop_confirmation_pipe: bool) -> ExitCode {
         use tracing_subscriber::layer::SubscriberExt;
         use tracing_subscriber::util::SubscriberInitExt;
         let (levels, webrtc_stack) = log_filter::from_env();
-        tracing_subscriber::registry().with(levels).with(webrtc_stack).with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr)).init();
+        tracing_subscriber::registry()
+            .with(levels)
+            .with(webrtc_stack)
+            .with(tracing_subscriber::fmt::layer().with_writer(easyhub_rt::node_log::nonfatal_stderr))
+            .init();
     }
     #[cfg(feature = "crash-gates")]
     boot_fault::wait_for_launcher();
@@ -486,5 +636,42 @@ mod tests {
         }
         assert!(Cli::try_parse_from(["easyhubd", "usage", "--dashboard", "--requests"]).is_err());
         assert!(Cli::try_parse_from(["easyhubd", "thread", "send", "t-1"]).is_err());
+    }
+
+    #[test]
+    fn macos_nano_zone_guard_reexec_decision_prevents_loops() {
+        use std::ffi::OsStr;
+
+        // Unset or non-zero MallocNanoZone without sentinel -> re-exec once.
+        assert!(should_reexec_without_nano_zone(None, None));
+        assert!(should_reexec_without_nano_zone(Some(OsStr::new("1")), None));
+        assert!(should_reexec_without_nano_zone(Some(OsStr::new("")), None));
+        assert!(should_reexec_without_nano_zone(Some(OsStr::new("true")), Some(OsStr::new("0"))));
+
+        // Already disabled -> no re-exec needed.
+        assert!(!should_reexec_without_nano_zone(Some(OsStr::new("0")), None));
+        assert!(!should_reexec_without_nano_zone(Some(OsStr::new("0")), Some(OsStr::new("1"))));
+
+        // Sentinel set -> never loop infinitely even if MallocNanoZone is still unset or non-zero.
+        assert!(!should_reexec_without_nano_zone(None, Some(OsStr::new("1"))));
+        assert!(!should_reexec_without_nano_zone(Some(OsStr::new("1")), Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn macos_dock_locale_detection_and_conversion() {
+        use std::ffi::OsStr;
+
+        assert!(should_apply_macos_preferred_locale(None, None, None));
+        assert!(should_apply_macos_preferred_locale(Some(OsStr::new("")), None, Some(OsStr::new(""))));
+        assert!(should_apply_macos_preferred_locale(Some(OsStr::new("C")), Some(OsStr::new("POSIX")), None));
+        assert!(!should_apply_macos_preferred_locale(None, None, Some(OsStr::new("en_US.UTF-8"))));
+        assert!(!should_apply_macos_preferred_locale(Some(OsStr::new("ko_KR.UTF-8")), None, None));
+
+        assert_eq!(apple_language_to_posix_lang("ko-KR"), Some("ko_KR.UTF-8".to_owned()));
+        assert_eq!(apple_language_to_posix_lang("zh-Hans-CN"), Some("zh_Hans_CN.UTF-8".to_owned()));
+        assert_eq!(apple_language_to_posix_lang("ja"), Some("ja.UTF-8".to_owned()));
+        assert_eq!(apple_language_to_posix_lang("C"), None);
+        assert_eq!(apple_language_to_posix_lang(""), None);
+        assert_eq!(apple_language_to_posix_lang("ko;bad"), None);
     }
 }

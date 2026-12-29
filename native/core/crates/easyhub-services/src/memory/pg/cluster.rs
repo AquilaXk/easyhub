@@ -68,18 +68,21 @@ impl PgRuntime {
     }
 
     /// What a child of the runtime gets on top of this process's environment, which it inherits as it is (`libEnv`): the runtime's libraries
-    /// reachable.
+    /// reachable, preserving existing library search paths (Arch Linux) and forcing C messages for deterministic output parsing across locales (including Russian).
     fn env(&self) -> HashMap<String, String> {
-        let lib = self.dir.join("lib").to_string_lossy().into_owned();
-        if cfg!(target_os = "linux") {
-            HashMap::from([("LD_LIBRARY_PATH".to_owned(), lib)])
-        } else if cfg!(target_os = "macos") {
-            HashMap::from([("DYLD_LIBRARY_PATH".to_owned(), lib)])
-        } else {
-            // Windows keeps the DLLs beside the executables.
-            let path = std::env::var_os("PATH").unwrap_or_default();
-            HashMap::from([("PATH".to_owned(), format!("{};{}", self.dir.join("bin").display(), path.to_string_lossy()))])
-        }
+        let ld = std::env::var("LD_LIBRARY_PATH").ok();
+        let dyld = std::env::var("DYLD_LIBRARY_PATH").ok();
+        let path = std::env::var("PATH").ok();
+        let lc_all = std::env::var("LC_ALL").ok();
+        build_runtime_env(&RuntimeEnvInputs {
+            runtime_dir: &self.dir,
+            linux: cfg!(target_os = "linux"),
+            macos: cfg!(target_os = "macos"),
+            existing_ld_library_path: ld.as_deref(),
+            existing_dyld_library_path: dyld.as_deref(),
+            existing_path: path.as_deref(),
+            existing_lc_all: lc_all.as_deref(),
+        })
     }
 
     /// One child to its end under `limit` (zero: none) and `cancel`; `Err` is the failure text.
@@ -104,6 +107,78 @@ impl PgRuntime {
         let args = ["reload".to_owned(), "-D".to_owned(), data_dir.to_string_lossy().into_owned()];
         self.run(processes, "pg_ctl", &args, RELOAD_LIMIT, None).await.map(drop)
     }
+}
+
+struct RuntimeEnvInputs<'a> {
+    runtime_dir: &'a Path,
+    linux: bool,
+    macos: bool,
+    existing_ld_library_path: Option<&'a str>,
+    existing_dyld_library_path: Option<&'a str>,
+    existing_path: Option<&'a str>,
+    existing_lc_all: Option<&'a str>,
+}
+
+/// Builds the child environment overrides for bundled PostgreSQL tools (`initdb`, `pg_ctl`).
+///
+/// - Linux (including Arch Linux): prepends `<runtime>/lib` (and `<runtime>/lib64` when present)
+///   plus `/usr/lib` fallback to any existing `LD_LIBRARY_PATH` instead of overwriting it, sets
+///   `PGLOCALEDIR` when bundled locale files exist, and forces `LC_MESSAGES=C` and `LANGUAGE=C`
+///   (overriding a non-C `LC_ALL` to `C`) so `initdb`/`pg_ctl` neither fail on ungenerated locales
+///   nor emit localized Russian/non-ASCII status strings that break diagnostics.
+/// - macOS: prepends `<runtime>/lib` to existing `DYLD_LIBRARY_PATH` and sets `LC_MESSAGES=C`.
+/// - Windows: prepends `<runtime>/bin` to `PATH` and sets `LC_MESSAGES=C`.
+fn build_runtime_env(inputs: &RuntimeEnvInputs<'_>) -> HashMap<String, String> {
+    let mut env = HashMap::new();
+    let lib = inputs.runtime_dir.join("lib").to_string_lossy().into_owned();
+    if inputs.linux {
+        let mut parts = vec![lib];
+        let lib64 = inputs.runtime_dir.join("lib64");
+        if easyhub_fsio::is_dir(&easyhub_fsio::Unlaned, &lib64) {
+            parts.push(lib64.to_string_lossy().into_owned());
+        }
+        if let Some(existing) = inputs.existing_ld_library_path {
+            for entry in existing.split(':').map(str::trim).filter(|s| !s.is_empty()) {
+                if !parts.iter().any(|p| p == entry) {
+                    parts.push(entry.to_owned());
+                }
+            }
+        }
+        // Arch Linux keeps shared libraries under /usr/lib (lib64 is a symlink); keep it reachable as fallback.
+        if !parts.iter().any(|p| p == "/usr/lib") {
+            parts.push("/usr/lib".to_owned());
+        }
+        env.insert("LD_LIBRARY_PATH".to_owned(), parts.join(":"));
+        let locale_dir = inputs.runtime_dir.join("share").join("locale");
+        if easyhub_fsio::is_dir(&easyhub_fsio::Unlaned, &locale_dir) {
+            env.insert("PGLOCALEDIR".to_owned(), locale_dir.to_string_lossy().into_owned());
+        }
+    } else if inputs.macos {
+        let mut parts = vec![lib];
+        if let Some(existing) = inputs.existing_dyld_library_path {
+            for entry in existing.split(':').map(str::trim).filter(|s| !s.is_empty()) {
+                if !parts.iter().any(|p| p == entry) {
+                    parts.push(entry.to_owned());
+                }
+            }
+        }
+        env.insert("DYLD_LIBRARY_PATH".to_owned(), parts.join(":"));
+    } else {
+        let bin = inputs.runtime_dir.join("bin").to_string_lossy().into_owned();
+        let combined = match inputs.existing_path.filter(|p| !p.is_empty()) {
+            Some(existing) => format!("{bin};{existing}"),
+            None => bin,
+        };
+        env.insert("PATH".to_owned(), combined);
+    }
+    // Pin message locale to C so localized (e.g. Russian) initdb/pg_ctl messages or ungenerated
+    // Arch Linux LC_ALL settings cannot break bootstrap or output parsing.
+    env.insert("LC_MESSAGES".to_owned(), "C".to_owned());
+    env.insert("LANGUAGE".to_owned(), "C".to_owned());
+    if inputs.existing_lc_all.is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("C") && !v.eq_ignore_ascii_case("POSIX")) {
+        env.insert("LC_ALL".to_owned(), "C".to_owned());
+    }
+    env
 }
 
 /// A running postmaster serving one data directory.
@@ -426,19 +501,24 @@ fn judge(recorded: Option<i64>, pid: u32, holder: Holder) -> Writer {
     }
 }
 
-/// What holds `pid` now, by the creation time the kernel keeps for the process (`GetProcessTimes`).
+/// What holds `pid` now, by handle wait completion and the creation time the kernel keeps for the process (`GetProcessTimes`).
 #[cfg(windows)]
 fn holder(pid: u32, _data_dir: &Path) -> Holder {
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, STILL_ACTIVE};
-    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
     // 100 ns intervals from 1601-01-01 to the epoch.
     const EPOCH: u64 = 116_444_736_000_000_000;
     // SAFETY: a plain handle query; the handle is closed below.
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
     if handle.is_null() {
         // SAFETY: reads the calling thread's last error.
         return if unsafe { GetLastError() } == ERROR_INVALID_PARAMETER { Holder::None } else { Holder::Unreadable };
     }
+    // Confirm termination via handle wait completion (not solely exit code, since a process may legally exit with 259/STILL_ACTIVE).
+    // SAFETY: `handle` is a live process handle opened with `PROCESS_SYNCHRONIZE`; timeout 0 polls without blocking.
+    let waited = unsafe { WaitForSingleObject(handle, 0) };
     let unset = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
     let (mut created, mut exited, mut kernel, mut user, mut code) = (unset, unset, unset, unset, 0u32);
     // SAFETY: `handle` is a valid process handle; the rest are out-parameters.
@@ -446,9 +526,16 @@ fn holder(pid: u32, _data_dir: &Path) -> Holder {
         unsafe { (GetExitCodeProcess(handle, &mut code) != 0, GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) != 0) };
     // SAFETY: `handle` was opened above.
     unsafe { CloseHandle(handle) };
-    match (coded, timed) {
-        (true, _) if code != STILL_ACTIVE as u32 => Holder::None,
-        (true, true) => {
+    if waited == WAIT_OBJECT_0 {
+        return Holder::None;
+    }
+    match (waited == WAIT_TIMEOUT, coded, timed) {
+        (true, _, true) => {
+            let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+            Holder::Started(i64::try_from(ticks.saturating_sub(EPOCH) / 10_000_000).unwrap_or(i64::MAX))
+        }
+        (false, true, _) if code != STILL_ACTIVE as u32 => Holder::None,
+        (false, true, true) => {
             let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
             Holder::Started(i64::try_from(ticks.saturating_sub(EPOCH) / 10_000_000).unwrap_or(i64::MAX))
         }
@@ -892,20 +979,73 @@ fn assigned_port() -> Option<u16> {
     None
 }
 
+/// Whether `error` indicates a specific port is in use or reserved by the OS (e.g. Windows
+/// Hyper-V / WinNAT excluded port ranges return `WSAEACCES` / `PermissionDenied`). Any other bind
+/// error (such as loopback/interface failure) is reported verbatim instead of being masked.
+fn is_port_unavailable_error(error: &std::io::Error) -> bool {
+    if matches!(error.kind(), std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(10013 | 10048)) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(code) if code == libc::EADDRINUSE || code == libc::EACCES) {
+        return true;
+    }
+    false
+}
+
+/// Probes `port` on 127.0.0.1: `Ok(true)` when free, `Ok(false)` when bound or OS-reserved,
+/// and `Err(error)` for non-port bind errors that must be reported verbatim.
+async fn probe_port(port: u16) -> std::result::Result<bool, std::io::Error> {
+    match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+        Ok(listener) => {
+            drop(listener);
+            Ok(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err())
+        }
+        Err(error) if is_port_unavailable_error(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Whether nothing holds `port` on 127.0.0.1: it can be bound and nothing answers on it. The bind is tried first: Windows takes two seconds to
 /// refuse a loopback connection, and a port it reserved (a Hyper-V or WinNAT block) refuses the bind at once.
 async fn port_free(port: u16) -> bool {
-    tokio::net::TcpListener::bind(("127.0.0.1", port)).await.is_ok() && tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err()
+    matches!(probe_port(port).await, Ok(true))
+}
+
+/// Pure port selection logic: scans `preferred..=preferred + span`, reports non-port bind errors
+/// verbatim, and falls back to an OS-assigned ephemeral port (`0`) when the preferred range is
+/// completely bound or reserved (e.g. Windows Hyper-V / WinNAT excluded ranges).
+async fn select_port_with<P, PFut, E, EFut>(preferred: u16, span: u16, mut probe: P, ephemeral: E) -> Result<u16>
+where
+    P: FnMut(u16) -> PFut,
+    PFut: std::future::Future<Output = std::result::Result<bool, std::io::Error>>,
+    E: FnOnce() -> EFut,
+    EFut: std::future::Future<Output = std::io::Result<u16>>,
+{
+    let last = preferred.saturating_add(span);
+    for port in preferred..=last {
+        match probe(port).await {
+            Ok(true) => return Ok(port),
+            Ok(false) => continue,
+            Err(error) => return Err(MemoryError::Runtime(format!("failed to bind PostgreSQL port 127.0.0.1:{port}: {error}"))),
+        }
+    }
+    ephemeral().await.map_err(|error| MemoryError::Runtime(format!("no free port in {preferred}-{last} and ephemeral port bind failed: {error}")))
+}
+
+async fn bind_ephemeral_port() -> std::io::Result<u16> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let port = listener.local_addr()?.port();
+    drop(listener);
+    Ok(port)
 }
 
 async fn free_port(preferred: u16) -> Result<u16> {
-    let last = preferred.saturating_add(PORT_SPAN);
-    for port in preferred..=last {
-        if port_free(port).await {
-            return Ok(port);
-        }
-    }
-    Err(MemoryError::Runtime(format!("no free port in {preferred}-{last}")))
+    select_port_with(preferred, PORT_SPAN, probe_port, bind_ephemeral_port).await
 }
 
 /// `initdb -L` input directory. On Windows initdb embeds its share path in
@@ -1506,10 +1646,15 @@ impl PgCluster {
         // port another program took meanwhile is tried again on the next free port, and the first attempt whose port is free afterwards ends the
         // start with its own failure.
         let mut from = preferred_port;
+        let mut ephemeral_retries = 0u8;
+        let preferred_last = preferred_port.saturating_add(PORT_SPAN);
         'attempt: loop {
             let assigned = assigned_port();
             let port = match assigned {
                 Some(port) => port,
+                None if from > preferred_last => {
+                    bind_ephemeral_port().await.map_err(|error| MemoryError::Runtime(format!("failed to bind ephemeral PostgreSQL port: {error}")))?
+                }
                 None => free_port(from).await?,
             };
             // The server log is read as bytes: the paths PostgreSQL writes into it are in the system code page.
@@ -1575,9 +1720,16 @@ impl PgCluster {
                     let written = logged.get(logged_before..).unwrap_or_default();
                     // With no postmaster of this directory alive, a port another process holds is the attempt's failure, in whatever language the
                     // server logged it. A port the replay assigned is the only one it may take: its bind failure is the start's.
-                    if assigned.is_none() && !alive && !port_free(port).await && port < preferred_port.saturating_add(PORT_SPAN) {
-                        from = port + 1;
-                        continue 'attempt;
+                    if assigned.is_none() && !alive && !port_free(port).await {
+                        if port < preferred_last {
+                            from = port + 1;
+                            continue 'attempt;
+                        }
+                        if ephemeral_retries < 3 {
+                            ephemeral_retries += 1;
+                            from = preferred_last.saturating_add(1);
+                            continue 'attempt;
+                        }
                     }
                     // A postmaster another starter began beside this one (one that took no spawn lock) holds the directory: it is followed.
                     if let Some(winner) = settle_leftover_postmaster(lane, &data_dir, start, launch, cancel).await? {

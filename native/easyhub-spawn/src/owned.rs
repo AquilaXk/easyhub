@@ -181,10 +181,18 @@ mod sys {
     pub(super) struct Process(std::process::Child);
 
     pub(super) fn start(command: &OwnedCommand) -> io::Result<(Process, Owner, OwnedPipes)> {
+        use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
-        let (child_input, input) = std::io::pipe()?;
-        let (output, child_output) = std::io::pipe()?;
-        let (errors, child_errors) = std::io::pipe()?;
+        let (child_input, input, output, child_output, errors, child_errors) = {
+            let _fd_guard = crate::unix_fd::fd_create_guard();
+            let (child_input, input) = std::io::pipe()?;
+            let (output, child_output) = std::io::pipe()?;
+            let (errors, child_errors) = std::io::pipe()?;
+            for fd in [child_input.as_raw_fd(), input.as_raw_fd(), output.as_raw_fd(), child_output.as_raw_fd(), errors.as_raw_fd(), child_errors.as_raw_fd()] {
+                crate::unix_fd::set_cloexec(fd)?;
+            }
+            (child_input, input, output, child_output, errors, child_errors)
+        };
         let mut cmd = std::process::Command::new(&command.program);
         cmd.args(&command.args)
             .envs(command.env.iter().cloned())
@@ -200,6 +208,7 @@ mod sys {
         // SAFETY: only async-signal-safe calls run between fork and exec, and nothing is allocated.
         unsafe {
             cmd.pre_exec(move || {
+                crate::unix_fd::mark_non_stdio_cloexec_in_child();
                 crate::warden::enter_session()?;
                 #[cfg(target_os = "linux")]
                 {
@@ -214,7 +223,10 @@ mod sys {
                 Ok(())
             });
         }
-        let child = cmd.spawn()?;
+        let child = {
+            let _spawn_guard = crate::unix_fd::cloexec_guard();
+            cmd.spawn()?
+        };
         // The child's pipe ends `cmd` holds close here.
         drop(cmd);
         let pid = child.id();
@@ -355,6 +367,7 @@ mod sys {
             winspawn::Join::AtCreation,
             &winspawn::Spawn {
                 program,
+                args: None,
                 command_line: &line,
                 cwd: command.cwd.as_deref(),
                 env: Some(&env),

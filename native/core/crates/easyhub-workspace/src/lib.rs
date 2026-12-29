@@ -10,6 +10,7 @@ pub mod editorcfg;
 pub mod error;
 pub mod feedpub;
 pub mod fsops;
+mod gitignore_filter;
 pub mod glob;
 pub mod grants;
 pub mod ident;

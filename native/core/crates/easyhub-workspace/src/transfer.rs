@@ -2193,9 +2193,9 @@ fn upload_file_name(raw: &str) -> String {
 fn publish_unique<P: WriteProof>(lane: &P, temp: &Path, target: &Path) -> WsResult<PathBuf> {
     let dir = target.parent().ok_or_else(|| WsError::invalid("Path is invalid."))?;
     let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let (stem, extension) = match Path::new(&name).extension() {
-        Some(ext) => (name[..name.len() - ext.len() - 1].to_owned(), format!(".{}", ext.to_string_lossy())),
-        None => (name.clone(), String::new()),
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((prefix, ext)) if !prefix.is_empty() && !ext.is_empty() => (prefix.to_owned(), format!(".{ext}")),
+        _ => (name.clone(), String::new()),
     };
     for attempt in 1..1000 {
         let candidate = if attempt == 1 { dir.join(&name) } else { dir.join(format!("{stem} ({attempt}){extension}")) };

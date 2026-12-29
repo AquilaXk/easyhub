@@ -130,10 +130,10 @@ enum Step {
 
 /// `recordUsage` (`headless-exec.mjs`): the observed model, the totals, and the usage document rewritten.
 fn record_usage(state: &mut RunState, delta: &UsageDelta) {
-    if let Some(model) = delta.model.as_deref().map(|model| clean(Some(model))).filter(|model| !model.is_empty()) {
-        if !state.observed_models.iter().any(|seen| seen == model) {
-            state.observed_models.push(model.to_owned());
-        }
+    if let Some(model) = delta.model.as_deref().map(|model| clean(Some(model))).filter(|model| !model.is_empty())
+        && !state.observed_models.iter().any(|seen| seen == model)
+    {
+        state.observed_models.push(model.to_owned());
     }
     state.stats.apply(delta);
     // Telemetry must never break the run; the exit path reports.

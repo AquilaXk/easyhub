@@ -132,6 +132,8 @@ use self::write::{
     temp_name, write_batch_resolved, write_resolved, write_temp,
 };
 
+#[cfg(target_os = "macos")]
+pub use self::volume::mounted_volume_spaces;
 #[cfg(windows)]
 #[allow(unused_imports)]
 use self::volume::own_root;
@@ -143,6 +145,7 @@ use self::volume::{
     CONTENT, KNOWN, KNOWN_FRESH, KNOWN_ROOTS, Known, MountTable, SharedVolumes, Volumes, charged, fresh_volume, known_volume, mount_table, redirected_share,
     remember_volume, root_volume_id, share_key, telling, volume_of,
 };
+pub use self::volume::{VolumeSpace, apfs_container_device, deduplicate_apfs_volumes, total_available_space};
 
 #[allow(unused_imports)]
 use self::matching::{

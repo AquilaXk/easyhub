@@ -936,3 +936,75 @@ fn a_close_during_a_thread_start_answers_its_job_and_the_late_thread_runs_nothin
     until(&lane, |lane| lane.snapshot().threads == 0);
     assert_eq!(first_answer.try_recv(), Err(mpsc::TryRecvError::Disconnected), "answered once, never run");
 }
+
+fn always_refuse_would_block(_name: String, _body: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::WouldBlock))
+}
+
+fn always_refuse_oom(_name: String, _body: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::OutOfMemory))
+}
+
+/// Simulating OS thread-spawn failure (`WouldBlock` and `OutOfMemory`) on a per-job lane with a
+/// reserved warm fallback worker dispatches jobs onto the fallback worker instead of failing or panicking.
+#[test]
+fn per_job_lane_dispatches_to_reserved_fallback_worker_on_spawn_oom() {
+    let failures = Arc::new(AtomicU64::new(0));
+    for spawn_fn in [always_refuse_would_block as SpawnThread, always_refuse_oom as SpawnThread] {
+        let lane = LaneExec::per_job_with_fallback(LaneKind::PtyIo, Priority::Normal, 2, 4, &failures, take, spawn_fn).unwrap();
+        let (job_a, ans_a) = answering_job(LaneKind::PtyIo);
+        let (job_b, ans_b) = answering_job(LaneKind::PtyIo);
+        lane.submit(job_a).expect("submit succeeds even when OS thread::spawn fails");
+        lane.submit(job_b).expect("second submit succeeds on fallback worker");
+        assert_eq!(answered(&ans_a), Answer::Run);
+        assert_eq!(answered(&ans_b), Answer::Run);
+    }
+}
+
+static POOLED_FALLBACK_BOOT: AtomicUsize = AtomicUsize::new(0);
+
+fn start_boot_worker_then_oom(watch: &Arc<Watch>, id: usize, ready: Option<mpsc::Sender<io::Result<()>>>) -> io::Result<()> {
+    if POOLED_FALLBACK_BOOT.fetch_add(1, SeqCst) == 0 {
+        return start_worker(watch, id, ready);
+    }
+    Err(io::Error::from(io::ErrorKind::OutOfMemory))
+}
+
+/// When all warm workers of a pooled lane wedge and the replacement thread spawn fails with OOM,
+/// queued and new jobs run on the reserved warm fallback worker instead of wedging or panicking.
+#[test]
+fn pooled_lane_dispatches_to_reserved_fallback_worker_when_replacement_spawn_fails() {
+    let failures = Arc::new(AtomicU64::new(0));
+    let lease = Duration::from_secs(5);
+    let lane = LaneExec::elastic_with_fallback(
+        PoolSizing {
+            kind: LaneKind::InteractiveIo,
+            priority: Priority::Normal,
+            threads: 1,
+            max_threads: 2,
+            room: 2,
+            queue: 4,
+            lease,
+            idle_after: Duration::MAX,
+        },
+        &failures,
+        take,
+        start_boot_worker_then_oom,
+        true,
+    )
+    .unwrap();
+    let (release_stuck, _stuck_done) = hold(&lane);
+    let (queued, queued_ans) = answering_job(LaneKind::InteractiveIo);
+    lane.submit(queued).unwrap();
+
+    // Expire the warm worker's lease so sweep() tries to spawn a replacement, which fails with OOM.
+    lane.sweep(Instant::now() + lease + Duration::from_secs(1));
+    assert_eq!(answered(&queued_ans), Answer::Run, "queued job runs on reserved fallback worker");
+
+    // Subsequent submissions while the warm worker is still wedged also run on the fallback worker.
+    let (after, after_ans) = answering_job(LaneKind::InteractiveIo);
+    lane.submit(after).expect("submission succeeds via fallback worker while warm worker is wedged");
+    assert_eq!(answered(&after_ans), Answer::Run);
+
+    drop(release_stuck);
+}

@@ -273,3 +273,131 @@ impl Volumes {
         self.mounts.as_ref().is_some_and(|mounts| mounts.iter().any(|(point, _)| point == path))
     }
 }
+
+/// Free/total space snapshot for a mounted filesystem volume.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VolumeSpace {
+    pub mount_point: PathBuf,
+    pub device: String,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
+/// Extracts the APFS synthesized container prefix (e.g. `"/dev/disk3"`) from a macOS APFS volume
+/// or sealed-snapshot device name such as `"/dev/disk3s1s1"` or `"/dev/disk3s5"`.
+pub fn apfs_container_device(device: &str) -> Option<&str> {
+    let rest = device.strip_prefix("/dev/disk")?;
+    let disk_digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if disk_digits == 0 {
+        return None;
+    }
+    let after_disk = &rest[disk_digits..];
+    let slice = after_disk.strip_prefix('s')?;
+    let slice_digits = slice.bytes().take_while(u8::is_ascii_digit).count();
+    if slice_digits == 0 {
+        return None;
+    }
+    let tail = &slice[slice_digits..];
+    // Optional APFS snapshot suffix (`s<digits>`), nothing else.
+    if !tail.is_empty() {
+        let snap = tail.strip_prefix('s')?;
+        if snap.is_empty() || !snap.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    Some(&device[.."/dev/disk".len() + disk_digits])
+}
+
+/// Deduplicates macOS APFS System (`/`) and Data (`/System/Volumes/Data`) volumes (and sibling
+/// APFS volumes sharing the same APFS container) into a single drive entry so free-space checks
+/// never double-count the same physical container.
+pub fn deduplicate_apfs_volumes(entries: Vec<VolumeSpace>) -> Vec<VolumeSpace> {
+    let mut out: Vec<VolumeSpace> = Vec::with_capacity(entries.len());
+    let mut container_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for entry in entries {
+        let Some(container) = apfs_container_device(&entry.device).map(str::to_owned) else {
+            out.push(entry);
+            continue;
+        };
+        if let Some(&idx) = container_index.get(&container) {
+            // Prefer `/System/Volumes/Data` over `/` or auxiliary system volumes as the writable representative.
+            let is_data = entry.mount_point == Path::new("/System/Volumes/Data");
+            let current_is_data = out[idx].mount_point == Path::new("/System/Volumes/Data");
+            let is_root = entry.mount_point == Path::new("/");
+            let current_is_root = out[idx].mount_point == Path::new("/");
+            if is_data || (is_root && !current_is_data && !current_is_root) {
+                out[idx] = entry;
+            }
+        } else {
+            container_index.insert(container, out.len());
+            out.push(entry);
+        }
+    }
+    out
+}
+
+/// Computes total available bytes across `entries`, deduplicating macOS APFS System/Data siblings
+/// that share one physical container.
+pub fn total_available_space(entries: &[VolumeSpace]) -> u64 {
+    deduplicate_apfs_volumes(entries.to_vec()).iter().fold(0u64, |acc, v| acc.saturating_add(v.available_bytes))
+}
+
+/// Returns deduplicated mounted volume free-space snapshots on macOS (`getfsstat` with `MNT_NOWAIT`).
+#[cfg(target_os = "macos")]
+pub fn mounted_volume_spaces() -> Option<Vec<VolumeSpace>> {
+    Some(deduplicate_apfs_volumes(unix_io::raw_volume_spaces()?))
+}
+
+#[cfg(test)]
+mod apfs_space_tests {
+    use super::*;
+
+    #[test]
+    fn apfs_container_device_parses_apfs_volumes_and_snapshots() {
+        assert_eq!(apfs_container_device("/dev/disk3s1s1"), Some("/dev/disk3"));
+        assert_eq!(apfs_container_device("/dev/disk3s5"), Some("/dev/disk3"));
+        assert_eq!(apfs_container_device("/dev/disk12s2"), Some("/dev/disk12"));
+        assert_eq!(apfs_container_device("/dev/disk3"), None);
+        assert_eq!(apfs_container_device("/dev/sda1"), None);
+        assert_eq!(apfs_container_device("map auto_home"), None);
+    }
+
+    #[test]
+    fn deduplicate_apfs_volumes_treats_system_and_data_as_single_drive() {
+        let entries = vec![
+            VolumeSpace { mount_point: PathBuf::from("/"), device: "/dev/disk3s1s1".into(), total_bytes: 500_000_000_000, available_bytes: 120_000_000_000 },
+            VolumeSpace {
+                mount_point: PathBuf::from("/System/Volumes/Data"),
+                device: "/dev/disk3s5".into(),
+                total_bytes: 500_000_000_000,
+                available_bytes: 120_000_000_000,
+            },
+            VolumeSpace {
+                mount_point: PathBuf::from("/System/Volumes/VM"),
+                device: "/dev/disk3s6".into(),
+                total_bytes: 500_000_000_000,
+                available_bytes: 120_000_000_000,
+            },
+            VolumeSpace {
+                mount_point: PathBuf::from("/Volumes/External"),
+                device: "/dev/disk5s1".into(),
+                total_bytes: 1_000_000_000_000,
+                available_bytes: 200_000_000_000,
+            },
+        ];
+        let deduped = deduplicate_apfs_volumes(entries.clone());
+        assert_eq!(deduped.len(), 2, "APFS System + Data + VM collapse into one drive");
+        assert_eq!(deduped[0].mount_point, PathBuf::from("/System/Volumes/Data"));
+        assert_eq!(deduped[1].mount_point, PathBuf::from("/Volumes/External"));
+        assert_eq!(total_available_space(&entries), 320_000_000_000);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_mounted_volume_spaces_never_duplicates_system_and_data_root() {
+        let spaces = mounted_volume_spaces().expect("getfsstat succeeds on macOS");
+        let has_root = spaces.iter().any(|v| v.mount_point == Path::new("/"));
+        let has_data = spaces.iter().any(|v| v.mount_point == Path::new("/System/Volumes/Data"));
+        assert!(!(has_root && has_data), "APFS System (/) and Data (/System/Volumes/Data) must not both appear: {spaces:?}");
+    }
+}

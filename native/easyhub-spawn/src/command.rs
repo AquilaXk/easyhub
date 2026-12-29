@@ -83,14 +83,20 @@ impl Command {
     }
 
     pub fn spawn(&mut self) -> std::io::Result<Child> {
+        #[cfg(unix)]
+        let _spawn_guard = crate::unix_fd::cloexec_guard();
         self.inner.spawn()
     }
 
     pub fn output(&mut self) -> std::io::Result<Output> {
+        #[cfg(unix)]
+        let _spawn_guard = crate::unix_fd::cloexec_guard();
         self.inner.output()
     }
 
     pub fn status(&mut self) -> std::io::Result<ExitStatus> {
+        #[cfg(unix)]
+        let _spawn_guard = crate::unix_fd::cloexec_guard();
         self.inner.status()
     }
 

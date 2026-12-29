@@ -70,6 +70,8 @@ pub(crate) enum Stdio<'a> {
 
 pub(crate) struct Spawn<'a> {
     pub program: &'a str,
+    /// Structured argv arguments when available (used to safely wrap `.cmd`/`.bat` scripts via system `cmd.exe`).
+    pub args: Option<&'a [String]>,
     /// The whole Windows command line, program first.
     pub command_line: &'a str,
     pub cwd: Option<&'a Path>,
@@ -233,31 +235,16 @@ fn system_directory(get: unsafe extern "system" fn(*mut u16, u32) -> u32) -> Opt
     }
 }
 
-/// The executable `CreateProcessW` is given, resolved as std's `Command` does (a null application
-/// name would search this process's current directory, which std never does). A program with a
-/// separator is a path; a bare name is looked for in the child's `PATH` when its environment is
-/// replaced, then the directory of this executable, the system and Windows directories, and last
-/// this process's `PATH`.
-fn resolve_program(program: &str, env: Option<&[(OsString, OsString)]>) -> io::Result<Vec<u16>> {
-    if program.is_empty() || program.ends_with(['/', '\\']) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "program path has no file name"));
-    }
+/// Resolves the Windows executable path via `PATHEXT` (never selecting an extensionless sibling
+/// over `.exe`/`.cmd`/`.bat`), searching child `PATH` (when replaced), this executable's directory,
+/// the system and Windows directories, and this process's `PATH`.
+fn resolve_program_path(program: &str, env: Option<&[(OsString, OsString)]>) -> io::Result<PathBuf> {
     let exists = |path: &Path| std::fs::symlink_metadata(path).is_ok();
-    // Absolute at lookup, as std's `to_user_path` does, so a later change of this process's current
-    // directory cannot make `CreateProcessW` pick another file. For a path the caller named, a failure
-    // to do so is the error; a searched candidate that cannot be made absolute is passed over.
-    let absolute = |path: &Path| std::path::absolute(path).map(wide);
-    if program.contains(['/', '\\']) {
-        if program.len() >= 4 && program.as_bytes()[program.len() - 4..].eq_ignore_ascii_case(b".exe") {
-            return absolute(Path::new(program));
-        }
-        let with_exe = format!("{program}.exe");
-        return absolute(Path::new(if exists(Path::new(&with_exe)) { with_exe.as_str() } else { program }));
-    }
-    // "If the file name does not contain an extension, .exe is appended", for searched names only.
-    let file = if program.contains('.') { program.to_owned() } else { format!("{program}.exe") };
+    let pathext = env
+        .and_then(|env| env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATHEXT")).map(|(_, v)| v.to_string_lossy().into_owned()))
+        .or_else(|| std::env::var("PATHEXT").ok());
     let child_path = env.and_then(|env| env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| v));
-    let directories = child_path
+    let directories: Vec<PathBuf> = child_path
         .into_iter()
         .flat_map(|paths| std::env::split_paths(paths).collect::<Vec<_>>())
         .filter(|dir| !dir.as_os_str().is_empty())
@@ -266,12 +253,20 @@ fn resolve_program(program: &str, env: Option<&[(OsString, OsString)]>) -> io::R
         .chain(system_directory(GetWindowsDirectoryW))
         .chain(
             std::env::var_os("PATH").into_iter().flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>()).filter(|dir| !dir.as_os_str().is_empty()),
-        );
-    directories
-        .map(|dir| dir.join(&file))
-        .filter(|candidate| exists(candidate))
-        .find_map(|candidate| absolute(&candidate).ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "program not found"))
+        )
+        .collect();
+    let resolved = crate::win_resolve::resolve_windows_program(program, pathext.as_deref(), &directories, exists)?;
+    std::path::absolute(resolved)
+}
+
+fn resolve_program(program: &str, env: Option<&[(OsString, OsString)]>) -> io::Result<Vec<u16>> {
+    resolve_program_path(program, env).map(wide)
+}
+
+fn system_cmd_exe() -> io::Result<PathBuf> {
+    let sysdir = system_directory(GetSystemDirectoryW).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "System32 directory not found"))?;
+    let cmd = sysdir.join("cmd.exe");
+    std::path::absolute(cmd)
 }
 
 /// A handle the child may inherit, closed on drop.
@@ -406,7 +401,19 @@ pub(crate) fn spawn_observed_until(
     abandoned: impl Fn() -> bool,
 ) -> io::Result<WinProcess> {
     ensure_spec_has_no_nuls(spec)?;
-    let application = resolve_program(spec.program, spec.env)?;
+    let resolved_path = resolve_program_path(spec.program, spec.env)?;
+    let (application, effective_command_line) = if crate::win_resolve::is_batch_script(&resolved_path) {
+        let cmd_exe = system_cmd_exe()?;
+        if let Some(args) = spec.args {
+            let (app, line) = crate::win_resolve::build_batch_launch(&cmd_exe, &resolved_path, args)?;
+            (wide(app), line)
+        } else {
+            crate::win_resolve::validate_batch_arg(spec.command_line)?;
+            (wide(&cmd_exe), format!("\"{}\" /d /s /c \"{}\"", cmd_exe.display(), spec.command_line))
+        }
+    } else {
+        (wide(resolved_path), spec.command_line.to_owned())
+    };
     let null_device;
     let (flags, inherit, duplicates) = match &spec.stdio {
         Stdio::Handles { stdin, stdout, stderr } => {
@@ -457,7 +464,7 @@ pub(crate) fn spawn_observed_until(
         startup.StartupInfo.hStdError = d[2].0;
     }
 
-    let mut command_line = wide(spec.command_line);
+    let mut command_line = wide(&effective_command_line);
     let environment = spec.env.map(environment_block);
     let directory = spec.cwd.map(wide);
     // SAFETY: `PROCESS_INFORMATION` is a plain Win32 POD struct where all-zero bits are valid.
@@ -535,7 +542,15 @@ mod tests {
         let started = spawn(
             job,
             Join::BeforeRun,
-            &Spawn { program, command_line, cwd: None, env, stdio: Stdio::Handles { stdin: None, stdout: None, stderr: None }, security_capabilities: None },
+            &Spawn {
+                program,
+                args: None,
+                command_line,
+                cwd: None,
+                env,
+                stdio: Stdio::Handles { stdin: None, stdout: None, stderr: None },
+                security_capabilities: None,
+            },
         );
         let kind = match started {
             Ok(process) => {
@@ -584,6 +599,7 @@ mod tests {
             Join::AtCreation,
             &Spawn {
                 program: &exe,
+                args: None,
                 command_line: &line,
                 cwd: Some(&dir),
                 env: Some(&env),

@@ -289,7 +289,18 @@ const DEFAULT_ATTACHMENT_ID: &str = "";
 struct DocInfo {
     language_id: String,
     rel_path: String,
+    content: String,
     server_version: i64,
+    owners: HashSet<String>,
+}
+
+/// Persistent open-document state preserved across unexpected language-server restarts so unsaved
+/// buffers and multi-attachment ownership recover cleanly on reconnect.
+#[derive(Clone)]
+struct OpenBuffer {
+    language_id: String,
+    rel_path: String,
+    content: String,
     owners: HashSet<String>,
 }
 
@@ -669,6 +680,9 @@ struct ManagerState {
     disposing_roots: HashMap<u64, PathBuf>,
     disposing_all: usize,
     states: HashMap<String, Value>,
+    /// Open document buffers & attachment ownership retained across unexpected server exits,
+    /// keyed by `session_key` -> `uri`.
+    open_buffers: HashMap<String, HashMap<String, OpenBuffer>>,
     health: Health,
 }
 
@@ -819,7 +833,7 @@ fn client_capabilities() -> Value {
     })
 }
 
-fn sync_document(session: &Session, input: &DocumentInput, uri: &str) {
+fn sync_document(state: &mut ManagerState, session: &Session, input: &DocumentInput, uri: &str) {
     let owner = input.attachment_id.as_deref().unwrap_or(DEFAULT_ATTACHMENT_ID);
     let mut docs = session.documents.lock().expect("lsp documents");
     match docs.get_mut(uri) {
@@ -835,24 +849,81 @@ fn sync_document(session: &Session, input: &DocumentInput, uri: &str) {
             );
             docs.insert(
                 uri.to_owned(),
-                DocInfo { language_id: input.language_id.clone(), rel_path: input.rel_path.clone(), server_version, owners: HashSet::from([owner.to_owned()]) },
+                DocInfo {
+                    language_id: input.language_id.clone(),
+                    rel_path: input.rel_path.clone(),
+                    content: input.content.clone(),
+                    server_version,
+                    owners: HashSet::from([owner.to_owned()]),
+                },
             );
         }
-        Some(_) if input.kind == "save" => {
+        Some(doc) if input.kind == "save" => {
+            doc.owners.insert(owner.to_owned());
+            if doc.content != input.content {
+                doc.content = input.content.clone();
+                doc.server_version = doc.server_version.saturating_add(1);
+                session.conn.notify(
+                    "textDocument/didChange",
+                    json!({ "textDocument": { "uri": uri, "version": doc.server_version }, "contentChanges": [{ "text": input.content }] }),
+                );
+            }
             session.conn.notify("textDocument/didSave", json!({ "textDocument": { "uri": uri }, "text": input.content }));
         }
         Some(doc) => {
-            if input.kind == "open" {
-                doc.owners.insert(owner.to_owned());
-            }
+            doc.owners.insert(owner.to_owned());
             doc.language_id = input.language_id.clone();
             doc.rel_path = input.rel_path.clone();
+            doc.content = input.content.clone();
             doc.server_version = doc.server_version.saturating_add(1);
             session.conn.notify(
                 "textDocument/didChange",
                 json!({ "textDocument": { "uri": uri, "version": doc.server_version }, "contentChanges": [{ "text": input.content }] }),
             );
         }
+    }
+    if let Some(doc) = docs.get(uri) {
+        state.open_buffers.entry(session.key.clone()).or_default().insert(
+            uri.to_owned(),
+            OpenBuffer { language_id: doc.language_id.clone(), rel_path: doc.rel_path.clone(), content: doc.content.clone(), owners: doc.owners.clone() },
+        );
+    }
+}
+
+/// Replays persisted open documents and their unsaved buffer contents onto a freshly initialized
+/// session after a server restart or reconnect, restoring multi-attachment document ownership.
+fn replay_open_buffers(state: &ManagerState, session: &Session) {
+    let Some(buffers) = state.open_buffers.get(&session.key) else { return };
+    if buffers.is_empty() {
+        return;
+    }
+    let mut docs = session.documents.lock().expect("lsp documents");
+    let mut languages = session.language_ids.lock().expect("lsp languages");
+    for (uri, buffer) in buffers {
+        if docs.contains_key(uri) {
+            continue;
+        }
+        let server_version = 1;
+        session.conn.notify(
+            "textDocument/didOpen",
+            json!({ "textDocument": {
+                "uri": uri,
+                "languageId": document_language_id(&buffer.rel_path, &buffer.language_id),
+                "version": server_version,
+                "text": buffer.content,
+            } }),
+        );
+        languages.insert(buffer.language_id.clone());
+        docs.insert(
+            uri.clone(),
+            DocInfo {
+                language_id: buffer.language_id.clone(),
+                rel_path: buffer.rel_path.clone(),
+                content: buffer.content.clone(),
+                server_version,
+                owners: buffer.owners.clone(),
+            },
+        );
     }
 }
 
@@ -896,8 +967,12 @@ fn relative_document_path(root: &Path, uri: &str) -> Option<String> {
     if !is_within(root, &absolute) {
         return None;
     }
+    if let Ok(stripped) = absolute.strip_prefix(root) {
+        return Some(stripped.to_string_lossy().replace('\\', "/"));
+    }
     let full = absolute.to_string_lossy().into_owned();
-    let rest = full.get(root.to_string_lossy().len()..)?;
+    let root_len = root.to_string_lossy().len();
+    let rest = full.get(root_len..)?;
     Some(rest.trim_start_matches(['\\', '/']).replace('\\', "/"))
 }
 
@@ -1308,6 +1383,7 @@ impl LspManager {
                         session.ready.store(true, Ordering::SeqCst);
                         flight.outcome.store(FLIGHT_READY, Ordering::SeqCst);
                         conn.notify("initialized", json!({}));
+                        replay_open_buffers(&state, &session);
                         self.emit_status_locked(
                             &mut state,
                             (&project_path, &root, &language_id),
@@ -1624,6 +1700,18 @@ impl LspManager {
         if call.call.is_cancelled() || state.is_disposing(root) {
             return public_state(Some(spec), "stopped", None, None);
         }
+        let owner = input.attachment_id.as_deref().unwrap_or(DEFAULT_ATTACHMENT_ID);
+        // Update persistent buffer ownership even if the server is currently down so a closed
+        // document is never resurrected on a subsequent reconnect.
+        if let Some(buffers) = state.open_buffers.get_mut(&key) {
+            let empty = buffers.get_mut(uri).is_some_and(|buf| buf.owners.remove(owner) && buf.owners.is_empty());
+            if empty {
+                buffers.remove(uri);
+            }
+            if buffers.is_empty() {
+                state.open_buffers.remove(&key);
+            }
+        }
         let Some(session) = state.sessions.get(&key).cloned() else {
             let fallback = public_state(Some(spec), "stopped", None, None);
             return state.states.get(&key).cloned().unwrap_or(fallback);
@@ -1632,7 +1720,6 @@ impl LspManager {
             return public_state(Some(spec), "stopped", None, None);
         }
         session.language_ids.lock().expect("lsp languages").insert(input.language_id.clone());
-        let owner = input.attachment_id.as_deref().unwrap_or(DEFAULT_ATTACHMENT_ID);
         let closed = {
             let mut docs = session.documents.lock().expect("lsp documents");
             let should_remove = docs.get_mut(uri).is_some_and(|doc| doc.owners.remove(owner) && doc.owners.is_empty());
@@ -1710,7 +1797,7 @@ impl LspManager {
         }
         session.cancel_idle();
         session.language_ids.lock().expect("lsp languages").insert(input.language_id.clone());
-        sync_document(&session, &input, &uri);
+        sync_document(&mut state, &session, &input, &uri);
         if let Some(guard) = open_guard.as_mut() {
             guard.release_locked(&mut state);
         }
@@ -1871,12 +1958,14 @@ impl LspManager {
             match root {
                 Some(root) => {
                     state.states.retain(|key, _| !key_is_under(key, root));
+                    state.open_buffers.retain(|key, _| !key_is_under(key, root));
                     state.health.missing_until.retain(|key, _| !key_is_under(key, root));
                     state.health.failures.retain(|key, _| !key_is_under(key, root));
                 }
                 None => {
                     state.sessions.clear();
                     state.states.clear();
+                    state.open_buffers.clear();
                     state.health.missing_until.clear();
                     state.health.failures.clear();
                 }
@@ -3977,6 +4066,145 @@ mod tests {
         assert_eq!(closes.len(), 0, "deferred close of att-old must not close att-new");
 
         assert_eq!(session.documents.lock().unwrap().values().next().unwrap().owners, HashSet::from(["att-new".to_owned()]));
+
+        lsp.dispose().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reconnecting_after_unexpected_exit_replays_unsaved_buffers_and_preserves_document_ownership() {
+        let pm = Arc::new(ScriptedPm::default());
+        let sink = Arc::new(Sink::default());
+        let lsp = LspManager::new(pm.clone(), sink.clone(), easyhub_rt::testing::tokens().maintenance_io);
+
+        let bin_dir = tempfile::tempdir().unwrap();
+        let program = bin_dir.path().join("fake-lsp.bin");
+        std::fs::write(&program, b"").unwrap();
+        let (_dir, root) = write_project(&program.to_string_lossy());
+        let project = root.to_string_lossy().into_owned();
+
+        // Two attachments own the same document; att-1 edits an unsaved buffer.
+        assert_eq!(
+            lsp.document(
+                &project,
+                &root,
+                DocumentInput {
+                    kind: "open".into(),
+                    language_id: "scriptlang".into(),
+                    rel_path: "a.script".into(),
+                    content: "v1".into(),
+                    version: 1,
+                    attachment_id: Some("att-1".into()),
+                },
+            )
+            .await
+            .unwrap()["status"],
+            "ready"
+        );
+        assert_eq!(
+            lsp.document(
+                &project,
+                &root,
+                DocumentInput {
+                    kind: "open".into(),
+                    language_id: "scriptlang".into(),
+                    rel_path: "a.script".into(),
+                    content: "v1".into(),
+                    version: 1,
+                    attachment_id: Some("att-2".into()),
+                },
+            )
+            .await
+            .unwrap()["status"],
+            "ready"
+        );
+        assert_eq!(
+            lsp.document(
+                &project,
+                &root,
+                DocumentInput {
+                    kind: "change".into(),
+                    language_id: "scriptlang".into(),
+                    rel_path: "a.script".into(),
+                    content: "unsaved 한글 buffer".into(),
+                    version: 2,
+                    attachment_id: Some("att-1".into()),
+                },
+            )
+            .await
+            .unwrap()["status"],
+            "ready"
+        );
+
+        let first_session = lsp.state.lock().unwrap().sessions.values().next().unwrap().clone();
+        let first_handle = first_session.handle.as_str().to_owned();
+        // Simulate unexpected language server crash and clear failure backoff so reconnect runs immediately.
+        pm.emit_exit(&first_handle);
+        first_session.wait_exited().await;
+        for _ in 0..100 {
+            if lsp.state.lock().unwrap().sessions.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        lsp.state.lock().unwrap().health.failures.clear();
+        pm.notification_messages.lock().unwrap().clear();
+
+        // Trigger reconnect via an LSP request: new session must replay unsaved buffer via didOpen.
+        let hover =
+            lsp.request(&project, &root, "a.script", "scriptlang", "textDocument/hover", &json!({ "position": { "line": 0, "character": 0 } })).await.unwrap();
+        assert_eq!(hover["status"], "ready");
+
+        let reconnected = lsp.state.lock().unwrap().sessions.values().next().unwrap().clone();
+        reconnected.conn.request("$/testFlush", Value::Null, Duration::from_secs(2), "flush").await.unwrap();
+        let replayed: Vec<Value> = pm.notification_messages.lock().unwrap().iter().filter(|m| m["method"] == "textDocument/didOpen").cloned().collect();
+        assert_eq!(replayed.len(), 1, "unsaved buffer must be replayed on reconnect");
+        assert_eq!(replayed[0]["params"]["textDocument"]["text"], json!("unsaved 한글 buffer"));
+
+        // Both attachment owners survived reconnect: closing att-1 keeps document open for att-2.
+        assert_eq!(
+            lsp.document(
+                &project,
+                &root,
+                DocumentInput {
+                    kind: "close".into(),
+                    language_id: "scriptlang".into(),
+                    rel_path: "a.script".into(),
+                    content: String::new(),
+                    version: 2,
+                    attachment_id: Some("att-1".into()),
+                },
+            )
+            .await
+            .unwrap()["status"],
+            "ready"
+        );
+        reconnected.conn.request("$/testFlush", Value::Null, Duration::from_secs(2), "flush").await.unwrap();
+        assert!(
+            !pm.notification_messages.lock().unwrap().iter().any(|m| m["method"] == "textDocument/didClose"),
+            "closing att-1 must not close document still owned by att-2"
+        );
+
+        // Closing att-2 emits didClose and releases persistent open buffer.
+        assert_eq!(
+            lsp.document(
+                &project,
+                &root,
+                DocumentInput {
+                    kind: "close".into(),
+                    language_id: "scriptlang".into(),
+                    rel_path: "a.script".into(),
+                    content: String::new(),
+                    version: 2,
+                    attachment_id: Some("att-2".into()),
+                },
+            )
+            .await
+            .unwrap()["status"],
+            "ready"
+        );
+        reconnected.conn.request("$/testFlush", Value::Null, Duration::from_secs(2), "flush").await.unwrap();
+        assert!(pm.notification_messages.lock().unwrap().iter().any(|m| m["method"] == "textDocument/didClose"), "closing last owner emits didClose");
+        assert!(lsp.state.lock().unwrap().open_buffers.is_empty());
 
         lsp.dispose().await;
     }

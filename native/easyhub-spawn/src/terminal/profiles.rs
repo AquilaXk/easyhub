@@ -45,7 +45,25 @@ fn existing_file(candidate: &Path) -> Option<PathBuf> {
     if candidate.as_os_str().is_empty() {
         return None;
     }
-    std::fs::metadata(candidate).ok().filter(|meta| meta.is_file()).map(|_| candidate.to_path_buf())
+    if std::fs::metadata(candidate).ok().is_some_and(|meta| meta.is_file()) {
+        return Some(candidate.to_path_buf());
+    }
+    // Microsoft Store App Execution Aliases (e.g. `%LOCALAPPDATA%\Microsoft\WindowsApps\pwsh.exe`)
+    // are 0-byte reparse points where `metadata()` can fail with ERROR_CANT_ACCESS_FILE while
+    // `symlink_metadata()` succeeds and `CreateProcessW` launches the packaged executable.
+    #[cfg(windows)]
+    if is_windows_app_alias(candidate) {
+        return Some(candidate.to_path_buf());
+    }
+    None
+}
+
+#[cfg(windows)]
+fn is_windows_app_alias(candidate: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    let in_windows_apps = candidate.components().any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case("WindowsApps"));
+    in_windows_apps && std::fs::symlink_metadata(candidate).ok().is_some_and(|meta| (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
 }
 
 fn find_on_path(binary: &str) -> Option<PathBuf> {
@@ -127,7 +145,9 @@ async fn detect_windows(manager: &LocalProcessManager) -> Vec<ShellProfile> {
     let windir = env_var("windir").or_else(|| env_var("SystemRoot")).unwrap_or_else(|| "C:\\Windows".to_owned());
     let system32 = Path::new(&windir).join("System32");
     let program_files = env_var("ProgramFiles").unwrap_or_else(|| "C:\\Program Files".to_owned());
-    let pwsh = find_on_path("pwsh.exe").or_else(|| existing_file(&Path::new(&program_files).join("PowerShell").join("7").join("pwsh.exe")));
+    let local_app_data = env_var("LOCALAPPDATA");
+    let store_pwsh = local_app_data.as_deref().and_then(|local| existing_file(&Path::new(local).join("Microsoft").join("WindowsApps").join("pwsh.exe")));
+    let pwsh = find_on_path("pwsh.exe").or_else(|| existing_file(&Path::new(&program_files).join("PowerShell").join("7").join("pwsh.exe"))).or(store_pwsh);
     // Label PS7 and PS5.1 unmistakably apart.
     if let Some(pwsh) = pwsh {
         profiles.push(profile("pwsh", "PowerShell (pwsh)", &pwsh, &[], &[]));

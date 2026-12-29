@@ -349,8 +349,9 @@ pub struct MemoryStack {
     cancel: CancellationToken,
     /// What a cluster start asks and waits on (Node's in a release build).
     start: Start,
-    /// Set once by the opening task, unless a stop came first.
-    opened: std::sync::OnceLock<Opened>,
+    /// Set by the opening task unless a stop came first; cleared together for memory and session search
+    /// if PostgreSQL exits unexpectedly so the next use reopens both schemas together.
+    opened: std::sync::Mutex<Option<Arc<Opened>>>,
     /// What an opening that ended after the stop began opened: never served, only handed to the stop, which closes its pools and stops its cluster.
     late: std::sync::OnceLock<Opened>,
     opening: std::sync::Mutex<Opening>,
@@ -464,6 +465,65 @@ mod trace_sink_tests {
         easyhub_trace::RowSink::row(&sink, &row, 3);
         assert_eq!(sink.held(), 0);
     }
+
+    /// An unexpected PostgreSQL exit invalidates both `memory` and `session_search` pools together
+    /// so the next use reopens both schemas, protects a newer generation from stale-pool ABA
+    /// invalidation, and never reopens once `stop()` has begun.
+    #[tokio::test]
+    async fn unexpected_pg_exit_invalidates_memory_and_search_together_and_respects_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let lane = easyhub_rt::testing::tokens().durability_io;
+        let maintenance = easyhub_rt::testing::tokens().maintenance_io;
+        let stack = MemoryStack::start(MemoryBoot {
+            data_dir: dir.path().to_owned(),
+            pg_runtime: PgRuntimeSource::Dir(dir.path().join("no-runtime")),
+            embedder: None,
+            embedding_provider: None,
+            flags: RuntimeFlags::default(),
+            progress: None,
+            sensitive: Arc::new(SensitiveStore::default()),
+            lane,
+            maintenance,
+            transcripts: None,
+            cycles: None,
+            backfill: None,
+            processes: Processes::for_tests(),
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .expect("stack builds lazily");
+
+        let cluster1 = PgCluster::over(PgRuntime::new(dir.path().join("no-runtime")), &dir.path().join("pgdata"), 55_991, lane, Processes::for_tests());
+        stack.opened_over(cluster1);
+        assert!(stack.is_open());
+        let opened1 = stack.current_opened().expect("gen 1 open");
+        let mem_pool1 = opened1.memory_db.opened_pool();
+        let search_pool1 = opened1.search_db.opened_pool();
+        assert!(!mem_pool1.is_closed());
+        assert!(!search_pool1.is_closed());
+
+        // Unexpected exit observed on memory_db closes BOTH memory_db and search_db together.
+        assert!(stack.invalidate_on_unexpected_exit(&mem_pool1));
+        assert!(mem_pool1.is_closed(), "memory pool closed on unexpected PG exit");
+        assert!(search_pool1.is_closed(), "session_search pool closed together with memory pool");
+        assert!(!stack.is_open(), "stack marked closed so next query reopens both schemas");
+
+        // Reopen generation 2 (simulating recovery) and verify a late caller holding closed pool1 cannot wipe gen 2.
+        let cluster2 = PgCluster::over(PgRuntime::new(dir.path().join("no-runtime")), &dir.path().join("pgdata"), 55_992, lane, Processes::for_tests());
+        stack.opened_over(cluster2);
+        let opened2 = stack.current_opened().expect("gen 2 open");
+        let mem_pool2 = opened2.memory_db.opened_pool();
+        let search_pool2 = opened2.search_db.opened_pool();
+        assert!(stack.invalidate_on_unexpected_exit(&mem_pool1), "stale closed pool does not trigger stop refusal");
+        assert!(!mem_pool2.is_closed(), "gen 2 memory pool untouched by stale gen 1 invalidation");
+        assert!(!search_pool2.is_closed(), "gen 2 search pool untouched by stale gen 1 invalidation");
+        assert!(stack.is_open());
+
+        // Once stopped, unexpected-exit hook returns false and refuses reopen.
+        let _ = stack.stop().await;
+        assert!(!stack.invalidate_on_unexpected_exit(&mem_pool2));
+        assert!(!stack.is_open());
+    }
 }
 
 impl MemoryStack {
@@ -501,6 +561,7 @@ impl MemoryStack {
             let deferred = |schema: Schema| {
                 let me = me.clone();
                 let opening = me.clone();
+                let on_lost_me = me.clone();
                 let progress: crate::memory::pg::db::OpeningProgress = Arc::new(move || opening.upgrade().and_then(|stack| stack.progress()));
                 Db::deferred(
                     schema,
@@ -517,6 +578,7 @@ impl MemoryStack {
                     }),
                     progress,
                 )
+                .with_on_backend_lost(Arc::new(move |failed_pool| on_lost_me.upgrade().is_some_and(|stack| stack.invalidate_on_unexpected_exit(failed_pool))))
                 .with_scope(scope.clone())
             };
             let (memory_db, search_db) = (deferred(Schema::Memory), deferred(Schema::SessionSearch));
@@ -578,7 +640,7 @@ impl MemoryStack {
                 processes,
                 cancel: cancel.child_token(),
                 start,
-                opened: std::sync::OnceLock::new(),
+                opened: std::sync::Mutex::new(None),
                 late: std::sync::OnceLock::new(),
                 opening: std::sync::Mutex::new(Opening::default()),
                 scope: scope.clone(),
@@ -619,9 +681,38 @@ impl MemoryStack {
         Ok(built)
     }
 
+    /// Returns the currently open cluster & schema handles, if any.
+    fn current_opened(&self) -> Option<Arc<Opened>> {
+        self.opened.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// Invalidates both `memory` and `session_search` pools together after an unexpected PostgreSQL
+    /// exit so the next call reopens the cluster and both schemas together. Strictly no-op once a
+    /// stop has begun. Returns `true` when the stack is still active and a retry should reopen.
+    pub(crate) fn invalidate_on_unexpected_exit(&self, failed_pool: &deadpool_postgres::Pool) -> bool {
+        let mut opening = self.opening.lock().expect("opening");
+        if opening.stopped {
+            return false;
+        }
+        // If another caller already closed this pool while invalidating the same generation, keep
+        // whatever newer opening is active or in flight and let this caller join it.
+        if failed_pool.is_closed() {
+            return true;
+        }
+        let old = self.opened.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(old) = old {
+            old.memory_db.close();
+            old.search_db.close();
+            opening.flight = None;
+            opening.progress = None;
+            tracing::warn!("[memory] PostgreSQL exited unexpectedly; closing memory and session_search pools to reopen together");
+        }
+        true
+    }
+
     /// The opened database, opening it first when nobody has: the first use pays for the runtime install, `initdb`
     /// and the postmaster. A failed opening is retried by the next use (Node's lazy singleton).
-    pub(crate) async fn opened(&self) -> Result<&Opened> {
+    pub(crate) async fn opened(&self) -> Result<Arc<Opened>> {
         use futures::FutureExt as _;
         let (flight, launch) = {
             let mut opening = self.opening.lock().expect("opening");
@@ -629,7 +720,7 @@ impl MemoryStack {
             if opening.stopped {
                 return Err(MemoryError::Rejected(refusal(&opening).to_owned()));
             }
-            if let Some(opened) = self.opened.get() {
+            if let Some(opened) = self.current_opened() {
                 return Ok(opened);
             }
             // A path PostgreSQL cannot be handed stays so for this process's life: the use is told why, and no opening tries it again.
@@ -657,7 +748,7 @@ impl MemoryStack {
         }
         // A failed opening's text is every waiting use's error.
         flight.await.map_err(|unopened| unopened.error())?;
-        self.opened.get().ok_or_else(|| MemoryError::Rejected(self.refusal().to_owned()))
+        self.current_opened().ok_or_else(|| MemoryError::Rejected(self.refusal().to_owned()))
     }
 
     /// The text a use refused by a stop gets: the lifecycle's while the stop runs, the supervisor's after it.
@@ -738,22 +829,23 @@ impl MemoryStack {
                 Err(refused)
             }
             Ok(opened) => {
-                let _ = self.opened.set(opened);
-                // A child of the opening (admitted while the opening is polled), reserved under the lock a stop takes and installed after it.
-                let reservation = self.scope.reserve();
+                *self.opened.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(opened));
+                // Start background tasks once on the first opening (a reopen after unexpected PG exit keeps existing background loops).
+                let start_background = self.background.lock().expect("background").is_none();
+                let reservation = start_background.then(|| self.scope.reserve()).flatten();
                 drop(opening);
-                let me = self.clone();
-                let background = reservation.and_then(|reservation| {
-                    reservation.activate("services.memory.runtime-start", async move {
+                if let Some(reservation) = reservation {
+                    let me = self.clone();
+                    let background = reservation.activate("services.memory.runtime-start", async move {
                         let cancel = me.cancel.clone();
                         tokio::select! {
                             biased;
                             () = cancel.cancelled() => {}
                             () = me.run_background() => {}
                         }
-                    })
-                });
-                *self.background.lock().expect("background") = background;
+                    });
+                    *self.background.lock().expect("background") = background;
+                }
                 Ok(())
             }
         }
@@ -768,7 +860,9 @@ impl MemoryStack {
             Db::unconnected(&cluster.served(), Schema::SessionSearch, self.scope.clone()),
         );
         self.record.reached(cluster.runtime(), None);
-        assert!(self.opened.set(Opened { cluster, memory_db, search_db }).is_ok(), "one opening");
+        let mut slot = self.opened.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(slot.is_none(), "one opening");
+        *slot = Some(Arc::new(Opened { cluster, memory_db, search_db }));
     }
 
     async fn open(&self, cancel: &CancellationToken) -> Result<Opened> {
@@ -897,7 +991,7 @@ impl MemoryStack {
                     () = easyhub_rt::time::sleep(POOL_IDLE / 4) => {}
                 }
                 let Some(stack) = me.upgrade() else { return };
-                if let Some(opened) = stack.opened.get() {
+                if let Some(opened) = stack.current_opened() {
                     opened.memory_db.close_idle(POOL_IDLE);
                     opened.search_db.close_idle(POOL_IDLE);
                 }
@@ -950,7 +1044,7 @@ impl MemoryStack {
     /// `openTraceDatabase`: with tracing on, the `trace` store opens and the rows held for it (and every later one) reach it; with it off, a leftover `trace`
     /// schema is dropped.
     async fn start_trace(&self) {
-        let Some(opened) = self.opened.get() else { return };
+        let Some(opened) = self.current_opened() else { return };
         let enabled = self.trace_enabled().await;
         let days = crate::memory::trace::retention_days(std::env::var("EASYHUB_TRACE_RETENTION_DAYS").ok().as_deref());
         match crate::memory::trace::TraceStore::open(Arc::new(opened.memory_db.clone()), enabled, days, jiff::Timestamp::now().as_millisecond()).await {
@@ -1103,7 +1197,7 @@ impl MemoryStack {
     /// `memory-service-lifecycle.mjs:99`).
     pub fn is_open(&self) -> bool {
         let opening = self.opening.lock().expect("opening");
-        self.opened.get().is_some() && (!opening.stopped || opening.stop_running)
+        self.current_opened().is_some() && (!opening.stopped || opening.stop_running)
     }
 
     /// The host's stop at quit (and at a failed composition); a failed stop is written to the memory worker's stderr as Node's memory process
@@ -1266,9 +1360,13 @@ impl MemoryStack {
     /// The pools of what was opened close: idle connections end and their drivers retire; a connection still checked out is discarded when its
     /// holder returns or is revoked.
     fn close_pools(&self) {
-        for opened in [self.opened.get(), self.late.get()].into_iter().flatten() {
+        if let Some(opened) = self.current_opened() {
             opened.memory_db.close();
             opened.search_db.close();
+        }
+        if let Some(late) = self.late.get() {
+            late.memory_db.close();
+            late.search_db.close();
         }
     }
 
@@ -1316,7 +1414,7 @@ impl MemoryStack {
             }
             // Node writes the offsets through the pool it opened with (`memory.mjs:414`) and refuses only new starts until PostgreSQL's own stop
             // begins (`supervisor.mjs:794`), so this write goes through the open pool itself, as the shutdown's own work.
-            if let Some(opened) = self.opened.get() {
+            if let Some(opened) = self.current_opened() {
                 self.transcripts.persist_transcript_offsets_over(&opened.memory_db).await;
             }
         }
@@ -1325,7 +1423,7 @@ impl MemoryStack {
         // Every other piece of accepted work and its descendants (session ingests, their embedding and queued flushes, actions, recalls, the
         // snapshot refresh, search writes, an opening cancelled by the stop) ends.
         self.scope.idle().await;
-        if let Some(opened) = self.opened.get() {
+        if let Some(opened) = self.current_opened() {
             match flush_wal(&opened.memory_db).await {
                 Ok(covered) => self.flushed.store(covered, std::sync::atomic::Ordering::SeqCst),
                 Err(error) => tracing::warn!(error = %error.message(), "[memory] the shutdown's WAL flush failed"),

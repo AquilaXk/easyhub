@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::panic::AssertUnwindSafe;
@@ -72,6 +73,102 @@ fn start_worker(watch: &Arc<Watch>, id: usize, ready: Option<mpsc::Sender<io::Re
 /// The stack of every lane thread: Rust's default for spawned threads (2 MiB), the deepest jobs being serde decodes of session
 /// documents on the CPU lanes.
 pub(crate) const LANE_STACK: usize = 2 * 1024 * 1024;
+
+/// Whether a thread creation failure is an OS resource / OOM refusal (`WouldBlock` / `OutOfMemory` / `EAGAIN` / `ENOMEM`).
+fn is_spawn_resource_error(error: &io::Error) -> bool {
+    if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::OutOfMemory | io::ErrorKind::ResourceBusy) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(code) if code == libc::EAGAIN || code == libc::ENOMEM || code == libc::EMFILE || code == libc::ENFILE) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(8 | 14 | 1450 | 1455)) {
+        return true;
+    }
+    false
+}
+
+struct FallbackState {
+    jobs: VecDeque<QueuedJob>,
+    closed: bool,
+}
+
+/// A warm worker thread reserved at lane initialization so thread-spawn OOM/resource failures
+/// can still execute blocking jobs without panicking or terminating the daemon.
+struct FallbackWorker {
+    state: Arc<(Mutex<FallbackState>, Condvar)>,
+}
+
+impl FallbackWorker {
+    fn start(kind: LaneKind, priority: Priority, apply: ApplyPriority, failures: Arc<AtomicU64>, stats: Arc<LaneStats>) -> io::Result<Self> {
+        let state = Arc::new((Mutex::new(FallbackState { jobs: VecDeque::new(), closed: false }), Condvar::new()));
+        let worker_state = Arc::clone(&state);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let name = format!("easyhub-{}-fallback", kind.name());
+        start_thread(name, Some(LANE_STACK), move || {
+            if let Err(error) = apply(priority) {
+                failures.fetch_add(1, Relaxed);
+                let _ = ready_tx.send(Err(error));
+                return;
+            }
+            let _ = ready_tx.send(Ok(()));
+            let (mutex, wake) = &*worker_state;
+            loop {
+                let job = {
+                    let mut guard = lock(mutex);
+                    loop {
+                        if let Some(job) = guard.jobs.pop_front() {
+                            break Some(job);
+                        }
+                        if guard.closed {
+                            break None;
+                        }
+                        guard = wake.wait(guard).unwrap_or_else(PoisonError::into_inner);
+                    }
+                };
+                match job {
+                    Some(job) => {
+                        run_job(&stats, job);
+                        stats.freed.notify_waiters();
+                    }
+                    None => return,
+                }
+            }
+        })?;
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Self { state }),
+            Ok(Err(error)) => Err(io::Error::new(error.kind(), format!("lane {} fallback: setting {priority:?} priority failed: {error}", kind.name()))),
+            Err(_) => Err(io::Error::other(format!("lane {} fallback: worker exited before it was ready", kind.name()))),
+        }
+    }
+
+    /// Dispatches `job` onto the reserved fallback thread. Returns `Err(job)` only after shutdown.
+    fn dispatch(&self, job: QueuedJob) -> Result<(), QueuedJob> {
+        let (mutex, wake) = &*self.state;
+        let mut guard = lock(mutex);
+        if guard.closed {
+            return Err(job);
+        }
+        guard.jobs.push_back(job);
+        drop(guard);
+        wake.notify_one();
+        Ok(())
+    }
+
+    fn close(&self, answers: &mut Answers) {
+        let (mutex, wake) = &*self.state;
+        let mut guard = lock(mutex);
+        guard.closed = true;
+        while let Some(job) = guard.jobs.pop_front() {
+            let answer = unless_cancelled(&job, Answer::ShutDown);
+            answers.job(job, answer);
+        }
+        drop(guard);
+        wake.notify_all();
+    }
+}
 
 /// Counters and histograms of one lane.
 pub(crate) struct LaneStats {
@@ -187,11 +284,22 @@ pub(crate) struct PoolSizing {
     pub(crate) idle_after: Duration,
 }
 
+struct PerJobConfig {
+    kind: LaneKind,
+    priority: Priority,
+    max_live: usize,
+    queue: usize,
+    apply: ApplyPriority,
+    spawn: SpawnThread,
+    reserve_fallback: bool,
+}
+
 impl LaneExec {
-    /// Starts `threads` workers (all up front) over a queue of `queue` jobs. Fails when a
-    /// worker cannot take `priority`: a lane must never serve at the wrong priority unseen.
+    /// Starts `threads` workers (all up front) over a queue of `queue` jobs, plus a reserved warm
+    /// fallback worker for thread-creation OOM resilience. Fails when a worker cannot take
+    /// `priority`: a lane must never serve at the wrong priority unseen.
     pub(crate) fn pooled(sizing: PoolSizing, priority_failures: &Arc<AtomicU64>) -> io::Result<Self> {
-        Self::elastic_with(sizing, priority_failures, set_current_thread, start_worker)
+        Self::elastic_with_fallback(sizing, priority_failures, set_current_thread, start_worker, true)
     }
 
     /// A fixed lane: `threads` workers, never more.
@@ -207,15 +315,27 @@ impl LaneExec {
         priority_failures: &Arc<AtomicU64>,
         apply: ApplyPriority,
     ) -> io::Result<Self> {
-        Self::elastic_with(
+        Self::elastic_with_fallback(
             PoolSizing { kind, priority, threads, max_threads: threads, room, queue, lease, idle_after: Duration::MAX },
             priority_failures,
             apply,
             start_worker,
+            false,
         )
     }
 
+    #[cfg(test)]
     fn elastic_with(sizing: PoolSizing, priority_failures: &Arc<AtomicU64>, apply: ApplyPriority, start: StartWorker) -> io::Result<Self> {
+        Self::elastic_with_fallback(sizing, priority_failures, apply, start, false)
+    }
+
+    fn elastic_with_fallback(
+        sizing: PoolSizing,
+        priority_failures: &Arc<AtomicU64>,
+        apply: ApplyPriority,
+        start: StartWorker,
+        reserve_fallback: bool,
+    ) -> io::Result<Self> {
         let PoolSizing { kind, priority, threads, max_threads, room, queue, lease, idle_after } = sizing;
         if threads == 0 || room == 0 || queue < room || max_threads < threads {
             return Err(io::Error::new(
@@ -227,6 +347,7 @@ impl LaneExec {
             ));
         }
         let stats = Arc::new(LaneStats::new());
+        let fallback = if reserve_fallback { Some(FallbackWorker::start(kind, priority, apply, priority_failures.clone(), stats.clone())?) } else { None };
         let watch = Arc::new_cyclic(|me: &Weak<Watch>| {
             let owner: Weak<dyn Reclaim> = me.clone();
             Watch {
@@ -241,6 +362,7 @@ impl LaneExec {
                     idle: HashMap::new(),
                     retiring: HashSet::new(),
                     starting: 0,
+                    spawn_degraded: false,
                     closed: false,
                 }),
                 available: Condvar::new(),
@@ -249,6 +371,7 @@ impl LaneExec {
                 apply,
                 start,
                 failures: priority_failures.clone(),
+                fallback,
                 next_id: AtomicUsize::new(0),
                 running: Mutex::new(HashMap::new()),
                 stopped: Mutex::new(false),
@@ -283,10 +406,15 @@ impl LaneExec {
 
     /// A lane whose every job owns a thread for its whole duration (blocking PTY reads),
     /// capped at `max_live` concurrent jobs; the rest wait in a FIFO queue of at most `queue`.
+    /// Reserves a warm fallback worker so OS thread-creation failures do not drop jobs or panic.
     pub(crate) fn per_job(kind: LaneKind, priority: Priority, max_live: usize, queue: usize, priority_failures: &Arc<AtomicU64>) -> io::Result<Self> {
-        Self::per_job_with(kind, priority, max_live, queue, priority_failures, set_current_thread, spawn_thread)
+        Self::per_job_inner(
+            PerJobConfig { kind, priority, max_live, queue, apply: set_current_thread, spawn: spawn_thread, reserve_fallback: true },
+            priority_failures,
+        )
     }
 
+    #[cfg(test)]
     fn per_job_with(
         kind: LaneKind,
         priority: Priority,
@@ -296,10 +424,29 @@ impl LaneExec {
         apply: ApplyPriority,
         spawn: SpawnThread,
     ) -> io::Result<Self> {
+        Self::per_job_inner(PerJobConfig { kind, priority, max_live, queue, apply, spawn, reserve_fallback: false }, priority_failures)
+    }
+
+    #[cfg(test)]
+    fn per_job_with_fallback(
+        kind: LaneKind,
+        priority: Priority,
+        max_live: usize,
+        queue: usize,
+        priority_failures: &Arc<AtomicU64>,
+        apply: ApplyPriority,
+        spawn: SpawnThread,
+    ) -> io::Result<Self> {
+        Self::per_job_inner(PerJobConfig { kind, priority, max_live, queue, apply, spawn, reserve_fallback: true }, priority_failures)
+    }
+
+    fn per_job_inner(config: PerJobConfig, priority_failures: &Arc<AtomicU64>) -> io::Result<Self> {
+        let PerJobConfig { kind, priority, max_live, queue, apply, spawn, reserve_fallback } = config;
         if max_live == 0 || queue == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("lane {} needs a live-job cap and a queue of at least one", kind.name())));
         }
         let stats = Arc::new(LaneStats::new());
+        let fallback = if reserve_fallback { Some(FallbackWorker::start(kind, priority, apply, priority_failures.clone(), stats.clone())?) } else { None };
         let lane = Arc::new_cyclic(|me: &Weak<PerJobLane>| {
             let owner: Weak<dyn Reclaim> = me.clone();
             PerJobLane {
@@ -308,6 +455,7 @@ impl LaneExec {
                 apply,
                 spawn,
                 failures: priority_failures.clone(),
+                fallback,
                 max_live,
                 stats: stats.clone(),
                 pending: Mutex::new(PerJobPending {
@@ -917,6 +1065,7 @@ struct PerJobLane {
     apply: ApplyPriority,
     spawn: SpawnThread,
     failures: Arc<AtomicU64>,
+    fallback: Option<FallbackWorker>,
     max_live: usize,
     stats: Arc<LaneStats>,
     pending: Mutex<PerJobPending>,
@@ -987,20 +1136,32 @@ impl PerJobLane {
     /// Starts the thread of handoff `start`; it runs that job, then serves the queue until it is empty.
     fn start(self: &Arc<Self>, start: u64) {
         let lane = self.clone();
-        if (self.spawn)(format!("easyhub-{}", self.kind.name()), Box::new(move || lane.serve(start))).is_err() {
-            self.start_failed(start);
+        if let Err(error) = (self.spawn)(format!("easyhub-{}", self.kind.name()), Box::new(move || lane.serve(start))) {
+            self.start_failed(start, &error);
         }
     }
 
-    /// The OS refused the thread of `start`. With no other thread alive or starting, nothing would serve the queue: the
-    /// start's job and everything queued are answered that the lane has no healthy worker. Otherwise only the start's job is
-    /// answered (it was the oldest), and the other threads serve the rest.
-    fn start_failed(&self, start: u64) {
+    /// The OS refused the thread of `start`. When a reserved warm fallback worker is available and
+    /// the refusal is an OS OOM/resource error, the job (and any stranded queued jobs if no other
+    /// worker is live) is dispatched onto the fallback worker instead of failing. Otherwise, with
+    /// no other thread alive or starting, nothing would serve the queue and everything queued is
+    /// answered `Wedged`; with another thread alive, only the start's job is answered `NotStarted`.
+    fn start_failed(&self, start: u64, error: &io::Error) {
         let mut answers = Answers::default();
+        let mut fallback_jobs = Vec::new();
         let mut pending = lock(&self.pending);
         let job = pending.starting.remove(&start);
         self.end_thread(&mut pending);
-        if pending.live == 0 {
+        if is_spawn_resource_error(error) && !pending.closed && self.fallback.is_some() {
+            if let Some(job) = job {
+                fallback_jobs.push(job);
+            }
+            if pending.live == 0 {
+                while let Some(queued) = pending.queue.pop(&mut answers) {
+                    fallback_jobs.push(queued);
+                }
+            }
+        } else if pending.live == 0 {
             if let Some(job) = job {
                 let answer = unless_cancelled(&job, Answer::Wedged);
                 answers.job(job, answer);
@@ -1011,6 +1172,14 @@ impl PerJobLane {
             answers.job(job, answer);
         }
         drop(pending);
+        if let Some(fallback) = &self.fallback {
+            for job in fallback_jobs {
+                if let Err(unrun) = fallback.dispatch(job) {
+                    let answer = unless_cancelled(&unrun, Answer::ShutDown);
+                    answers.job(unrun, answer);
+                }
+            }
+        }
         drop(answers);
         self.stats.freed.notify_waiters();
     }
@@ -1078,6 +1247,9 @@ impl PerJobLane {
         }
         pending.queue.take_all(TicketEnd::ShutDown, Answer::ShutDown, &mut answers);
         drop(pending);
+        if let Some(fallback) = &self.fallback {
+            fallback.close(&mut answers);
+        }
         answers
     }
 }
@@ -1151,6 +1323,7 @@ struct Watch {
     apply: ApplyPriority,
     start: StartWorker,
     failures: Arc<AtomicU64>,
+    fallback: Option<FallbackWorker>,
     next_id: AtomicUsize,
     running: Mutex<HashMap<usize, Running>>,
     stopped: Mutex<bool>,
@@ -1166,6 +1339,9 @@ struct Pending {
     retiring: HashSet<usize>,
     /// Workers counted in `live` that have not yet started and taken the lane's priority.
     starting: usize,
+    /// True after OS thread spawn failed with a resource/OOM error leaving no healthy worker;
+    /// routes jobs to the reserved fallback worker until a healthy worker recovers.
+    spawn_degraded: bool,
     /// The lane was dropped: workers end once the queue is empty.
     closed: bool,
 }
@@ -1207,7 +1383,7 @@ impl Watch {
     /// refused start gives its slot back. `ready` reports the priority result of a lane's first workers.
     fn launch(self: &Arc<Self>, ready: Option<mpsc::Sender<io::Result<()>>>) -> io::Result<()> {
         let id = self.next_id.fetch_add(1, Relaxed);
-        (self.start)(self, id, ready).inspect_err(|_| self.lose_worker())
+        (self.start)(self, id, ready).inspect_err(|error| self.lose_worker(is_spawn_resource_error(error)))
     }
 
     /// A counted worker took the lane's priority. `false` when the lane already has `max_threads` serving workers (the one it
@@ -1215,6 +1391,7 @@ impl Watch {
     fn begin_serving(&self, id: usize) -> bool {
         let mut pending = lock(&self.pending);
         pending.starting -= 1;
+        pending.spawn_degraded = false;
         if self.serving(&pending) <= self.max_threads {
             pending.idle.insert(id, Instant::now());
             return true;
@@ -1223,14 +1400,31 @@ impl Watch {
         false
     }
 
-    /// A counted worker will never serve: if it was the lane's last hope, the lane has no healthy worker now.
-    fn lose_worker(&self) {
+    /// A counted worker will never serve: if it was the lane's last hope, drain queued jobs onto the
+    /// reserved fallback worker (when the refusal was a resource/OOM error) or wedge the lane.
+    fn lose_worker(&self, spawn_resource_error: bool) {
         let mut answers = Answers::default();
+        let mut fallback_jobs = Vec::new();
         let mut pending = lock(&self.pending);
         pending.starting -= 1;
         self.stats.live.fetch_sub(1, Relaxed);
-        self.wedge_if_unhealthy(&mut pending, &mut answers);
+        if spawn_resource_error && !pending.closed && self.healthy() == 0 && self.fallback.is_some() {
+            pending.spawn_degraded = true;
+            while let Some(job) = pending.queue.pop(&mut answers) {
+                fallback_jobs.push(job);
+            }
+        } else {
+            self.wedge_if_unhealthy(&mut pending, &mut answers);
+        }
         drop(pending);
+        if let Some(fallback) = &self.fallback {
+            for job in fallback_jobs {
+                if let Err(unrun) = fallback.dispatch(job) {
+                    let answer = unless_cancelled(&unrun, Answer::ShutDown);
+                    answers.job(unrun, answer);
+                }
+            }
+        }
         drop(answers);
     }
 
@@ -1259,8 +1453,9 @@ impl Watch {
             return false;
         }
         // Lock order: `running`, then `pending` (nothing takes them the other way).
-        let pending = lock(&self.pending);
+        let mut pending = lock(&self.pending);
         self.stats.wedged.fetch_sub(1, Relaxed);
+        pending.spawn_degraded = false;
         let surplus = self.serving(&pending) > self.max_threads;
         if surplus {
             self.stats.live.fetch_sub(1, Relaxed);
@@ -1345,6 +1540,18 @@ impl Watch {
             return Entered::ShutDown;
         }
         if self.healthy() == 0 {
+            if pending.spawn_degraded
+                && let Some(fallback) = &self.fallback
+            {
+                drop(pending);
+                return match fallback.dispatch(job) {
+                    Ok(()) => Entered::Admitted,
+                    Err(job) => {
+                        job.answer(Answer::ShutDown);
+                        Entered::ShutDown
+                    }
+                };
+            }
             drop(pending);
             drop(job);
             return Entered::Wedged;
@@ -1389,6 +1596,9 @@ impl Watch {
         self.available.notify_all();
         *lock(&self.stopped) = true;
         self.wake.notify_all();
+        if let Some(fallback) = &self.fallback {
+            fallback.close(&mut answers);
+        }
         answers
     }
 
@@ -1437,7 +1647,7 @@ fn worker(watch: &Arc<Watch>, id: usize, ready: Option<&mpsc::Sender<io::Result<
                 let _ = ready.send(Err(e));
             }
             // A worker started past boot that cannot take the priority never serves.
-            None => watch.lose_worker(),
+            None => watch.lose_worker(false),
         }
         return;
     }

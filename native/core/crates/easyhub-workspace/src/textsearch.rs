@@ -97,6 +97,8 @@ fn units(text: &str) -> usize {
 }
 
 fn is_whole_word(content: &str, start: usize, end: usize, word: &Regex) -> bool {
+    let start = crate::text::floor_char_boundary(content, start);
+    let end = crate::text::floor_char_boundary(content, end);
     let before = content[..start].chars().next_back();
     let after = content[end..].chars().next();
     let is_word = |c: Option<char>| c.is_some_and(|c| word.is_match(c.encode_utf8(&mut [0; 4])));
@@ -109,7 +111,8 @@ fn line_matches(line: &str, number: usize, pattern: &Pattern, whole_word: bool, 
         if out.len() >= remaining {
             break;
         }
-        let (start, end) = (found.start(), found.end());
+        let start = crate::text::floor_char_boundary(line, found.start());
+        let end = crate::text::floor_char_boundary(line, found.end()).max(start);
         if whole_word && !is_whole_word(line, start, end, word) {
             continue;
         }
@@ -437,5 +440,25 @@ mod tests {
         assert_eq!((found.files.len(), found.match_count, found.limit_hit), (0, 0, false));
         assert!(plan_replace(&easyhub_fsio::Unlaned, &root, &lone, "x", None, &|| false).unwrap().writes.is_empty());
         assert_eq!(search(&easyhub_fsio::Unlaned, &root, &q("\u{fffd}"), &|| false).unwrap().match_count, 1);
+    }
+
+    #[test]
+    fn search_and_preview_preserve_utf8_boundaries_on_korean_cjk_and_emoji() {
+        let dir = tempfile::tempdir().unwrap();
+        // Long line exceeding PREVIEW_UNITS (1000 UTF-16 units) with 3-byte Hangul/CJK and 4-byte emoji (2 UTF-16 units)
+        // straddling the truncation boundary.
+        let long_line = format!("{}🚀검색어🎯{}\n", "한글テスト".repeat(199), "끝".repeat(20));
+        easyhub_fsio::write(&easyhub_fsio::Unlaned, dir.path().join("한글파일.txt"), &long_line).unwrap();
+        let root = crate::pathguard::canonical(&easyhub_fsio::Unlaned, dir.path()).unwrap();
+        let outcome = search(&easyhub_fsio::Unlaned, &root, &q("검색어"), &|| false).unwrap();
+        assert_eq!(outcome.match_count, 1);
+        let hit = &outcome.files[0].matches[0];
+        assert_eq!(hit.match_text, "검색어");
+        assert!(hit.preview.encode_utf16().count() <= PREVIEW_UNITS);
+        assert!(hit.preview.starts_with("한글テスト"));
+
+        // Whole-word check with mid-character byte offsets never panics.
+        let word = word_character();
+        let _ = is_whole_word("한글 검색어 끝", 1, 5, &word);
     }
 }

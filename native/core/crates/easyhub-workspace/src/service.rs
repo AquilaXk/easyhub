@@ -278,6 +278,25 @@ impl crate::release::FolderRelease for LspRelease {
     }
 }
 
+/// Synchronously releases file, HEAD/git, and search watchers rooted under a deleted/archived folder
+/// so project directories are not held open or locked (especially on Windows).
+struct WatcherRelease {
+    service: OnceLock<Weak<WorkspaceService>>,
+}
+
+#[async_trait::async_trait]
+impl crate::release::FolderRelease for WatcherRelease {
+    fn name(&self) -> &str {
+        "workspace watchers"
+    }
+    async fn release_under(&self, root: &Path) -> Result<(), String> {
+        let Some(service) = self.service.get().and_then(Weak::upgrade) else {
+            return Ok(());
+        };
+        service.release_watchers_under(root).map_err(|e| e.message)
+    }
+}
+
 /// `project/codeGraph` runs the agent tools' `code_graph` tool (one instance, one cache): `args`
 /// is the tool's own JSON with `cwd` the project, and the answer is the tool's text.
 #[async_trait::async_trait]
@@ -293,6 +312,7 @@ pub trait RemoteFileReaders: Send + Sync {
 
 struct Owned {
     connection: String,
+    path: PathBuf,
     publisher: Arc<Publisher>,
 }
 
@@ -828,6 +848,46 @@ mod serverdownload_calls {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn release_under_synchronously_releases_fs_git_and_search_watchers() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("archived-proj");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        let service = service(dir.path());
+
+        let ctx = CallContext::connection(ConnectionId(7), easyhub_protocol::Origin::Local, CancellationToken::new());
+        let _ = service
+            .call(CoreRequest {
+                method: Method("fs/watch"),
+                params: json!({ "watchId": "w-arch", "path": project.to_string_lossy(), "recursive": true }),
+                op: None,
+                ctx,
+            })
+            .await
+            .unwrap();
+        service
+            .search
+            .start(
+                "s-arch",
+                SessionConfig {
+                    roots: vec![project.clone()],
+                    limit: Some(10),
+                    include_ignored: false,
+                    include_directories: false,
+                    consumer: None,
+                    scan_cap: None,
+                    beyond_budget: None,
+                },
+            )
+            .unwrap();
+        assert!(service.open_os_watches() >= 1);
+
+        let failures = service.releases.release_under(&project).await;
+        assert!(failures.is_empty(), "release_under failed: {failures:?}");
+        assert_eq!(service.open_os_watches(), 0, "all file, HEAD/git, and search watches released synchronously");
+        assert!(service.watches.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn closing_one_document_clears_lsp_feeds_without_emitting_stopped_status() {
         let feeds = Arc::new(MockScopedFeeds::new(MockLimits::default()));
         let lsp_feeds = LspFeeds::new(feeds.clone());
@@ -1000,7 +1060,9 @@ impl WorkspaceService {
         let search = SearchSessions::new(deps.lanes, deps.feeds.clone(), watcher.clone());
         let lsp_feeds = Arc::new(LspFeeds::new(deps.feeds.clone()));
         let lsp = LspManager::new(deps.processes.clone(), lsp_feeds.clone(), deps.lanes.maintenance);
+        let watcher_release = Arc::new(WatcherRelease { service: OnceLock::new() });
         deps.releases.add(Arc::new(LspRelease { lsp: lsp.clone(), feeds: lsp_feeds.clone() }));
+        deps.releases.add(watcher_release.clone());
         let service = Arc::new(Self {
             me: OnceLock::new(),
             feeds: deps.feeds.clone(),
@@ -1039,6 +1101,7 @@ impl WorkspaceService {
             remote_files: OnceLock::new(),
         });
         let _ = service.me.set(Arc::downgrade(&service));
+        let _ = watcher_release.service.set(Arc::downgrade(&service));
         Ok(service)
     }
 
@@ -1320,6 +1383,32 @@ impl WorkspaceService {
     fn unwatch(&self, id: &str) {
         self.forget_watch(id);
         self.watcher.unwatch(id);
+    }
+
+    /// Synchronously releases all search sessions, `fs/watch` subscriptions, and OS HEAD/file
+    /// watches rooted at or under `root`.
+    pub(crate) fn release_watchers_under(&self, root: &Path) -> WsResult<()> {
+        let resolved = crate::pathguard::resolved(&easyhub_fsio::Unlaned, root);
+        self.search.stop_under(root);
+        if crate::pathguard::comparable(&resolved) != crate::pathguard::comparable(root) {
+            self.search.stop_under(&resolved);
+        }
+        let watch_ids: Vec<String> = self
+            .watches
+            .lock()
+            .expect("watches")
+            .iter()
+            .filter(|(_, w)| crate::pathguard::is_within(root, &w.path) || crate::pathguard::is_within(&resolved, &w.path))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in watch_ids {
+            self.forget_watch(&id);
+        }
+        let released = self.watcher.release_under(root)?;
+        for id in released {
+            self.forget_watch(&id);
+        }
+        Ok(())
     }
 
     /// The watch's routing and feed, without the OS watch.

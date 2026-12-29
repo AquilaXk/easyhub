@@ -32,7 +32,11 @@ pub mod terminal;
 #[cfg(any(unix, test))]
 mod tree;
 #[cfg(unix)]
+mod unix_fd;
+#[cfg(unix)]
 pub mod warden;
+#[cfg(any(windows, test))]
+mod win_resolve;
 #[cfg(windows)]
 mod winspawn;
 

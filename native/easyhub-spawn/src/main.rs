@@ -37,6 +37,8 @@ use process::*;
 mod output;
 use output::*;
 #[cfg(windows)]
+mod win_resolve;
+#[cfg(windows)]
 mod winspawn;
 
 #[cfg(windows)]
@@ -158,6 +160,7 @@ fn start_child(req: &SpawnRequest, capture_files: Option<(File, File)>, control:
         winspawn::Join::BeforeRun,
         &winspawn::Spawn {
             program: &req.program,
+            args: Some(&req.args),
             command_line: &command_line,
             cwd,
             env: env.as_deref(),

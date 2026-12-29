@@ -185,19 +185,34 @@ fn pid_alive(pid: u32) -> bool {
 fn pid_alive(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
     use windows_sys::Win32::System::Threading::OpenProcess;
-    // SAFETY: plain query of a process id; the handle is closed at once.
+    use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
+    use windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    // SAFETY: plain query of a process id; the handle is closed before returning.
     unsafe {
-        let handle = OpenProcess(0x1000, 0, pid);
-        if handle.is_null() {
-            return io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if !handle.is_null() {
+            // Confirm process termination via handle wait completion (WAIT_OBJECT_0), not solely
+            // exit code 259 (STILL_ACTIVE), which a process can legitimately exit with.
+            let wait = WaitForSingleObject(handle, 0);
+            CloseHandle(handle);
+            return wait != WAIT_OBJECT_0;
         }
-        // A process that has exited can stay openable for a while (crash handling, a held
-        // handle): only a still-active one owns its record.
-        let mut code = 0u32;
-        let queried = windows_sys::Win32::System::Threading::GetExitCodeProcess(handle, &mut code);
-        CloseHandle(handle);
-        queried == 0 || code == 259
+        let err = io::Error::last_os_error().raw_os_error();
+        if err == Some(ERROR_ACCESS_DENIED as i32) {
+            // Fall back to query-only when SYNCHRONIZE right is restricted.
+            let query_handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if query_handle.is_null() {
+                return io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
+            }
+            let mut code = 0u32;
+            let queried = windows_sys::Win32::System::Threading::GetExitCodeProcess(query_handle, &mut code);
+            CloseHandle(query_handle);
+            return queried == 0 || code == 259;
+        }
+        false
     }
 }
 

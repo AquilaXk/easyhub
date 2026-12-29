@@ -173,7 +173,12 @@ fn read_jsonc_file<P: ReadProof>(lane: &P, path: &Path) -> WsResult<Option<Map<S
 
 fn workspace_name(path: &Path) -> String {
     let base = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let stem = if base.to_lowercase().ends_with(".code-workspace") { base[..base.len() - ".code-workspace".len()].to_owned() } else { base };
+    const SUFFIX: &str = ".code-workspace";
+    let stem = base
+        .len()
+        .checked_sub(SUFFIX.len())
+        .filter(|&cut| base.is_char_boundary(cut) && base[cut..].eq_ignore_ascii_case(SUFFIX))
+        .map_or_else(|| base.clone(), |cut| base[..cut].to_owned());
     if stem.is_empty() { "Workspace".into() } else { stem }
 }
 
@@ -297,16 +302,39 @@ fn serialize_folders(base: &Path, folders: &[(PathBuf, Option<String>)]) -> Vec<
         .collect()
 }
 
+fn sync_tolerated(error: &std::io::Error) -> bool {
+    matches!(error.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput)
+}
+
+fn map_atomic_save_error(error: std::io::Error, file: &Path) -> WsError {
+    if easyhub_rt::node_log::is_disk_full_error(&error) {
+        return crate::nodeerr::io_error(&error, "write", file);
+    }
+    error.into()
+}
+
 fn replace_file_atomically<P: WriteProof>(lane: &P, file: &Path, text: String) -> WsResult<()> {
     if let Some(parent) = file.parent() {
-        easyhub_fsio::create_dir_all(lane, parent)?;
+        easyhub_fsio::create_dir_all(lane, parent).map_err(|e| map_atomic_save_error(e, file))?;
     }
-    let temp = file.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-    easyhub_fsio::write(lane, &temp, text)?;
-    easyhub_fsio::rename(lane, &temp, file).inspect_err(|_| {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let temp = file.with_file_name(format!("{name}.tmp-{}", uuid::Uuid::new_v4()));
+    let outcome = (|| -> std::io::Result<()> {
+        let mut out = easyhub_fsio::File::create(lane, &temp)?;
+        std::io::Write::write_all(&mut out, text.as_bytes())?;
+        if let Err(err) = out.sync_all(lane)
+            && !sync_tolerated(&err)
+        {
+            return Err(err);
+        }
+        drop(out);
+        easyhub_fsio::rename(lane, &temp, file)?;
+        Ok(())
+    })();
+    if outcome.is_err() {
         let _ = easyhub_fsio::remove_file(lane, &temp);
-    })?;
-    Ok(())
+    }
+    outcome.map_err(|e| map_atomic_save_error(e, file))
 }
 
 // ---- scoped editor settings -------------------------------------------------------------------
@@ -753,6 +781,46 @@ mod tests {
         assert_eq!(backups.read(&easyhub_fsio::Unlaned, &source("n0.txt")).unwrap(), Value::Null, "the oldest is gone");
         assert_eq!(backups.read(&easyhub_fsio::Unlaned, &source("n104.txt")).unwrap()["content"], "c");
     }
+
+    #[test]
+    fn workspace_name_and_backup_prune_handle_multibyte_unicode_safely() {
+        // Turkish capital I with dot expands in byte length under `to_lowercase()`.
+        assert_eq!(workspace_name(Path::new("/tmp/İ프로젝트.CODE-WORKSPACE")), "İ프로젝트");
+        assert_eq!(workspace_name(Path::new("/tmp/한글작업.code-workspace")), "한글작업");
+        assert_eq!(workspace_name(Path::new("/tmp/.code-workspace")), "Workspace");
+
+        // A 69-byte Korean/CJK `.json` file in editor-backups must not panic during prune.
+        let dir = tempfile::tempdir().unwrap();
+        let backups = Backups::new(dir.path());
+        let backup_dir = dir.path().join("editor-backups");
+        std::fs::create_dir_all(&backup_dir).unwrap();
+        let korean_69 = format!("{}a.json", "가".repeat(21));
+        assert_eq!(korean_69.len(), 69);
+        let foreign = backup_dir.join(&korean_69);
+        std::fs::write(&foreign, "{}").unwrap();
+        let source = dir.path().join("p/doc.txt").to_string_lossy().into_owned();
+        backups.write(&easyhub_fsio::Unlaned, &source, "내용", "").unwrap();
+        assert!(foreign.exists(), "non-hash Korean filename is ignored without panicking");
+    }
+
+    #[test]
+    fn replace_file_atomically_cleans_up_temp_and_preserves_target_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // Existing directory at target forces rename failure: temp file must be removed and target left untouched.
+        let blocked = dir.path().join("occupied.code-workspace");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let err = replace_file_atomically(&easyhub_fsio::Unlaned, &blocked, "new".into()).expect_err("rename over directory fails");
+        assert!(!err.message.is_empty());
+        assert!(blocked.is_dir(), "existing target remains intact");
+        let temps: Vec<_> =
+            std::fs::read_dir(dir.path()).unwrap().filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().contains(".tmp-")).collect();
+        assert!(temps.is_empty(), "temp file must be removed on failure: {temps:?}");
+
+        // Disk-full IO error surfaces clear coded ENOSPC message.
+        let mapped = map_atomic_save_error(std::io::Error::from(std::io::ErrorKind::StorageFull), &dir.path().join("doc.json"));
+        assert_eq!(mapped.reason, crate::error::Reason::Coded("ENOSPC"));
+        assert!(mapped.message.contains("no space left on device"), "{}", mapped.message);
+    }
 }
 
 /// The backup clock. A debug build (never a release one) reads `EASYHUB_FIXED_NOW_MS` as a pinned instant, so a replay can give the
@@ -824,7 +892,7 @@ impl Backups {
             .filter_map(Result::ok)
             .filter(|e| {
                 let n = e.file_name().to_string_lossy().into_owned();
-                n.len() == 69 && n.ends_with(".json") && n[..64].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                n.strip_suffix(".json").is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
             })
             .filter_map(|e| Some((e.path(), e.metadata(lane).ok()?.modified().ok()?)))
             .collect();
@@ -847,17 +915,22 @@ impl Backups {
         easyhub_fsio::create_dir_all(lane, &self.dir)?;
         self.prune(lane);
         let temp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
-        let outcome = (|| -> WsResult<()> {
+        let outcome = (|| -> std::io::Result<()> {
             let mut out = easyhub_fsio::File::create(lane, &temp)?;
             std::io::Write::write_all(&mut out, backup.to_string().as_bytes())?;
-            out.sync_all(lane)?;
+            if let Err(err) = out.sync_all(lane)
+                && !sync_tolerated(&err)
+            {
+                return Err(err);
+            }
+            drop(out);
             easyhub_fsio::rename(lane, &temp, &path)?;
             Ok(())
         })();
         if outcome.is_err() {
             let _ = easyhub_fsio::remove_file(lane, &temp);
         }
-        outcome.map(|()| backup)
+        outcome.map(|()| backup).map_err(|e| map_atomic_save_error(e, &path))
     }
 
     pub fn delete<P: WriteProof>(&self, lane: &P, source: &str) -> WsResult<()> {

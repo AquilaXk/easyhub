@@ -284,6 +284,8 @@ struct OsPath {
     recursive_refs: usize,
     direct_refs: usize,
     coverage: Option<Arc<()>>,
+    /// Tracks all changes including gitignored build churn, for `include_ignored: true` searches.
+    all_coverage: Option<Arc<()>>,
 }
 
 /// What a test's backend was asked.
@@ -353,6 +355,8 @@ struct State {
     watcher: Option<Backend>,
     subs: HashMap<String, Sub>,
     os: HashMap<PathBuf, OsPath>,
+    /// Cached per-watch-root gitignore + `.git/index` filters (`None` means no ignore rules present).
+    ignore_filters: HashMap<PathBuf, Option<crate::gitignore_filter::IgnoreFilter>>,
     registry: crate::watch::WatchRegistry,
     /// Told when a hold's end opens a watch's handles again.
     sink: Arc<dyn ChangeSink>,
@@ -429,27 +433,17 @@ pub struct FolderWatcher {
 /// The git dir and common dir of the repository a folder belongs to, found as
 /// git finds it: the nearest `.git` at or above the folder, so a folder below
 /// its repository's root follows that root's metadata. `.git` itself, or the
-/// targets a linked worktree's `.git` file names.
+/// targets a linked worktree's `.git` file names, plus discovered Git submodule git-dirs.
 #[allow(clippy::disallowed_methods, reason = "a stat per ancestor and two tiny reads, called only inside the lane job that registers a watch")]
 pub fn git_dirs_of(dir: &Path) -> Vec<PathBuf> {
     let Some(checkout) = dir.ancestors().find(|folder| folder.join(".git").exists()) else {
         return Vec::new();
     };
-    let dot_git = checkout.join(".git");
-    let mut dirs = Vec::new();
-    if dot_git.is_dir() {
-        dirs.push(dot_git);
-    } else if let Ok(text) = std::fs::read_to_string(&dot_git)
-        && let Some(target) = text.trim().strip_prefix("gitdir:")
-    {
-        let git_dir = checkout.join(target.trim());
-        if let Ok(common) = std::fs::read_to_string(git_dir.join("commondir")) {
-            dirs.push(crate::pathguard::lexical(&git_dir.join(common.trim())));
-        }
-        dirs.push(crate::pathguard::lexical(&git_dir));
-    }
+    let mut dirs = crate::gitignore_filter::resolve_dot_git(checkout);
+    dirs.extend(crate::gitignore_filter::discover_submodule_git_dirs(checkout));
     dirs.retain(|d| d.is_dir());
-    dirs.dedup();
+    let mut seen = std::collections::HashSet::new();
+    dirs.retain(|d| seen.insert(comparable(d)));
     dirs
 }
 
@@ -539,6 +533,7 @@ impl State {
                 for entry in os.values_mut().filter(|entry| entry.given.as_ref().is_some_and(|(held, _)| held == given)) {
                     entry.given = opened.is_ok().then(|| (given.to_path_buf(), true));
                     entry.coverage = entry.coverage.take().filter(|_| opened.is_ok()).map(|_| Arc::new(()));
+                    entry.all_coverage = entry.all_coverage.take().filter(|_| opened.is_ok()).map(|_| Arc::new(()));
                 }
                 opened.map(|()| true)
             }
@@ -549,10 +544,12 @@ impl State {
         let key = comparable(path);
         let Some(entry) = self.os.get_mut(&key) else { return Ok(()) };
         entry.coverage = None;
+        entry.all_coverage = None;
         let recursive = entry.recursive_refs > 0;
         let path = entry.path.clone();
         if self.watcher.is_none() {
             entry.coverage = Some(Arc::new(()));
+            entry.all_coverage = Some(Arc::new(()));
             return Ok(());
         }
         if let Some(was) = entry.give_up() {
@@ -571,6 +568,7 @@ impl State {
             entry.real = if dotted { given.clone() } else { crate::pathguard::resolved(&Unlaned, &path) };
             entry.given = Some((given, open));
             entry.coverage = Some(Arc::new(()));
+            entry.all_coverage = Some(Arc::new(()));
         }
         Ok(())
     }
@@ -586,6 +584,7 @@ impl State {
         for key in under {
             let Some(entry) = self.os.get_mut(&key) else { continue };
             entry.coverage = None;
+            entry.all_coverage = None;
             if let Some(was) = entry.give_up() {
                 self.close(&was);
             }
@@ -661,6 +660,7 @@ impl State {
         let empty = entry.recursive_refs + entry.direct_refs == 0;
         let still_recursive = entry.recursive_refs > 0;
         if empty {
+            self.ignore_filters.remove(&key);
             if let Some(was) = self.os.remove(&key).and_then(|mut entry| entry.give_up()) {
                 self.close(&was);
             }
@@ -763,6 +763,7 @@ impl FolderWatcher {
             watcher: Some(watcher),
             subs: HashMap::new(),
             os: HashMap::new(),
+            ignore_filters: HashMap::new(),
             registry: crate::watch::WatchRegistry::default(),
             sink: sink.clone(),
             canary_watch_path,
@@ -825,9 +826,41 @@ impl FolderWatcher {
         }
     }
 
+    /// Synchronously unwatches every subscription (file, HEAD/git, and search index) under `root`
+    /// and settles the OS watcher backend so project directories are not held open/locked.
+    pub fn release_under(&self, root: &Path) -> WsResult<Vec<String>> {
+        let resolved_root = crate::pathguard::resolved(&Unlaned, root);
+        let matches_root = |candidate: &Path| is_within(root, candidate) || is_within(&resolved_root, candidate);
+        let mut state = self.lock();
+        let doomed: Vec<String> =
+            state.subs.iter().filter(|(_, sub)| matches_root(&sub.path) || sub.git_dirs.iter().any(|g| matches_root(g))).map(|(id, _)| id.clone()).collect();
+        for id in &doomed {
+            if let Some(sub) = state.subs.remove(id) {
+                state.registry.remove(&sub.path, sub.recursive);
+                state.remove_os(&sub.path, sub.recursive);
+                for git in sub.git_dirs.iter().filter(|g| !is_within(&sub.path, g)) {
+                    state.remove_os(git, true);
+                }
+            }
+        }
+        state.close_under(Some(root))?;
+        if comparable(&resolved_root) != comparable(root) {
+            state.close_under(Some(&resolved_root))?;
+        }
+        Ok(doomed)
+    }
+
     /// The current root revision under uninterrupted recursive coverage, shared
     /// by all subscribers. `None` means the registration cannot validate a cache.
+    #[cfg(test)]
     pub(crate) fn coverage(&self, id: &str) -> Option<Arc<()>> {
+        self.coverage_for(id, false)
+    }
+
+    /// Coverage token for search index freshness: when `include_ignored` is `false`, untracked
+    /// gitignored build/dependency churn does not drop the file index; when `true`, all changes
+    /// invalidate it.
+    pub(crate) fn coverage_for(&self, id: &str, include_ignored: bool) -> Option<Arc<()>> {
         if self.health() == WatcherHealth::DegradedPolling {
             return None;
         }
@@ -836,7 +869,8 @@ impl FolderWatcher {
             return None;
         }
         let sub = state.subs.get(id).filter(|sub| sub.recursive)?;
-        state.os.get(&comparable(&sub.path))?.coverage.clone()
+        let entry = state.os.get(&comparable(&sub.path))?;
+        if include_ignored { entry.all_coverage.clone() } else { entry.coverage.clone() }
     }
 
     /// A cache can borrow an existing recursive watch, but not a direct watch
@@ -899,53 +933,102 @@ impl Drop for FolderWatcher {
 
 type Pending = HashMap<(String, ChangeKind), BTreeSet<String>>;
 
+struct RouteMatch {
+    id: String,
+    sub_path: PathBuf,
+    recursive: bool,
+    git_dirs: Vec<PathBuf>,
+    path: PathBuf,
+    in_git: Option<PathBuf>,
+}
+
 fn route(state: &mut State, event: &notify::Event, pending: &mut Pending) {
     let base_kind = classify(&event.kind);
     if matches!(event.kind, EventKind::Access(_)) {
         return;
     }
     let mut changed_roots = BTreeSet::new();
+    let mut ignored_churn_roots = BTreeSet::new();
     for reported in &event.paths {
         // Matched by resolved root, whatever spelling the backend named the file in; each watch takes it in its own spelling: two
         // watches may name one folder through different links.
         let forms = state.forms(reported);
-        for (id, sub) in &state.subs {
-            let in_folder = state.spelled(&sub.path, &forms);
-            let in_git = in_folder
-                .as_ref()
-                .and_then(|path| sub.git_dirs.iter().find(|g| is_within(g, path)).map(|g| (g, path.clone())))
-                .or_else(|| sub.git_dirs.iter().find_map(|g| state.spelled(g, &forms).map(|path| (g, path))));
-            let path = match (&in_git, in_folder) {
-                (Some((_, path)), _) => path.clone(),
-                (None, Some(path)) => path,
-                (None, None) => continue,
-            };
-            // Cache coverage observes every change, including git events the
-            // public feed deliberately filters out.
-            if sub.recursive {
-                changed_roots.insert(comparable(&sub.path));
+        if forms.iter().any(|p| crate::gitignore_filter::invalidates_ignore_cache(p)) {
+            let affected_roots: Vec<PathBuf> = state
+                .subs
+                .values()
+                .filter(|sub| state.spelled(&sub.path, &forms).is_some() || sub.git_dirs.iter().any(|g| state.spelled(g, &forms).is_some()))
+                .map(|sub| comparable(&sub.path))
+                .collect();
+            for root_key in affected_roots {
+                state.ignore_filters.remove(&root_key);
             }
-            let kind = if let Some((git, _)) = in_git {
-                let relative = path.strip_prefix(git).unwrap_or(Path::new(""));
+        }
+        // Snapshot matching subscriptions to allow mutating `state.ignore_filters` cleanly.
+        let matches: Vec<RouteMatch> = state
+            .subs
+            .iter()
+            .filter_map(|(id, sub)| {
+                let in_folder = state.spelled(&sub.path, &forms);
+                let in_git = in_folder
+                    .as_ref()
+                    .and_then(|path| sub.git_dirs.iter().find(|g| is_within(g, path)).map(|g| (g.clone(), path.clone())))
+                    .or_else(|| sub.git_dirs.iter().find_map(|g| state.spelled(g, &forms).map(|path| (g.clone(), path))));
+                let (path, in_git) = match (in_git, in_folder) {
+                    (Some((git, path)), _) => (path, Some(git)),
+                    (None, Some(path)) => (path, None),
+                    (None, None) => return None,
+                };
+                Some(RouteMatch { id: id.clone(), sub_path: sub.path.clone(), recursive: sub.recursive, git_dirs: sub.git_dirs.clone(), path, in_git })
+            })
+            .collect();
+        for RouteMatch { id, sub_path, recursive, git_dirs, path, in_git } in matches {
+            let root_key = comparable(&sub_path);
+            let kind = if let Some(git) = in_git {
+                if recursive {
+                    changed_roots.insert(root_key);
+                }
+                let relative = path.strip_prefix(&git).unwrap_or(Path::new(""));
                 if !git_event_delivered(relative) {
                     continue;
                 }
                 ChangeKind::Git
-            } else if sub.recursive || path.parent().is_some_and(|p| comparable(p) == comparable(&sub.path)) || comparable(&path) == comparable(&sub.path) {
+            } else if recursive {
+                let filter = state.ignore_filters.entry(root_key.clone()).or_insert_with(|| crate::gitignore_filter::IgnoreFilter::load(&sub_path, &git_dirs));
+                if filter.as_ref().is_some_and(|f| f.should_suppress(&path)) {
+                    // Untracked gitignored build/dependency churn: keep default search index intact
+                    // and avoid emitting watcher events that would trigger git-status rescans.
+                    ignored_churn_roots.insert(root_key);
+                    continue;
+                }
+                changed_roots.insert(root_key);
+                base_kind
+            } else if path.parent().is_some_and(|p| comparable(p) == root_key) || comparable(&path) == root_key {
                 base_kind
             } else {
                 continue;
             };
-            pending.entry((id.clone(), kind)).or_default().insert(path.to_string_lossy().into_owned());
+            pending.entry((id, kind)).or_default().insert(path.to_string_lossy().into_owned());
         }
     }
     // Search freshness follows the OS root, not the subscriber that owned a
     // queued batch. The subscriber can disappear before that batch is pushed.
-    for root in changed_roots {
-        if let Some(path) = state.os.get_mut(&root)
-            && path.coverage.is_some()
+    for root in &changed_roots {
+        if let Some(path) = state.os.get_mut(root) {
+            if path.coverage.is_some() {
+                path.coverage = Some(Arc::new(()));
+            }
+            if path.all_coverage.is_some() {
+                path.all_coverage = Some(Arc::new(()));
+            }
+        }
+    }
+    for root in ignored_churn_roots {
+        if !changed_roots.contains(&root)
+            && let Some(path) = state.os.get_mut(&root)
+            && path.all_coverage.is_some()
         {
-            path.coverage = Some(Arc::new(()));
+            path.all_coverage = Some(Arc::new(()));
         }
     }
 }
@@ -973,6 +1056,7 @@ impl Batcher {
             for (root, path) in &mut state.os {
                 if affected.iter().any(|affected| is_within(affected, root) || is_within(affected, &path.real)) {
                     path.coverage = None;
+                    path.all_coverage = None;
                 }
             }
         }
@@ -1001,6 +1085,7 @@ impl Batcher {
     fn lost(&mut self, state: &mut State, now: Instant) {
         for path in state.os.values_mut() {
             path.coverage = None;
+            path.all_coverage = None;
         }
         self.overflow(state, now);
     }
@@ -2257,5 +2342,101 @@ mod tests {
         let after = poll.poll_subs(&subs);
         assert_eq!(after.len(), 1);
         assert!(after[0].modified.iter().any(|p| p.ends_with("a.txt")));
+    }
+
+    #[test]
+    fn release_under_synchronously_releases_project_and_git_watches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::pathguard::canonical(&Unlaned, dir.path()).unwrap();
+        let project = root.join("proj");
+        let git_common = root.join("external-git");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&git_common).unwrap();
+        std::fs::write(project.join(".git"), format!("gitdir: {}\n", git_common.display())).unwrap();
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let watcher = FolderWatcher::without_backend(Arc::new(Collect(Mutex::new(tx))));
+        watcher.watch("fs:proj", &project, true).unwrap();
+        watcher.watch("idx:s1:0", &project, true).unwrap();
+        assert_eq!(watcher.open_watches(), 2, "project root + external git dir watched");
+
+        let removed = watcher.release_under(&project).unwrap();
+        assert_eq!(removed.len(), 2);
+        assert_eq!(watcher.open_watches(), 0, "all OS watches under released project closed synchronously");
+    }
+
+    #[test]
+    fn gitignored_churn_suppressed_while_tracked_ignored_attributes_and_submodules_deliver() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::pathguard::canonical(&Unlaned, dir.path()).unwrap();
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        std::fs::create_dir_all(root.join(".git/modules/sub")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(root.join("dist")).unwrap();
+        std::fs::create_dir_all(root.join("libs/sub")).unwrap();
+        std::fs::write(root.join(".gitignore"), "node_modules/\ndist/\n").unwrap();
+        std::fs::write(root.join(".gitmodules"), "[submodule \"sub\"]\n\tpath = libs/sub\n\turl = ../sub.git\n").unwrap();
+        std::fs::write(root.join("libs/sub/.git"), "gitdir: ../../.git/modules/sub\n").unwrap();
+
+        // Build minimal Git index v2 tracking `dist/tracked.js`.
+        let mut idx = Vec::new();
+        idx.extend_from_slice(b"DIRC");
+        idx.extend_from_slice(&2u32.to_be_bytes());
+        idx.extend_from_slice(&1u32.to_be_bytes());
+        let start = idx.len();
+        idx.extend_from_slice(&[0u8; 60]);
+        let path = b"dist/tracked.js";
+        idx.extend_from_slice(&(path.len() as u16).to_be_bytes());
+        idx.extend_from_slice(path);
+        let padded = ((idx.len() - start) + 8) & !7;
+        idx.resize(start + padded, 0);
+        std::fs::write(root.join(".git/index"), &idx).unwrap();
+        std::fs::write(root.join("node_modules/pkg/a.js"), "1").unwrap();
+        std::fs::write(root.join("dist/tracked.js"), "1").unwrap();
+        std::fs::write(root.join(".git/info/attributes"), "*.bin binary\n").unwrap();
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let watcher = FolderWatcher::without_backend(Arc::new(Collect(Mutex::new(tx))));
+        watcher.watch("w", &root, true).unwrap();
+
+        // Submodule git dir discovered alongside main .git dir.
+        let dirs = git_dirs_of(&root);
+        assert!(dirs.iter().any(|d| d.ends_with(".git/modules/sub")), "submodule gitdir discovered: {dirs:?}");
+
+        let cov_before = watcher.coverage_for("w", false).unwrap();
+        let all_before = watcher.coverage_for("w", true).unwrap();
+
+        // 1. Untracked gitignored build churn must NOT emit events and must NOT drop default coverage.
+        let mut pending = Pending::new();
+        let churn = notify::Event::new(EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Content))).add_path(root.join("node_modules/pkg/a.js"));
+        {
+            let mut state = watcher.lock();
+            route(&mut state, &churn, &mut pending);
+        }
+        assert!(pending.is_empty(), "gitignored build churn must not emit watcher events");
+        assert!(Arc::ptr_eq(&cov_before, &watcher.coverage_for("w", false).unwrap()), "default search index coverage preserved across gitignored churn");
+        assert!(!Arc::ptr_eq(&all_before, &watcher.coverage_for("w", true).unwrap()), "include_ignored coverage still advances");
+
+        // 2. Tracked-but-ignored file MUST deliver event and advance coverage.
+        let tracked = notify::Event::new(EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Content))).add_path(root.join("dist/tracked.js"));
+        {
+            let mut state = watcher.lock();
+            route(&mut state, &tracked, &mut pending);
+        }
+        assert!(pending.contains_key(&("w".to_owned(), ChangeKind::Modified)), "tracked-but-ignored file must deliver");
+        assert!(!Arc::ptr_eq(&cov_before, &watcher.coverage_for("w", false).unwrap()));
+
+        // 3. `.git/info/attributes` and submodule git-dir HEAD events MUST deliver as ChangeKind::Git.
+        pending.clear();
+        let attrs = notify::Event::new(EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Content)))
+            .add_path(root.join(".git/info/attributes"))
+            .add_path(root.join(".git/modules/sub/HEAD"));
+        {
+            let mut state = watcher.lock();
+            route(&mut state, &attrs, &mut pending);
+        }
+        let git_paths = pending.get(&("w".to_owned(), ChangeKind::Git)).expect("git events delivered");
+        assert!(git_paths.iter().any(|p| p.ends_with("info/attributes")));
+        assert!(git_paths.iter().any(|p| p.ends_with("modules/sub/HEAD")));
     }
 }

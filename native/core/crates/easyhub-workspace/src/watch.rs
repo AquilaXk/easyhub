@@ -77,5 +77,7 @@ mod tests {
     fn objects_skipped() {
         assert!(!git_event_delivered(Path::new("objects/ab/cd")));
         assert!(git_event_delivered(Path::new("refs/heads/x")));
+        assert!(git_event_delivered(Path::new("info/attributes")));
+        assert!(git_event_delivered(Path::new("HEAD")));
     }
 }

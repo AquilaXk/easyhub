@@ -331,8 +331,64 @@ fn mounts() -> Option<Vec<(PathBuf, String)>> {
     )
 }
 
+/// Normalizes macOS APFS System (`/`) and Data (`/System/Volumes/Data`) mount entries sharing the
+/// same APFS container so both resolve to the same canonical container identity.
+#[cfg(any(target_os = "macos", test))]
+fn normalize_apfs_mounts(mut mounts: Vec<(PathBuf, String)>) -> Vec<(PathBuf, String)> {
+    let root_container =
+        mounts.iter().find(|(point, _)| point == Path::new("/")).and_then(|(_, dev)| super::volume::apfs_container_device(dev).map(str::to_owned));
+    let data_container = mounts
+        .iter()
+        .find(|(point, _)| point == Path::new("/System/Volumes/Data"))
+        .and_then(|(_, dev)| super::volume::apfs_container_device(dev).map(str::to_owned));
+    if let (Some(root_c), Some(data_c)) = (root_container, data_container)
+        && root_c == data_c
+    {
+        for (point, dev) in &mut mounts {
+            if (point == Path::new("/") || point == Path::new("/System/Volumes/Data")) && super::volume::apfs_container_device(dev) == Some(root_c.as_str()) {
+                *dev = root_c.clone();
+            }
+        }
+    }
+    mounts
+}
+
 #[cfg(target_os = "macos")]
 fn mounts() -> Option<Vec<(PathBuf, String)>> {
+    // SAFETY: with a null buffer the call only counts the mounts.
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    if count <= 0 {
+        return None;
+    }
+    let room = count as usize + 8;
+    // SAFETY: statfs is plain data; a zeroed one is valid.
+    let mut mounts: Vec<libc::statfs> = (0..room).map(|_| unsafe { std::mem::zeroed() }).collect();
+    let bytes = (room * std::mem::size_of::<libc::statfs>()) as libc::c_int;
+    // SAFETY: `mounts` has room for `bytes` bytes of entries.
+    let got = unsafe { libc::getfsstat(mounts.as_mut_ptr(), bytes, libc::MNT_NOWAIT) };
+    if got <= 0 {
+        return None;
+    }
+    mounts.truncate(got as usize);
+    Some(normalize_apfs_mounts(
+        mounts
+            .iter()
+            .map(|mount| {
+                // SAFETY: the kernel writes NUL-terminated names into these arrays.
+                unsafe {
+                    (
+                        PathBuf::from(std::ffi::CStr::from_ptr(mount.f_mntonname.as_ptr()).to_string_lossy().into_owned()),
+                        std::ffi::CStr::from_ptr(mount.f_mntfromname.as_ptr()).to_string_lossy().into_owned(),
+                    )
+                }
+            })
+            .collect(),
+    ))
+}
+
+/// Raw `statfs` capacity and available-space entries for all currently mounted macOS filesystems.
+#[cfg(target_os = "macos")]
+pub(super) fn raw_volume_spaces() -> Option<Vec<super::volume::VolumeSpace>> {
     // SAFETY: with a null buffer the call only counts the mounts.
     let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
     if count <= 0 {
@@ -353,11 +409,18 @@ fn mounts() -> Option<Vec<(PathBuf, String)>> {
             .iter()
             .map(|mount| {
                 // SAFETY: the kernel writes NUL-terminated names into these arrays.
-                unsafe {
+                let (mount_point, device) = unsafe {
                     (
                         PathBuf::from(std::ffi::CStr::from_ptr(mount.f_mntonname.as_ptr()).to_string_lossy().into_owned()),
                         std::ffi::CStr::from_ptr(mount.f_mntfromname.as_ptr()).to_string_lossy().into_owned(),
                     )
+                };
+                let block_size = u64::from(mount.f_bsize);
+                super::volume::VolumeSpace {
+                    mount_point,
+                    device,
+                    total_bytes: mount.f_blocks.saturating_mul(block_size),
+                    available_bytes: mount.f_bavail.saturating_mul(block_size),
                 }
             })
             .collect(),
@@ -492,6 +555,19 @@ mod tests {
         if cfg!(any(target_os = "linux", target_os = "macos")) {
             assert!(!volume.is_empty(), "the mount table names {}'s volume", dir.0.display());
         }
+    }
+
+    #[test]
+    fn normalize_apfs_mounts_unifies_macos_system_and_data_volumes() {
+        let normalized = normalize_apfs_mounts(vec![
+            (PathBuf::from("/"), "/dev/disk3s1s1".into()),
+            (PathBuf::from("/System/Volumes/Data"), "/dev/disk3s5".into()),
+            (PathBuf::from("/Volumes/Other"), "/dev/disk5s1".into()),
+        ]);
+        let table = MountTable { mounts: normalized };
+        assert_eq!(table.volume_of(Path::new("/usr/bin")), "/dev/disk3");
+        assert_eq!(table.volume_of(Path::new("/System/Volumes/Data/Users/me")), "/dev/disk3");
+        assert_eq!(table.volume_of(Path::new("/Volumes/Other/file")), "/dev/disk5s1");
     }
 
     impl Scratch {

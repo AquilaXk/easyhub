@@ -19,6 +19,7 @@ const NAMES: &[(&str, &str)] = &[
     ("EXDEV", "cross-device link not permitted"),
     ("EINVAL", "invalid argument"),
     ("ENOSPC", "no space left on device"),
+    ("EDQUOT", "disk quota exceeded"),
     ("EMFILE", "too many open files"),
     ("ENAMETOOLONG", "name too long"),
     ("EROFS", "read-only file system"),
@@ -66,6 +67,7 @@ fn name_of(raw: Option<i32>, kind: io::ErrorKind) -> &'static str {
             c if c == libc::EXDEV => "EXDEV",
             c if c == libc::EINVAL => "EINVAL",
             c if c == libc::ENOSPC => "ENOSPC",
+            c if c == libc::EDQUOT => "EDQUOT",
             c if c == libc::EMFILE => "EMFILE",
             c if c == libc::ENAMETOOLONG => "ENAMETOOLONG",
             c if c == libc::EROFS => "EROFS",
@@ -81,6 +83,7 @@ fn name_of(raw: Option<i32>, kind: io::ErrorKind) -> &'static str {
         io::ErrorKind::NotFound => "ENOENT",
         io::ErrorKind::AlreadyExists => "EEXIST",
         io::ErrorKind::PermissionDenied => "EACCES",
+        io::ErrorKind::StorageFull => "ENOSPC",
         _ => "UNKNOWN",
     }
 }
@@ -121,6 +124,30 @@ pub trait AtPath<T> {
 impl<T> AtPath<T> for io::Result<T> {
     fn at(self, syscall: &str, path: &Path) -> Result<T, WsError> {
         self.map_err(|error| io_error(&error, syscall, path))
+    }
+}
+
+#[cfg(test)]
+mod disk_full_tests {
+    use super::*;
+
+    #[test]
+    fn storage_full_and_quota_errors_map_to_clear_codes() {
+        let path = Path::new("/tmp/doc.txt");
+        let full = io::Error::from(io::ErrorKind::StorageFull);
+        let mapped = io_error(&full, "write", path);
+        assert_eq!(mapped.reason, crate::error::Reason::Coded("ENOSPC"));
+        assert!(mapped.message.contains("no space left on device"), "{}", mapped.message);
+
+        #[cfg(unix)]
+        {
+            let enospc = io::Error::from_raw_os_error(libc::ENOSPC);
+            assert_eq!(code_of(&enospc), "ENOSPC");
+            let edquot = io::Error::from_raw_os_error(libc::EDQUOT);
+            let mapped_quota = io_error(&edquot, "write", path);
+            assert_eq!(mapped_quota.reason, crate::error::Reason::Coded("EDQUOT"));
+            assert!(mapped_quota.message.contains("disk quota exceeded"), "{}", mapped_quota.message);
+        }
     }
 }
 

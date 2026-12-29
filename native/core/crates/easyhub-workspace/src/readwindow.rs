@@ -60,6 +60,7 @@ impl Drop for FirstWindow<'_> {
 
 /// The `max` code points of `content` from byte `start_byte`, and the byte where the next window starts.
 fn window(content: &str, start_byte: usize, max: usize) -> (&str, usize) {
+    let start_byte = crate::text::floor_char_boundary(content, start_byte);
     let rest = &content[start_byte..];
     let end = rest.char_indices().nth(max).map_or(rest.len(), |(at, _)| at);
     (&rest[..end], start_byte + end)
@@ -208,5 +209,14 @@ mod tests {
             windows.begin(&windows.first_window("c1"), reply("0123456789", 1.0), 4);
         }
         assert_eq!(windows.next("c1", &id, 4, 4).unwrap_err().reason, Reason::Expired);
+    }
+
+    #[test]
+    fn window_floors_mid_character_byte_offset_on_korean_and_emoji() {
+        let sample = "한글😀끝";
+        // Mid-character byte offsets inside "한"(0..3) and "😀"(6..10) snap safely to char boundaries.
+        assert_eq!(window(sample, 1, 2).0, "한글");
+        assert_eq!(window(sample, 8, 2).0, "😀끝");
+        assert_eq!(window(sample, 999, 2).0, "");
     }
 }

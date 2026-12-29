@@ -25,16 +25,21 @@ pub fn spawn_detached(program: &str, args: &[String]) -> std::io::Result<u32> {
     let mut command = Command::new(program);
     command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(unix)]
-    // SAFETY: the closure only calls the async-signal-safe `setsid`.
+    // SAFETY: the closure only calls async-signal-safe CLOEXEC hygiene and `setsid`.
     unsafe {
         std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+            crate::unix_fd::mark_non_stdio_cloexec_in_child();
             if libc::setsid() < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
         });
     }
-    let mut child = start(&mut command)?;
+    let mut child = {
+        #[cfg(unix)]
+        let _spawn_guard = crate::unix_fd::cloexec_guard();
+        start(&mut command)?
+    };
     let pid = child.id();
     std::thread::Builder::new().name("detached-reaper".into()).spawn(move || drop(child.wait()))?;
     Ok(pid)
@@ -145,6 +150,7 @@ mod tests {
             winspawn::Join::AtCreation,
             &winspawn::Spawn {
                 program: &exe,
+                args: None,
                 command_line: &line,
                 cwd: None,
                 env: Some(&env),

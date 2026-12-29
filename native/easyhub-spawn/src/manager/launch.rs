@@ -154,6 +154,7 @@ fn start_piped(
         crate::winspawn::Join::BeforeRun,
         &crate::winspawn::Spawn {
             program: launch.program(),
+            args: launch.raw_tail.is_none().then_some(launch.args.as_slice()),
             command_line: &launch.command_line(),
             cwd: Some(request.cwd.as_path()),
             env: Some(env),
@@ -186,6 +187,7 @@ fn start_piped(
     // until the worker sees `LaunchTarget::Cancelled` in `launch_with_cancel` and kills it.
     _abandoned: &(dyn Fn() -> bool + Sync),
 ) -> std::io::Result<Started> {
+    use std::os::fd::AsRawFd;
     use std::process::Stdio;
     #[cfg(target_os = "linux")]
     let linux_sandbox = sandbox.clone_linux_exec()?;
@@ -194,29 +196,39 @@ fn start_piped(
 
     let mut cmd = launch.command(request.cwd.as_path(), env);
     cmd.stdin(if request.stdin_piped { Stdio::piped() } else { Stdio::null() });
-    let (out_read, out_write) = std::io::pipe()?;
     let mut readers: Vec<(OutputStream, Box<dyn Read + Send>)> = Vec::new();
-    match request.output {
-        OutputMode::Merged => {
-            cmd.stdout(out_write.try_clone()?);
-            cmd.stderr(out_write);
-            readers.push((OutputStream::Stdout, Box::new(out_read)));
-        }
-        OutputMode::Separate => {
-            let (err_read, err_write) = std::io::pipe()?;
-            cmd.stdout(out_write);
-            cmd.stderr(err_write);
-            readers.push((OutputStream::Stdout, Box::new(out_read)));
-            readers.push((OutputStream::Stderr, Box::new(err_read)));
+    {
+        let _fd_guard = crate::unix_fd::fd_create_guard();
+        let (out_read, out_write) = std::io::pipe()?;
+        crate::unix_fd::set_cloexec(out_read.as_raw_fd())?;
+        crate::unix_fd::set_cloexec(out_write.as_raw_fd())?;
+        match request.output {
+            OutputMode::Merged => {
+                let err_dup = out_write.try_clone()?;
+                crate::unix_fd::set_cloexec(err_dup.as_raw_fd())?;
+                cmd.stdout(err_dup);
+                cmd.stderr(out_write);
+                readers.push((OutputStream::Stdout, Box::new(out_read)));
+            }
+            OutputMode::Separate => {
+                let (err_read, err_write) = std::io::pipe()?;
+                crate::unix_fd::set_cloexec(err_read.as_raw_fd())?;
+                crate::unix_fd::set_cloexec(err_write.as_raw_fd())?;
+                cmd.stdout(out_write);
+                cmd.stderr(err_write);
+                readers.push((OutputStream::Stdout, Box::new(out_read)));
+                readers.push((OutputStream::Stderr, Box::new(err_read)));
+            }
         }
     }
     {
         use std::os::unix::process::CommandExt;
         // A fresh session prevents unrelated processes from joining before
         // shutdown, and the warden ends it with the core however the core ends.
-        // SAFETY: `enter_session` and Linux Landlock/seccomp syscalls are strictly async-signal-safe.
+        // SAFETY: `mark_non_stdio_cloexec_in_child`, `enter_session`, and Linux Landlock/seccomp syscalls are strictly async-signal-safe.
         unsafe {
             cmd.pre_exec(move || {
+                crate::unix_fd::mark_non_stdio_cloexec_in_child();
                 crate::warden::enter_session()?;
                 #[cfg(target_os = "linux")]
                 if let Some(sb) = &linux_sandbox {
@@ -226,7 +238,10 @@ fn start_piped(
             });
         }
     }
-    let mut child = cmd.spawn()?;
+    let mut child = {
+        let _spawn_guard = crate::unix_fd::cloexec_guard();
+        cmd.spawn()?
+    };
     // The pipe ends `cmd` holds close here; the readers see the end of the stream when the tree
     // is gone.
     drop(cmd);
@@ -280,12 +295,15 @@ pub(super) fn launch_process(
         ProcessOwner::ComputerHelper { scope: Some(scope) } => Some(Arc::clone(&scope.0)),
         _ => None,
     };
+    let deadline = request.time_limit.map(|limit| Instant::now() + limit);
+    let timed_or_abandoned = || (cancel.abandoned)() || deadline.is_some_and(|at| Instant::now() >= at);
+    let launch_cancel = LaunchCancel { gone: cancel.gone, abandoned: &timed_or_abandoned };
     let (started, mut commit) = start_under_scope(
         inner,
         ScopedLaunch { launch: &launch, request: &request, env: &env, containment: &containment, sandbox: &prepared_sandbox },
         scope.as_deref(),
         options.detached_worker.as_ref(),
-        cancel,
+        launch_cancel,
     )?;
 
     let Started { root, pty, readers, writer } = started;
@@ -381,8 +399,8 @@ pub(super) fn launch_process(
         abort_start(root);
         return Err(io_error(&error));
     }
-    if let Some(limit) = request.time_limit {
-        inner.deadlines().add(Instant::now() + limit, &proc);
+    if let Some(at) = deadline {
+        inner.deadlines().add(at, &proc);
     }
     let handle = request.handle;
     admission.commit(&proc);

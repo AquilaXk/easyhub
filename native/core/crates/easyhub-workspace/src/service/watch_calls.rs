@@ -20,7 +20,7 @@ impl WorkspaceService {
             self.router.fs.lock().expect("fs watches").remove(&id);
             return Err(error);
         }
-        self.watches.lock().expect("watches").insert(id, Owned { connection: Self::owner(req).to_string(), publisher: publisher.clone() });
+        self.watches.lock().expect("watches").insert(id, Owned { connection: Self::owner(req).to_string(), path, publisher: publisher.clone() });
         Ok(Reply::Subscribe(Subscribe { result: json!({}), feed: publisher.source(), window: Window::Fixed, resume_from: None }))
     }
 

@@ -236,6 +236,27 @@ impl SearchSessions {
         self.teardown_sessions(owned);
     }
 
+    /// Synchronously stops and unwatches all search sessions rooted at or under `root` (e.g. when
+    /// a project or worktree is archived/removed) so no watcher handles keep the directory locked.
+    pub fn stop_under(&self, root: &Path) {
+        let doomed: Vec<Arc<Session>> = {
+            let mut sessions = self.sessions.lock().expect("search sessions");
+            let ids: Vec<String> =
+                sessions.values().filter(|s| s.config.roots.iter().any(|r| crate::pathguard::is_within(root, r))).map(|s| s.id.clone()).collect();
+            if ids.is_empty() {
+                return;
+            }
+            let doomed: Vec<Arc<Session>> = ids.into_iter().filter_map(|id| sessions.remove(&id)).collect();
+            for session in &doomed {
+                session.generation.fetch_add(1, Ordering::SeqCst);
+                session.cancel.cancel();
+            }
+            self.prune_unused_indexes(&sessions);
+            doomed
+        };
+        self.teardown_sessions(doomed);
+    }
+
     /// Index slots for watched roots (freed when the last matching session stops).
     pub fn index_count(&self) -> usize {
         self.indexes.lock().expect("search indexes").len()
@@ -275,7 +296,7 @@ impl SearchSessions {
             return Ok(None);
         }
         let watch_id = index_watch_id(&session.id, root_no);
-        let coverage = self.watcher.coverage(&watch_id);
+        let coverage = self.watcher.coverage_for(&watch_id, include_ignored);
         {
             let mut current = slot.current.lock().expect("index state");
             if let Some((built_under, index)) = &*current
@@ -290,7 +311,7 @@ impl SearchSessions {
             return Ok(None);
         }
         let index = Arc::new(Index { files, pending, beyond: Mutex::new(None) });
-        if let (Some(before), Some(after)) = (coverage, self.watcher.coverage(&watch_id))
+        if let (Some(before), Some(after)) = (coverage, self.watcher.coverage_for(&watch_id, include_ignored))
             && Arc::ptr_eq(&before, &after)
         {
             *slot.current.lock().expect("index state") = Some((before, index.clone()));

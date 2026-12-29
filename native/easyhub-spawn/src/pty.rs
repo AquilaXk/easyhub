@@ -324,6 +324,7 @@ mod windows {
                 winspawn::Join::BeforeRun,
                 &winspawn::Spawn {
                     program: launch.program(),
+                    args: launch.raw_tail.is_none().then_some(launch.args.as_slice()),
                     command_line: &launch.command_line(),
                     cwd: Some(cwd),
                     env: Some(env),
@@ -394,26 +395,31 @@ mod unix {
         #[cfg(not(target_os = "linux"))]
         sandbox.ensure_unconfined_on_non_linux()?;
 
-        let (mut master, mut slave) = (-1, -1);
-        // Apple's openpty takes `*mut` for termios and winsize, Linux's `*const`; `*mut` coerces to both.
-        let mut ws = winsize(size);
-        // SAFETY: `&mut master`, `&mut slave`, and `&mut ws` are valid aligned pointers; optional name and termios pointers are null.
-        if unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut ws) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `openpty` succeeded and returned newly opened master and slave FDs exclusively owned here.
-        let master = unsafe { OwnedFd::from_raw_fd(master) };
-        // SAFETY: `openpty` succeeded and returned a newly opened slave FD exclusively owned here.
-        let slave = unsafe { OwnedFd::from_raw_fd(slave) };
-        // SAFETY: `master` is a live FD and `F_SETFD` with `FD_CLOEXEC` takes only scalar arguments.
-        unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        let (master, slave) = {
+            let _fd_guard = crate::unix_fd::fd_create_guard();
+            let (mut master, mut slave) = (-1, -1);
+            // Apple's openpty takes `*mut` for termios and winsize, Linux's `*const`; `*mut` coerces to both.
+            let mut ws = winsize(size);
+            // SAFETY: `&mut master`, `&mut slave`, and `&mut ws` are valid aligned pointers; optional name and termios pointers are null.
+            if unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut ws) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `openpty` succeeded and returned newly opened master and slave FDs exclusively owned here.
+            let master = unsafe { OwnedFd::from_raw_fd(master) };
+            // SAFETY: `openpty` succeeded and returned a newly opened slave FD exclusively owned here.
+            let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+            crate::unix_fd::set_cloexec(master.as_raw_fd())?;
+            crate::unix_fd::set_cloexec(slave.as_raw_fd())?;
+            (master, slave)
+        };
         let mut cmd = launch.command(cwd, env);
         cmd.stdin(Stdio::from(slave.try_clone()?));
         cmd.stdout(Stdio::from(slave.try_clone()?));
         cmd.stderr(Stdio::from(slave));
-        // SAFETY: only async-signal-safe calls between fork and exec (session setup, TIOCSCTTY, and Linux Landlock/seccomp syscalls).
+        // SAFETY: only async-signal-safe calls between fork and exec (CLOEXEC hygiene, session setup, TIOCSCTTY, and Linux Landlock/seccomp syscalls).
         unsafe {
             cmd.pre_exec(move || {
+                crate::unix_fd::mark_non_stdio_cloexec_in_child();
                 match ownership {
                     PtyOwnership::Tied => {
                         // A session of its own, which the warden ends with the core.
@@ -436,7 +442,10 @@ mod unix {
                 Ok(())
             });
         }
-        let child = cmd.spawn()?;
+        let child = {
+            let _spawn_guard = crate::unix_fd::cloexec_guard();
+            cmd.spawn()?
+        };
         // The slave ends held by `cmd` close here, so the master sees the end of the session.
         drop(cmd);
         containment.adopt(child.id());

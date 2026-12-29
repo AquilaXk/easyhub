@@ -91,6 +91,23 @@ pub fn encode(content: &str, encoding: Encoding, has_bom: bool) -> Vec<u8> {
     }
 }
 
+/// Returns the largest byte index `<= max_bytes` that lies on a valid UTF-8 character boundary of `text`.
+pub fn floor_char_boundary(text: &str, max_bytes: usize) -> usize {
+    if max_bytes >= text.len() {
+        return text.len();
+    }
+    let mut at = max_bytes;
+    while at > 0 && !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// Truncates `text` to at most `max_bytes` UTF-8 bytes without ever splitting a multi-byte character.
+pub fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    &text[..floor_char_boundary(text, max_bytes)]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,5 +124,22 @@ mod tests {
         assert_eq!(encode(&d.content, d.encoding, d.has_bom), bytes);
         assert!(decode(&[0, 1, 2]).binary);
         assert!(!decode(&[0xff, 0xff, b'a']).lossless);
+    }
+
+    #[test]
+    fn utf8_truncation_never_splits_korean_cjk_or_emoji() {
+        let sample = "한글テスト🚀abc";
+        // "한"(3) "글"(3) "テ"(3) "ス"(3) "ト"(3) "🚀"(4) "a"(1) "b"(1) "c"(1) = 22 bytes
+        assert_eq!(truncate_utf8_bytes(sample, 0), "");
+        assert_eq!(truncate_utf8_bytes(sample, 1), "");
+        assert_eq!(truncate_utf8_bytes(sample, 2), "");
+        assert_eq!(truncate_utf8_bytes(sample, 3), "한");
+        assert_eq!(truncate_utf8_bytes(sample, 5), "한");
+        assert_eq!(truncate_utf8_bytes(sample, 6), "한글");
+        assert_eq!(truncate_utf8_bytes(sample, 15), "한글テスト");
+        assert_eq!(truncate_utf8_bytes(sample, 17), "한글テスト");
+        assert_eq!(truncate_utf8_bytes(sample, 18), "한글テスト");
+        assert_eq!(truncate_utf8_bytes(sample, 19), "한글テスト🚀");
+        assert_eq!(truncate_utf8_bytes(sample, 100), sample);
     }
 }

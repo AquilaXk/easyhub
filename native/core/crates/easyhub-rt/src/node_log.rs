@@ -50,10 +50,154 @@ macro_rules! memory_stderr {
 }
 
 use std::cell::RefCell;
+use std::io;
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
+
+// WHY: avoids hammering a full filesystem on every log line while still recovering promptly once space returns.
+const DISK_FULL_BACKOFF: Duration = Duration::from_secs(5);
+
+/// Whether `error` indicates a full disk or exceeded storage quota (`ENOSPC` / `EDQUOT`).
+pub fn is_disk_full_error(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::StorageFull {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(code) if code == libc::ENOSPC || code == libc::EDQUOT) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(112 | 39)) {
+        return true;
+    }
+    false
+}
+
+/// Shared throttle state for non-fatal log writers that encounter `ENOSPC` / `EDQUOT`.
+pub struct DiskFullThrottle {
+    backoff: Duration,
+    suppressed_until: Mutex<Option<Instant>>,
+    dropped: AtomicU64,
+}
+
+impl Default for DiskFullThrottle {
+    fn default() -> Self {
+        Self::new(DISK_FULL_BACKOFF)
+    }
+}
+
+impl DiskFullThrottle {
+    pub fn new(backoff: Duration) -> Self {
+        Self { backoff, suppressed_until: Mutex::new(None), dropped: AtomicU64::new(0) }
+    }
+
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    fn should_skip(&self, now: Instant) -> bool {
+        let guard = self.suppressed_until.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.is_some_and(|until| now < until)
+    }
+
+    fn record_drop(&self, now: Instant, disk_full: bool) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+        if disk_full {
+            *self.suppressed_until.lock().unwrap_or_else(PoisonError::into_inner) = Some(now + self.backoff);
+        }
+    }
+
+    fn record_success(&self) {
+        let mut guard = self.suppressed_until.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_some() {
+            *guard = None;
+        }
+    }
+
+    /// Writes `bytes` to `writer` without propagating write errors; throttles retries after `ENOSPC`/`EDQUOT`.
+    pub fn write_all_nonfatal(&self, writer: &mut impl Write, bytes: &[u8]) {
+        let now = Instant::now();
+        if self.should_skip(now) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        match writer.write_all(bytes) {
+            Ok(()) => self.record_success(),
+            Err(error) => self.record_drop(now, is_disk_full_error(&error)),
+        }
+    }
+}
+
+/// Wraps a log `Write` sink so write failures (including `ENOSPC` / `EDQUOT`) are strictly non-fatal.
+pub struct NonFatalWriter<W> {
+    inner: W,
+    throttle: Arc<DiskFullThrottle>,
+}
+
+impl<W> NonFatalWriter<W> {
+    pub fn new(inner: W, throttle: Arc<DiskFullThrottle>) -> Self {
+        Self { inner, throttle }
+    }
+
+    pub fn dropped_count(&self) -> u64 {
+        self.throttle.dropped_count()
+    }
+}
+
+impl<W: Write> Write for NonFatalWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let now = Instant::now();
+        if self.throttle.should_skip(now) {
+            self.throttle.dropped.fetch_add(1, Ordering::Relaxed);
+            return Ok(buf.len());
+        }
+        match self.inner.write(buf) {
+            Ok(written) => {
+                self.throttle.record_success();
+                Ok(written)
+            }
+            Err(error) => {
+                self.throttle.record_drop(now, is_disk_full_error(&error));
+                Ok(buf.len())
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let now = Instant::now();
+        if self.throttle.should_skip(now) {
+            return Ok(());
+        }
+        match self.inner.flush() {
+            Ok(()) => {
+                self.throttle.record_success();
+                Ok(())
+            }
+            Err(error) => {
+                self.throttle.record_drop(now, is_disk_full_error(&error));
+                Ok(())
+            }
+        }
+    }
+}
+
+static STDERR_THROTTLE: std::sync::LazyLock<Arc<DiskFullThrottle>> = std::sync::LazyLock::new(|| Arc::new(DiskFullThrottle::default()));
+
+/// Returns a non-fatal stderr writer sharing the process disk-full throttle.
+pub fn nonfatal_stderr() -> NonFatalWriter<io::Stderr> {
+    NonFatalWriter::new(io::stderr(), Arc::clone(&STDERR_THROTTLE))
+}
+
+fn emit_stderr_nonfatal(line: &str) {
+    let mut stderr = io::stderr().lock();
+    STDERR_THROTTLE.write_all_nonfatal(&mut stderr, bare(line).as_bytes());
+}
 
 /// The Node process a line comes from; each has its own log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,10 +329,31 @@ pub fn emit_trace(line: &str) {
     let installed = SINK.lock().unwrap_or_else(PoisonError::into_inner).clone();
     match installed {
         Some(sink) => sink(Origin::Daemon, Channel::Stderr, line),
-        None => {
-            let _ = std::io::stderr().lock().write_all(bare(line).as_bytes());
-        }
+        None => emit_stderr_nonfatal(line),
     }
+}
+
+/// Writes one Node stderr line (`line` has no newline).
+pub fn emit(origin: Origin, channel: Channel, line: &str) {
+    // A replay waits on these lines (`wait` on the replay's clock).
+    #[cfg(feature = "virtual-clock")]
+    crate::virtual_clock::logged(line);
+    let contextual = PROVIDER.try_with(|(identity, phase)| format!("{line} {identity} phase={}", phase.get())).ok();
+    let line = contextual.as_deref().unwrap_or(line);
+    if let Some(local) = LOCAL.with(|local| local.borrow().clone()) {
+        local(origin, channel, line);
+        return;
+    }
+    let installed = SINK.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    match installed {
+        Some(sink) => sink(origin, channel, line),
+        None => emit_stderr_nonfatal(line),
+    }
+}
+
+/// `process.env.EASYHUB_DEBUG_SESSION_LOG` is set (non-empty): the session manager's informational stderr lines are written.
+pub fn debug_session_log() -> bool {
+    std::env::var_os("EASYHUB_DEBUG_SESSION_LOG").is_some_and(|value| !value.is_empty())
 }
 
 #[cfg(test)]
@@ -226,29 +391,63 @@ mod tests {
         assert_eq!(captured, 1);
         assert_eq!(*seen.lock().unwrap(), vec![(Origin::Daemon, Channel::ConsoleError, "[x] y".to_owned())]);
     }
-}
 
-/// Writes one Node stderr line (`line` has no newline).
-pub fn emit(origin: Origin, channel: Channel, line: &str) {
-    // A replay waits on these lines (`wait` on the replay's clock).
-    #[cfg(feature = "virtual-clock")]
-    crate::virtual_clock::logged(line);
-    let contextual = PROVIDER.try_with(|(identity, phase)| format!("{line} {identity} phase={}", phase.get())).ok();
-    let line = contextual.as_deref().unwrap_or(line);
-    if let Some(local) = LOCAL.with(|local| local.borrow().clone()) {
-        local(origin, channel, line);
-        return;
-    }
-    let installed = SINK.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    match installed {
-        Some(sink) => sink(origin, channel, line),
-        None => {
-            let _ = std::io::stderr().lock().write_all(bare(line).as_bytes());
+    #[test]
+    fn nonfatal_writer_drops_and_throttles_enospc_and_edquot_without_failing() {
+        struct FailingSink {
+            fail_with: Arc<Mutex<Option<io::Error>>>,
+            written: Arc<Mutex<Vec<u8>>>,
+            attempts: Arc<AtomicU64>,
         }
-    }
-}
 
-/// `process.env.EASYHUB_DEBUG_SESSION_LOG` is set (non-empty): the session manager's informational stderr lines are written.
-pub fn debug_session_log() -> bool {
-    std::env::var_os("EASYHUB_DEBUG_SESSION_LOG").is_some_and(|value| !value.is_empty())
+        impl Write for FailingSink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.attempts.fetch_add(1, Ordering::Relaxed);
+                if let Some(err) = self.fail_with.lock().unwrap().as_ref() {
+                    let cloned = match err.raw_os_error() {
+                        Some(code) => io::Error::from_raw_os_error(code),
+                        None => io::Error::new(err.kind(), err.to_string()),
+                    };
+                    return Err(cloned);
+                }
+                self.written.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        #[cfg(unix)]
+        let enospc = io::Error::from_raw_os_error(libc::ENOSPC);
+        #[cfg(windows)]
+        let enospc = io::Error::from_raw_os_error(112);
+        assert!(is_disk_full_error(&enospc));
+        #[cfg(unix)]
+        assert!(is_disk_full_error(&io::Error::from_raw_os_error(libc::EDQUOT)));
+        assert!(is_disk_full_error(&io::Error::from(io::ErrorKind::StorageFull)));
+
+        let fail_with = Arc::new(Mutex::new(Some(enospc)));
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let attempts = Arc::new(AtomicU64::new(0));
+        let throttle = Arc::new(DiskFullThrottle::new(Duration::from_secs(60)));
+        let mut writer = NonFatalWriter::new(
+            FailingSink { fail_with: Arc::clone(&fail_with), written: Arc::clone(&written), attempts: Arc::clone(&attempts) },
+            Arc::clone(&throttle),
+        );
+
+        writer.write_all(b"first line\n").expect("ENOSPC is non-fatal");
+        writer.write_all(b"second line\n").expect("throttled write is non-fatal");
+        writer.flush().expect("throttled flush is non-fatal");
+        assert_eq!(attempts.load(Ordering::Relaxed), 1, "second write is throttled during disk-full backoff");
+        assert_eq!(writer.dropped_count(), 2);
+        assert!(written.lock().unwrap().is_empty());
+
+        // After backoff expires and disk space returns, writes resume cleanly.
+        *fail_with.lock().unwrap() = None;
+        *throttle.suppressed_until.lock().unwrap() = Some(Instant::now() - Duration::from_secs(1));
+        writer.write_all(b"recovered\n").expect("recovered write succeeds");
+        assert_eq!(*written.lock().unwrap(), b"recovered\n");
+    }
 }

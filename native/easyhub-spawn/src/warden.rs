@@ -165,15 +165,27 @@ mod watch {
     /// after it through [`enter_session`]. Called once, before the first child.
     pub fn install(program: &std::path::Path, args: &[&str]) -> io::Result<()> {
         // Both ends close on exec: no child holds the write end, so the input ends when this process does.
-        let (input, tie) = std::io::pipe()?;
+        let (input, tie) = {
+            let _fd_guard = crate::unix_fd::fd_create_guard();
+            let (input, tie) = std::io::pipe()?;
+            crate::unix_fd::set_cloexec(input.as_raw_fd())?;
+            crate::unix_fd::set_cloexec(tie.as_raw_fd())?;
+            (input, tie)
+        };
         let mut command = std::process::Command::new(program);
         command.args(args).stdin(input).stdout(std::process::Stdio::null());
         // A session of its own: what a terminal sends this process's group does not end the warden first.
-        // SAFETY: the hook only calls the async-signal-safe setsid.
+        // SAFETY: the hook only calls async-signal-safe CLOEXEC hygiene and `setsid`.
         unsafe {
-            command.pre_exec(|| if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) });
+            command.pre_exec(|| {
+                crate::unix_fd::mark_non_stdio_cloexec_in_child();
+                if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+            });
         }
-        let mut warden = command.spawn()?;
+        let mut warden = {
+            let _spawn_guard = crate::unix_fd::cloexec_guard();
+            command.spawn()?
+        };
         drop(command);
         TIE.store(tie.into_raw_fd(), Ordering::Release);
         std::thread::Builder::new().name("easyhub-warden".to_owned()).spawn(move || {

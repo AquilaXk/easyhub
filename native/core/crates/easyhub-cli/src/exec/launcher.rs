@@ -209,7 +209,7 @@ impl CoreLauncher for InProcessLauncher {
         };
         // Composed inside the executors, as the daemon composes its core: every ambient handle lands on them. An interrupted
         // composition gives back what it acquired before it fails (`compose_interruptible`), and is awaited to that end.
-        let tokens = self.tokens.clone();
+        let tokens = self.tokens;
         let core = self
             .executors
             .handle(TaskClass::Work)
@@ -226,7 +226,7 @@ impl CoreLauncher for InProcessLauncher {
             .map_err(|error| error.to_string())?;
         let options = ConnectOptions { thread_reducer: Some(feed), ..ConnectOptions::new(Target { id: "in-process".into() }, connector, info) };
         let client = easyhub_app_server_client::connect(options).await.map_err(|error| error.to_string())?;
-        Ok(Arc::new(InProcessSession { client, core, shutdown, tokens: self.tokens.clone() }))
+        Ok(Arc::new(InProcessSession { client, core, shutdown, tokens: self.tokens }))
     }
 }
 

@@ -359,13 +359,56 @@ pub type PoolOpener = Arc<dyn Fn() -> BoxFuture<'static, Result<Pool>> + Send + 
 /// When the opening a deferred [`Db`]'s use waits on was launched and the step it has reached, while one runs.
 pub type OpeningProgress = Arc<dyn Fn() -> Option<(tokio::time::Instant, OpeningPhase)> + Send + Sync>;
 
+/// Called when a deferred [`Db`] observes an unexpected PostgreSQL backend exit on `pool`.
+/// Returns `true` when the owning stack is still active (not stopped) and invalidated stale
+/// handles so a retry can reopen memory and search together.
+pub type BackendLostHook = Arc<dyn Fn(&Pool) -> bool + Send + Sync>;
+
+/// Whether a `tokio_postgres::Error` signals that the PostgreSQL backend exited or refused connections.
+pub(crate) fn is_pg_connection_lost(error: &tokio_postgres::Error) -> bool {
+    if error.is_closed() {
+        return true;
+    }
+    if let Some(code) = error.code()
+        && matches!(code.code(), "57P01" | "57P02" | "57P03")
+    {
+        return true;
+    }
+    let mut source = std::error::Error::source(error);
+    while let Some(err) = source {
+        if let Some(io) = err.downcast_ref::<std::io::Error>()
+            && matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionAborted
+            )
+        {
+            return true;
+        }
+        source = err.source();
+    }
+    false
+}
+
+/// Whether a deadpool checkout error indicates the backing PostgreSQL instance exited unexpectedly.
+fn is_pool_backend_lost(error: &deadpool_postgres::PoolError) -> bool {
+    match error {
+        deadpool_postgres::PoolError::Closed | deadpool_postgres::PoolError::PostCreateHook(_) => true,
+        deadpool_postgres::PoolError::Backend(pg) => is_pg_connection_lost(pg),
+        _ => false,
+    }
+}
+
 /// The pool of a [`Db`]: open from the start, or asked of its opener at every use. A deferred handle keeps no pool of its own: its opener (the memory
 /// stack's) shares one opening among the uses that arrive while it runs, forgets a failed one, and refuses every use once the stack stops, as Node's
 /// pool lookup goes through `ensurePgInstance` (`supervisor.mjs:647-665`).
 #[derive(Clone)]
 enum PoolSource {
     Open(Pool),
-    Deferred(PoolOpener, OpeningProgress),
+    Deferred { opener: PoolOpener, progress: OpeningProgress, on_backend_lost: Option<BackendLostHook> },
 }
 
 /// A bounded pool of connections with the schema's `search_path`, and the lifecycle owner every task working through it registers in
@@ -389,8 +432,16 @@ impl Db {
 
     /// A deferred handle with its work owned by `scope` (an open handle's pool belongs to the scope it was opened with).
     pub fn with_scope(mut self, scope: Scope) -> Self {
-        debug_assert!(matches!(self.pool, PoolSource::Deferred(..)), "an open pool's drivers belong to the scope it was opened with");
+        debug_assert!(matches!(self.pool, PoolSource::Deferred { .. }), "an open pool's drivers belong to the scope it was opened with");
         self.scope = scope;
+        self
+    }
+
+    /// Attaches a hook invoked when a deferred handle sees an unexpected PostgreSQL backend exit.
+    pub fn with_on_backend_lost(mut self, hook: BackendLostHook) -> Self {
+        if let PoolSource::Deferred { on_backend_lost, .. } = &mut self.pool {
+            *on_backend_lost = Some(hook);
+        }
         self
     }
 
@@ -422,29 +473,36 @@ impl Db {
 
     /// A handle whose pool `opener` hands over at each use; `progress` tells how far the opening a use waits on has come.
     pub fn deferred(schema: Schema, opener: PoolOpener, progress: OpeningProgress) -> Self {
-        Self { pool: PoolSource::Deferred(opener, progress), schema, scope: Scope::new() }
+        Self { pool: PoolSource::Deferred { opener, progress, on_backend_lost: None }, schema, scope: Scope::new() }
     }
 
     /// The pool of a handle that is already open (what a deferred handle's opener hands over).
     pub(crate) fn opened_pool(&self) -> Pool {
         match &self.pool {
             PoolSource::Open(pool) => pool.clone(),
-            PoolSource::Deferred(..) => unreachable!("only an open handle is handed over"),
+            PoolSource::Deferred { .. } => unreachable!("only an open handle is handed over"),
         }
     }
 
     async fn pool(&self) -> Result<Pool> {
         match &self.pool {
             PoolSource::Open(pool) => Ok(pool.clone()),
-            PoolSource::Deferred(open, _) => open().await,
+            PoolSource::Deferred { opener, .. } => opener().await,
+        }
+    }
+
+    fn notify_backend_lost(&self, pool: &Pool) -> bool {
+        match &self.pool {
+            PoolSource::Deferred { on_backend_lost: Some(hook), .. } => hook(pool),
+            _ => false,
         }
     }
 
     /// Waits for the handle's pool until `limit` after this call (opening it when nobody has): `Err` when the opening failed, and
     /// [`MemoryError::Starting`] with its step and running time when it was still running then. The opening itself goes on; a later use finds it open.
     pub async fn ready_within(&self, limit: std::time::Duration) -> Result<()> {
-        let PoolSource::Deferred(open, progress) = &self.pool else { return Ok(()) };
-        match easyhub_rt::time::timeout(limit, open()).await {
+        let PoolSource::Deferred { opener, progress, .. } = &self.pool else { return Ok(()) };
+        match easyhub_rt::time::timeout(limit, opener()).await {
             Ok(outcome) => outcome.map(drop),
             Err(_) => Err(match progress() {
                 Some((since, phase)) => MemoryError::Starting { phase, elapsed: since.elapsed() },
@@ -458,33 +516,98 @@ impl Db {
     }
 
     pub async fn client(&self) -> Result<Object> {
-        Ok(self.pool().await?.get().await?)
+        let pool = self.pool().await?;
+        match pool.get().await {
+            Ok(client) => Ok(client),
+            Err(error) if is_pool_backend_lost(&error) && self.notify_backend_lost(&pool) => Ok(self.pool().await?.get().await?),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub async fn query<T>(&self, statement: &T, params: &[&(dyn ToSql + Sync)]) -> Result<Vec<Row>>
     where
         T: ?Sized + ToStatement,
     {
-        Ok(self.client().await?.query(statement, params).await?)
+        let pool = self.pool().await?;
+        let client = match pool.get().await {
+            Ok(client) => client,
+            Err(error) if is_pool_backend_lost(&error) && self.notify_backend_lost(&pool) => self.pool().await?.get().await?,
+            Err(error) => return Err(error.into()),
+        };
+        match client.query(statement, params).await {
+            Ok(rows) => Ok(rows),
+            Err(error) => {
+                if is_pg_connection_lost(&error) {
+                    drop(Object::take(client));
+                    let _ = self.notify_backend_lost(&pool);
+                }
+                Err(error.into())
+            }
+        }
     }
 
     pub async fn query_opt<T>(&self, statement: &T, params: &[&(dyn ToSql + Sync)]) -> Result<Option<Row>>
     where
         T: ?Sized + ToStatement,
     {
-        Ok(self.client().await?.query_opt(statement, params).await?)
+        let pool = self.pool().await?;
+        let client = match pool.get().await {
+            Ok(client) => client,
+            Err(error) if is_pool_backend_lost(&error) && self.notify_backend_lost(&pool) => self.pool().await?.get().await?,
+            Err(error) => return Err(error.into()),
+        };
+        match client.query_opt(statement, params).await {
+            Ok(row) => Ok(row),
+            Err(error) => {
+                if is_pg_connection_lost(&error) {
+                    drop(Object::take(client));
+                    let _ = self.notify_backend_lost(&pool);
+                }
+                Err(error.into())
+            }
+        }
     }
 
     pub async fn execute<T>(&self, statement: &T, params: &[&(dyn ToSql + Sync)]) -> Result<u64>
     where
         T: ?Sized + ToStatement,
     {
-        Ok(self.client().await?.execute(statement, params).await?)
+        let pool = self.pool().await?;
+        let client = match pool.get().await {
+            Ok(client) => client,
+            Err(error) if is_pool_backend_lost(&error) && self.notify_backend_lost(&pool) => self.pool().await?.get().await?,
+            Err(error) => return Err(error.into()),
+        };
+        match client.execute(statement, params).await {
+            Ok(count) => Ok(count),
+            Err(error) => {
+                if is_pg_connection_lost(&error) {
+                    drop(Object::take(client));
+                    let _ = self.notify_backend_lost(&pool);
+                }
+                Err(error.into())
+            }
+        }
     }
 
     /// Multi-statement SQL on one connection (DDL).
     pub async fn batch(&self, sql: &str) -> Result<()> {
-        Ok(self.client().await?.batch_execute(sql).await?)
+        let pool = self.pool().await?;
+        let client = match pool.get().await {
+            Ok(client) => client,
+            Err(error) if is_pool_backend_lost(&error) && self.notify_backend_lost(&pool) => self.pool().await?.get().await?,
+            Err(error) => return Err(error.into()),
+        };
+        match client.batch_execute(sql).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if is_pg_connection_lost(&error) {
+                    drop(Object::take(client));
+                    let _ = self.notify_backend_lost(&pool);
+                }
+                Err(error.into())
+            }
+        }
     }
 
     /// Runs `ddl` while holding the cluster-wide schema-bootstrap lock, so
@@ -498,7 +621,7 @@ impl Db {
     pub(crate) fn close_idle(&self, idle: Duration) -> usize {
         match &self.pool {
             PoolSource::Open(pool) => pool.retain(|_, metrics| metrics.last_used() < idle).removed.len(),
-            PoolSource::Deferred(..) => 0,
+            PoolSource::Deferred { .. } => 0,
         }
     }
 
@@ -507,7 +630,7 @@ impl Db {
     pub(crate) fn open_connections(&self) -> usize {
         match &self.pool {
             PoolSource::Open(pool) => pool.status().size,
-            PoolSource::Deferred(..) => 0,
+            PoolSource::Deferred { .. } => 0,
         }
     }
 
