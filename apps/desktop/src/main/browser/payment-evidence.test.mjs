@@ -46,7 +46,7 @@ test('an unreadable page counts as payment evidence (fail closed)', async () => 
   assert.equal(await pageHasPaymentEvidence(async () => undefined), true);
 });
 
-test('the host asks with payment set only for a submit or post step on a page with evidence', async () => {
+test('the host asks with payment set only for a payment button or a submit on a page with payment evidence', async () => {
   const asked = [];
   const approval = createBrowserActionApproval({
     ask: async (request) => {
@@ -66,8 +66,7 @@ test('the host asks with payment set only for a submit or post step on a page wi
     undefined,
     async () => assert.fail('not read for a step that is not gated')
   );
-  assert.equal(asked.length, 2);
+  assert.equal(asked.length, 1);
   assert.equal(asked[0].payment, true);
   assert.equal(asked[0].sessionLife, '1:0');
-  assert.equal('payment' in asked[1], false);
 });

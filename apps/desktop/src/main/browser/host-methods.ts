@@ -58,11 +58,11 @@ export function createBrowserHostDisplayMethods(options: {
       return options.pageSurface.metadata(browserSessionId(sessionId));
     },
     browserPresentNative(sessionId, rect) {
-      if (!nativeViews) return { enabled: false, shown: false };
+      if (!nativeViews?.isEnabled()) return { enabled: false, shown: false };
       const owner = browserSessionId(sessionId);
       const shown = nativeViews.present(owner, rect);
       display.setNativeShown(owner, shown ? sessions.currentGuest(owner) : null);
-      return { enabled: true, shown };
+      return { enabled: nativeViews.isEnabled(), shown };
     },
     setGuestActive(sessionId, webContentsId, active, pixels = active) {
       const owner = browserSessionId(sessionId);

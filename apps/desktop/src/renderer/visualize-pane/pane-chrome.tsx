@@ -32,6 +32,7 @@ import {
 import { ZoomPill } from '../ZoomPill';
 import { stepSnapped } from '../zoom-range';
 import { PaneContent } from './frame-buffer';
+import type { SavedVisualizePageState } from './page-lifecycle';
 import { RemotePaneContent } from './remote-pane';
 
 export type VisualizeTab = ReturnType<typeof useVisualizeState>['tabs'][number];
@@ -104,6 +105,8 @@ function visualizePaneContent({
   live,
   sourceOn,
   remoteSource,
+  savedState,
+  onCaptureStateRef,
 }: {
   sessionId: string;
   shown: VisualizeTab;
@@ -112,6 +115,8 @@ function visualizePaneContent({
   live: boolean;
   sourceOn: boolean;
   remoteSource: DesktopApi['visualizePaneSource'];
+  savedState?: SavedVisualizePageState;
+  onCaptureStateRef?: (capture: (() => SavedVisualizePageState | null) | null) => void;
 }): { content: ReactNode; buffered: boolean; showSource: boolean } {
   const showSource = live && sourceOn && visualizePaneHasSource(pane);
   if (live && shown.missing) {
@@ -189,7 +194,15 @@ function visualizePaneContent({
   }
   // Pane frames double-buffer a reload, so the cell survives it.
   return {
-    content: <PaneContent pane={pane} revision={shown.revision} networkAllowed={shown.networkAllowed === true} />,
+    content: (
+      <PaneContent
+        pane={pane}
+        revision={shown.revision}
+        networkAllowed={shown.networkAllowed === true}
+        initialSavedState={savedState}
+        onCaptureStateRef={onCaptureStateRef}
+      />
+    ),
     buffered: pane.kind === 'html' || pane.kind === 'pdf' || pane.kind === 'document',
     showSource,
   };
@@ -483,6 +496,8 @@ export function VisualizeBodies({
   zoom,
   showSolo,
   notice,
+  consumeSavedState,
+  registerCaptureRef,
 }: {
   sessionId: string;
   keptTabs: VisualizeTab[];
@@ -499,6 +514,8 @@ export function VisualizeBodies({
   zoom: VisualizeZoom;
   showSolo(index: number | null): void;
   notice: ReactNode;
+  consumeSavedState?(tabId: string): SavedVisualizePageState | undefined;
+  registerCaptureRef?(tabId: string, capture: (() => SavedVisualizePageState | null) | null): void;
 }) {
   return (
     <div className="visualize-bodies">
@@ -529,6 +546,9 @@ export function VisualizeBodies({
                 live,
                 sourceOn,
                 remoteSource,
+                savedState: index === 0 ? consumeSavedState?.(shown.id) : undefined,
+                onCaptureStateRef:
+                  index === 0 && registerCaptureRef ? (fn) => registerCaptureRef(shown.id, fn) : undefined,
               });
               return (
                 <VisualizePaneCell

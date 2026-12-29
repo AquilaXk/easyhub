@@ -45,10 +45,18 @@ import {
   sendSizeOwnerRelease,
 } from './terminal-size-owner';
 import { emptyStateHost } from './empty-state-host';
+import {
+  reconcileWindowsNarrowResize,
+  resolveReplayDimensions,
+  TerminalCursorBlinkController,
+  TerminalScrollLock,
+  TerminalWebglRecovery,
+} from './terminal-stability';
 
 const IS_LINUX =
   typeof navigator !== 'undefined' && /Linux/.test(navigator.userAgent) && !/Android/.test(navigator.userAgent);
 const IS_MAC = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform);
+const IS_WINDOWS = typeof navigator !== 'undefined' && /Win/i.test(navigator.platform || navigator.userAgent);
 
 /** Quiet period before a layout change re-fits and resizes the PTY. */
 const FIT_DEBOUNCE_MS = 50;
@@ -63,9 +71,9 @@ type TerminalView = {
   shell?: string;
   term: Terminal;
   fit: FitAddon;
-  webgl: WebglAddon | null;
-  webglContextLoss: { dispose(): void } | null;
-  webglUnavailable: boolean;
+  webglRecovery: TerminalWebglRecovery<WebglAddon>;
+  scrollLock: TerminalScrollLock;
+  cursorBlink: TerminalCursorBlinkController;
   writer: TerminalWritePump;
   /** Predictive local echo over the relay; null on the local desktop, where
    *  the PTY echo is effectively instant. */
@@ -151,8 +159,8 @@ function writeTerminalViewState(key: string, view: TerminalView): void {
     stored[key] = {
       cols: view.term.cols,
       rows: view.term.rows,
-      scrollY: buffer.viewportY,
-      atBottom: buffer.viewportY >= buffer.baseY,
+      scrollY: view.scrollLock.isLocked ? buffer.baseY : buffer.viewportY,
+      atBottom: view.scrollLock.isLocked || buffer.viewportY >= buffer.baseY,
     };
     window.localStorage.setItem(TERMINAL_VIEW_STATE_KEY, JSON.stringify(stored));
   } catch {
@@ -172,21 +180,24 @@ function clearTerminalViewState(key: string): void {
 }
 
 function fitTerminalView(view: TerminalView, restore?: TerminalViewState | null): void {
-  const current =
-    restore ??
-    (() => {
-      const buffer = view.term.buffer.active;
-      return {
-        cols: view.term.cols,
-        rows: view.term.rows,
-        scrollY: buffer.viewportY,
-        atBottom: buffer.viewportY >= buffer.baseY,
-      };
-    })();
-  if (view.followSize) view.term.resize(view.followSize.cols, view.followSize.rows);
-  else view.fit.fit();
-  if (current.atBottom) view.term.scrollToBottom();
-  else view.term.scrollToLine(Math.min(current.scrollY, view.term.buffer.active.baseY));
+  const previousCols = view.term.cols;
+  if (restore) view.scrollLock.hydrate(restore.atBottom, restore.scrollY);
+  view.scrollLock.withLayoutReflow(() => {
+    if (view.followSize) view.term.resize(view.followSize.cols, view.followSize.rows);
+    else view.fit.fit();
+  });
+  view.scrollLock.applyAfterLayout(view.term);
+  reconcileWindowsNarrowResize({
+    isWindows: IS_WINDOWS,
+    previousCols,
+    nextCols: view.term.cols,
+    term: view.term,
+    clearTextureAtlas: () => view.webglRecovery.clearTextureAtlas(),
+    scrollLocked: view.scrollLock.isLocked,
+    scheduleFollowUp: (callback) => {
+      window.setTimeout(callback, 60);
+    },
+  });
 }
 
 let unwatchSizeOwner: (() => void) | undefined;
@@ -324,10 +335,10 @@ function releaseTerminalView(key: string, view: TerminalView, keepPtyAlive: bool
     for (const ptyId of owned) handOffOrDetachPty(key, ptyId, view);
   }
   // Drop the context-loss listener first so term.dispose()'s WebglAddon teardown
-  // does not flip webglUnavailable, and let term.dispose() mark the terminal disposed
-  // before WebglAddon disposes so xterm skips building a fallback DOM renderer.
-  view.webglContextLoss?.dispose();
-  view.webglContextLoss = null;
+  // does not count against context-loss retries, and let term.dispose() mark the
+  // terminal disposed before WebglAddon disposes so xterm skips building a fallback DOM renderer.
+  view.cursorBlink.dispose();
+  view.webglRecovery.detachContextLoss();
   view.localEcho?.reset();
   detachTerminalOutput(view);
   view.writer.dispose();
@@ -341,62 +352,19 @@ function releaseTerminalView(key: string, view: TerminalView, keepPtyAlive: bool
   } catch {
     /* already detached */
   }
-  releaseWebglRenderer(view);
+  view.webglRecovery.release();
   unwatchTerminalSizeOwnerIfEmpty();
 }
 
 function tryEnableWebglRenderer(view: TerminalView): void {
-  if (view.webgl || view.webglUnavailable || !view.term.element) return;
   // A phone keeps xterm's DOM renderer: at a fractional device pixel ratio the WebGL canvas and its glyph atlas disagree on pixel size.
   if (isMobileRemoteSurface()) return;
-  const addon = new WebglAddon();
-  let contextLossDisposable: { dispose(): void } | undefined;
-  try {
-    contextLossDisposable = addon.onContextLoss(() => {
-      contextLossDisposable?.dispose();
-      if (view.webglContextLoss === contextLossDisposable) view.webglContextLoss = null;
-      try {
-        addon.dispose();
-      } catch {
-        /* already released by xterm */
-      }
-      if (view.webgl === addon) view.webgl = null;
-      // A lost context normally means this window cannot sustain the WebGL
-      // renderer. Keep xterm's built-in DOM renderer for the rest of the view
-      // instead of repeatedly allocating contexts on every tab attach.
-      view.webglUnavailable = true;
-    });
-    view.term.loadAddon(addon);
-    view.webgl = addon;
-    view.webglContextLoss = contextLossDisposable;
-  } catch {
-    contextLossDisposable?.dispose();
-    try {
-      addon.dispose();
-    } catch {
-      /* constructor/load failure */
-    }
-    // WebGL2 can be unavailable under remote desktop, VM, safe-mode, or a
-    // blacklisted driver. xterm remains fully functional on its DOM renderer.
-    view.webglUnavailable = true;
-  }
+  view.webglRecovery.reattach();
 }
 
 /** Releases the tab's GL context on detach: Chromium caps live WebGL contexts per renderer (~16) and evicts the oldest. */
 function releaseWebglRenderer(view: TerminalView): void {
-  const addon = view.webgl;
-  if (!addon) return;
-  // Drop the loss listener FIRST: disposing the renderer releases its context
-  // via WEBGL_lose_context, and that self-inflicted loss must not mark the
-  // view as permanently WebGL-unavailable.
-  view.webglContextLoss?.dispose();
-  view.webglContextLoss = null;
-  view.webgl = null;
-  try {
-    addon.dispose();
-  } catch {
-    /* context already lost */
-  }
+  view.webglRecovery.release();
 }
 
 /** Main's flow control: output parsed into xterm is acknowledged by its char count and buffer generation. */
@@ -412,7 +380,8 @@ function terminalView(key: string): TerminalView {
     fontFamily: '"JetBrains Mono Variable", "JetBrains Mono", Consolas, monospace',
     fontSize: 13,
     lineHeight: 1.35,
-    cursorBlink: true,
+    // Managed by TerminalCursorBlinkController so unfocused/idle terminals schedule zero blink repaints.
+    cursorBlink: false,
     cursorStyle: 'bar',
     cursorInactiveStyle: 'bar',
     theme: terminalTheme(),
@@ -444,14 +413,20 @@ function terminalView(key: string): TerminalView {
         validationStreak: 1,
       })
     : null;
+  const scrollLock = new TerminalScrollLock();
+  const cursorBlink = new TerminalCursorBlinkController(term);
+  const webglRecovery = new TerminalWebglRecovery<WebglAddon>({
+    term,
+    createAddon: () => new WebglAddon(),
+  });
   const created: TerminalView = {
     id: null,
     feedGen: null,
     term,
     fit,
-    webgl: null,
-    webglContextLoss: null,
-    webglUnavailable: false,
+    webglRecovery,
+    scrollLock,
+    cursorBlink,
     writer,
     localEcho,
     followSize: null,
@@ -480,13 +455,9 @@ function armTerminalMonoRefresh() {
     .then(() => document.fonts?.load('400 13px "JetBrains Mono Variable"'))
     .then(() => {
       for (const view of terminalViews.values()) {
+        view.webglRecovery.clearTextureAtlas();
         try {
-          view.webgl?.clearTextureAtlas();
-        } catch {
-          /* atlas rebuilds lazily */
-        }
-        try {
-          if (!view.followSize) view.fit.fit();
+          fitTerminalView(view);
           view.term.refresh(0, Math.max(0, view.term.rows - 1));
         } catch {
           /* a detached terminal refits on its next mount */
@@ -532,7 +503,10 @@ export function prewarmTerminal(terminalId: string): Promise<boolean> {
       applyEnsuredSizeOwner(view, attached.sizeOwner);
       if (attached.replay) {
         view.warmRestore = readTerminalViewState(terminalId);
-        if (view.warmRestore) view.term.resize(view.warmRestore.cols, view.warmRestore.rows);
+        const replayGrid = resolveReplayDimensions(attached as { cols?: unknown; rows?: unknown }, view.warmRestore);
+        if (replayGrid) {
+          view.scrollLock.withLayoutReflow(() => view.term.resize(replayGrid.cols, replayGrid.rows));
+        }
         view.localEcho?.reset();
         replayWrite = trackReplay(view, attached.replay);
       } else {
@@ -736,8 +710,55 @@ export default function TerminalPane({
     }
     if (term.element) container.appendChild(term.element);
     else term.open(container);
+    // Size xterm to the actual pane dimensions before starting a new shell so
+    // initial output and PTY resize begin at the real pane geometry.
+    try {
+      const rect = container.getBoundingClientRect();
+      if (rect.width >= 1 && rect.height >= 1 && !view.followSize) {
+        const proposed = view.fit.proposeDimensions();
+        if (proposed && proposed.cols >= 2 && proposed.rows >= 1) {
+          view.scrollLock.withLayoutReflow(() => term.resize(proposed.cols, proposed.rows));
+        }
+      }
+    } catch {
+      /* container not measurable yet */
+    }
     if (activeRef.current || view.warmed) tryEnableWebglRenderer(view);
     view.warmed = false;
+    view.cursorBlink.setPageVisible(document.visibilityState !== 'hidden');
+    view.cursorBlink.setWindowFocused(document.hasFocus?.() ?? true);
+    view.cursorBlink.setActive(activeRef.current);
+    const onTextareaFocus = () => view.cursorBlink.setFocused(true);
+    const onTextareaBlur = () => view.cursorBlink.setFocused(false);
+    const onWindowFocus = () => view.cursorBlink.setWindowFocused(true);
+    const onWindowBlur = () => view.cursorBlink.setWindowFocused(false);
+    const onVisibilityChange = () => view.cursorBlink.setPageVisible(document.visibilityState !== 'hidden');
+    const onWheel = (event: WheelEvent) => {
+      if (event.deltaY < 0) view.scrollLock.onExplicitScrollUp(term.buffer.active.viewportY);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'PageUp' && event.shiftKey) {
+        view.scrollLock.onExplicitScrollUp(term.buffer.active.viewportY);
+      } else {
+        view.cursorBlink.noteActivity();
+      }
+    };
+    const onViewportZoomOrMove = () => {
+      if (disposed) return;
+      if (view.scrollLock.isLocked) {
+        view.scrollLock.applyAfterLayout(term);
+      }
+      fitScheduler.schedule();
+    };
+    term.textarea?.addEventListener('focus', onTextareaFocus);
+    term.textarea?.addEventListener('blur', onTextareaBlur);
+    container.addEventListener('wheel', onWheel, { passive: true });
+    container.addEventListener('keydown', onKeyDown, { capture: true });
+    window.addEventListener('focus', onWindowFocus);
+    window.addEventListener('blur', onWindowBlur);
+    window.addEventListener('resize', onViewportZoomOrMove);
+    window.visualViewport?.addEventListener('resize', onViewportZoomOrMove);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     // A phone raises its keypad only for a focus inside the opening tap's activation window.
     if (activeRef.current) {
       try {
@@ -759,7 +780,11 @@ export default function TerminalPane({
         onReadyRef.current?.();
       }
     }, 1_500);
-    scrollDisposable = term.onScroll(schedulePersist);
+    scrollDisposable = term.onScroll(() => {
+      const buffer = term.buffer.active;
+      view.scrollLock.onViewportScroll(buffer.viewportY, buffer.baseY);
+      schedulePersist();
+    });
     const runEnsure = async (mode: TerminalConnectMode) => {
       const previousShell = terminalShells.get(key);
       const shellChanged = previousShell !== undefined && previousShell !== shell;
@@ -873,14 +898,28 @@ export default function TerminalPane({
       }
       if (isNewPty && ensured.replay) {
         pendingRestore = readTerminalViewState(key);
-        if (pendingRestore) term.resize(pendingRestore.cols, pendingRestore.rows);
+        const replayGrid = resolveReplayDimensions(ensured as { cols?: unknown; rows?: unknown }, pendingRestore);
+        if (replayGrid) {
+          view.scrollLock.withLayoutReflow(() => term.resize(replayGrid.cols, replayGrid.rows));
+        }
         view.localEcho?.reset();
         replayWrite = trackReplay(view, ensured.replay);
       } else if (isNewPty) {
         // A restored tab backed by a fresh PTY must not inherit the old
         // process's viewport position.
         clearTerminalViewState(key);
+        // Inform the freshly started PTY immediately of our measured pane dimensions.
+        if (view.id && !view.followSize && term.cols >= 2 && term.rows >= 1) {
+          window.easyhubDesktop.termResize?.(view.id, term.cols, term.rows, isMobileRemoteSurface());
+        }
       } else if (reattached) {
+        const replayGrid = resolveReplayDimensions(
+          ensured as { cols?: unknown; rows?: unknown },
+          readTerminalViewState(key)
+        );
+        if (replayGrid) {
+          view.scrollLock.withLayoutReflow(() => term.resize(replayGrid.cols, replayGrid.rows));
+        }
         view.localEcho?.reset();
         replayWrite = trackReplay(view, ensured.replay, () => {
           try {
@@ -895,6 +934,8 @@ export default function TerminalPane({
       attachTerminalOutput(view, subscribeViewTermData(view), acknowledgeTerminalOutput);
       const sendToPty = (rawData: string) => {
         if (!view.id) return;
+        view.scrollLock.onUserInput();
+        view.cursorBlink.noteActivity();
         // Armed phone Ctrl/Alt apply to the next input, typed or from the bar.
         const data = applyTerminalModifiers(rawData, modifiers.take());
         view.localEcho?.onInput(data);
@@ -1016,6 +1057,15 @@ export default function TerminalPane({
     return () => {
       disposed = true;
       openRef.current = null;
+      term.textarea?.removeEventListener('focus', onTextareaFocus);
+      term.textarea?.removeEventListener('blur', onTextareaBlur);
+      container.removeEventListener('wheel', onWheel);
+      container.removeEventListener('keydown', onKeyDown, { capture: true });
+      window.removeEventListener('focus', onWindowFocus);
+      window.removeEventListener('blur', onWindowBlur);
+      window.removeEventListener('resize', onViewportZoomOrMove);
+      window.visualViewport?.removeEventListener('resize', onViewportZoomOrMove);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('easyhub:remote-reconnected', onRemoteReconnected);
       window.removeEventListener(CONNECTION_REATTACHED_EVENT, onConnectionReattached);
       window.clearTimeout(fitDebounce);
@@ -1048,6 +1098,7 @@ export default function TerminalPane({
   useEffect(() => (active && !attachOnly ? markTerminalShown(key) : undefined), [active, attachOnly, key]);
   useEffect(() => {
     const view = terminalViews.get(key);
+    view?.cursorBlink.setActive(active);
     applyTerminalActivity(active, {
       enableRenderer: () => {
         if (view) tryEnableWebglRenderer(view);

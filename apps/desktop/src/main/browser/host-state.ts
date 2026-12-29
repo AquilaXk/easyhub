@@ -83,6 +83,7 @@ export class BrowserGuestStateStore {
       openedPopups: [],
       windowOpens: [],
       crashed: false,
+      tearingDown: false,
       userInput: false,
       userEdits: false,
       agentEdits: false,
@@ -156,10 +157,20 @@ export class BrowserGuestStateStore {
     state.visualGrounding = undefined;
   }
 
+  markTearingDown(guest: WebContents, tearingDown = true): void {
+    const state = this.states.get(guest);
+    if (state) state.tearingDown = tearingDown;
+  }
+
+  isTearingDown(guest: WebContents): boolean {
+    return this.states.get(guest)?.tearingDown === true;
+  }
+
   markCrashed(guest: WebContents, fault: string): void {
     const state = this.for(guest);
     state.fault = fault;
     state.crashed = true;
+    state.tearingDown = true;
     // The dead renderer's prompts and edits went with it; answering them reaches nothing.
     state.pendingDialog = null;
     state.pendingFileChooser = null;
@@ -297,6 +308,8 @@ export class BrowserGuestStateStore {
     state.userInputAt = undefined;
     state.windowOpens = [];
     state.documentCommits += 1;
+    // Next committed navigation clears console flood muting and resets the document log.
+    state.console.clearDocument();
     this.changed(guest, 'document');
   }
 

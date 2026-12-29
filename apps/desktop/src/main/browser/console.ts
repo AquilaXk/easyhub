@@ -13,6 +13,16 @@ interface BrowserConsoleEntry {
 
 const MAX_CONSOLE_ENTRY_CHARS = 4_000;
 const MAX_CONSOLE_REPORT_CHARS = 40_000;
+const DEFAULT_FLOOD_WINDOW_MS = 1_000;
+const DEFAULT_FLOOD_LIMIT = 200;
+const DEFAULT_DOCUMENT_CAP = 1_000;
+
+export interface BrowserConsoleFloodOptions {
+  floodWindowMs?: number;
+  floodLimit?: number;
+  documentCap?: number;
+  now?: () => number;
+}
 
 const LEVEL_RANK: Record<BrowserConsoleLevel, number> = {
   debug: 0,
@@ -51,11 +61,51 @@ function normalizeFilterLevel(value: unknown): BrowserConsoleLevel | 'all' {
 export class BrowserConsoleLedger {
   readonly #entries: BrowserConsoleEntry[] = [];
   readonly #sanitize: (value: string) => string;
+  readonly #floodWindowMs: number;
+  readonly #floodLimit: number;
+  readonly #documentCap: number;
+  readonly #now: () => number;
   #nextSeq = 1;
   #reportedErrorSeq = 0;
+  #muted = false;
+  #documentCount = 0;
+  #windowStart = 0;
+  #windowCount = 0;
 
-  constructor(sanitize: (value: string) => string = (value) => value) {
+  constructor(sanitize: (value: string) => string = (value) => value, flood: BrowserConsoleFloodOptions = {}) {
     this.#sanitize = sanitize;
+    this.#floodWindowMs = flood.floodWindowMs ?? DEFAULT_FLOOD_WINDOW_MS;
+    this.#floodLimit = flood.floodLimit ?? DEFAULT_FLOOD_LIMIT;
+    this.#documentCap = flood.documentCap ?? DEFAULT_DOCUMENT_CAP;
+    this.#now = flood.now ?? (() => Date.now());
+  }
+
+  /** True once a console-log flood muted further page console capture until the
+   *  next committed navigation (`clearDocument`). */
+  isMuted(): boolean {
+    return this.#muted;
+  }
+
+  /** Tracks one incoming page console/log event and checks the flood budget.
+   *  Returns `'ok'` to record normally, `'tripped'` on the exact message that
+   *  trips flood muting (recording one internal notice), or `'muted'` if
+   *  already muted and the message must be dropped. */
+  trackPageMessage(): 'ok' | 'tripped' | 'muted' {
+    if (this.#muted) return 'muted';
+    const now = this.#now();
+    if (!this.#windowStart || now - this.#windowStart >= this.#floodWindowMs) {
+      this.#windowStart = now;
+      this.#windowCount = 1;
+    } else {
+      this.#windowCount += 1;
+    }
+    this.#documentCount += 1;
+    if (this.#windowCount > this.#floodLimit || this.#documentCount > this.#documentCap) {
+      this.#muted = true;
+      this.recordInternal('Console output muted after message flood until next navigation');
+      return 'tripped';
+    }
+    return 'ok';
   }
 
   record(level: unknown, text: unknown): void {
@@ -76,8 +126,8 @@ export class BrowserConsoleLedger {
 
   #push(level: BrowserConsoleLevel, text: unknown, internal?: true): void {
     const raw = String(text || '');
-    const clipped = raw.slice(0, MAX_CONSOLE_ENTRY_CHARS * 2);
-    const sanitized = this.#sanitize(clipped);
+    // Mask secrets BEFORE budget truncation so a secret near the boundary is never left exposed.
+    const sanitized = this.#sanitize(raw);
     this.#entries.push({
       level,
       text:
@@ -90,12 +140,17 @@ export class BrowserConsoleLedger {
     if (this.#entries.length > 200) this.#entries.splice(0, this.#entries.length - 200);
   }
 
-  /** A loaded document starts with an empty log. Entries the previous page
-   *  wrote are not evidence about the page now on screen, and a reader who
-   *  finds them there goes looking for a fault the current page never had. */
+  /** A loaded document starts with an empty log and clears any flood mute.
+   *  Entries the previous page wrote are not evidence about the page now on
+   *  screen, and a reader who finds them there goes looking for a fault the
+   *  current page never had. */
   clearDocument(): void {
     this.#entries.length = 0;
     this.#reportedErrorSeq = 0;
+    this.#muted = false;
+    this.#documentCount = 0;
+    this.#windowStart = 0;
+    this.#windowCount = 0;
   }
 
   recentErrors(limit: number): string[] {

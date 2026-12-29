@@ -100,6 +100,31 @@ const PANEL_MEMORY_KEY = 'easyhub.visualize.panels.v1';
 
 /** Sessions whose visualize panel is on screen right now (VisualizePane). */
 const onScreen = new Set<string>();
+/** Sessions where another side panel (Browser, Terminal, Diff, Files, etc.) is open. */
+const otherSidePanelsOpen = new Set<string>();
+
+/** Records whether another side panel is currently open for `sessionId` so
+ *  turn-end Visualize reveals do not cover it. */
+export function setVisualizeOtherSidePanelOpen(sessionId: string, open: boolean): void {
+  if (!sessionId) return;
+  if (open) otherSidePanelsOpen.add(sessionId);
+  else otherSidePanelsOpen.delete(sessionId);
+}
+
+/** True when another side panel is currently open (either explicitly tracked
+ *  or visibly mounted in the dock beside Visualize). */
+export function hasOtherSidePanelOpen(sessionId: string): boolean {
+  if (otherSidePanelsOpen.has(sessionId)) return true;
+  const doc = globalThis.document;
+  if (!doc) return false;
+  const candidates = doc.querySelectorAll<HTMLElement>(
+    '[data-side-panel-open]:not(.visualize-pane), .browser-pane:not([hidden]), .dock-terminal-surface:not([hidden])'
+  );
+  for (const el of candidates) {
+    if (!el.closest('[hidden]')) return true;
+  }
+  return false;
+}
 /** The tab the user picked in a session's panel (strip, chat card). */
 const userPicks = new Map<string, string>();
 /** A user's request to open a closed tab or history entry, per session: the
@@ -938,6 +963,13 @@ function showUpdatedTab(sessionId: string, tabId: string, incoming?: VisualizeSe
     const kept = keptLocalActive(base);
     setState(kept);
     if (tabId && kept.tabs.some((tab) => tab.id === tabId)) setUpdated(sessionId, tabId, kept.active !== tabId);
+    return;
+  }
+  // Avoid covering another open side panel at turn end unless the user explicitly asked.
+  if (!user && !onScreen.has(sessionId) && hasOtherSidePanelOpen(sessionId)) {
+    const kept = keptLocalActive(base);
+    setState(kept);
+    if (tabId && kept.tabs.some((tab) => tab.id === tabId)) setUpdated(sessionId, tabId, true);
     return;
   }
   const pick = userPicks.get(sessionId);

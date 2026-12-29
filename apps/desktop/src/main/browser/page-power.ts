@@ -8,7 +8,11 @@ type PowerGuest = Pick<
   'isDestroyed' | 'isOffscreen' | 'setBackgroundThrottling' | 'startPainting' | 'stopPainting' | 'invalidate'
 >;
 
-export function createBrowserPagePower<T extends PowerGuest>(host: { isDisplayed(guest: T): boolean }) {
+export function createBrowserPagePower<T extends PowerGuest>(host: {
+  isDisplayed(guest: T): boolean;
+  /** Skip throttling/painting updates while a page is tearing down. */
+  isTearingDown?(guest: T): boolean;
+}) {
   const driving = new Map<T, number>();
   const running = new WeakMap<T, boolean>();
   const stoppedAt = new WeakMap<T, number>();
@@ -16,20 +20,24 @@ export function createBrowserPagePower<T extends PowerGuest>(host: { isDisplayed
   const isActive = (guest: T) => host.isDisplayed(guest) || (driving.get(guest) ?? 0) > 0;
 
   /** Bring the page's throttling and painting in line with whether anything
-   *  displays or drives it. Idempotent. */
+   *  displays or drives it. Idempotent. Skips teardown races cleanly. */
   function refresh(guest: T): void {
-    if (guest.isDestroyed()) return;
+    if (guest.isDestroyed() || host.isTearingDown?.(guest)) return;
     const run = isActive(guest);
     if (running.get(guest) === run) return;
     running.set(guest, run);
     if (!run) stoppedAt.set(guest, Date.now());
-    guest.setBackgroundThrottling(!run);
-    if (!guest.isOffscreen()) return;
-    if (run) {
-      guest.startPainting();
-      guest.invalidate();
-    } else {
-      guest.stopPainting();
+    try {
+      guest.setBackgroundThrottling(!run);
+      if (!guest.isOffscreen()) return;
+      if (run) {
+        guest.startPainting();
+        guest.invalidate();
+      } else {
+        guest.stopPainting();
+      }
+    } catch {
+      // Teardown can destroy the guest mid-refresh.
     }
   }
 

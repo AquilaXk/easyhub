@@ -8,6 +8,7 @@ import { controlSessionTab, isSessionTabControl } from './tabs-close-result';
 import { normalizePageUrl } from './url-policy';
 import { BROWSER_DIALOG_BLOCKING, browserEditingInput, browserTypingInput } from '../../shared/browser-input-policy';
 import { beginEdit, browserDocumentId } from './host-state';
+import { handleNativeSelectOrDatalistPopup } from './native-select-menu';
 import type { BrowserPageSurfaceHost } from './page-surface';
 import type { PageSurfaceState } from './page-surface-state';
 import { setBrowserPageZoom } from './page-zoom';
@@ -222,7 +223,15 @@ export function createPageInputDispatcher(
           modifiers: input.modifiers,
           clickCount: input.clickCount,
         };
-        if (input.phase === 'mousePressed') presses.set(guest, event);
+        if (input.phase === 'mousePressed') {
+          if (guest.isOffscreen?.() && (input.button === 'left' || !input.button)) {
+            const handled = await handleNativeSelectOrDatalistPopup(guest, input.x, input.y, {
+              onApplied: () => host.state.invalidateInteraction(guest),
+            });
+            if (handled) break;
+          }
+          presses.set(guest, event);
+        }
         if (input.phase !== 'mouseReleased') {
           await mouse(event, signal);
           break;

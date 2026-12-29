@@ -30,6 +30,8 @@ export function createBrowserProfileHostMethods(options: {
   /** A login takeover's saved-login fill into the page it was bound to
    *  (host-agent.ts fillBoundLogin). */
   fillBoundLogin: (sessionId: string, fillId: string, credentialId: string) => Promise<BrowserCredentialFillResult>;
+  /** Reloads open login pages safely after a password import adds or updates logins. */
+  reloadOpenLoginPages?: () => Promise<number>;
   sendToRenderer: (channel: string, ...args: unknown[]) => void;
   publishRemoteImportProgress?: (progress: DesktopBrowserImportProgress) => Promise<void>;
   onDiagnostic?: (event: string, data: Record<string, unknown>) => void;
@@ -72,6 +74,9 @@ export function createBrowserProfileHostMethods(options: {
         const error = result.errors[item];
         if (error) options.onDiagnostic?.('browser-import-item-failed', { item, count: result.counts[item], error });
       }
+      if (result.counts.passwords > 0) {
+        void options.reloadOpenLoginPages?.().catch(() => undefined);
+      }
       return result;
     },
     async browserPasswordImport<Kind extends DesktopBrowserPasswordImportCommand['kind']>(
@@ -79,7 +84,17 @@ export function createBrowserProfileHostMethods(options: {
       chooseFile: () => Promise<string | null>
     ): Promise<DesktopBrowserPasswordImportResults[Kind]> {
       try {
-        return await profileImporter.passwordImport(command, chooseFile);
+        const result = await profileImporter.passwordImport(command, chooseFile);
+        const importedCount =
+          command.kind === 'import-file'
+            ? (result as DesktopBrowserPasswordImportResults['import-file']).added
+            : command.kind === 'resolve-conflicts'
+              ? (result as DesktopBrowserPasswordImportResults['resolve-conflicts']).overwritten
+              : 0;
+        if (importedCount > 0) {
+          void options.reloadOpenLoginPages?.().catch(() => undefined);
+        }
+        return result;
       } catch (error) {
         options.onDiagnostic?.('browser-password-import-failed', {
           step: command.kind,

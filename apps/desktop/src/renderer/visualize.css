@@ -73,6 +73,8 @@
   z-index: -1;
   opacity: 0;
   pointer-events: none;
+  content-visibility: hidden;
+  contain: strict;
 }
 /* Too narrow for side by side: panes stack and split the height. */
 .visualize-body.is-stacked {
@@ -86,6 +88,8 @@
   display: flex;
   flex-direction: column;
   background: var(--mx-bg-base);
+  contain: layout paint style;
+  isolation: isolate;
 }
 /* A split pane: a click shows it alone (visualize-solo-pane.ts). */
 .visualize-pane-cell.is-zoomable {
@@ -240,10 +244,15 @@ html[data-easyhub-mobile-tabs] .visualize-pane:has(> .browser-zoom-pill) > .visu
   position: relative;
   width: 100%;
   height: 100%;
+  contain: layout paint style;
+  isolation: isolate;
 }
-/* Block, not inline: an inline frame's line box grew the stack past the pane. */
+/* Block, not inline: an inline frame's line box grew the stack past the pane.
+   Own compositor layer isolates animated visuals so typing beside them does not stutter. */
 .visualize-frame-stack > iframe {
   display: block;
+  transform: translateZ(0);
+  will-change: transform;
 }
 .visualize-frame-stack > iframe.visualize-frame-pending {
   position: absolute;

@@ -1215,6 +1215,7 @@
   "Context usage": "上下文使用情况",
   "Context window": "上下文窗口",
   "Context {{value0}}% used": "已使用上下文 {{value0}}%",
+  "Continue on paired device": "在已配对设备上继续",
   "Continue": "继续",
   "Continue Codex, Claude Code, or Cowork chats here.": "在此继续 Codex、Claude Code 或 Cowork 的对话。",
   "Continue from where you left off.": "请从中断的地方继续。",

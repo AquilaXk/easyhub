@@ -81,6 +81,9 @@ export function createTabs(
     ctx.thumbnails.cancel(tab);
     releasePanes(tab.panes);
     if (tab.shown) releasePanes(tab.shown.panes);
+    if (ctx.deps.releaseTabConnections) {
+      void Promise.resolve(ctx.deps.releaseTabConnections(tab.id)).catch(() => undefined);
+    }
   };
 
   /** The tab is gone (closed, evicted, its session deleted): its work stops

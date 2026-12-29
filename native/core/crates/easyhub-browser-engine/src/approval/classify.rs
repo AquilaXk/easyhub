@@ -19,8 +19,13 @@ use crate::types::BrowserApprovalAsk;
 use crate::types::BrowserApprovalKind;
 use crate::types::BrowserApprovalPrompt;
 
-/// Accessible names of controls that send or post (word match, any case; `\b` is ASCII-only as in V8).
-static POST_CONTROL_NAME: LazyLock<JsRegex> = LazyLock::new(|| JsRegex::new_static(r"\b(?:submit|send|post|publish|tweet|reply|comment)\b", "i"));
+/// Accessible names of payment or order confirmation controls (word match, any case; `\b` is ASCII-only as in V8).
+static PAYMENT_ORDER_CONTROL_NAME: LazyLock<JsRegex> = LazyLock::new(|| {
+    JsRegex::new_static(
+        r"\b(?:pay(?:\s+(?:now|with|by|total|amount|order)|\s*[$€£¥₩]\s*\d|\s+\d)?|place\s+(?:your\s+)?order|confirm\s+(?:and\s+pay|order|purchase|payment)|complete\s+(?:order|purchase|payment)|buy\s+now|checkout|check\s+out|submit\s+(?:order|payment)|authorize\s+payment|purchase\s+now|order\s+now)\b|(?:결제(?:하기|완료|진행)?|주문\s*(?:확정|완료|하기)|구매(?:하기|확정)|注文を確定|購入を確定|支払う|決済する|确认订单|立即支付|提交订单|确认支付)",
+        "i",
+    )
+});
 
 /// Why a step is refused or fails closed before or after the person was asked. [`fmt::Display`] is the text the agent is told
 /// (the wording of `action-approval.ts`).
@@ -133,33 +138,56 @@ pub struct ApprovalCommand {
     pub paths: Vec<String>,
 }
 
-fn step_kind(step: &StepFacts) -> Option<Remember> {
-    if step.submit {
-        return Some(Remember::Submit);
-    }
-    if step.action == "press" && step.key.to_lowercase() == "enter" {
-        return Some(Remember::Submit);
-    }
-    (step.action == "click" && POST_CONTROL_NAME.is_match(&step.target_name)).then_some(Remember::Post)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepClass {
+    PaymentButton,
+    SubmitCandidate,
 }
 
-/// Every kind of gated step the command holds, first seen first.
-fn submit_kinds(command: &ApprovalCommand) -> Vec<Remember> {
+fn step_class(step: &StepFacts) -> Option<StepClass> {
+    if step.action == "click" && PAYMENT_ORDER_CONTROL_NAME.is_match(&step.target_name) {
+        return Some(StepClass::PaymentButton);
+    }
+    if step.submit {
+        return Some(StepClass::SubmitCandidate);
+    }
+    if step.action == "press" && step.key.to_lowercase() == "enter" {
+        return Some(StepClass::SubmitCandidate);
+    }
+    None
+}
+
+/// Every kind of payment/submit step the command holds, first seen first.
+fn classify_steps(command: &ApprovalCommand) -> (bool, bool, Vec<Remember>) {
+    let mut has_payment_button = false;
+    let mut has_submit_candidate = false;
     let mut kinds = Vec::new();
-    for kind in std::iter::once(&command.step).chain(command.steps.iter()).filter_map(step_kind) {
+    for cls in std::iter::once(&command.step).chain(command.steps.iter()).filter_map(step_class) {
+        let kind = match cls {
+            StepClass::PaymentButton => {
+                has_payment_button = true;
+                Remember::Post
+            }
+            StepClass::SubmitCandidate => {
+                has_submit_candidate = true;
+                Remember::Submit
+            }
+        };
         if !kinds.contains(&kind) {
             kinds.push(kind);
         }
     }
-    kinds
+    (has_payment_button, has_submit_candidate, kinds)
 }
 
-/// A step that asks: why, and what the caller must read before [`classify`].
+/// A step that may ask: why, and what the caller must read before [`classify`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AskPlan {
-    kinds: Vec<Remember>,
-    submits: bool,
+    payment_kinds: Vec<Remember>,
+    has_payment_button: bool,
+    has_submit_candidate: bool,
     upload: bool,
+    confirmed: bool,
 }
 
 impl AskPlan {
@@ -168,13 +196,14 @@ impl AskPlan {
         self.upload
     }
 
-    /// The step submits or posts: the page's payment evidence is read (`payment-evidence.ts`; an unreadable page counts as evidence).
+    /// A submit candidate needs the page's payment evidence (`payment-evidence.ts`; an unreadable page counts as evidence)
+    /// to decide whether it is a payment confirmation.
     pub fn probes_payment(&self) -> bool {
-        self.submits
+        self.has_submit_candidate && !self.has_payment_button
     }
 }
 
-/// Whether the command asks under the policy: `Ok(None)` when nothing about it is gated.
+/// Whether the command may ask under the policy: `Ok(None)` when nothing about it is gated.
 pub fn plan(policy: &ActionPolicy, command: &ApprovalCommand) -> Result<Option<AskPlan>, ApprovalError> {
     let denied = policy.names(&policy.deny_actions)?;
     let confirmation = policy.names(&policy.confirm_actions)?;
@@ -182,22 +211,22 @@ pub fn plan(policy: &ActionPolicy, command: &ApprovalCommand) -> Result<Option<A
     if denied.iter().any(|name| name == "*") || names.iter().any(|name| denied.iter().any(|denied| denied == name)) {
         return Err(ApprovalError::DeniedByPolicy);
     }
-    let kinds_of_steps = submit_kinds(command);
-    let submits = policy.confirm_submit && !kinds_of_steps.is_empty();
+    let (raw_payment_button, raw_submit_candidate, raw_kinds) = classify_steps(command);
+    let has_payment_button = policy.confirm_submit && raw_payment_button;
+    let has_submit_candidate = policy.confirm_submit && raw_submit_candidate;
     let confirmed = confirmation.iter().any(|name| name == "*") || names.iter().any(|name| confirmation.iter().any(|confirmed| confirmed == name));
     let upload = command.step.action == "upload";
     let uploads = policy.confirm_submit && upload;
-    if !submits && !uploads && !confirmed {
+    if !has_payment_button && !has_submit_candidate && !uploads && !confirmed {
         return Ok(None);
     }
-    let mut kinds = if submits { kinds_of_steps } else { Vec::new() };
-    if uploads {
-        kinds.push(Remember::Upload);
-    }
-    if confirmed {
-        kinds.push(Remember::Confirm);
-    }
-    Ok(Some(AskPlan { kinds, submits, upload }))
+    Ok(Some(AskPlan {
+        payment_kinds: if has_payment_button || has_submit_candidate { raw_kinds } else { Vec::new() },
+        has_payment_button,
+        has_submit_candidate,
+        upload: uploads,
+        confirmed,
+    }))
 }
 
 /// What was read about the target for a planned step.
@@ -252,16 +281,31 @@ fn base_name(path: &str) -> String {
     path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned()
 }
 
-/// The ask for a planned step: its class, what the person is shown, and what an approval binds. The payment floor is its own
-/// class (`kind` is [`BrowserApprovalKind::Payment`]): every time, no standing allow of any kind covers it; `prompt.kinds` keeps
-/// the kinds the command holds either way. `prompt.files[..].outside` is left false: it needs the asking session's working
-/// directory, which the gate marks with `binding::mark_outside`.
-pub fn classify(plan: &AskPlan, command: &ApprovalCommand, facts: TargetFacts) -> BrowserApprovalAsk {
-    let payment = plan.submits && facts.payment;
+/// The ask for a planned step, or `None` when a submit candidate turned out to have no payment evidence and nothing else
+/// gates the step. Payment/order confirmation buttons and payment-page submits always ask as [`BrowserApprovalKind::Payment`].
+pub fn classify(plan: &AskPlan, command: &ApprovalCommand, facts: TargetFacts) -> Option<BrowserApprovalAsk> {
+    let payment = plan.has_payment_button || (plan.has_submit_candidate && facts.payment);
+    let mut kinds = Vec::new();
+    if payment {
+        for kind in &plan.payment_kinds {
+            if (*kind == Remember::Post && plan.has_payment_button) || (*kind == Remember::Submit && (plan.has_payment_button || facts.payment)) {
+                kinds.push(*kind);
+            }
+        }
+    }
+    if plan.upload {
+        kinds.push(Remember::Upload);
+    }
+    if plan.confirmed {
+        kinds.push(Remember::Confirm);
+    }
+    if kinds.is_empty() {
+        return None;
+    }
     let kind = if payment {
         BrowserApprovalKind::Payment
     } else {
-        match plan.kinds[0] {
+        match kinds[0] {
             Remember::Submit => BrowserApprovalKind::Submit,
             Remember::Post => BrowserApprovalKind::Post,
             Remember::Upload => BrowserApprovalKind::Upload,
@@ -286,7 +330,7 @@ pub fn classify(plan: &AskPlan, command: &ApprovalCommand, facts: TargetFacts) -
         session_id: command.session_id.clone(),
         target: describe_targets(command),
         paths,
-        kinds: plan.kinds.clone(),
+        kinds,
         files,
         receiver_origin: if plan.upload { origin_of_url(&facts.receiver_url) } else { String::new() },
         unattended: command.unattended,
@@ -301,7 +345,7 @@ pub fn classify(plan: &AskPlan, command: &ApprovalCommand, facts: TargetFacts) -
         files: facts.files,
         receiver_key: facts.receiver_key,
     };
-    BrowserApprovalAsk { kind, prompt, binding }
+    Some(BrowserApprovalAsk { kind, prompt, binding })
 }
 
 #[cfg(test)]
@@ -323,49 +367,66 @@ mod tests {
         }
     }
 
-    fn kinds_of(command: &ApprovalCommand) -> Option<Vec<Remember>> {
-        plan(&policy(), command).expect("plan").map(|plan| plan.kinds)
+    fn kinds_with_payment(command: &ApprovalCommand, payment: bool) -> Option<Vec<Remember>> {
+        let planned = plan(&policy(), command).expect("plan")?;
+        classify(&planned, command, TargetFacts { payment, ..Default::default() }).map(|ask| ask.prompt.kinds)
     }
 
     #[test]
-    fn a_send_or_post_control_asks_as_post_and_any_other_click_does_not() {
-        for name in ["Send", "submit", "Post comment", "Publish now", "Tweet", "reply", "ADD COMMENT", "Please send."] {
-            assert_eq!(kinds_of(&click(name)), Some(vec![Remember::Post]), "{name}");
+    fn only_payment_or_order_confirmation_controls_ask_by_default() {
+        for name in [
+            "Pay now",
+            "Pay $49.99",
+            "Place order",
+            "Place your order",
+            "Confirm order",
+            "Complete purchase",
+            "Buy now",
+            "Checkout",
+            "결제하기",
+            "주문 확정",
+            "구매하기",
+            "注文を確定",
+            "确认订单",
+        ] {
+            assert_eq!(kinds_with_payment(&click(name), false), Some(vec![Remember::Post]), "{name}");
         }
-        for name in ["Resend", "Sender", "Compost", "Open", "", "commenting"] {
-            assert_eq!(kinds_of(&click(name)), None, "{name}");
+        for name in ["Send", "submit", "Post comment", "Publish now", "Tweet", "reply", "ADD COMMENT", "Open", "", "Resend"] {
+            assert_eq!(kinds_with_payment(&click(name), false), None, "{name}");
+            assert_eq!(kinds_with_payment(&click(name), true), None, "{name} even with payment evidence");
         }
-        // `\b` is ASCII-only as in V8: a letter of another script is no word character.
-        assert_eq!(kinds_of(&click("send\u{ACBD}")), Some(vec![Remember::Post]));
     }
 
     #[test]
-    fn a_submit_flag_and_enter_ask_as_submit() {
+    fn a_submit_flag_and_enter_ask_only_on_pages_with_payment_evidence() {
         let mut fill = click("");
         fill.step.action = "fill".into();
         fill.step.submit = true;
-        assert_eq!(kinds_of(&fill), Some(vec![Remember::Submit]));
+        assert_eq!(kinds_with_payment(&fill, false), None);
+        assert_eq!(kinds_with_payment(&fill, true), Some(vec![Remember::Submit]));
         let enter = ApprovalCommand { step: StepFacts { action: "press".into(), key: "ENTER".into(), ..Default::default() }, ..Default::default() };
-        assert_eq!(kinds_of(&enter), Some(vec![Remember::Submit]));
+        assert_eq!(kinds_with_payment(&enter, false), None);
+        assert_eq!(kinds_with_payment(&enter, true), Some(vec![Remember::Submit]));
         let tab = ApprovalCommand { step: StepFacts { action: "press".into(), key: "Tab".into(), ..Default::default() }, ..Default::default() };
-        assert_eq!(kinds_of(&tab), None);
+        assert_eq!(kinds_with_payment(&tab, true), None);
     }
 
     #[test]
     fn a_command_names_its_kinds_apart_in_first_seen_order() {
         let mut sequence = ApprovalCommand { step: StepFacts { action: "sequence".into(), ..Default::default() }, ..Default::default() };
-        sequence.steps = vec![click("Send").step, StepFacts { action: "fill".into(), submit: true, ..Default::default() }, click("Post").step];
-        assert_eq!(kinds_of(&sequence), Some(vec![Remember::Post, Remember::Submit]));
+        sequence.steps = vec![click("Place order").step, StepFacts { action: "fill".into(), submit: true, ..Default::default() }, click("Pay now").step];
+        assert_eq!(kinds_with_payment(&sequence, false), Some(vec![Remember::Post, Remember::Submit]));
         let confirm = ActionPolicy::from_env(Some("click"), None, None, known);
-        let both = plan(&confirm, &click("Send")).unwrap().unwrap();
-        assert_eq!(both.kinds, vec![Remember::Post, Remember::Confirm]);
+        let planned = plan(&confirm, &click("Place order")).unwrap().unwrap();
+        let both = classify(&planned, &click("Place order"), TargetFacts::default()).unwrap();
+        assert_eq!(both.prompt.kinds, vec![Remember::Post, Remember::Confirm]);
     }
 
     #[test]
     fn nothing_else_asks_by_default() {
         for action in ["snapshot", "navigate", "type", "fill"] {
             let command = ApprovalCommand { step: StepFacts { action: action.into(), ..Default::default() }, ..Default::default() };
-            assert_eq!(kinds_of(&command), None, "{action}");
+            assert_eq!(plan(&policy(), &command).unwrap(), None, "{action}");
         }
     }
 
@@ -373,16 +434,17 @@ mod tests {
     fn the_opt_out_turns_only_the_defaults_off() {
         for value in ["0", "false", "No", " OFF "] {
             let off = ActionPolicy::from_env(None, None, Some(value), known);
-            assert_eq!(plan(&off, &click("Send")).unwrap(), None, "{value}");
+            assert_eq!(plan(&off, &click("Place order")).unwrap(), None, "{value}");
         }
         let on = ActionPolicy::from_env(None, None, Some("1"), known);
-        assert!(plan(&on, &click("Send")).unwrap().is_some());
+        assert!(plan(&on, &click("Place order")).unwrap().is_some());
         let named = ActionPolicy::from_env(Some("click"), None, Some("0"), known);
-        assert_eq!(plan(&named, &click("Open")).unwrap().unwrap().kinds, vec![Remember::Confirm]);
+        let planned = plan(&named, &click("Open")).unwrap().unwrap();
+        assert_eq!(classify(&planned, &click("Open"), TargetFacts::default()).unwrap().prompt.kinds, vec![Remember::Confirm]);
         let upload = ApprovalCommand { step: StepFacts { action: "upload".into(), ..Default::default() }, ..Default::default() };
         let off = ActionPolicy::from_env(None, None, Some("off"), known);
         assert_eq!(plan(&off, &upload).unwrap(), None);
-        assert_eq!(kinds_of(&upload), Some(vec![Remember::Upload]));
+        assert_eq!(kinds_with_payment(&upload, false), Some(vec![Remember::Upload]));
     }
 
     #[test]
@@ -399,7 +461,8 @@ mod tests {
         assert_eq!(ApprovalError::InvalidPolicy.to_string(), "invalid Browser Use action policy; refusing dispatch");
         assert_eq!(ApprovalError::DeniedByPolicy.to_string(), "Browser Use action is denied by policy; nothing was dispatched");
         let star = ActionPolicy::from_env(Some("*"), None, None, known);
-        assert_eq!(plan(&star, &ApprovalCommand::default()).unwrap().unwrap().kinds, vec![Remember::Confirm]);
+        let planned = plan(&star, &ApprovalCommand::default()).unwrap().unwrap();
+        assert_eq!(classify(&planned, &ApprovalCommand::default(), TargetFacts::default()).unwrap().prompt.kinds, vec![Remember::Confirm]);
     }
 
     #[test]
@@ -415,8 +478,8 @@ mod tests {
     fn the_card_describes_every_step_and_field_and_the_explicit_submit() {
         let mut sequence =
             ApprovalCommand { step: StepFacts { action: "sequence".into(), describe: "ignored".into(), ..Default::default() }, ..Default::default() };
-        sequence.steps = vec![click("Send").step, StepFacts { action: "fill".into(), submit: true, describe: "ref e3".into(), ..Default::default() }];
-        assert_eq!(describe_targets(&sequence), "1. click: name=Send\n2. fill (submit): ref e3");
+        sequence.steps = vec![click("Place order").step, StepFacts { action: "fill".into(), submit: true, describe: "ref e3".into(), ..Default::default() }];
+        assert_eq!(describe_targets(&sequence), "1. click: name=Place order\n2. fill (submit): ref e3");
         let fill = ApprovalCommand {
             step: StepFacts { action: "fill".into(), submit: true, describe: "one".into(), ..Default::default() },
             fields: vec!["a".into(), "b".into()],
@@ -427,16 +490,16 @@ mod tests {
 
     #[test]
     fn the_ask_carries_the_prompt_and_the_binding_of_the_step() {
-        let mut command = click("Send");
+        let mut command = click("Place order");
         command.session_id = "sess_home_ann".into();
         command.session_life = "life-1".into();
         command.unattended = true;
         command.unattended_agent = "  ann ".into();
         let step = plan(&policy(), &command).unwrap().unwrap();
-        assert!(step.probes_payment() && !step.is_upload());
+        assert!(!step.is_upload());
         let facts =
-            TargetFacts { url: "https://a.test/x".into(), document_id: "p:1".into(), command_json: "{\"a\":1}".into(), payment: true, ..Default::default() };
-        let ask = classify(&step, &command, facts);
+            TargetFacts { url: "https://a.test/x".into(), document_id: "p:1".into(), command_json: "{\"a\":1}".into(), payment: false, ..Default::default() };
+        let ask = classify(&step, &command, facts).unwrap();
         assert_eq!(ask.kind, BrowserApprovalKind::Payment);
         assert!(ask.prompt.payment && ask.prompt.unattended);
         assert_eq!((ask.prompt.unattended_agent.as_str(), ask.prompt.session_life.as_str()), ("ann", "life-1"));
@@ -447,11 +510,11 @@ mod tests {
     }
 
     #[test]
-    fn payment_evidence_counts_only_for_a_step_that_submits_or_posts() {
+    fn payment_evidence_counts_only_for_a_submit_or_payment_step() {
         let confirm = ActionPolicy::from_env(Some("click"), None, None, known);
         let step = plan(&confirm, &click("Open")).unwrap().unwrap();
         assert!(!step.probes_payment());
-        let ask = classify(&step, &click("Open"), TargetFacts { payment: true, ..Default::default() });
+        let ask = classify(&step, &click("Open"), TargetFacts { payment: true, ..Default::default() }).unwrap();
         assert_eq!((ask.kind, ask.prompt.payment), (BrowserApprovalKind::Confirm, false));
     }
 
@@ -465,12 +528,13 @@ mod tests {
             &step,
             &command,
             TargetFacts { files: vec![file], receiver_url: "https://up.test:8443/form?x=1".into(), receiver_key: "k".into(), ..Default::default() },
-        );
+        )
+        .unwrap();
         assert_eq!(ask.kind, BrowserApprovalKind::Upload);
         assert_eq!(ask.prompt.paths, vec!["C:\\tmp\\a b.txt".to_string()]);
         assert_eq!((ask.prompt.files[0].name.as_str(), ask.prompt.files[0].size), ("a b.txt", 7));
         assert_eq!(ask.prompt.receiver_origin, "https://up.test:8443");
-        let unconfirmed = classify(&step, &command, TargetFacts::default());
+        let unconfirmed = classify(&step, &command, TargetFacts::default()).unwrap();
         assert_eq!(unconfirmed.prompt.receiver_origin, "");
     }
 

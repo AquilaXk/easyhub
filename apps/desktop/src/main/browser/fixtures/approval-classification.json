@@ -1,5 +1,5 @@
 {
-  "note": "Classification corpus of the Browser Use approval: which steps ask, and as which kinds, for commands classified by action-approval.ts (createBrowserActionApproval). A command with upload:true stands for an upload of one real file; paymentEvidence is what the page probe answers (read only for a step that submits or posts). The TypeScript test (action-approval.test.mjs) and the Rust test (easyhub-browser-engine approval::classify) read this file.",
+  "note": "Classification corpus of the Browser Use approval: which steps ask, and as which kinds, for commands classified by action-approval.ts (createBrowserActionApproval). Approvals are restricted to payment/order confirmation controls, submits on pages with payment evidence, uploads, and explicit operator confirm policies. The TypeScript test (action-approval.test.mjs) and the Rust engine (easyhub-browser-engine approval::classify) enforce this contract.",
   "cases": [
     {
       "name": "a plain read asks nothing",
@@ -27,7 +27,7 @@
       }
     },
     {
-      "name": "a click on a send control asks as post",
+      "name": "a click on a non-payment send control asks nothing",
       "policy": {},
       "command": {
         "action": "click",
@@ -37,34 +37,16 @@
       },
       "paymentEvidence": false,
       "expect": {
-        "outcome": "ask",
-        "kinds": ["post"],
-        "payment": false
+        "outcome": "none"
       }
     },
     {
-      "name": "the control word is matched in any case",
+      "name": "a click on a non-payment publish/tweet/reply/comment/post control asks nothing",
       "policy": {},
       "command": {
         "action": "click",
         "target": {
-          "name": "PUBLISH now"
-        }
-      },
-      "paymentEvidence": false,
-      "expect": {
-        "outcome": "ask",
-        "kinds": ["post"],
-        "payment": false
-      }
-    },
-    {
-      "name": "the control word must be a whole word",
-      "policy": {},
-      "command": {
-        "action": "click",
-        "target": {
-          "name": "Resend later"
+          "name": "Publish comment"
         }
       },
       "paymentEvidence": false,
@@ -73,88 +55,76 @@
       }
     },
     {
-      "name": "tweet asks as post",
+      "name": "a click on a place-order button asks as payment",
       "policy": {},
       "command": {
         "action": "click",
         "target": {
-          "name": "Tweet"
+          "name": "Place order"
         }
       },
       "paymentEvidence": false,
       "expect": {
         "outcome": "ask",
         "kinds": ["post"],
-        "payment": false
+        "payment": true
       }
     },
     {
-      "name": "reply asks as post",
+      "name": "a click on a pay-now button asks as payment in any case",
       "policy": {},
       "command": {
         "action": "click",
         "target": {
-          "name": "Reply"
+          "name": "PAY $29.00"
         }
       },
       "paymentEvidence": false,
       "expect": {
         "outcome": "ask",
         "kinds": ["post"],
-        "payment": false
+        "payment": true
       }
     },
     {
-      "name": "comment asks as post",
+      "name": "a click on a Korean payment button asks as payment",
       "policy": {},
       "command": {
         "action": "click",
         "target": {
-          "name": "Comment"
+          "name": "결제하기"
         }
       },
       "paymentEvidence": false,
       "expect": {
         "outcome": "ask",
         "kinds": ["post"],
-        "payment": false
+        "payment": true
       }
     },
     {
-      "name": "post asks as post",
+      "name": "a click on a checkout/buy-now/confirm-order button asks as payment",
       "policy": {},
       "command": {
         "action": "click",
         "target": {
-          "name": "Post"
+          "name": "Complete purchase"
         }
       },
       "paymentEvidence": false,
       "expect": {
         "outcome": "ask",
         "kinds": ["post"],
-        "payment": false
+        "payment": true
       }
     },
     {
-      "name": "a type with no target name asks nothing",
-      "policy": {},
-      "command": {
-        "action": "type",
-        "text": "hello"
-      },
-      "paymentEvidence": false,
-      "expect": {
-        "outcome": "none"
-      }
-    },
-    {
-      "name": "a send-named target on another action does not ask",
+      "name": "a payment-named target on hover does not ask",
       "policy": {},
       "command": {
         "action": "hover",
         "target": {
-          "name": "Send"
+          "name": "Place order"
         }
       },
       "paymentEvidence": false,
@@ -163,7 +133,7 @@
       }
     },
     {
-      "name": "a submit flag asks as submit",
+      "name": "a submit flag without payment evidence asks nothing",
       "policy": {},
       "command": {
         "action": "type",
@@ -171,27 +141,11 @@
       },
       "paymentEvidence": false,
       "expect": {
-        "outcome": "ask",
-        "kinds": ["submit"],
-        "payment": false
+        "outcome": "none"
       }
     },
     {
-      "name": "a fill with submit asks as submit",
-      "policy": {},
-      "command": {
-        "action": "fill",
-        "submit": true
-      },
-      "paymentEvidence": false,
-      "expect": {
-        "outcome": "ask",
-        "kinds": ["submit"],
-        "payment": false
-      }
-    },
-    {
-      "name": "pressing Enter asks as submit",
+      "name": "pressing Enter without payment evidence asks nothing",
       "policy": {},
       "command": {
         "action": "press",
@@ -199,39 +153,23 @@
       },
       "paymentEvidence": false,
       "expect": {
-        "outcome": "ask",
-        "kinds": ["submit"],
-        "payment": false
+        "outcome": "none"
       }
     },
     {
-      "name": "the key is matched in any case",
-      "policy": {},
-      "command": {
-        "action": "press",
-        "key": "ENTER"
-      },
-      "paymentEvidence": false,
-      "expect": {
-        "outcome": "ask",
-        "kinds": ["submit"],
-        "payment": false
-      }
-    },
-    {
-      "name": "another key asks nothing",
+      "name": "another key asks nothing even with payment evidence",
       "policy": {},
       "command": {
         "action": "press",
         "key": "Tab"
       },
-      "paymentEvidence": false,
+      "paymentEvidence": true,
       "expect": {
         "outcome": "none"
       }
     },
     {
-      "name": "a sequence with a submitting step asks as submit",
+      "name": "a sequence with a payment button asks as payment",
       "policy": {},
       "command": {
         "action": "sequence",
@@ -243,28 +181,9 @@
             }
           },
           {
-            "action": "press",
-            "key": "Enter"
-          }
-        ]
-      },
-      "paymentEvidence": false,
-      "expect": {
-        "outcome": "ask",
-        "kinds": ["submit"],
-        "payment": false
-      }
-    },
-    {
-      "name": "a sequence with a send step asks as post",
-      "policy": {},
-      "command": {
-        "action": "sequence",
-        "steps": [
-          {
             "action": "click",
             "target": {
-              "name": "Send"
+              "name": "Place order"
             }
           }
         ]
@@ -273,11 +192,11 @@
       "expect": {
         "outcome": "ask",
         "kinds": ["post"],
-        "payment": false
+        "payment": true
       }
     },
     {
-      "name": "a sequence names submit and post once each, first seen first",
+      "name": "a sequence names payment post and submit once each when both present",
       "policy": {},
       "command": {
         "action": "sequence",
@@ -285,7 +204,7 @@
           {
             "action": "click",
             "target": {
-              "name": "Send"
+              "name": "Place order"
             }
           },
           {
@@ -295,7 +214,7 @@
           {
             "action": "click",
             "target": {
-              "name": "Post"
+              "name": "Pay now"
             }
           }
         ]
@@ -304,7 +223,7 @@
       "expect": {
         "outcome": "ask",
         "kinds": ["post", "submit"],
-        "payment": false
+        "payment": true
       }
     },
     {
@@ -345,7 +264,7 @@
       }
     },
     {
-      "name": "the opt-out turns the submit default off",
+      "name": "the opt-out turns the payment submit default off",
       "policy": {
         "confirmSubmit": false
       },
@@ -353,20 +272,20 @@
         "action": "press",
         "key": "Enter"
       },
-      "paymentEvidence": false,
+      "paymentEvidence": true,
       "expect": {
         "outcome": "none"
       }
     },
     {
-      "name": "the opt-out turns the post default off",
+      "name": "the opt-out turns the payment button default off",
       "policy": {
         "confirmSubmit": false
       },
       "command": {
         "action": "click",
         "target": {
-          "name": "Send"
+          "name": "Place order"
         }
       },
       "paymentEvidence": false,
@@ -460,7 +379,7 @@
       "command": {
         "action": "click",
         "target": {
-          "name": "Send"
+          "name": "Place order"
         }
       },
       "paymentEvidence": false,
@@ -471,7 +390,7 @@
       }
     },
     {
-      "name": "a confirmed submit lists both kinds",
+      "name": "a confirmed payment submit lists both kinds",
       "policy": {
         "confirmActions": "press"
       },
@@ -479,11 +398,11 @@
         "action": "press",
         "key": "Enter"
       },
-      "paymentEvidence": false,
+      "paymentEvidence": true,
       "expect": {
         "outcome": "ask",
         "kinds": ["submit", "confirm"],
-        "payment": false
+        "payment": true
       }
     },
     {
@@ -525,7 +444,7 @@
       "command": {
         "action": "click",
         "target": {
-          "name": "Send"
+          "name": "Place order"
         }
       },
       "paymentEvidence": false,
@@ -575,14 +494,14 @@
       "command": {
         "action": "click",
         "target": {
-          "name": "Send"
+          "name": "Place order"
         }
       },
       "paymentEvidence": false,
       "expect": {
         "outcome": "ask",
         "kinds": ["post"],
-        "payment": false
+        "payment": true
       }
     },
     {
@@ -643,23 +562,7 @@
       }
     },
     {
-      "name": "payment evidence on a post makes it a payment ask",
-      "policy": {},
-      "command": {
-        "action": "click",
-        "target": {
-          "name": "Send"
-        }
-      },
-      "paymentEvidence": true,
-      "expect": {
-        "outcome": "ask",
-        "kinds": ["post"],
-        "payment": true
-      }
-    },
-    {
-      "name": "payment evidence does not matter to a step that does not submit",
+      "name": "payment evidence does not matter to a non-payment click",
       "policy": {},
       "command": {
         "action": "click",
@@ -698,36 +601,6 @@
       "expect": {
         "outcome": "ask",
         "kinds": ["confirm"],
-        "payment": false
-      }
-    },
-    {
-      "name": "payment evidence keeps the kinds of a confirmed submit",
-      "policy": {
-        "confirmActions": "press"
-      },
-      "command": {
-        "action": "press",
-        "key": "Enter"
-      },
-      "paymentEvidence": true,
-      "expect": {
-        "outcome": "ask",
-        "kinds": ["submit", "confirm"],
-        "payment": true
-      }
-    },
-    {
-      "name": "no payment evidence leaves the submit as it is",
-      "policy": {},
-      "command": {
-        "action": "press",
-        "key": "Enter"
-      },
-      "paymentEvidence": false,
-      "expect": {
-        "outcome": "ask",
-        "kinds": ["submit"],
         "payment": false
       }
     }

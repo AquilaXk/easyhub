@@ -216,7 +216,11 @@ function guardContents(
         width: 480,
         height: 640,
         autoHideMenuBar: true,
-        webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
+        webPreferences: {
+          sandbox: true,
+          contextIsolation: true,
+          nodeIntegration: false,
+        },
       },
     };
   });

@@ -1,5 +1,6 @@
 import type { WebContents } from 'electron';
 
+import { browserNotApproved } from './action-approval';
 import type { BrowserActionServices } from './actions';
 import { type BrowserAutoSignInDeps, createBrowserAutoSignIn, httpsOrigin } from './auto-sign-in';
 import { createBrowserAgentBridge } from './agent-bridge';
@@ -31,14 +32,27 @@ import { type SecretFillOutcome, secretInputs, type SecretInputs } from '../secr
 
 type Toolkit = ReturnType<typeof createBrowserCommandToolkit>;
 
-function storedCredentialFill(
+export function storedCredentialFill(
   profileImporter: BrowserProfileImportService,
   fillCredentialInGuest: Toolkit['credentialFill']['fillCredentialInGuest'],
-  recordUsed: (id: string) => Promise<void> = vaultSignInHooks.markUsed
+  recordUsed: (id: string) => Promise<void> = vaultSignInHooks.markUsed,
+  gate?: {
+    autoSignInEnabled: () => boolean;
+    askSavedLogin: (guest: WebContents, account: string, signal?: AbortSignal) => Promise<boolean>;
+  }
 ): BrowserActionServices['credentials']['fillStored'] {
-  return (guest, account, signal) => {
+  return async (guest, account, signal) => {
     signal?.throwIfAborted();
     const url = guest.getURL();
+    // When Auto login is disabled, an agent must ask the user before using saved credentials.
+    if (gate && !gate.autoSignInEnabled()) {
+      const allowed = await gate.askSavedLogin(guest, account, signal);
+      signal?.throwIfAborted();
+      if (!allowed) throw new Error(browserNotApproved('Auto login is off'));
+      if (guest.isDestroyed() || guest.getURL() !== url) {
+        throw new Error('The page changed before stored credential input; input was not sent.');
+      }
+    }
     return profileImporter.useCredentialByAccount(
       url,
       account,
@@ -346,7 +360,11 @@ export function browserAutoSignInDeps(
             ...(owner ? { unattended_run: true, unattended_agent: owner } : {}),
           } as BrowserCommand,
           () => ({ url: guest.getURL(), identity: browserDocumentId(base.state, guest) }),
-          signal
+          signal,
+          undefined,
+          undefined,
+          undefined,
+          { forceSubmit: true }
         )
         .then(() => undefined);
     },
@@ -469,7 +487,14 @@ export function finishBrowserTurn(
 
 function createBrowserActionServices(
   parts: Omit<BrowserActionServices, 'targets' | 'credentials' | 'runCommand'>,
-  tools: { profileImporter: BrowserProfileImportService; credentialFill: Toolkit['credentialFill'] },
+  tools: {
+    profileImporter: BrowserProfileImportService;
+    credentialFill: Toolkit['credentialFill'];
+    savedLoginGate?: {
+      autoSignInEnabled: () => boolean;
+      askSavedLogin: (guest: WebContents, account: string, signal?: AbortSignal) => Promise<boolean>;
+    };
+  },
   runCommand: BrowserActionServices['runCommand']
 ): BrowserActionServices {
   const targets = createBrowserTargetResolver({
@@ -482,8 +507,11 @@ function createBrowserActionServices(
     ...parts,
     targets,
     credentials: {
-      fillStored: storedCredentialFill(tools.profileImporter, (guest, credential, signal) =>
-        tools.credentialFill.fillCredentialInGuest(guest, credential, signal)
+      fillStored: storedCredentialFill(
+        tools.profileImporter,
+        (guest, credential, signal) => tools.credentialFill.fillCredentialInGuest(guest, credential, signal),
+        undefined,
+        tools.savedLoginGate
       ),
     },
     runCommand,
@@ -560,7 +588,36 @@ export function createBrowserHostAgent(options: {
       urls: base.urls,
       downloadsForSession: base.partition.downloadLedger.downloadsForSession,
     },
-    { profileImporter: base.profileImporter, credentialFill: tools.credentialFill },
+    {
+      profileImporter: base.profileImporter,
+      credentialFill: tools.credentialFill,
+      savedLoginGate: {
+        autoSignInEnabled,
+        askSavedLogin: async (guest, account, signal) => {
+          const sessionId = sessions.sessionIdForGuest(guest) || '';
+          try {
+            await base.approvals.approve(
+              {
+                action: 'fill',
+                savedAccount: account,
+                session_id: sessionId,
+                target: { name: 'Saved credential sign-in' },
+              } as BrowserCommand,
+              () => ({ url: guest.getURL(), identity: browserDocumentId(state, guest) }),
+              signal,
+              undefined,
+              undefined,
+              undefined,
+              { forceConfirm: true }
+            );
+            return true;
+          } catch (error) {
+            if (signal?.aborted) throw signal.reason || error;
+            return false;
+          }
+        },
+      },
+    },
     (command, signal) => runCommand(command, signal)
   );
   // What the sign-in flows remember per turn goes with the turn or the session.

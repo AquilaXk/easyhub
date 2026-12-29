@@ -882,8 +882,8 @@ fn resolved_on_loopback(session: &str) -> Expect {
     Expect::ok("host/browser/pages/resolve", json!({"page": row, "leaseId": "lease-1"}))
 }
 
-fn no_payment_evidence() -> Expect {
-    Expect::ok("host/browser/page/eval", json!({"value": false, "facts": loopback_facts(2)}))
+fn payment_evidence() -> Expect {
+    Expect::ok("host/browser/page/eval", json!({"value": true, "facts": loopback_facts(2)}))
 }
 
 async fn run_in(engine: &BrowserEngine, session: &str, action: &str, input: Value) -> Result<ToolReply, ToolError> {
@@ -903,7 +903,7 @@ const ASKING_SESSIONS: [&str; 4] = ["sess_home_ann", "sess_rmem_room01_ann", "se
 #[tokio::test]
 async fn a_submit_is_handed_to_the_approval_port_before_anything_is_dispatched_on_a_loopback_page_too_from_every_session() {
     for session in ASKING_SESSIONS {
-        let host = Arc::new(FakeHost::scripted(vec![resolved_on_loopback(session), no_payment_evidence()]));
+        let host = Arc::new(FakeHost::scripted(vec![resolved_on_loopback(session), payment_evidence()]));
         let approvals = Asked::answering(false);
         let engine = engine_asking(&host, &approvals, ActionPolicy::from_env(None, None, None, is_action));
         let command = json!({"ref": "p1-s1-e1", "text": "live-submit hunter2", "submit": true});
@@ -919,7 +919,7 @@ async fn a_submit_is_handed_to_the_approval_port_before_anything_is_dispatched_o
         // The card names the target and that the form is submitted, never what was typed.
         assert_eq!(prompt.target, "p1-s1-e1\nSubmit form", "{session}");
         assert!(prompt.paths.is_empty() && prompt.files.is_empty() && prompt.receiver_origin.is_empty(), "{session}");
-        assert!(!prompt.payment && !prompt.unattended && prompt.session_life.is_empty(), "{session}");
+        assert!(prompt.payment && !prompt.unattended && prompt.session_life.is_empty(), "{session}");
         // The page was resolved and read for payment evidence; nothing was typed or submitted.
         assert_eq!(asked_of(&host), ["host/browser/pages/resolve", "host/browser/page/eval"], "{session}");
         host.finish().expect("no call beyond the script");

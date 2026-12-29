@@ -7,6 +7,30 @@ export function browserPartitionUserAgent(defaultAgent: string): string {
     .trim();
 }
 
+const APP_BRAND_TOKEN = /(?:easyhub|electron)/i;
+
+/** Removes app/Electron brand tokens from `Sec-CH-UA*` client hint lists and
+ *  strips `X-Requested-With` so identity providers (e.g. Google sign-in) do
+ *  not reject the embedded Chromium browser while keeping Chromium's real
+ *  engine brand and security headers intact. */
+export function sanitizeBrowserRequestHeaders(headers: Record<string, string>): Record<string, string> {
+  const next: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    const lower = name.toLowerCase();
+    if (lower === 'x-requested-with') continue;
+    if (lower === 'sec-ch-ua' || lower === 'sec-ch-ua-full-version-list') {
+      const kept = String(value)
+        .split(',')
+        .map((part) => part.trim())
+        .filter((part) => part && !APP_BRAND_TOKEN.test(part));
+      if (kept.length) next[name] = kept.join(', ');
+      continue;
+    }
+    next[name] = value;
+  }
+  return next;
+}
+
 /** Chrome's default Accept-Language for a system language list: each regional
  *  tag followed by its base language, as Chrome seeds a new profile
  *  ("ko-KR,ko,en-US,en"). */

@@ -10,6 +10,28 @@ import { type VisualizeOverlayResult, visualizeOverlayScript } from './overlay-s
 /** After a pane frame is resized, before the page is read (its layout and
  *  resize handlers settle). */
 const RESIZE_SETTLE_MS = 350;
+/** Bound per-frame script evaluation so a slow Visualize iframe never stalls
+ *  the main renderer or triggers false app-recovery dialogs. */
+const FRAME_EVAL_TIMEOUT_MS = 5_000;
+
+async function boundedFrameEval<T>(
+  frame: Pick<Electron.WebFrameMain, 'isDestroyed' | 'executeJavaScript'>,
+  script: string,
+  timeoutMs = FRAME_EVAL_TIMEOUT_MS
+): Promise<T> {
+  if (frame.isDestroyed()) throw new Error('the Visualize frame is no longer available');
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      frame.executeJavaScript(script) as Promise<T>,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error('the Visualize frame took too long to respond')), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 /** Main-window script: size the iframes of the given page-server leases to
  *  `size` (remembering their inline style); returns how many it resized. */
@@ -78,9 +100,10 @@ export async function annotatePanes(window: BrowserWindow, tab: VisualizeTabView
   return Promise.all(
     frames.map(async ({ pane, index, frame }) => ({
       pane,
-      result: (await frame.executeJavaScript(
+      result: await boundedFrameEval<VisualizeOverlayResult>(
+        frame,
         visualizeOverlayScript(visualizePaneMarks(marks, index))
-      )) as VisualizeOverlayResult,
+      ),
     }))
   );
 }
@@ -93,7 +116,7 @@ export async function actPane(window: BrowserWindow, tab: VisualizeTabView, inde
   return runActSteps(steps, async (script) => {
     const frame = frameOf();
     if (!frame) throw new Error('the page is no longer shown');
-    return frame.executeJavaScript(script);
+    return boundedFrameEval(frame, script);
   });
 }
 
@@ -110,9 +133,7 @@ export async function inspectPanes(
   });
   const script = visualizeInspectScript(selector ? { selector } : {});
   const read = () =>
-    Promise.all(
-      frames.map(async ({ pane, frame }) => ({ pane, result: (await frame.executeJavaScript(script)) as unknown }))
-    );
+    Promise.all(frames.map(async ({ pane, frame }) => ({ pane, result: await boundedFrameEval(frame, script) })));
   if (!viewport) return read();
   // Lay the pane frames out at the requested size for the reading only:
   // the iframe elements live in the panel, so main sizes them there.

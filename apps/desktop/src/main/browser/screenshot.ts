@@ -48,7 +48,8 @@ export function createBrowserScreenshotService(
   cdp: BrowserCdpPort,
   screenshotTimeoutMs: number,
   nativeTimeoutMs: number,
-  visualPrivacy?: BrowserVisualPrivacy
+  visualPrivacy?: BrowserVisualPrivacy,
+  isTearingDown?: (guest: WebContents) => boolean
 ) {
   const slow = { timeoutMs: screenshotTimeoutMs };
 
@@ -65,6 +66,9 @@ export function createBrowserScreenshotService(
   ): Promise<ScreenshotCropInput> {
     const options = normalizeScreenshotOptions(rawOptions);
     signal?.throwIfAborted();
+    if (guest.isDestroyed?.() || isTearingDown?.(guest)) {
+      throw new Error('Browser page is tearing down.');
+    }
     const finishPrivacyCheck = await visualPrivacy?.(guest, signal);
     const failures: unknown[] = [];
     try {

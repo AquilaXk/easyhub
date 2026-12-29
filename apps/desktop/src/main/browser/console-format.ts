@@ -10,7 +10,18 @@ export interface BrowserConsoleArgument {
   };
 }
 
+export interface FormatConsoleArgumentsOptions {
+  /** Applied to EACH argument BEFORE per-arg or total budget truncation so
+   *  secrets are never split or leaked across a truncation boundary. */
+  sanitize?: (value: string) => string;
+  maxArgChars?: number;
+  maxTotalChars?: number;
+}
+
 const MAX_PREVIEW_PROPERTIES = 12;
+const DEFAULT_MAX_ARG_CHARS = 2_000;
+const DEFAULT_MAX_TOTAL_CHARS = 4_000;
+const HARD_RAW_ARG_CAP = 64_000;
 
 function formatArgument(argument: BrowserConsoleArgument | undefined): string {
   if (!argument) return '';
@@ -33,8 +44,35 @@ function formatArgument(argument: BrowserConsoleArgument | undefined): string {
   return argument.description || preview?.description || argument.subtype || argument.type || '';
 }
 
-export function formatConsoleArguments(args: BrowserConsoleArgument[]): string {
-  return args.map(formatArgument).filter(Boolean).join(' ');
+export function formatConsoleArguments(
+  args: BrowserConsoleArgument[],
+  options?: FormatConsoleArgumentsOptions
+): string {
+  const sanitize = options?.sanitize;
+  const maxArgChars = options?.maxArgChars ?? DEFAULT_MAX_ARG_CHARS;
+  const maxTotalChars = options?.maxTotalChars ?? DEFAULT_MAX_TOTAL_CHARS;
+  const parts: string[] = [];
+  let total = 0;
+  let truncated = false;
+  for (const argument of args) {
+    const raw = formatArgument(argument);
+    if (!raw) continue;
+    // Mask secrets per argument BEFORE applying per-arg or total budget truncation.
+    const boundedRaw = raw.length > HARD_RAW_ARG_CAP ? raw.slice(0, HARD_RAW_ARG_CAP) : raw;
+    const masked = sanitize ? sanitize(boundedRaw) : boundedRaw;
+    const clippedArg = masked.length > maxArgChars ? `${masked.slice(0, maxArgChars)} [truncated]` : masked;
+    const separator = parts.length > 0 ? 1 : 0;
+    if (total + separator + clippedArg.length > maxTotalChars) {
+      const remaining = Math.max(0, maxTotalChars - total - separator);
+      if (remaining > 0) parts.push(clippedArg.slice(0, remaining));
+      truncated = true;
+      break;
+    }
+    parts.push(clippedArg);
+    total += separator + clippedArg.length;
+  }
+  const joined = parts.join(' ');
+  return truncated ? `${joined} [truncated]` : joined;
 }
 
 /** Chromium counts lines from zero; a reader counts from one. */

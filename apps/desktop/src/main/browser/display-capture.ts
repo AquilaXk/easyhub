@@ -7,7 +7,7 @@ import type { BrowserScreenshotCapture } from './screenshot';
 import { createBrowserDisplayStream } from './display-stream';
 import { encodeBrowserDisplayPng } from './display-png';
 
-export function createBrowserDisplayCapture(sharedTextures = false) {
+export function createBrowserDisplayCapture(sharedTextures = false, isTearingDown?: (guest: WebContents) => boolean) {
   const pending = new WeakMap<WebContents, { documentId: string; work: Promise<BrowserScreenshotCapture> }>();
   const png = (bytes: Buffer): BrowserScreenshotCapture => {
     if (!browserScreenshotBytesFitBudget(bytes.length)) throw new Error('Browser display frame is too large.');
@@ -31,6 +31,9 @@ export function createBrowserDisplayCapture(sharedTextures = false) {
     signal?: AbortSignal
   ): Promise<BrowserScreenshotCapture> {
     signal?.throwIfAborted();
+    if (guest.isDestroyed?.() || isTearingDown?.(guest)) {
+      return Promise.reject(new Error('Browser page is tearing down.'));
+    }
     const key = `${documentId}:${pixels?.width ?? ''}:${pixels?.height ?? ''}`;
     const existing = pending.get(guest);
     if (existing) {
@@ -45,6 +48,9 @@ export function createBrowserDisplayCapture(sharedTextures = false) {
       guest.isOffscreen?.() && !sharedTextures
         ? stream(guest, key, pixels)
         : guest.capturePage(undefined, { stayHidden: true }).then((image) => {
+            if (guest.isDestroyed?.() || isTearingDown?.(guest)) {
+              throw new Error('Browser page is tearing down.');
+            }
             const size = image.getSize();
             if (pixels && (size.width !== pixels.width || size.height !== pixels.height)) {
               throw new Error('Browser page changed during capture.');

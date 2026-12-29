@@ -74,7 +74,8 @@ function createBrowserReadingTools(state: BrowserGuestStateStore, cdp: Cdp, docu
     cdp,
     SCREENSHOT_TIMEOUT_MS,
     SCREENSHOT_FALLBACK_TIMEOUT_MS,
-    createBrowserVisualPrivacy({ state, documents, cdp })
+    createBrowserVisualPrivacy({ state, documents, cdp }),
+    (guest) => state.isTearingDown(guest)
   );
   const snapshots = createBrowserSnapshotCapture({
     evaluate: cdp.evaluate,

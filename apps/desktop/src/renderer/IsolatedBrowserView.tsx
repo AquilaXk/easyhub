@@ -45,6 +45,7 @@ export const IsolatedBrowserView = forwardRef<
   const surface = useRef<HTMLDivElement | null>(null);
   const [nativeShown, setNativeShown] = useState(false);
   const nativeShownRef = useRef(false);
+  const nativeFailedRef = useRef(false);
   const wakeDisplay = useRef<() => void>(() => {});
   const recheckNative = useRef<() => void>(() => {});
   const image = useRef<HTMLElement | null>(null);
@@ -183,17 +184,28 @@ export const IsolatedBrowserView = forwardRef<
     };
   }, [active, client, presentation]);
 
-  // A native page always paints above the shell, so any shell overlap parks it and the pixel display takes over.
-  // The overlap check runs on change events, not every frame: at 165 Hz that alone kept the shell and GPU busy on a static page.
+  // A native page always paints above the shell, so any shell overlap (fullscreen,
+  // approvals, dialogs, drags) parks it and the pixel display takes over. If native
+  // view initialization fails permanently (`enabled: false`), we fall back to
+  // screenshot/pixel mode for the lifetime of this view.
   useEffect(() => {
     const present = window.easyhubDesktop?.browserPresentNative;
-    if (!active || !native || !present) return undefined;
+    if (!active || !native || !present || nativeFailedRef.current) return undefined;
     type Rect = { x: number; y: number; width: number; height: number };
     let stopped = false;
+    let dragging = false;
     let animation = 0;
     let fallback = 0;
     const mutations = new MutationObserver(() => schedule());
     const resizes = new ResizeObserver(() => schedule());
+    const onDragStart = () => {
+      dragging = true;
+      schedule();
+    };
+    const onDragEnd = () => {
+      dragging = false;
+      schedule();
+    };
     const stop = () => {
       stopped = true;
       window.cancelAnimationFrame(animation);
@@ -203,6 +215,10 @@ export const IsolatedBrowserView = forwardRef<
       window.removeEventListener('resize', schedule);
       document.removeEventListener('scroll', schedule, true);
       document.removeEventListener('visibilitychange', schedule);
+      document.removeEventListener('fullscreenchange', schedule);
+      window.removeEventListener('dragstart', onDragStart, true);
+      window.removeEventListener('dragend', onDragEnd, true);
+      window.removeEventListener('drop', onDragEnd, true);
       recheckNative.current = () => {};
     };
     let sent: string | undefined;
@@ -214,10 +230,27 @@ export const IsolatedBrowserView = forwardRef<
       setNativeShown(shown);
       wakeDisplay.current();
     };
+    const hasBlockingOverlay = (): boolean =>
+      Boolean(
+        dragging ||
+          document.fullscreenElement ||
+          document.querySelector(
+            '.mx-dialog, .approval-card, [role="dialog"], [role="alertdialog"], [data-dropping="true"]'
+          )
+      );
     const clearRect = (): Rect | null => {
       const face = surface.current;
       const page = client.metadata();
-      if (!face || !page || page.dialog || page.fileChooser || document.visibilityState === 'hidden') return null;
+      if (
+        !face ||
+        !page ||
+        page.dialog ||
+        page.fileChooser ||
+        document.visibilityState === 'hidden' ||
+        hasBlockingOverlay()
+      ) {
+        return null;
+      }
       const bounds = face.getBoundingClientRect();
       const left = Math.max(0, bounds.left);
       const top = Math.max(0, bounds.top);
@@ -244,7 +277,10 @@ export const IsolatedBrowserView = forwardRef<
         .then(
           (result) => {
             if (stopped) return;
-            if (!result.enabled) stop();
+            if (!result.enabled) {
+              nativeFailedRef.current = true;
+              stop();
+            }
             show(result.enabled && result.shown);
           },
           () => {
@@ -274,6 +310,10 @@ export const IsolatedBrowserView = forwardRef<
     window.addEventListener('resize', schedule);
     document.addEventListener('scroll', schedule, true);
     document.addEventListener('visibilitychange', schedule);
+    document.addEventListener('fullscreenchange', schedule);
+    window.addEventListener('dragstart', onDragStart, true);
+    window.addEventListener('dragend', onDragEnd, true);
+    window.addEventListener('drop', onDragEnd, true);
     // CSS animations and transitions move shell UI without touching the DOM.
     fallback = window.setInterval(schedule, NATIVE_OVERLAP_FALLBACK_MS);
     recheckNative.current = schedule;

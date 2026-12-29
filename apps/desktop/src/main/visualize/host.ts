@@ -313,6 +313,11 @@ export function createDesktopVisualize(options: {
     publishHost: options.publishRemote,
     prepareInlinePage: (content) => inlinePageUrl(content, liveWindow()?.webContents, observePageProblems),
     revokeInlinePage: revokeInlinePageUrl,
+    releaseTabConnections: async () => {
+      const window = liveWindow();
+      const session = window?.webContents?.session as { closeAllConnections?: () => Promise<void> } | undefined;
+      await session?.closeAllConnections?.().catch(() => undefined);
+    },
     remoteViewing: viewer.remoteViewing,
     preparePane: (target) =>
       panePreviewUrl(target, {

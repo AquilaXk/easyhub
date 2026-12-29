@@ -116,6 +116,16 @@ export function createBrowserCdpEventRouter(host: BrowserCdpEventRouterHost) {
     diagnostics.console.recordInternal(`CDP child target crashed (${childType ?? 'unknown'}); page unaffected`);
     endChildSession(guest, sessionId);
   };
+  const muteFloodedConsole = (cdp: Electron.Debugger, sessionId?: string): void => {
+    // Silence Chromium's console/log domains until the next committed navigation so
+    // an infinite console-log flood cannot freeze Electron main with IPC spam.
+    const send = (method: string) =>
+      Promise.resolve(sessionId ? cdp.sendCommand(method, {}, sessionId) : cdp.sendCommand(method, {})).catch(
+        () => undefined
+      );
+    void send('Log.disable');
+    void send('Runtime.disable');
+  };
   const routes: Record<string, Route> = {
     'Target.attachedToTarget': ({ guest, cdp, params, sessionId }) =>
       onAttachedToTarget(host, guest, cdp, params, sessionId),
@@ -169,15 +179,17 @@ export function createBrowserCdpEventRouter(host: BrowserCdpEventRouterHost) {
     },
     // The bridge reports a dialog that never reached the host through the
     // console; that call is the host's notice, not something the page logged.
-    'Runtime.consoleAPICalled': ({ guest, params, sessionId, diagnostics }) => {
+    'Runtime.consoleAPICalled': ({ guest, cdp, params, sessionId, diagnostics }) => {
       if (!freshEntry(diagnostics, `${sessionId ?? ''}|runtime`, params.timestamp)) return;
       const dismissed = parseDialogBridgeNotice(params);
       if (dismissed) noteDismissedDialog(guest, dismissed);
-      else onConsoleApiCalled(state, guest, params, sessionId);
+      else onConsoleApiCalled(state, guest, params, sessionId, () => muteFloodedConsole(cdp, sessionId));
     },
-    'Log.entryAdded': ({ guest, params, sessionId, diagnostics }) => {
+    'Log.entryAdded': ({ guest, cdp, params, sessionId, diagnostics }) => {
       const entry = params.entry as { timestamp?: unknown } | undefined;
-      if (freshEntry(diagnostics, `${sessionId ?? ''}|log`, entry?.timestamp)) onLogEntryAdded(state, guest, params);
+      if (freshEntry(diagnostics, `${sessionId ?? ''}|log`, entry?.timestamp)) {
+        onLogEntryAdded(state, guest, params, () => muteFloodedConsole(cdp, sessionId));
+      }
     },
     'Network.loadingFailed': ({ guest, params, sessionId }) => onLoadingFailed(state, guest, params, sessionId),
     'Tracing.dataCollected': ({ diagnostics, params }) => {

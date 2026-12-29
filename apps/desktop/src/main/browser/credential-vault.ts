@@ -16,7 +16,7 @@ import {
 } from './credential-vault-file';
 import { parseTotpSecret, totpCode } from './totp';
 import { noticeSecretStorageFailure, noticingSafeStorage } from './secret-storage-notice';
-import { secureOrigin } from './secure-origin';
+import { isExactSecureOrigin, originMatchesWithWww, secureOrigin } from './secure-origin';
 import { nativeT } from '../native-i18n';
 import { translateNativeUi } from '../../shared/native-ui';
 
@@ -26,6 +26,12 @@ export const VAULT_FILE_NAME = 'browser-password-vault.bin';
 
 export type VaultLoginSource = 'chat' | 'manual' | 'chrome' | 'csv' | 'browser';
 const SOURCES: readonly VaultLoginSource[] = ['chat', 'manual', 'chrome', 'csv', 'browser'];
+const APP_SAVED_SOURCES: ReadonlySet<VaultLoginSource> = new Set(['chat', 'manual', 'browser']);
+
+/** True when a login was saved directly in EasyHub (not imported from Chrome/CSV). */
+export function isAppSavedSource(source: VaultLoginSource): boolean {
+  return APP_SAVED_SOURCES.has(source);
+}
 
 export interface VaultLoginEntry {
   origin: string;
@@ -328,20 +334,25 @@ export class CredentialVault {
     const wanted = secureOrigin(origin);
     if (!wanted) return [];
     return (await this.load())
-      .filter((login) => secureOrigin(login.url) === wanted && login.password && login.autoSignIn)
-      .map((login) => ({ id: login.id, label: maskedCredentialLabel(login.username) }))
-      .sort((a, b) => a.label.localeCompare(b.label));
+      .filter((login) => originMatchesWithWww(login.url, wanted) && login.password && login.autoSignIn)
+      .sort((a, b) => {
+        const exactDiff = Number(isExactSecureOrigin(b.url, wanted)) - Number(isExactSecureOrigin(a.url, wanted));
+        if (exactDiff !== 0) return exactDiff;
+        return maskedCredentialLabel(a.username).localeCompare(maskedCredentialLabel(b.username));
+      })
+      .map((login) => ({ id: login.id, label: maskedCredentialLabel(login.username) }));
   }
 
   /** The accounts auto sign-in may use for `origin`, the one to use first:
    *  the account whose username is the identifier `prefilled` on the page
-   *  (exact first; case-insensitive for an email), then the one used or saved
-   *  most recently — the latest of its auto sign-in or `savedAccount` use, its
-   *  save and Chrome's own last use of an imported login (a later entry of the
-   *  file ties). When no username is exactly the identifier and two or more distinct usernames
-   *  equal it ignoring case (any identifier, email or not), those accounts
-   *  come first, marked `ambiguous`: the page does not say which one, and the
-   *  caller must not pick. Masked labels only. */
+   *  (exact first; case-insensitive for an email), then exact-origin matches
+   *  ahead of `www.`-variant matches, then the one used or saved most recently
+   *  — the latest of its auto sign-in or `savedAccount` use, its save and
+   *  Chrome's own last use of an imported login (a later entry of the file
+   *  ties). When no username is exactly the identifier and two or more distinct
+   *  usernames equal it ignoring case (any identifier, email or not), those
+   *  accounts come first, marked `ambiguous`: the page does not say which one,
+   *  and the caller must not pick. Masked labels only. */
   preferredAccountsFor(origin: string, prefilled = ''): Promise<VaultSignInAccount[]> {
     return this.transaction(async () => {
       const wanted = secureOrigin(origin);
@@ -351,7 +362,7 @@ export class CredentialVault {
         Boolean(typed) && username !== typed && username.toLowerCase() === typed.toLowerCase();
       const accounts = (await this.load())
         .map((login, index) => ({ login, index }))
-        .filter(({ login }) => secureOrigin(login.url) === wanted && login.password && login.autoSignIn);
+        .filter(({ login }) => originMatchesWithWww(login.url, wanted) && login.password && login.autoSignIn);
       const variants = new Set(
         accounts.filter(({ login }) => folded(login.username)).map(({ login }) => login.username)
       );
@@ -363,8 +374,18 @@ export class CredentialVault {
         return folded(username) && (ambiguous || typed.includes('@')) ? 1 : 0;
       };
       return accounts
-        .map((account) => ({ ...account, match: sameness(account.login.username) }))
-        .sort((a, b) => b.match - a.match || recency(b.login) - recency(a.login) || b.index - a.index)
+        .map((account) => ({
+          ...account,
+          match: sameness(account.login.username),
+          exactOrigin: isExactSecureOrigin(account.login.url, wanted) ? 1 : 0,
+        }))
+        .sort(
+          (a, b) =>
+            b.match - a.match ||
+            b.exactOrigin - a.exactOrigin ||
+            recency(b.login) - recency(a.login) ||
+            b.index - a.index
+        )
         .map(({ login, match }) => ({
           id: login.id,
           label: maskedCredentialLabel(login.username),
@@ -380,7 +401,7 @@ export class CredentialVault {
     return this.transaction(async () => {
       const wanted = secureOrigin(origin);
       const login = (await this.load()).find((candidate) => candidate.id === id);
-      if (!wanted || !login?.totpSecret || secureOrigin(login.url) !== wanted) return '';
+      if (!wanted || !login?.totpSecret || !originMatchesWithWww(login.url, wanted)) return '';
       try {
         return totpCode(parseTotpSecret(login.totpSecret), nowMs);
       } catch {
@@ -414,9 +435,10 @@ export class CredentialVault {
       const user = field(username).trim();
       const secret = field(password);
       if (!wanted || !user || !secret) return 'missing';
-      const existing = (await this.load()).find(
-        (login) => secureOrigin(login.url) === wanted && login.username === user
-      );
+      const loaded = await this.load();
+      const existing =
+        loaded.find((login) => isExactSecureOrigin(login.url, wanted) && login.username === user) ??
+        loaded.find((login) => originMatchesWithWww(login.url, wanted) && login.username === user);
       if (!existing) return 'missing';
       return existing.password === secret ? 'same' : 'different';
     });
@@ -443,24 +465,28 @@ export class CredentialVault {
   mergeImportTracked(
     source: VaultLoginSource,
     entries: readonly VaultImportEntry[],
-    overwrite: boolean
+    overwrite: boolean,
+    options?: { protectAppSaved?: boolean }
   ): Promise<VaultImportOutcome> {
-    return this.transaction(() => this.mergeImportTrackedCore(source, entries, overwrite));
+    return this.transaction(() => this.mergeImportTrackedCore(source, entries, overwrite, options));
   }
 
   private async mergeImportTrackedCore(
     source: VaultLoginSource,
     entries: readonly VaultImportEntry[],
-    overwrite: boolean
+    overwrite: boolean,
+    options?: { protectAppSaved?: boolean }
   ): Promise<VaultImportOutcome> {
     const logins = await this.load();
     const index = new Map<string, StoredVaultLogin>();
     for (const login of logins) index.set(`${secureOrigin(login.url)}\0${login.username}`, login);
+    const isExternalImport = source === 'chrome' || source === 'csv';
+    const protectAppSaved = options?.protectAppSaved === true;
     const outcome: VaultImportOutcome = { added: [], unchanged: 0, overwritten: [], conflicts: [] };
     // Chrome keeps one row per sign-in URL, so one login may arrive twice: the later row wins and the later date wins.
     const batch = new Map<
       string,
-      { entry: VaultImportEntry; username: string; password: string; totpSecret?: string }
+      { entry: VaultImportEntry; origin: string; username: string; password: string; totpSecret?: string }
     >();
     const usedAt = new Map<string, number>();
     for (const entry of entries) {
@@ -469,12 +495,20 @@ export class CredentialVault {
       const password = field(entry.password);
       if (!origin || !username || !password) continue;
       const key = `${origin}\0${username}`;
-      batch.set(key, { entry, username, password, totpSecret: usableTotpSecret(entry.totpSecret) });
+      batch.set(key, { entry, origin, username, password, totpSecret: usableTotpSecret(entry.totpSecret) });
       if (Number(entry.lastUsedAt) > 0) usedAt.set(key, Math.max(usedAt.get(key) ?? 0, Number(entry.lastUsedAt)));
     }
     let changed = false;
-    for (const [key, { entry, username, password, totpSecret }] of batch) {
-      const existing = index.get(key);
+    for (const [key, { entry, origin, username, password, totpSecret }] of batch) {
+      // Exact origin first; for Chrome/CSV imports, also avoid shadowing an app-saved login across www. variants.
+      const existing =
+        index.get(key) ??
+        (isExternalImport
+          ? logins.find(
+              (login) =>
+                isAppSavedSource(login.source) && login.username === username && originMatchesWithWww(login.url, origin)
+            )
+          : undefined);
       if (!existing) {
         const login: StoredVaultLogin = {
           id: loginId(entry.url, username),
@@ -495,6 +529,15 @@ export class CredentialVault {
           existing.totpSecret = totpSecret;
           changed = true;
         }
+        continue;
+      } else if (
+        isExternalImport &&
+        isAppSavedSource(existing.source) &&
+        (protectAppSaved || !isExactSecureOrigin(existing.url, origin))
+      ) {
+        // Keep app-saved logins intact when protected or matched across a www. variant.
+        outcome.unchanged += 1;
+        usedAt.delete(key);
         continue;
       } else if (overwrite) {
         outcome.overwritten.push({ id: existing.id, previous: this.seal(JSON.stringify(existing)) });
@@ -662,7 +705,7 @@ export class CredentialVault {
     const logins = await this.load();
     let changed = false;
     for (const login of logins) {
-      if (secureOrigin(login.url) === wanted && login.autoSignIn) {
+      if (originMatchesWithWww(login.url, wanted) && login.autoSignIn) {
         login.autoSignIn = false;
         changed = true;
       }

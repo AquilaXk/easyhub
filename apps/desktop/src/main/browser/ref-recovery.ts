@@ -38,6 +38,15 @@ function pageId(snapshotId: string): string {
   return snapshotId.replace(/-s\d+$/i, '');
 }
 
+function stripUrlHash(raw: string): string {
+  const hash = raw.indexOf('#');
+  return hash >= 0 ? raw.slice(0, hash) : raw;
+}
+
+function normalizeElementName(value: string): string {
+  return value.replace(/\s+/g, ' ').trim();
+}
+
 function fingerprint(payload: BrowserSnapshotPayload, element: BrowserSnapshotElement): BrowserRefFingerprint {
   return {
     ref: element.ref,
@@ -84,18 +93,41 @@ export function createBrowserRefSet(payload: BrowserSnapshotPayload): BrowserRef
 }
 
 export function recoverBrowserRef(source: BrowserRefFingerprint, fresh: BrowserRefSet): BrowserRefRecoveryResult {
-  if (source.url !== fresh.url || pageId(source.snapshotId) !== pageId(fresh.snapshotId)) {
+  if (stripUrlHash(source.url) !== stripUrlHash(fresh.url) || pageId(source.snapshotId) !== pageId(fresh.snapshotId)) {
     return { reason: 'the page or URL changed' };
   }
-  if (!source.name && !source.href) {
+  const normalizedName = normalizeElementName(source.name);
+  if (!normalizedName && !source.href) {
     return { reason: 'the original element has no stable semantic name or link target' };
   }
-  const matches = [...fresh.refs.values()].filter(
+  const candidates = [...fresh.refs.values()];
+  const exact = candidates.filter(
     (candidate) => candidate.role === source.role && candidate.name === source.name && candidate.href === source.href
   );
-  if (matches.length === 1) return { ref: matches[0].ref };
-  if (matches.length === 0) return { reason: 'no exact semantic match exists in the fresh snapshot' };
-  return { reason: `${matches.length} exact semantic matches are ambiguous` };
+  if (exact.length === 1) return { ref: exact[0].ref };
+  if (exact.length > 1) return { reason: `${exact.length} exact semantic matches are ambiguous` };
+
+  if (normalizedName) {
+    const normalizedWithHref = candidates.filter(
+      (candidate) =>
+        candidate.role === source.role &&
+        normalizeElementName(candidate.name) === normalizedName &&
+        candidate.href === source.href
+    );
+    if (normalizedWithHref.length === 1) return { ref: normalizedWithHref[0].ref };
+    if (normalizedWithHref.length > 1) {
+      return { reason: `${normalizedWithHref.length} exact semantic matches are ambiguous` };
+    }
+    // Recover uniquely matched role + normalized name even if a dynamic href/query tweaked on re-render.
+    const byRoleAndName = candidates.filter(
+      (candidate) => candidate.role === source.role && normalizeElementName(candidate.name) === normalizedName
+    );
+    if (byRoleAndName.length === 1) return { ref: byRoleAndName[0].ref };
+    if (byRoleAndName.length > 1) {
+      return { reason: `${byRoleAndName.length} exact semantic matches are ambiguous` };
+    }
+  }
+  return { reason: 'no exact semantic match exists in the fresh snapshot' };
 }
 
 export function isBrowserStaleRefError(error: unknown): boolean {

@@ -119,6 +119,33 @@ export async function reloadPageAfterSignIn(
   return true;
 }
 
+const LOGIN_URL_HINT =
+  /(?:^|[./_-])(?:log[-_.]?[io]n|sign[-_.]?[io]n|auth(?:enticate|orize)?|sso|oauth|session|accounts?)(?:[./_-]|$)/i;
+
+/** True when `rawUrl` looks like an HTTPS (or loopback) sign-in page URL. */
+export function isLikelyLoginPageUrl(rawUrl: string): boolean {
+  const url = parseUrl(rawUrl);
+  if (!url) return false;
+  if (url.protocol !== 'https:' && !isLoopbackHostname(url.hostname)) return false;
+  return LOGIN_URL_HINT.test(url.hostname) || LOGIN_URL_HINT.test(url.pathname);
+}
+
+/** Reloads open login pages after a password import when safe (GET document,
+ *  no user input, no edited form fields); returns how many pages reloaded. */
+export async function reloadOpenLoginPagesAfterImport(
+  guests: Iterable<WebContents>,
+  recordOf: (guest: WebContents) => { userInput: boolean; network: BrowserNetworkLedger } | undefined
+): Promise<number> {
+  let reloaded = 0;
+  for (const guest of guests) {
+    if (!guest || guest.isDestroyed()) continue;
+    if (!isLikelyLoginPageUrl(guest.getURL())) continue;
+    const didReload = await reloadPageAfterSignIn(guest, recordOf(guest)).catch(() => false);
+    if (didReload) reloaded += 1;
+  }
+  return reloaded;
+}
+
 /** Whether any form field of the page differs from what it loaded with; an
  *  unreadable page counts as edited. */
 function pageHasEditedFields(guest: WebContents): Promise<boolean> {

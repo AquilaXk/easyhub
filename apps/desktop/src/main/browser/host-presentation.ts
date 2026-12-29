@@ -249,7 +249,7 @@ export function createBrowserHostPresentation(options: {
   // Fixed at startup: the live acceleration flag can flip after a GPU-crash
   // fallback while the capture path and window options do not.
   const sharedTextureRendering = browserSharedTextureRendering();
-  const displayCapture = createBrowserDisplayCapture(sharedTextureRendering);
+  const displayCapture = createBrowserDisplayCapture(sharedTextureRendering, (guest) => state.isTearingDown(guest));
   const pageSurface = createBrowserPageSurface({
     ensureGuest: lifecycle.ensureGuest,
     currentGuest: (sessionId) => sessions.currentGuest(sessionId),

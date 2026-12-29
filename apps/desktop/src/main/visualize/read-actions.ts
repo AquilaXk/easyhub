@@ -26,7 +26,25 @@ import { resolveCaptureOutput, type VisualizeRequest } from './targets';
 import { OFFSCREEN_VIEWPORT } from './export-render';
 import { heldTurn, offscreen, offscreenTabPng } from './turn-hold';
 
-type ReadContext = Pick<VisualizeServiceContext, 'deps' | 'tabs' | 'problems' | 'publish' | 'holds' | 'panelSize'>;
+type ReadContext = Pick<
+  VisualizeServiceContext,
+  'deps' | 'sessions' | 'tabs' | 'problems' | 'publish' | 'holds' | 'panelSize'
+>;
+
+/** True when `inspect` / `act` should run off-screen instead of driving the panel:
+ *  either a turn hold / verify-only tab requires it, or the requested tab is not
+ *  the user's currently active tab (so agent commands never hijack the active tab). */
+function runOffscreenForTab(
+  ctx: Pick<ReadContext, 'sessions' | 'holds'>,
+  sessionId: string,
+  tab: TabState,
+  offscreenSupported: boolean
+): boolean {
+  if (offscreen(ctx, sessionId, tab)) return true;
+  if (!offscreenSupported) return false;
+  const activeId = ctx.sessions?.get(sessionId)?.active;
+  return Boolean(activeId && activeId !== tab.id);
+}
 
 /** Max raw bytes for an inline capture image (~171 KiB base64, safely inside
  *  the 192 KiB host result budget / 256 KiB RPC frame cap and all API caps). */
@@ -243,8 +261,9 @@ async function inspectTab(
     ...(request.viewport ? { viewport: request.viewport } : {}),
     ...(request.selector ? { selector: request.selector } : {}),
   };
-  if (offscreen(ctx, request.sessionId, tab)) {
-    // During an agent turn (or on a verify-only tab): each page is read in a hidden window instead.
+  if (runOffscreenForTab(ctx, request.sessionId, tab, Boolean(deps.inspectOffscreen))) {
+    // During an agent turn, on a verify-only tab, or when targeting a non-active tab:
+    // each page is read off-screen without hijacking the user's active tab.
     const { size, panel } = offscreenSize(ctx, request.viewport);
     const read = await readPagesOffscreen(ctx, request.cwd, tab, { ...options, viewport: size });
     const problems = read.problems.length
@@ -316,7 +335,7 @@ async function actTab(
       ? ['Captured the final state inline.']
       : ['No final capture returned: the timed-out script may still be changing the page.'];
   };
-  if (offscreen(ctx, request.sessionId, tab)) {
+  if (runOffscreenForTab(ctx, request.sessionId, tab, Boolean(deps.actOffscreen))) {
     if (!deps.actOffscreen) throw new Error('operating a page off screen is unavailable here');
     const { size, panel } = offscreenSize(ctx, request.viewport);
     const run = await deps.actOffscreen(pane, tab.allowNetwork === true, {
@@ -403,7 +422,9 @@ export function createReadActions(ctx: ReadContext) {
       const tab = ctx.tabs.findTab(request.sessionId, request.tab);
       if (tab.url) throw new Error(`tab ${tab.id} lives in the browser panel; capture it with the browser tool`);
       if (displaysMissingLive(tab)) throw new Error(`tab ${tab.id}'s file is missing`);
-      const output = request.output ? await resolveCaptureOutput(request.cwd, request.output, request.scratchDir) : null;
+      const output = request.output
+        ? await resolveCaptureOutput(request.cwd, request.output, request.scratchDir)
+        : null;
       // During an agent turn the tab is drawn off screen, never shown.
       const held = offscreen(ctx, request.sessionId, tab);
       let drawn = '';

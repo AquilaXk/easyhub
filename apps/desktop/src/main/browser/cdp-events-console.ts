@@ -81,9 +81,17 @@ export function onConsoleApiCalled(
   state: BrowserGuestStateStore,
   guest: WebContents,
   params: CdpParams,
-  sessionId?: string
+  sessionId?: string,
+  onFlood?: () => void
 ): void {
-  if (state.for(guest).browserComponentContexts.has(contextKey(sessionId, params.executionContextId))) return;
+  const diagnostics = state.for(guest);
+  if (diagnostics.browserComponentContexts.has(contextKey(sessionId, params.executionContextId))) return;
+  const gate = diagnostics.console.trackPageMessage();
+  if (gate === 'tripped') {
+    onFlood?.();
+    return;
+  }
+  if (gate === 'muted') return;
   const type = String(params.type || '');
   const args = Array.isArray(params.args) ? (params.args as BrowserConsoleArgument[]) : [];
   // The first frame that names a script is the line a reader opens.
@@ -91,13 +99,26 @@ export function onConsoleApiCalled(
     (candidate) => candidate.url
   );
   const source = frame?.url ? formatConsoleSource(redactBrowserUrl(frame.url), frame.lineNumber) : '';
-  state.for(guest).console.record(type, `${type}: ${formatConsoleArguments(args)}${source}`);
+  // Mask secrets per argument BEFORE budget truncation.
+  const formatted = formatConsoleArguments(args, { sanitize: (value) => state.redactText(guest, value) });
+  diagnostics.console.record(type, `${type}: ${formatted}${source}`);
 }
 
-export function onLogEntryAdded(state: BrowserGuestStateStore, guest: WebContents, params: CdpParams): void {
+export function onLogEntryAdded(
+  state: BrowserGuestStateStore,
+  guest: WebContents,
+  params: CdpParams,
+  onFlood?: () => void
+): void {
   const entry = params.entry as { level?: string; text?: string; url?: string; lineNumber?: number } | undefined;
   if (!entry || isBrowserComponentAddress(entry.url)) return;
   const diagnostics = state.for(guest);
+  const gate = diagnostics.console.trackPageMessage();
+  if (gate === 'tripped') {
+    onFlood?.();
+    return;
+  }
+  if (gate === 'muted') return;
   const refusal = entry.url ? diagnostics.refusedRequests.get(entry.url) : undefined;
   diagnostics.console.record(
     entry.level,

@@ -33,12 +33,12 @@ test('a run command (runtime-set unattended_run) tells the host it belongs to a 
     },
   });
   await approval.approve(
-    { action: 'click', target: { name: 'Send' }, unattended_run: true, unattended_agent: 'mailer' },
+    { action: 'click', target: { name: 'Place order' }, unattended_run: true, unattended_agent: 'mailer' },
     target
   );
-  await approval.approve({ action: 'click', target: { name: 'Send' }, unattended_run: true }, target);
-  await approval.approve({ action: 'click', target: { name: 'Send' }, unattended_agent: 'mailer' }, target);
-  await approval.approve({ action: 'click', target: { name: 'Send' } }, target);
+  await approval.approve({ action: 'click', target: { name: 'Place order' }, unattended_run: true }, target);
+  await approval.approve({ action: 'click', target: { name: 'Place order' }, unattended_agent: 'mailer' }, target);
+  await approval.approve({ action: 'click', target: { name: 'Place order' } }, target);
   assert.deepEqual(seen, [
     [true, 'mailer'],
     [true, ''],
@@ -340,32 +340,46 @@ test('nested approval descriptions do not weaken cancellation or command binding
   }
 });
 
-test('submitting and posting ask by default; the opt-out turns only that default off', async () => {
+test('payment/order confirmation buttons and payment-page submits ask by default; non-payment clicks/submits do not', async () => {
   const asked = [];
   const approval = createBrowserActionApproval({
     ask: async (request) => {
-      asked.push(request.action);
+      asked.push([request.action, request.payment === true]);
       return true;
     },
   });
-  await approval.approve({ action: 'fill', ref: 'p1-s1-e1', text: 'x', submit: true }, target);
-  await approval.approve({ action: 'press', key: 'Enter' }, target);
-  await approval.approve({ action: 'click', target: { role: 'button', name: 'Post comment' } }, target);
   await approval.approve(
-    { action: 'sequence', steps: [{ action: 'type', ref: 'r', text: 'a', submit: true }] },
-    target
+    { action: 'fill', ref: 'p1-s1-e1', text: 'x', submit: true },
+    target,
+    undefined,
+    undefined,
+    undefined,
+    async () => true
   );
-  assert.deepEqual(asked, ['fill', 'press', 'click', 'sequence']);
+  await approval.approve({ action: 'press', key: 'Enter' }, target, undefined, undefined, undefined, async () => true);
+  await approval.approve({ action: 'click', target: { role: 'button', name: 'Place order' } }, target);
+  await approval.approve({ action: 'sequence', steps: [{ action: 'click', target: { name: 'Pay now' } }] }, target);
+  assert.deepEqual(asked, [
+    ['fill', true],
+    ['press', true],
+    ['click', true],
+    ['sequence', true],
+  ]);
+  // Non-payment controls and submits without payment evidence never ask by default.
+  await approval.approve({ action: 'click', target: { role: 'button', name: 'Send' } }, target);
+  await approval.approve({ action: 'click', target: { role: 'button', name: 'Post comment' } }, target);
   await approval.approve({ action: 'click', target: { role: 'button', name: 'Open menu' } }, target);
+  await approval.approve({ action: 'press', key: 'Enter' }, target, undefined, undefined, undefined, async () => false);
   await approval.approve({ action: 'press', key: 'Tab' }, target);
-  assert.equal(asked.length, 4, 'other gestures still run without a prompt');
+  assert.equal(asked.length, 4, 'non-payment gestures run without a prompt');
   const denied = createBrowserActionApproval({ ask: async () => false });
   await assert.rejects(
-    denied.approve({ action: 'press', key: 'Enter' }, target),
+    denied.approve({ action: 'click', target: { name: 'Place order' } }, target),
     (error) => error.message === browserNotApproved()
   );
   const off = createBrowserActionApproval({ confirmSubmit: false, ask: async () => assert.fail('no prompt') });
-  await off.approve({ action: 'press', key: 'Enter' }, target);
+  await off.approve({ action: 'click', target: { name: 'Place order' } }, target);
+  await off.approve({ action: 'press', key: 'Enter' }, target, undefined, undefined, undefined, async () => true);
 });
 
 test('a denial reaches the agent in the wording of every tool denial; a changed page is not called a denial', async () => {
@@ -381,7 +395,7 @@ test('a denial reaches the agent in the wording of every tool denial; a changed 
   }
   const denied = createBrowserActionApproval({ ask: async () => false });
   await assert.rejects(
-    denied.approve({ action: 'press', key: 'Enter' }, target),
+    denied.approve({ action: 'click', target: { name: 'Place order' } }, target),
     /^Error: tool "browser" was not approved\. Do not retry it or reach the same result another way; report it\.$/
   );
   let url = 'https://fixture.example/';
@@ -392,7 +406,7 @@ test('a denial reaches the agent in the wording of every tool denial; a changed 
     },
   });
   await assert.rejects(
-    moved.approve({ action: 'press', key: 'Enter' }, () => ({ url, identity: 'session:p1:d1' })),
+    moved.approve({ action: 'click', target: { name: 'Place order' } }, () => ({ url, identity: 'session:p1:d1' })),
     (error) =>
       /target changed; nothing was dispatched/.test(error.message) && !/denied|not approved/.test(error.message)
   );
@@ -545,8 +559,8 @@ test('a named confirm policy binds upload approval to real absolute files before
   assert.equal(asks, 0);
 });
 
-test('a request names its kinds: form submits, send/post clicks and operator-confirmed actions stay apart', async () => {
-  const kindsOf = async (command, options = {}) => {
+test('a request names its kinds: payment submits, payment buttons, uploads and operator-confirmed actions stay apart', async () => {
+  const kindsOf = async (command, options = {}, paymentEvidence = false) => {
     let kinds;
     const approval = createBrowserActionApproval({
       ...options,
@@ -555,24 +569,30 @@ test('a request names its kinds: form submits, send/post clicks and operator-con
         return true;
       },
     });
-    await approval.approve(command, target);
+    await approval.approve(command, target, undefined, undefined, undefined, async () => paymentEvidence);
     return kinds;
   };
-  assert.deepEqual(await kindsOf({ action: 'press', key: 'Enter' }), ['submit']);
-  assert.deepEqual(await kindsOf({ action: 'fill', fields: [], submit: true }), ['submit']);
-  assert.deepEqual(await kindsOf({ action: 'click', target: { name: 'Send message' } }), ['post']);
+  assert.deepEqual(await kindsOf({ action: 'press', key: 'Enter' }, {}, true), ['submit']);
+  assert.deepEqual(await kindsOf({ action: 'fill', fields: [], submit: true }, {}, true), ['submit']);
+  assert.equal(await kindsOf({ action: 'press', key: 'Enter' }, {}, false), undefined);
+  assert.deepEqual(await kindsOf({ action: 'click', target: { name: 'Place order' } }), ['post']);
+  assert.equal(await kindsOf({ action: 'click', target: { name: 'Send message' } }), undefined);
   assert.deepEqual(
-    await kindsOf({
-      action: 'sequence',
-      steps: [
-        { action: 'press', key: 'Enter' },
-        { action: 'click', target: { name: 'Post' } },
-      ],
-    }),
+    await kindsOf(
+      {
+        action: 'sequence',
+        steps: [
+          { action: 'press', key: 'Enter' },
+          { action: 'click', target: { name: 'Pay now' } },
+        ],
+      },
+      {},
+      true
+    ),
     ['submit', 'post']
   );
   assert.deepEqual(await kindsOf({ action: 'click', ref: 'r1' }, { confirmActions: 'click' }), ['confirm']);
-  assert.deepEqual(await kindsOf({ action: 'press', key: 'Enter' }, { confirmActions: 'press' }), [
+  assert.deepEqual(await kindsOf({ action: 'press', key: 'Enter' }, { confirmActions: 'press' }, true), [
     'submit',
     'confirm',
   ]);

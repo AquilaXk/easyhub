@@ -380,6 +380,8 @@ export interface BrowserGuestState extends BrowserDiagnostics {
   /** Renderer death leaves a live WebContents whose document is gone: CDP
    *  calls and every ref bound to that document fail until the page reloads. */
   crashed: boolean;
+  /** True while the guest is closing, crashed, or tearing down (skips capture/throttling). */
+  tearingDown?: boolean;
   /** A person clicked or typed into this document. */
   userInput: boolean;
   /** This document holds edits a person made that live nowhere else: text

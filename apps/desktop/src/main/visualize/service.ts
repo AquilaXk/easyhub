@@ -68,6 +68,9 @@ export interface VisualizeServiceDeps {
   prepareInlinePage?(content: VisualizeInlineContent): Promise<string>;
   /** Revoke a virtual page lease created by `prepareInlinePage` when its tab ends or parks. */
   revokeInlinePage?(url: string): void | Promise<void>;
+  /** Release lingering network connections when a Visualize tab closes so long
+   *  sessions never exhaust per-origin sockets. */
+  releaseTabConnections?(tabId: string): void | Promise<void>;
   /** True while a paired remote device is viewing `sessionId`; keeps it unparked. */
   remoteViewing?(sessionId: string): Promise<boolean>;
   /** Number of most-recently-shown sessions kept warm in memory across thread switches. */

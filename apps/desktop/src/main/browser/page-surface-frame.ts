@@ -178,6 +178,9 @@ export function createPageSurfaceFrame(host: BrowserPageSurfaceHost, state: Page
     useTexture: boolean,
     signal?: AbortSignal
   ): Promise<DesktopBrowserPageFrame> {
+    if (guest.isDestroyed?.() || host.state.isTearingDown?.(guest)) {
+      throw new Error('Browser page is tearing down.');
+    }
     const debuggerInstance = await host.cdp.guestDebugger(guest);
     if (viewportChanges.get(guest)) throw new Error(PAGE_CHANGED);
     const token = documentId(guest);

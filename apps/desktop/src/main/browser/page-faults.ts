@@ -41,6 +41,7 @@ export function watchPageFaults(state: BrowserGuestStateStore, guest: WebContent
     // A main-frame load after a crash is a live page again; leaving the flag
     // would reload it once more on the next command and reject remote input.
     record.crashed = false;
+    record.tearingDown = false;
     record.network.finishDocument(guest.getURL());
   });
   guest.on('did-fail-load', (_event, code, description, url, isMainFrame) => {

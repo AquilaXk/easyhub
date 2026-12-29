@@ -7,7 +7,10 @@ type DisplaySessions = Pick<
   'sessionIdForGuest' | 'currentGuest' | 'visibleGuests' | 'backgroundPages'
 >;
 
-export function createBrowserDisplayTracking(sessions: DisplaySessions) {
+export function createBrowserDisplayTracking(
+  sessions: DisplaySessions,
+  isTearingDown?: (guest: WebContents) => boolean
+) {
   const panelActiveGuests = new Set<WebContents>();
   const nativeShownGuests = new Map<string, WebContents>();
   const remoteViewingSessions = new Set<string>();
@@ -19,7 +22,10 @@ export function createBrowserDisplayTracking(sessions: DisplaySessions) {
       ? 'remote'
       : null;
   };
-  const power = createBrowserPagePower<WebContents>({ isDisplayed: (guest) => shownBy(guest) !== null });
+  const power = createBrowserPagePower<WebContents>({
+    isDisplayed: (guest) => shownBy(guest) !== null,
+    isTearingDown,
+  });
   const refreshSession = (sessionId: string) => {
     for (const guest of sessions.visibleGuests(sessionId)) power.refresh(guest);
     for (const page of sessions.backgroundPages(sessionId).values()) power.refresh(page.guest);

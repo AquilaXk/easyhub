@@ -77,6 +77,7 @@ export function createGuestDebuggerAttachment(host: DebuggerAttachmentHost) {
     guest: WebContents,
     lifetime: AbortController,
     onDestroyed: () => void,
+    onRendererGone: (_event: unknown, details?: { reason?: string }) => void,
     attached: (debugger_: Electron.Debugger) => void
   ): Promise<Electron.Debugger> {
     await waitForInitialDocument(guest);
@@ -93,6 +94,7 @@ export function createGuestDebuggerAttachment(host: DebuggerAttachmentHost) {
       const detachedReason = `CDP detached: ${String(reason || 'unknown reason')}`;
       lifetime.abort(new Error(detachedReason));
       guest.removeListener('destroyed', onDestroyed);
+      guest.removeListener('render-process-gone', onRendererGone);
       onDetached(guest, cdp, lifetime, detachedReason);
     });
     // Answering an existing dialog must not wait for the scripts that the
@@ -107,13 +109,15 @@ export function createGuestDebuggerAttachment(host: DebuggerAttachmentHost) {
     guest: WebContents,
     lifetime: AbortController,
     ready: Promise<Electron.Debugger>,
-    onDestroyed: () => void
+    onDestroyed: () => void,
+    onRendererGone: (_event: unknown, details?: { reason?: string }) => void
   ): void {
     if (debuggerReady.get(guest) === ready) {
       debuggerReady.delete(guest);
       debuggerAttached.delete(guest);
     }
     guest.removeListener('destroyed', onDestroyed);
+    guest.removeListener('render-process-gone', onRendererGone);
     if (debuggerLifetime.get(guest) !== lifetime) return;
     lifetime.abort(new Error('CDP initialization failed'));
     detachDebugger(guest);
@@ -140,7 +144,19 @@ export function createGuestDebuggerAttachment(host: DebuggerAttachmentHost) {
     const lifetime = new AbortController();
     debuggerLifetime.set(guest, lifetime);
     const onDestroyed = () => lifetime.abort(new Error('browser page is unavailable'));
+    // Detach the debugger cleanly on renderer crash so Chromium does not leave
+    // a stale attached session or hang in-flight CDP commands.
+    const onRendererGone = (_event: unknown, details?: { reason?: string }) => {
+      const reason = `CDP detached: renderer ${String(details?.reason || 'crashed')}`;
+      lifetime.abort(new Error(reason));
+      guest.removeListener('destroyed', onDestroyed);
+      guest.removeListener('render-process-gone', onRendererGone);
+      const cdp = guest.debugger;
+      onDetached(guest, cdp, lifetime, reason);
+      detachDebugger(guest);
+    };
     guest.once('destroyed', onDestroyed);
+    guest.once('render-process-gone', onRendererGone);
     let resolveAttached!: (debugger_: Electron.Debugger) => void;
     let rejectAttached!: (error: unknown) => void;
     const attached = new Promise<Electron.Debugger>((resolve, reject) => {
@@ -148,12 +164,12 @@ export function createGuestDebuggerAttachment(host: DebuggerAttachmentHost) {
       rejectAttached = reject;
     });
     void attached.catch(() => undefined);
-    const ready = attach(guest, lifetime, onDestroyed, resolveAttached);
+    const ready = attach(guest, lifetime, onDestroyed, onRendererGone, resolveAttached);
     debuggerReady.set(guest, ready);
     debuggerAttached.set(guest, attached);
     ready.catch((error) => {
       rejectAttached(error);
-      abandonAttachment(guest, lifetime, ready, onDestroyed);
+      abandonAttachment(guest, lifetime, ready, onDestroyed, onRendererGone);
     });
   }
 

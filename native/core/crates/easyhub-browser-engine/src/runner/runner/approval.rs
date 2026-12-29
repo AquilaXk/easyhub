@@ -89,11 +89,13 @@ impl Inner {
             None => (String::new(), session.to_owned()),
         };
         let command_json = command.to_string();
-        let ask: BrowserApprovalAsk = classify(
+        let Some(ask): Option<BrowserApprovalAsk> = classify(
             &asked,
             &approval,
             TargetFacts { url, document_id, command_json: command_json.clone(), files, receiver_url: receiver.url, receiver_key: receiver.key, payment },
-        );
+        ) else {
+            return Ok(None);
+        };
         let binding = ask.binding.clone();
         // The command's clock stands still while the person is asked: the time they take is not the page's slowness.
         let waiting = user_wait.begin();

@@ -101,34 +101,48 @@ function describeApprovalTargets(command: BrowserCommand, fallback: string): str
   return command.submit ? `${summary}\nSubmit form` : summary;
 }
 
-/** Accessible names of controls that send or post (word match, any case). */
-const POST_CONTROL_NAME = /\b(?:submit|send|post|publish|tweet|reply|comment)\b/i;
+/** Accessible names of payment or order confirmation controls (word match, any case). */
+export const PAYMENT_ORDER_CONTROL_NAME =
+  /\b(?:pay(?:\s+(?:now|with|by|total|amount|order)|\s*[$€£¥₩]\s*\d|\s+\d)?|place\s+(?:your\s+)?order|confirm\s+(?:and\s+pay|order|purchase|payment)|complete\s+(?:order|purchase|payment)|buy\s+now|checkout|check\s+out|submit\s+(?:order|payment)|authorize\s+payment|purchase\s+now|order\s+now)\b|(?:결제(?:하기|완료|진행)?|주문\s*(?:확정|완료|하기)|구매(?:하기|확정)|注文を確定|購入を確定|支払う|決済する|确认订单|立即支付|提交订单|确认支付)/i;
 
-type ApprovalStep = Pick<BrowserCommand, 'action' | 'submit' | 'key' | 'target'>;
-
-function stepKind(step: ApprovalStep): 'submit' | 'post' | null {
-  if (step.submit === true) return 'submit';
-  if (step.action === 'press' && String(step.key || '').toLowerCase() === 'enter') return 'submit';
-  return step.action === 'click' && POST_CONTROL_NAME.test(String(step.target?.name || '')) ? 'post' : null;
+export function isPaymentOrderControlName(name: string): boolean {
+  return PAYMENT_ORDER_CONTROL_NAME.test(String(name || ''));
 }
 
-function stepSubmits(step: ApprovalStep): boolean {
-  return stepKind(step) !== null;
-}
+type ApprovalStep = Pick<BrowserCommand, 'action' | 'submit' | 'key' | 'target' | 'ref'>;
 
-/** Every kind of gated step the command holds (`submit`, `post`). */
-function submitKinds(command: BrowserCommand): Array<'submit' | 'post'> {
-  const kinds = new Set<'submit' | 'post'>();
-  for (const step of [command, ...(command.steps || [])]) {
-    const kind = stepKind(step as ApprovalStep);
-    if (kind) kinds.add(kind);
+type StepClassification = 'payment-button' | 'submit-candidate' | null;
+
+function stepClassification(step: ApprovalStep, refName?: (ref: string) => string | undefined): StepClassification {
+  if (step.action === 'click') {
+    const label = String(step.target?.name || (step.ref ? refName?.(step.ref) : '') || '');
+    if (isPaymentOrderControlName(label)) return 'payment-button';
   }
-  return [...kinds];
+  if (step.submit === true) return 'submit-candidate';
+  if (step.action === 'press' && String(step.key || '').toLowerCase() === 'enter') return 'submit-candidate';
+  return null;
 }
 
-/** Whether a command submits a form or posts: confirmed by default. */
-function browserCommandSubmits(command: BrowserCommand): boolean {
-  return stepSubmits(command) || (command.steps || []).some((step) => stepSubmits(step as ApprovalStep));
+/** Classifies every step in `command` into payment/order button clicks vs
+ *  form-submit candidates (which only ask when the page holds payment evidence). */
+function classifyCommandSteps(
+  command: BrowserCommand,
+  refName?: (ref: string) => string | undefined
+): { hasPaymentButton: boolean; hasSubmitCandidate: boolean; paymentKinds: Array<'submit' | 'post'> } {
+  let hasPaymentButton = false;
+  let hasSubmitCandidate = false;
+  const paymentKinds = new Set<'submit' | 'post'>();
+  for (const step of [command, ...(command.steps || [])]) {
+    const cls = stepClassification(step as ApprovalStep, refName);
+    if (cls === 'payment-button') {
+      hasPaymentButton = true;
+      paymentKinds.add('post');
+    } else if (cls === 'submit-candidate') {
+      hasSubmitCandidate = true;
+      paymentKinds.add('submit');
+    }
+  }
+  return { hasPaymentButton, hasSubmitCandidate, paymentKinds: [...paymentKinds] };
 }
 
 type UploadFileSnapshot = { path: string; size: number; mtimeMs: number };
@@ -161,7 +175,7 @@ export function createBrowserActionApproval(host: {
   ask(request: BrowserApprovalRequest, signal?: AbortSignal): Promise<boolean>;
   confirmActions?: string;
   denyActions?: string;
-  /** Default true: submits, posts and uploads ask (see browserCommandSubmits). */
+  /** Default true: payment/order confirmations and uploads ask. */
   confirmSubmit?: boolean;
 }) {
   function actions(raw = '') {
@@ -187,8 +201,9 @@ export function createBrowserActionApproval(host: {
      *  the time they take is not the page's slowness. */
     userWait?: UserWait,
     /** Whether the page the step acts on shows payment evidence
-     *  (payment-evidence.ts); read only for a submit or post step. */
-    paymentEvidence?: () => Promise<boolean>
+     *  (payment-evidence.ts); read for submit candidates and payment buttons. */
+    paymentEvidence?: () => Promise<boolean>,
+    options?: { forceConfirm?: boolean; forceSubmit?: boolean; refName?: (ref: string) => string | undefined }
   ): Promise<{ receiver?: string }> {
     const denied = actions(host.denyActions);
     const confirmation = actions(host.confirmActions);
@@ -196,17 +211,35 @@ export function createBrowserActionApproval(host: {
     if (denied.has('*') || names.some((name) => denied.has(name))) {
       throw new Error('Browser Use action is denied by policy; nothing was dispatched');
     }
-    const submits = host.confirmSubmit !== false && browserCommandSubmits(command);
-    const confirmed = confirmation.has('*') || names.some((name) => confirmation.has(name));
+    const stepInfo = classifyCommandSteps(command, options?.refName);
+    const defaultGateEnabled = host.confirmSubmit !== false;
+    const confirmed =
+      options?.forceConfirm === true || confirmation.has('*') || names.some((name) => confirmation.has(name));
     const isUpload = command.action === 'upload';
-    const uploads = host.confirmSubmit !== false && isUpload;
-    if (!submits && !uploads && !confirmed) return {};
-    const kinds: BrowserApprovalKind[] = submits ? submitKinds(command) : [];
+    const uploads = defaultGateEnabled && isUpload;
+    const forcedSubmit = defaultGateEnabled && options?.forceSubmit === true && stepInfo.hasSubmitCandidate;
+    const mayNeedPaymentProbe = defaultGateEnabled && (stepInfo.hasPaymentButton || stepInfo.hasSubmitCandidate);
+    if (!mayNeedPaymentProbe && !uploads && !confirmed) return {};
+    const pageHasPayment =
+      defaultGateEnabled && stepInfo.hasSubmitCandidate && !stepInfo.hasPaymentButton && paymentEvidence
+        ? await paymentEvidence()
+        : false;
+    const payment =
+      defaultGateEnabled && (stepInfo.hasPaymentButton || (stepInfo.hasSubmitCandidate && pageHasPayment));
+    const kinds: BrowserApprovalKind[] = [];
+    if (payment || forcedSubmit) {
+      for (const kind of stepInfo.paymentKinds) {
+        if (kind === 'post' && stepInfo.hasPaymentButton) kinds.push('post');
+        else if (kind === 'submit' && (stepInfo.hasPaymentButton || pageHasPayment || forcedSubmit)) {
+          kinds.push('submit');
+        }
+      }
+    }
     if (uploads) kinds.push('upload');
     if (confirmed) kinds.push('confirm');
+    if (!kinds.length) return {};
     const files = isUpload ? await snapshotUploadFiles(command) : [];
     const receiver = isUpload ? await uploadReceiver?.() : undefined;
-    const payment = submits && paymentEvidence ? await paymentEvidence() : false;
     const original = target();
     const serialized = JSON.stringify(command);
     if (signal?.aborted) throw signal.reason || new Error('approval cancelled');

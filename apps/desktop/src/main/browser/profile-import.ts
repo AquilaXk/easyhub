@@ -6,6 +6,7 @@ import { safeStorage } from 'electron';
 import { errorMessage } from '../error-message';
 import { clearPendingPauses, readVaultFile } from './credential-vault-file';
 import { CredentialVault, maskedCredentialLabel, secureOrigin } from './credential-vault';
+import { isExactSecureOrigin, originMatchesWithWww } from './secure-origin';
 import { PasswordImportFlow } from './password-import-flow';
 import { type ChromeValueScheme, readChromeLogins, windowsChromeScheme } from './chrome-login-data';
 import {
@@ -342,17 +343,23 @@ export class BrowserProfileImportService {
     if (!origin) return [];
     const credentials = await this.readCredentialVault();
     return credentials
-      .filter((credential) => secureOrigin(credential.url) === origin)
+      .filter((credential) => originMatchesWithWww(credential.url, origin))
+      .sort((left, right) => {
+        const exactDiff =
+          Number(isExactSecureOrigin(right.url, origin)) - Number(isExactSecureOrigin(left.url, origin));
+        if (exactDiff !== 0) return exactDiff;
+        return maskedCredentialLabel(left.username).localeCompare(maskedCredentialLabel(right.username));
+      })
       .map((credential) => ({
         id: credential.id,
         label: maskedCredentialLabel(credential.username),
-      }))
-      .sort((left, right) => left.label.localeCompare(right.label));
+      }));
   }
 
   /** Resolve an agent-supplied account (exact username or its masked label)
-   *  to the stored login for the page origin. Errors list only masked labels,
-   *  so a wrong guess never reveals which usernames the vault holds. */
+   *  to the stored login for the page origin (matching `www.` prefix variants,
+   *  with exact origin ranked first). Errors list only masked labels, so a
+   *  wrong guess never reveals which usernames the vault holds. */
   async useCredentialByAccount<T>(
     url: string,
     account: string,
@@ -364,9 +371,11 @@ export class BrowserProfileImportService {
     if (!origin) throw new Error('Stored credentials are available only on secure HTTPS pages.');
     const wanted = account.trim();
     if (!wanted) throw new Error('savedAccount requires the account name or its masked label.');
-    const candidates = (await this.readCredentialVault(signal)).filter(
-      (credential) => secureOrigin(credential.url) === origin
-    );
+    const candidates = (await this.readCredentialVault(signal))
+      .filter((credential) => originMatchesWithWww(credential.url, origin))
+      .sort(
+        (left, right) => Number(isExactSecureOrigin(right.url, origin)) - Number(isExactSecureOrigin(left.url, origin))
+      );
     if (!candidates.length) throw new Error(`No stored login for ${origin}.`);
     const matches = candidates.filter(
       (credential) =>
@@ -377,10 +386,13 @@ export class BrowserProfileImportService {
     // them apart), so the exact username wins over a case variant of it.
     const exact = matches.filter((credential) => credential.username.trim() === wanted);
     const named = exact.length ? exact : matches;
+    // Prefer exact-origin matches over www.-variant matches when both exist.
+    const exactOrigin = named.filter((credential) => isExactSecureOrigin(credential.url, origin));
+    const preferred = exactOrigin.length ? exactOrigin : named;
     // Chrome keeps one row per sign-in URL, so the same account can appear
     // more than once for one origin; identical usernames are one login.
-    const usernames = new Set(named.map((credential) => credential.username.trim()));
-    if (usernames.size === 1) return await this.useCredential(url, named[0].id, use, signal);
+    const usernames = new Set(preferred.map((credential) => credential.username.trim()));
+    if (usernames.size === 1) return await this.useCredential(url, preferred[0].id, use, signal);
     const labels = [...new Set(candidates.map((credential) => maskedCredentialLabel(credential.username)))]
       .sort()
       .join(', ');
@@ -402,7 +414,7 @@ export class BrowserProfileImportService {
     if (!origin) throw new Error('Stored credentials are available only on secure HTTPS pages.');
     if (!/^[a-f0-9]{24}$/.test(credentialId)) throw new Error('Stored credential id is invalid.');
     const credential = (await this.readCredentialVault(signal)).find((candidate) => candidate.id === credentialId);
-    if (!credential || secureOrigin(credential.url) !== origin) {
+    if (!credential || !originMatchesWithWww(credential.url, origin)) {
       throw new Error('The stored credential does not match the current page origin.');
     }
     signal?.throwIfAborted();

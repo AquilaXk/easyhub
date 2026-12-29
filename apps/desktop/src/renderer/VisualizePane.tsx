@@ -19,8 +19,8 @@ import {
   type VisualizeTab,
   VisualizeTabStrip,
   VisualizeZoomPill,
-  visualizeKeptTabs,
 } from './visualize-pane/pane-chrome';
+import { type SavedVisualizePageState, VisualizePageLifecycleManager } from './visualize-pane/page-lifecycle';
 import { setVisualizeSoloPane, useVisualizeSoloPane, visualizeSoloStep } from './visualize-solo-pane';
 import {
   activateVisualizeTab,
@@ -269,16 +269,37 @@ function useVisualizeSoloKeys({
   }, [active, solo, sessionId, tabId, paneCount]);
 }
 
-/** The shown tab and the last ones viewed before it, which stay mounted (hidden). */
-function useKeptTabs(tabs: VisualizeTab[], tabId: string): VisualizeTab[] {
-  const [recentTabs, setRecentTabs] = useState<string[]>([]);
-  const keptIds = visualizeKeptTabs(
-    tabId,
-    recentTabs.filter((id) => tabs.some((candidate) => candidate.id === id))
-  );
-  const keptKey = keptIds.join('\n');
-  // biome-ignore lint/correctness/useExhaustiveDependencies: keptKey carries keptIds
-  useEffect(() => setRecentTabs(keptIds), [keptKey]);
+/** The shown tab and up to 4 recently viewed tabs, unloading hidden tabs after
+ *  10s of inactivity while saving and restoring scroll/form state transparently. */
+function useKeptTabs(tabs: VisualizeTab[], tabId: string, panelActive: boolean) {
+  const captureRefs = useRef(new Map<string, () => SavedVisualizePageState | null>());
+  const [, setRevision] = useState(0);
+  const managerRef = useRef<VisualizePageLifecycleManager | null>(null);
+  if (!managerRef.current) {
+    managerRef.current = new VisualizePageLifecycleManager({
+      captureState: (id) => captureRefs.current.get(id)?.() ?? null,
+      onChange: () => setRevision((value) => value + 1),
+    });
+  }
+  const manager = managerRef.current;
+  useEffect(() => () => manager.dispose(), [manager]);
+
+  const tabIds = tabs.map((candidate) => candidate.id);
+  const tabKey = tabIds.join('\n');
+  // Sync synchronously during render so newly activated tabs mount on the first frame.
+  manager.syncTabs(tabIds);
+  manager.setPanelVisible(panelActive);
+  if (tabId) manager.activate(tabId);
+
+  // Keep timers aligned across tab set / active / visibility changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: tabKey carries tabIds
+  useEffect(() => {
+    manager.syncTabs(tabIds);
+    manager.setPanelVisible(panelActive);
+    if (tabId) manager.activate(tabId);
+  }, [manager, tabKey, tabId, panelActive]);
+
+  const keptIds = manager.liveTabIds();
   // Mount order, never the viewing or the state's order (an agent's reopen
   // moves its tab last): a moved iframe would reload.
   const mounted = useRef<string[]>([]);
@@ -287,7 +308,13 @@ function useKeptTabs(tabs: VisualizeTab[], tabId: string): VisualizeTab[] {
     ...stay,
     ...tabs.filter((candidate) => keptIds.includes(candidate.id) && !stay.includes(candidate.id)).map(({ id }) => id),
   ];
-  return mounted.current.flatMap((id) => tabs.filter((candidate) => candidate.id === id));
+  const keptTabs = mounted.current.flatMap((id) => tabs.filter((candidate) => candidate.id === id));
+  const registerCaptureRef = (id: string, capture: (() => SavedVisualizePageState | null) | null) => {
+    if (capture) captureRefs.current.set(id, capture);
+    else captureRefs.current.delete(id);
+  };
+  const consumeSavedState = (id: string) => manager.consumeSavedState(id);
+  return { keptTabs, registerCaptureRef, consumeSavedState };
 }
 
 /** Remembers whether the session's panel is on screen, and closes the panel
@@ -365,8 +392,8 @@ export function VisualizePane({ sessionId, active, onClose }: { sessionId: strin
   const visiblePanes = solo === null ? paneCount : 1;
   const stacked = tab ? visualizePanesStacked(bodyWidth, visiblePanes) : false;
 
-  // The shown tab and the last ones viewed before it stay mounted (hidden).
-  const keptTabs = useKeptTabs(state.tabs, tabId);
+  // The shown tab and up to 4 recently viewed tabs (hidden tabs unload after 10s with state save/restore).
+  const { keptTabs, registerCaptureRef, consumeSavedState } = useKeptTabs(state.tabs, tabId, active);
 
   // Content scale of the active tab; the zoom bar is a shared preference.
   const [panel, setPanel] = useState<HTMLElement | null>(null);
@@ -465,6 +492,8 @@ export function VisualizePane({ sessionId, active, onClose }: { sessionId: strin
             zoom={zoomControl}
             showSolo={showSolo}
             notice={missingNotice}
+            consumeSavedState={consumeSavedState}
+            registerCaptureRef={registerCaptureRef}
           />
         ) : (
           (missingNotice ?? (

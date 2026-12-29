@@ -54,7 +54,7 @@ import {
 import { createBrowserHostPages } from './host-pages';
 import { createBrowserHostPresentation } from './host-presentation';
 import { createBrowserLocalPageControl } from './local-page-control';
-import { reloadPageAfterSignIn } from './login-takeover';
+import { reloadOpenLoginPagesAfterImport, reloadPageAfterSignIn } from './login-takeover';
 import type { BrowserNativeRect } from './native-view';
 import { createNewTabWaiters, type NewTabWatch } from './new-tab-waiters';
 import { createHandedOverPage } from './user-takes-page';
@@ -552,6 +552,8 @@ export function createBrowserHost(
       fillCredentialInGuest: (guest, credential, signal, boundUrl) =>
         tools.credentialFill.fillCredentialInGuest(guest, credential, signal, boundUrl),
       fillBoundLogin: agent.loginFill,
+      reloadOpenLoginPages: () =>
+        reloadOpenLoginPagesAfterImport(sessions.visibleGuests(), (guest) => state.peek(guest)),
       sendToRenderer,
       publishRemoteImportProgress: options.publishRemoteImportProgress,
       onDiagnostic: options.onDiagnostic,

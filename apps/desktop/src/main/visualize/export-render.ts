@@ -273,12 +273,14 @@ async function withOffscreenPage<T>(
     if (problems.length < MAX_EXPORT_PROBLEMS && !problems.includes(line)) problems.push(line);
   };
   const contentsId = contents.id;
+  const proxyAbort = new AbortController();
   // The page's own origin, its every request answered by the page's server.
   const own = setup.origins.open((url, request) =>
     setup.fetch(`${page.origin}${url.pathname}${url.search}`, {
       method: request.method,
       headers: ownOriginProxyHeaders(request.headers),
       redirect: 'manual',
+      signal: proxyAbort.signal,
     })
   );
   const { origin } = own;
@@ -341,8 +343,14 @@ async function withOffscreenPage<T>(
   } finally {
     clearTimeout(timer);
     options.signal?.removeEventListener('abort', onAbort);
+    proxyAbort.abort();
     unregister();
     window.destroy();
     await own.release();
+    // Release lingering sockets on the shared offscreen partition so repeated
+    // renders never exhaust Chromium's per-origin connection pool.
+    await (setup.session as { closeAllConnections?: () => Promise<void> })
+      .closeAllConnections?.()
+      .catch(() => undefined);
   }
 }

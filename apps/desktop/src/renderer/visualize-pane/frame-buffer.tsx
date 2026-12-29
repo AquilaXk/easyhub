@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import type { VisualizePaneView } from '../../shared/visualize';
 import { postToPage, visualizeFeedbackPageMessage } from '../../shared/visualize-feedback';
+import { captureIframePageState, restoreIframePageState, type SavedVisualizePageState } from './page-lifecycle';
 
 /** How long a reloaded page may take to run its page script before it is
  *  shown without its scroll position restored. */
@@ -160,6 +161,8 @@ function BufferedFrame({
   sandbox,
   referrerPolicy,
   networkAllowed = false,
+  initialSavedState,
+  onCaptureStateRef,
 }: {
   src: string;
   revision: number;
@@ -171,6 +174,8 @@ function BufferedFrame({
   className?: string;
   sandbox?: string;
   referrerPolicy?: 'no-referrer';
+  initialSavedState?: SavedVisualizePageState;
+  onCaptureStateRef?: (capture: (() => SavedVisualizePageState | null) | null) => void;
 }) {
   const spec = useMemo(() => ({ src, revision, doc, networkAllowed }), [src, revision, doc, networkAllowed]);
   const { front, back, frontFrame, backFrame, backLoaded } = useFrameBuffer(
@@ -179,12 +184,31 @@ function BufferedFrame({
     page,
     revokesNetwork
   );
+  const savedRestoreRef = useRef<SavedVisualizePageState | undefined>(initialSavedState);
+  useEffect(() => {
+    if (!page || !onCaptureStateRef) return undefined;
+    onCaptureStateRef(() => captureIframePageState(frontFrame.current));
+    return () => onCaptureStateRef(null);
+  }, [page, onCaptureStateRef, frontFrame]);
+  const onFrontLoad = () => {
+    const saved = savedRestoreRef.current;
+    if (!page || !saved) return;
+    savedRestoreRef.current = undefined;
+    restoreIframePageState(frontFrame.current, saved);
+  };
   // `allow` lets a page's own video fullscreen button work; the sandbox still
   // isolates everything else.
   const frameProps = { title, className, sandbox, referrerPolicy, allow: 'fullscreen' };
   return (
     <div className="visualize-frame-stack">
-      <iframe key={front.id} ref={frontFrame} src={front.src} {...frameProps} {...embeddedPolicy(page, front)} />
+      <iframe
+        key={front.id}
+        ref={frontFrame}
+        src={front.src}
+        onLoad={onFrontLoad}
+        {...frameProps}
+        {...embeddedPolicy(page, front)}
+      />
       {back ? (
         <iframe
           key={back.id}
@@ -206,10 +230,14 @@ export function PaneContent({
   pane,
   revision = 0,
   networkAllowed = false,
+  initialSavedState,
+  onCaptureStateRef,
 }: {
   pane: VisualizePaneView;
   revision?: number;
   networkAllowed?: boolean;
+  initialSavedState?: SavedVisualizePageState;
+  onCaptureStateRef?: (capture: (() => SavedVisualizePageState | null) | null) => void;
 }) {
   const doc = `${pane.target}\0${pane.version ?? ''}`;
   if (pane.kind === 'html') {
@@ -225,6 +253,8 @@ export function PaneContent({
         title={pane.label}
         sandbox="allow-scripts allow-same-origin allow-forms allow-modals"
         referrerPolicy="no-referrer"
+        initialSavedState={initialSavedState}
+        onCaptureStateRef={onCaptureStateRef}
       />
     );
   }

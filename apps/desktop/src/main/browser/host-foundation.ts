@@ -450,7 +450,7 @@ export function createBrowserHostFoundation(
   );
   const devtools = createBrowserHostDevtools(state, urlPolicy, storage.partition.permissions.refused);
   const displayTextures = createBrowserHostTextures(window, state);
-  const trackedDisplay = createBrowserDisplayTracking(sessions);
+  const trackedDisplay = createBrowserDisplayTracking(sessions, (guest) => state.isTearingDown(guest));
   // A page shown or hidden changes its facts (`visible`): the engine lane re-reads them.
   const display: typeof trackedDisplay = {
     ...trackedDisplay,

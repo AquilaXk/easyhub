@@ -25,6 +25,21 @@ interface BrowserCommandQueueHost extends QueueLedger, QueueKeyHost {
   commandTimeoutMs: number;
 }
 
+/** Actions that observe the page (reads/snapshots/listings) rather than
+ *  mutating it: they wait for active user interaction instead of failing, and
+ *  refresh the observation watermark once they complete. */
+const OBSERVATION_ACTIONS = new Set([
+  'snapshot',
+  'read',
+  'status',
+  'console',
+  'network',
+  'extract',
+  'locate',
+  'list_tabs',
+  'downloads',
+]);
+
 export function createBrowserCommandQueue(host: BrowserCommandQueueHost) {
   /** Agent command controllers per queue key; a local takeover aborts them. */
   const agents = new Map<string, Set<AbortController>>();
@@ -53,30 +68,51 @@ export function createBrowserCommandQueue(host: BrowserCommandQueueHost) {
   ): Promise<T> {
     const enqueuedAt = performance.now();
     const key = keyFor(command);
-    if (!operation) {
+    const action = normalizeBrowserAction(command);
+    const isObservation = !operation && (READ_ONLY_ACTIONS.has(action) || OBSERVATION_ACTIONS.has(action));
+    if (!operation && !isObservation) {
       const interrupted = local.takeoverError(key, enqueuedAt);
       if (interrupted) return Promise.reject(interrupted);
+      const stale = local.staleMutationError(key);
+      if (stale) return Promise.reject(stale);
     }
-    const readOnly = !operation && READ_ONLY_ACTIONS.has(normalizeBrowserAction(command));
+    const readOnly = !operation && READ_ONLY_ACTIONS.has(action);
     const reads = pendingReads.get(key);
     const barrier = queueBarrier(commandChains.get(key), reads, readOnly);
     const controller = new AbortController();
-    if (!operation) {
+    const registerAgent = () => {
+      if (operation) return;
       const group = agents.get(key) ?? new Set<AbortController>();
       group.add(controller);
       agents.set(key, group);
-    }
+    };
+    // Mutations register immediately so a takeover aborts them in queue;
+    // observations wait out any active local input first, then register once ready.
+    if (!isObservation) registerAgent();
     const signal = requestSignal ? AbortSignal.any([requestSignal, controller.signal]) : controller.signal;
     const waitTimer =
       maxWaitMs === undefined
         ? undefined
         : setTimeout(() => controller.abort(new Error(BROWSER_INPUT_EXPIRED)), maxWaitMs);
-    const ready = waitForBarrier(barrier, signal).finally(() => {
+    const ready = (
+      isObservation
+        ? local.waitForLocalIdle(key, signal).then(() => {
+            registerAgent();
+            return waitForBarrier(barrier, signal);
+          })
+        : waitForBarrier(barrier, signal)
+    ).finally(() => {
       if (waitTimer !== undefined) clearTimeout(waitTimer);
     });
     let dispatched: Promise<unknown> | undefined;
     const run = ready.then(async () => {
       throwIfBrowserCancelled(signal);
+      if (!operation && !isObservation) {
+        const interrupted = local.takeoverError(key, performance.now());
+        if (interrupted) throw interrupted;
+        const stale = local.staleMutationError(key);
+        if (stale) throw stale;
+      }
       // Time the person takes to answer an approval is not the command's.
       const userWait = createUserWait();
       const execute = <Result>(work: () => Promise<Result>) => {
@@ -91,11 +127,12 @@ export function createBrowserCommandQueue(host: BrowserCommandQueueHost) {
           userWait
         );
       };
-      return operation
-        ? execute(() => operation(signal))
-        : (timeBrowserCommand(performance.now() - enqueuedAt, () =>
-            execute(() => runCommand(command, signal, userWait))
-          ) as Promise<T>);
+      if (operation) return execute(() => operation(signal));
+      const result = (await timeBrowserCommand(performance.now() - enqueuedAt, () =>
+        execute(() => runCommand(command, signal, userWait))
+      )) as T;
+      if (isObservation) local.markObserved(key);
+      return result;
     });
     // Cancellation releases the caller, not the actual operation. A local
     // takeover must outlast any dispatch that has not acknowledged abort.

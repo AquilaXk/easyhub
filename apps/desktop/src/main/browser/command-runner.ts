@@ -232,7 +232,10 @@ export function createBrowserCommandRunner(host: BrowserCommandRunnerHost) {
           signal,
           action === 'upload' ? uploadReceiver : undefined,
           userWait,
-          () => pageHasPaymentEvidence((expression) => cdp.evaluate(guest, expression, signal))
+          () => pageHasPaymentEvidence((expression) => cdp.evaluate(guest, expression, signal)),
+          {
+            refName: (ref) => state.peek(guest)?.refSet?.refs.get(ref)?.name,
+          }
         );
         approvedReceiver = approved?.receiver;
       }
