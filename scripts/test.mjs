@@ -12,6 +12,8 @@ const LANES = [...FILE_LANES, 'all'];
 export const USAGE = `Usage: node scripts/test.mjs [--lane ${LANES.join('|')}] [--exclude-lane <lane>]...
                              [--exclude-path <path>]...
                              [--rerun-failed <n>] [--list] [--coverage] [--lcov <path>] [--changed]
+                             [--cache-jsdom] [--slow-threshold <ms>]
+                             [--timings-baseline <path>] [--save-timings <path>]
                              [--import <spec>]... [--test-*]... [filter...]
   filter          substring of a file path; only matching files run.
   --changed       only the selected files whose relative imports, file URLs or
@@ -43,6 +45,13 @@ export const USAGE = `Usage: node scripts/test.mjs [--lane ${LANES.join('|')}] [
                   Selection, lanes, reporting and exit codes are untouched.
   --lcov <path>   write a Node built-in LCOV report (--experimental-test-coverage
                   --test-reporter=lcov) to <path> alongside the normal test run.
+  --cache-jsdom   enable shared Node V8 compile cache + memoized jsdom resolver
+                  across test worker processes (EASYHUB_TEST_CACHE_JSDOM=1).
+  --slow-threshold <ms>  threshold in ms for flagging slow default-lane files
+                  (default 10000; EASYHUB_TEST_SLOW_THRESHOLD_MS overrides).
+  --timings-baseline <path>  compare per-file timings against a JSON baseline
+                  and report regressions in a "[timing-regressions]" block.
+  --save-timings <path>  persist measured per-file timings JSON for future runs.
   --list          print the selected files with their lane, run nothing.
 
 Test-file rule: files run with --test-force-exit, so a file's top-level
@@ -101,6 +110,18 @@ function rerunCount(value) {
   return Number(value);
 }
 
+function positiveMs(flag, value) {
+  if (!/^[1-9]\d*$/.test(String(value))) {
+    throw new Error(`${flag} requires a positive integer in milliseconds (got "${value}")`);
+  }
+  return Number(value);
+}
+
+function requiredPath(flag, value) {
+  if (!value || value.startsWith('--')) throw new Error(`${flag} requires a file path`);
+  return value;
+}
+
 // Every failure fails the run, locally and in CI: a test that passes only on a
 // re-run is a defect to fix, not a pass. Re-runs happen only on an explicit
 // --rerun-failed or EASYHUB_TEST_RERUN_FAILED, to classify a failure as flaky.
@@ -120,13 +141,23 @@ export function parseArgs(argv) {
     // re-runs by accident.
     else if (arg === '--coverage') options.coverage = true;
     else if (arg === '--lcov') {
-      const target = argv[++index];
-      if (!target || target.startsWith('--')) throw new Error('--lcov requires a file path');
-      options.lcov = target;
+      options.lcov = requiredPath('--lcov', argv[++index]);
     } else if (arg.startsWith('--lcov=')) {
-      const target = arg.slice('--lcov='.length);
-      if (!target) throw new Error('--lcov requires a file path');
-      options.lcov = target;
+      options.lcov = requiredPath('--lcov', arg.slice('--lcov='.length));
+    } else if (arg === '--cache-jsdom') {
+      options.cacheJsdom = true;
+    } else if (arg === '--slow-threshold') {
+      options.slowThresholdMs = positiveMs('--slow-threshold', argv[++index]);
+    } else if (arg.startsWith('--slow-threshold=')) {
+      options.slowThresholdMs = positiveMs('--slow-threshold', arg.slice('--slow-threshold='.length));
+    } else if (arg === '--timings-baseline') {
+      options.timingsBaseline = requiredPath('--timings-baseline', argv[++index]);
+    } else if (arg.startsWith('--timings-baseline=')) {
+      options.timingsBaseline = requiredPath('--timings-baseline', arg.slice('--timings-baseline='.length));
+    } else if (arg === '--save-timings') {
+      options.saveTimings = requiredPath('--save-timings', argv[++index]);
+    } else if (arg.startsWith('--save-timings=')) {
+      options.saveTimings = requiredPath('--save-timings', arg.slice('--save-timings='.length));
     }
     // Two session-lane suites measure retention with `globalThis.gc` and skip without it; a lane that must run them passes this.
     else if (arg === '--expose-gc') options.nodeArgs.push(arg);
@@ -322,6 +353,10 @@ async function run(options) {
       lcovPath: options.lcov,
       rerunFailed: options.rerunFailed ?? defaultRerunFailed(),
       testTimeoutMs: options.lane === 'fast' ? DEFAULT_TEST_TIMEOUT_MS : LONG_TEST_TIMEOUT_MS,
+      cacheJsdom: options.cacheJsdom === true,
+      slowThresholdMs: options.slowThresholdMs ?? 0,
+      timingsBaseline: options.timingsBaseline ?? '',
+      saveTimings: options.saveTimings ?? '',
     }
   );
 }

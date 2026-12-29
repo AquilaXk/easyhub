@@ -21,6 +21,7 @@ async function stubbedCheckout(t) {
   for (const name of [
     'gate-scheduler.mjs',
     'gate-timing-reporter.mjs',
+    'jsdom-cache.mjs',
     'run-node-tests.mjs',
     'stale-temp.mjs',
     'test-failure-records.mjs',

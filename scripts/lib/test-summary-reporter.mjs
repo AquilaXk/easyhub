@@ -4,6 +4,7 @@ import { createFailureRecorder } from './test-failure-records.mjs';
 import timingReporter from './test-timing-reporter.mjs';
 
 export default async function* summaryReporter(source) {
+  const startedAt = Date.now();
   const timings = [];
   const recordFailure = createFailureRecorder();
   async function* events() {
@@ -22,5 +23,5 @@ export default async function* summaryReporter(source) {
     }
   }
   yield* Readable.from(events()).pipe(new spec());
-  yield* timingReporter(timings);
+  yield* timingReporter(timings, { startedAt });
 }

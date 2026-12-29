@@ -3,6 +3,7 @@ import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'n
 import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { isJsdomCacheEnabled, jsdomCacheImportArg, prepareJsdomCacheEnv } from './jsdom-cache.mjs';
 import { pruneStaleTempDirs } from './stale-temp.mjs';
 import { FAILURE_RECORDS_ENV, spawnLedgerPath } from './test-failure-records.mjs';
 import { classifyRerunOutcomes, formatFailureSummary } from './test-failure-summary.mjs';
@@ -382,12 +383,14 @@ export async function runNodeTests(nodeArgs, fileArgs, options = {}) {
 }
 
 // The runner's argv and how the files split into batches that fit the argument budget.
-function planBatches(nodeArgs, fileArgs, { argBudget, testTimeoutMs, lcovPath }, logPath) {
+function planBatches(nodeArgs, fileArgs, { argBudget, testTimeoutMs, lcovPath, cacheJsdom = false }, logPath) {
   // The explicit entry also accepts Node options alongside its file paths.
   const concurrencyArg = testConcurrencyArg([...nodeArgs, ...fileArgs]);
   const timeoutArg = testTimeoutArg([...nodeArgs, ...fileArgs], process.env, testTimeoutMs);
+  const jsdomLoaderArg = isJsdomCacheEnabled(cacheJsdom) ? [jsdomCacheImportArg()] : [];
   const runArgs = [
     ...nodeArgs,
+    ...jsdomLoaderArg,
     ...(lcovPath ? ['--disable-warning=MaxListenersExceededWarning', '--experimental-test-coverage'] : []),
     ...(concurrencyArg ? [concurrencyArg] : []),
     ...(timeoutArg ? [timeoutArg] : []),
@@ -493,13 +496,30 @@ async function runBatches(
   return { outcomes, failures, hung, status };
 }
 
-function batchSpawnSettings(nodeArgs, { coverageDir, scratchDir }) {
+function batchSpawnSettings(
+  nodeArgs,
+  {
+    coverageDir,
+    scratchDir,
+    cacheJsdom = false,
+    slowThresholdMs = 0,
+    timingsBaseline = '',
+    saveTimings = '',
+    runStartedMs = 0,
+  }
+) {
   // Node 24's test runner drops V8 flags from each test process's execArgv; the environment still reaches it.
   const heapOptions = nodeArgs.filter((arg) => HEAP_FLAG.test(arg));
   const nodeOptions = [process.env.NODE_OPTIONS, ...heapOptions].filter(Boolean).join(' ');
+  const jsdomEnv = prepareJsdomCacheEnv({ enabled: cacheJsdom });
   const childEnv = (recordsPath) => ({
     ...process.env,
     ...testIsolationEnv(scratchDir),
+    ...(jsdomEnv ?? {}),
+    ...(slowThresholdMs > 0 ? { EASYHUB_TEST_SLOW_THRESHOLD_MS: String(slowThresholdMs) } : {}),
+    ...(timingsBaseline ? { EASYHUB_TEST_TIMINGS_BASELINE: resolve(timingsBaseline) } : {}),
+    ...(saveTimings ? { EASYHUB_TEST_SAVE_TIMINGS: resolve(saveTimings) } : {}),
+    ...(runStartedMs > 0 ? { EASYHUB_TEST_RUN_STARTED_MS: String(runStartedMs) } : {}),
     EASYHUB_TEST_OOXML_CACHE_DIR: process.env.EASYHUB_TEST_OOXML_CACHE_DIR || join(scratchDir, 'ooxml-cache'),
     [FAILURE_RECORDS_ENV]: recordsPath,
     ...(coverageDir ? { NODE_V8_COVERAGE: coverageDir } : {}),
@@ -517,18 +537,37 @@ function batchSpawnSettings(nodeArgs, { coverageDir, scratchDir }) {
 async function executeRun(
   nodeArgs,
   fileArgs,
-  { argBudget = ARG_BUDGET, coverage = false, lcovPath = '', rerunFailed = 0, testTimeoutMs = DEFAULT_TEST_TIMEOUT_MS },
+  {
+    argBudget = ARG_BUDGET,
+    coverage = false,
+    lcovPath = '',
+    rerunFailed = 0,
+    testTimeoutMs = DEFAULT_TEST_TIMEOUT_MS,
+    cacheJsdom = false,
+    slowThresholdMs = 0,
+    timingsBaseline = '',
+    saveTimings = '',
+  },
   { logPath, failureDir, scratchDir }
 ) {
   const resolvedLcov = lcovPath ? resolve(lcovPath) : '';
+  const runStartedMs = timingsBaseline || saveTimings || slowThresholdMs > 0 ? Date.now() : 0;
   const { runArgs, batches, overlapped, batchRunArgs } = planBatches(
     nodeArgs,
     fileArgs,
-    { argBudget, testTimeoutMs, lcovPath: resolvedLcov },
+    { argBudget, testTimeoutMs, lcovPath: resolvedLcov, cacheJsdom },
     logPath
   );
   const coverageDir = coverage ? await mkdtemp(join(tmpdir(), 'easyhub-v8-coverage-')) : '';
-  const { childEnv, batchOptions } = batchSpawnSettings(nodeArgs, { coverageDir, scratchDir });
+  const { childEnv, batchOptions } = batchSpawnSettings(nodeArgs, {
+    coverageDir,
+    scratchDir,
+    cacheJsdom,
+    slowThresholdMs,
+    timingsBaseline,
+    saveTimings,
+    runStartedMs,
+  });
   const {
     outcomes,
     failures,

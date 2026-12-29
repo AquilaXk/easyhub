@@ -31,7 +31,7 @@ If SmartScreen appears on Windows, choose **More info**, then **Run anyway**.
 
 - Anthropic API keys and Claude account OAuth
 - OpenAI API keys and ChatGPT/Codex account OAuth
-- Google Gemini API keys
+- Google via `agy acp` (account bridge) and Gemini API keys
 - xAI API keys and Grok account OAuth
 - Muse Code (Meta) account OAuth
 - OpenRouter, DeepSeek, and OpenCode Go
@@ -51,9 +51,12 @@ Web search is off by default (`--web-search` enables it). This does not block sh
 
 ## Next steps
 
+- [User Guide: Installation & Setup](/user-guide/installation-and-setup/) ([한국어 사용자 가이드](/ko/user-guide/installation-and-setup/))
+- [Models, Providers & Google `agy acp`](/user-guide/models-and-providers/)
+- [Conversations, Checkpoints, Fork & Goals](/user-guide/conversations-and-goals/)
 - [Context efficiency](/guides/context-efficiency/)
 - [Git and GitHub](/guides/git-github-integration/)
 - [Language servers](/guides/language-servers/)
 - [Development, configuration, and testing](/reference/development/)
 
-Found a bug or missing a feature? [Open an issue](https://github.com/AquilaXk/easyhub/issues). EasyHub is licensed under Apache-2.0.
+Found a bug or missing a feature? [Open an issue](https://github.com/AquilaXk/easyhub/issues) or email [support@aquilaxk.site](mailto:support@aquilaxk.site). EasyHub is licensed under Apache-2.0.
