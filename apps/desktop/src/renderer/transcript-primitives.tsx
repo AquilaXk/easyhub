@@ -1,4 +1,4 @@
-import { createContext, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
+import { createContext, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import type { TranscriptItem } from './desktop-types';
 import { t, uiFormatLocale } from './i18n';
 import { uiTimeUnit } from './ui-format';
@@ -96,6 +96,7 @@ export function CopyControl({
   labelOptions,
   className,
   tooltipSide = 'top',
+  icon,
 }: {
   value: string;
   /** Catalog key; interpolated with `labelOptions`. */
@@ -103,6 +104,8 @@ export function CopyControl({
   labelOptions?: Record<string, unknown>;
   className: string;
   tooltipSide?: 'top' | 'bottom' | 'left' | 'right';
+  /** Optional custom icon when idle (defaults to the copy glyph). */
+  icon?: ReactNode;
 }) {
   const copiedTimer = useRef<number | undefined>(undefined);
   const generation = useRef(0);
@@ -151,7 +154,7 @@ export function CopyControl({
       data-tooltip={feedback || t(label, labelOptions)}
       data-tooltip-side={tooltipSide}
     >
-      {copied ? <MxIcon name="check" size={14} /> : <MxIcon name="copy" size={14} />}
+      {copied ? <MxIcon name="check" size={14} /> : (icon ?? <MxIcon name="copy" size={14} />)}
       <span className="sr-only" role="status" aria-live="polite">
         {feedback}
       </span>

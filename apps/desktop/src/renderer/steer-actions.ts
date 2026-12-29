@@ -77,7 +77,7 @@ type DraftRestoreOptions = Parameters<ComposerDraftHandoff['restore']>[1];
 /** The conversation an action started in, captured when it started. */
 type DraftOrigin = { scope: string; recoveryScope: string };
 
-function promptRestoreRecord(content: DesktopPromptContent, options?: DesktopSubmitOptions): RecordValue {
+export function promptRestoreRecord(content: DesktopPromptContent, options?: DesktopSubmitOptions): RecordValue {
   const pastedTexts = options?.pastedTexts ? { pastedTexts: options.pastedTexts } : {};
   // A text-only message still carries its pasted texts and text files.
   if (typeof content === 'string') return { text: content, ...pastedTexts };
@@ -87,11 +87,29 @@ function promptRestoreRecord(content: DesktopPromptContent, options?: DesktopSub
   const pastedImages = Object.fromEntries(
     pasted.flatMap(([key, image], index) => (imageData[index] ? [[key, { ...image, content: imageData[index] }]] : []))
   );
+  const fileParts = content.filter((part) => part.type === 'file');
+  const textParts = content.flatMap((part) => (part.type === 'text' && !metadata.has(part.text) ? [part.text] : []));
+  let text = textParts.join('\n');
+  // Preserve every attached file and its exact filename by ensuring its chip token
+  // exists in the restored text so `restoreAttachmentsFromRecord` never drops it.
+  let fileIndex = 0;
+  for (const part of fileParts) {
+    fileIndex += 1;
+    const filename = String(part.filename || '').trim();
+    if (!filename) continue;
+    const isPdf = part.mimeType === 'application/pdf' || /\.pdf$/i.test(filename);
+    const kind = isPdf ? 'PDF' : 'File';
+    const escapedName = filename.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const tokenRe = new RegExp(`\\[(?:PDF|File) #\\d+: ${escapedName}\\]`);
+    if (!tokenRe.test(text)) {
+      text = [text, `[${kind} #${fileIndex}: ${filename}]`].filter(Boolean).join('\n');
+    }
+  }
   return {
-    text: content.flatMap((part) => (part.type === 'text' && !metadata.has(part.text) ? [part.text] : [])).join('\n'),
+    text,
     pastedImages,
     ...pastedTexts,
-    content: content.filter((part) => part.type === 'file'),
+    content: fileParts,
   };
 }
 
@@ -249,10 +267,11 @@ export function useSteerActions({
           markId(setHidden, id, true);
           taken(takenIds(restored, id));
           if (!result.answered) {
+            const restoredRecord = asRecord(restored);
             restoreDraft(
               draft,
               origin,
-              { text: result.text },
+              restoredRecord ? { ...restoredRecord, text: result.text } : { text: result.text },
               { notice: t('The answer was not sent. Your message is back in the editor.') }
             );
           }
@@ -281,7 +300,12 @@ export function useSteerActions({
       const origin = originScope();
       if (item.steer === 'failed') {
         taken([id]);
-        const record = item.retry ? promptRestoreRecord(item.retry.content, item.retry.options) : { text: item.text };
+        const queueRecord = asRecord(item.queueEntry);
+        const record = item.retry
+          ? promptRestoreRecord(item.retry.content, item.retry.options)
+          : queueRecord
+            ? { ...queueRecord, text: String(queueRecord.text || item.text || '') }
+            : { text: item.text };
         restoreDraft(draft, origin, record, { ifEmpty: true });
         return;
       }

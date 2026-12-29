@@ -5,7 +5,7 @@ import { errorMessageText } from './ErrorNotice';
 import { t } from './i18n';
 import { observeFileLinkFit } from './markdown-file-link-fit';
 import { localPathMentionHref, PATH_LINK_CLASS } from './markdown-plugins';
-import { isLocalMarkdownLink, localMarkdownPath, projectRelativeFilePath } from './markdown-url';
+import { isLocalMarkdownLink, isUncPath, localMarkdownPath, projectRelativeFilePath } from './markdown-url';
 import { prefetchEditorPane, scheduleEditorPanePrefetch } from './lazy-widgets';
 import { resolveLocalLinkForOpen, verifyLocalLink, type ResolvedLocalLink } from './local-link-resolver';
 import { isLocalWebPage, localLinkKind, parseLocalFileLocation } from '../shared/local-files';
@@ -322,20 +322,22 @@ function useLocalLinkTarget(target: string, verify = false): LocalLinkTarget {
   const itemId = useContext(MarkdownTranscriptItemContext);
   const [press] = useState(createLinkPressIntent);
   const resolutionKey = `${projectPath}\0${documentDir}\0${target}`;
+  const unc = isUncPath(target);
   const local = isLocalMarkdownLink(target);
   const authored = parseLocalFileLocation(target);
-  const location = local ? { ...authored, path: documentRelativePath(documentDir, authored.path) } : authored;
+  const location = local && !unc ? { ...authored, path: documentRelativePath(documentDir, authored.path) } : authored;
   const kind = localLinkKind(location.path);
-  const rel = local ? projectRelativeFilePath(projectPath, location.path) : null;
+  const rel = local && !unc ? projectRelativeFilePath(projectPath, location.path) : null;
   // Only a relative mention without folders is a bare name; `C:/work/a.docx`
   // at the Project root is already exact.
   const bare = Boolean(
-    rel && kind === 'file' && !rel.includes('/') && !/^(?:[a-z]:[\\/]|[\\/]|file:)/i.test(location.path)
+    !unc && rel && kind === 'file' && !rel.includes('/') && !/^(?:[a-z]:[\\/]|[\\/]|file:)/i.test(location.path)
   );
   const columnSuffix = location.column ? `:${location.column}` : '';
   const suffix = location.line ? `:${location.line}${columnSuffix}` : '';
+  // UNC network paths must NEVER auto-probe on mount.
   const { resolvedTitle, resolvedTarget, adoptResolved, verified, missing, missingReason } = useLinkVerification({
-    verify,
+    verify: verify && !unc,
     local,
     projectPath,
     path: location.path,
@@ -348,7 +350,9 @@ function useLocalLinkTarget(target: string, verify = false): LocalLinkTarget {
       .replace(/[\\/]+$/, '')
       .split(/[\\/]/)
       .at(-1) || location.path) + (kind === 'folder' ? '/' : '');
-  const title = resolvedTitle || (rel && !bare && projectPath ? displayPath(projectPath, rel, suffix) : undefined);
+  const title = unc
+    ? authored.path
+    : resolvedTitle || (rel && !bare && projectPath ? displayPath(projectPath, rel, suffix) : undefined);
   const downloadable = local && kind !== 'folder';
   const downloadSupport = useFileDownloadSupport(local && isRemoteHostRenderer());
   const downloadBlocked = fileDownloadBlockedReason(downloadSupport);
@@ -382,14 +386,15 @@ function useLocalLinkTarget(target: string, verify = false): LocalLinkTarget {
     adoptResolved(match);
     return match;
   };
-  const pageLink = isLocalWebPage(location.path) && !location.line;
-  const editorTarget = local && kind === 'file' && editorFileOpener(location.path) === 'editor' && !pageLink;
+  const pageLink = !unc && isLocalWebPage(location.path) && !location.line;
+  const editorTarget = !unc && local && kind === 'file' && editorFileOpener(location.path) === 'editor' && !pageLink;
   const warmEditor = () => {
     if (editorTarget) void prefetchEditorPane().catch(() => {});
   };
   // Hover or keyboard focus on a document link: start its conversion now so
   // the click finds the pages ready. Errors are the click's to report.
-  const documentTarget = local && kind === 'file' && Boolean(documentPreviewFormatForPath(location.path));
+  // UNC network paths are NEVER prefetched on hover or focus.
+  const documentTarget = !unc && local && kind === 'file' && Boolean(documentPreviewFormatForPath(location.path));
   const prefetchDocument = documentTarget
     ? () => {
         resolveTarget()
@@ -500,8 +505,9 @@ function useLocalLinkTarget(target: string, verify = false): LocalLinkTarget {
         // Main reads the href as a URL path: `report #1.docx` must travel as
         // `report%20%231.docx` or the `#` would start a fragment.
         const href = file.split('/').map(encodeURIComponent).join('/');
+        const openLocalLink = api.openLocalFileLink;
         const opened = await openConfirmedFile((confirmedPath) =>
-          confirmedPath ? api.openLocalFileLink!(project, href, confirmedPath) : api.openLocalFileLink!(project, href)
+          confirmedPath ? openLocalLink(project, href, confirmedPath) : openLocalLink(project, href)
         );
         if (opened !== 'editor') return;
       }
@@ -517,13 +523,14 @@ function useLocalLinkTarget(target: string, verify = false): LocalLinkTarget {
       showErrorToast(t('Unable to open file'), error);
     }
   };
-  const revealTitle = local
-    ? () => {
-        if (editorTarget) scheduleEditorPanePrefetch();
-        if (resolvedTitle) return;
-        resolveTarget().catch(() => {});
-      }
-    : undefined;
+  const revealTitle =
+    local && !unc
+      ? () => {
+          if (editorTarget) scheduleEditorPanePrefetch();
+          if (resolvedTitle) return;
+          resolveTarget().catch(() => {});
+        }
+      : undefined;
   const openDefault = async () => {
     try {
       const { project, path: file, accessToken } = await resolveTarget();
@@ -668,7 +675,8 @@ export function MarkdownLink({
   const automatic = String(className || '')
     .split(/\s+/)
     .includes(PATH_LINK_CLASS);
-  const verify = automatic && typeof window !== 'undefined';
+  const unc = isUncPath(target);
+  const verify = automatic && !unc && typeof window !== 'undefined';
   const link = useLocalLinkTarget(target, verify);
   const sessionId = useContext(MarkdownSessionContext);
   const siteFavicon = useBrowserSiteFavicon(external ? target : undefined);
@@ -814,6 +822,7 @@ export function MarkdownLink({
         ref={fitRef}
         href={target}
         className={mention ? mentionClass : linkClass}
+        data-unc-path={unc ? 'true' : undefined}
         title={local ? title || link.title : title}
         onMouseEnter={link.revealTitle}
         onPointerEnter={

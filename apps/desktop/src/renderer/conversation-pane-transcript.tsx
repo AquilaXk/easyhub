@@ -1,4 +1,4 @@
-import { type ReactNode, useCallback, useMemo, useRef } from 'react';
+import { type ReactNode, useCallback, useEffect, useMemo, useReducer, useRef } from 'react';
 import { roomIdOfSession } from '../shared/desktop-runtime/runtime/agent/orchestrator/session/agent-room.mjs';
 import { useAgentRoom } from './agent-room-store';
 import { MarkdownMentionNamesContext } from './markdown-mentions';
@@ -13,8 +13,20 @@ import {
   MarkdownSessionContext,
 } from './MarkdownLink';
 import { ReplySelectionMenu } from './ReplySelectionMenu';
+import { TranscriptFindBar } from './TranscriptFindBar';
 import { TranscriptDevicesContext, TranscriptViewerDeviceContext } from './transcript-row';
 import type { TranscriptRowModel } from './transcript-rows';
+import { projectReplyStyleRows, useReplyStyle } from './transcript-reply-style-preference';
+import {
+  centerSearchMatchInViewport,
+  clearTranscriptSearchHighlight,
+  findTranscriptMatches,
+  isTranscriptFindShortcut,
+  reduceTranscriptSearch,
+  TranscriptSearchContext,
+  type TranscriptSearchContextValue,
+  type TranscriptSearchState,
+} from './transcript-search';
 import { useScrollProgress } from './scroll-progress';
 import { TranscriptList } from './TranscriptList';
 import { createDrawnTurnChanges } from './turn-changes-model';
@@ -208,6 +220,123 @@ export function ConversationTranscript({
   cover?: ReactNode;
 }) {
   const { viewport, content, follow, scrollToRowRef } = view;
+  const replyStyle = useReplyStyle();
+  const displayRows = useMemo(
+    () => projectReplyStyleRows(timeline.transcriptRows, agentMode ? 'full' : replyStyle),
+    [timeline.transcriptRows, agentMode, replyStyle]
+  );
+  const [searchState, dispatchSearch] = useReducer(reduceTranscriptSearch, { kind: 'closed' } as TranscriptSearchState);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
+  const preSearchFocusRef = useRef<HTMLElement | null>(null);
+  const searchOpen = searchState.kind === 'open';
+  const searchQuery = searchOpen ? searchState.query : '';
+  const searchCaseSensitive = searchOpen ? searchState.caseSensitive : false;
+  const searchSessionId = draftMode ? '' : routeSessionId;
+  const searchMatches = useMemo(
+    () =>
+      searchOpen && searchQuery.trim()
+        ? findTranscriptMatches(displayRows, searchQuery, {
+            sessionId: searchSessionId,
+            caseSensitive: searchCaseSensitive,
+          })
+        : [],
+    [searchOpen, searchQuery, displayRows, searchSessionId, searchCaseSensitive]
+  );
+  const activeSearchIndex =
+    searchOpen && searchMatches.length > 0 ? Math.min(searchState.activeMatchIndex, searchMatches.length - 1) : 0;
+  const activeSearchMatch = searchOpen && searchMatches.length > 0 ? (searchMatches[activeSearchIndex] ?? null) : null;
+  const reasoningRowKeysWithMatches = useMemo(() => {
+    if (!searchOpen || searchMatches.length === 0) return new Set<string>();
+    const keys = new Set<string>();
+    for (const match of searchMatches) {
+      if (match.source === 'reasoning') keys.add(match.rowKey);
+    }
+    return keys;
+  }, [searchOpen, searchMatches]);
+  const searchContextValue = useMemo<TranscriptSearchContextValue>(
+    () => ({
+      query: searchQuery,
+      caseSensitive: searchCaseSensitive,
+      activeMatch: activeSearchMatch,
+      reasoningRowKeysWithMatches,
+    }),
+    [searchQuery, searchCaseSensitive, activeSearchMatch, reasoningRowKeysWithMatches]
+  );
+
+  const closeSearch = useCallback(() => {
+    clearTranscriptSearchHighlight();
+    dispatchSearch({ type: 'close' });
+    const previous = preSearchFocusRef.current;
+    preSearchFocusRef.current = null;
+    if (previous?.isConnected) {
+      previous.focus({ preventScroll: true });
+    } else {
+      viewport.current?.focus({ preventScroll: true });
+    }
+  }, [viewport]);
+
+  // Reset search highlight cleanly on unmount or session switch.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: sessionKey is the intentional reset trigger.
+  useEffect(() => () => clearTranscriptSearchHighlight(), [sessionKey]);
+
+  // Ctrl+F / Cmd+F opens in-conversation search when focus sits in this conversation.
+  useEffect(() => {
+    const viewportEl = viewport.current;
+    const scopeEl = viewportEl?.closest<HTMLElement>('.conversation') ?? viewportEl;
+    if (!scopeEl) return undefined;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) return;
+      if (!isTranscriptFindShortcut(event)) return;
+      const target = event.target as HTMLElement | null;
+      // Leave embedded code/rich-markdown editors to their own find widget.
+      if (target?.closest?.('.monaco-editor, .rich-markdown-editor')) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!searchOpen && document.activeElement instanceof HTMLElement) {
+        preSearchFocusRef.current = document.activeElement;
+      }
+      dispatchSearch({ type: 'open' });
+      if (searchOpen && findInputRef.current) {
+        findInputRef.current.focus({ preventScroll: true });
+        findInputRef.current.select();
+      }
+    };
+    scopeEl.addEventListener('keydown', onKeyDown, true);
+    return () => scopeEl.removeEventListener('keydown', onKeyDown, true);
+  }, [searchOpen, viewport]);
+
+  // Center the active match vertically in the viewport (mounting its row and
+  // allowing folded reasoning to expand first when needed).
+  useEffect(() => {
+    if (!searchOpen || !activeSearchMatch) {
+      clearTranscriptSearchHighlight();
+      return undefined;
+    }
+    follow.pause();
+    scrollToRowRef.current(activeSearchMatch.rowIndex);
+    let cancelled = false;
+    let frame1 = 0;
+    let frame2 = 0;
+    const align = () => {
+      if (cancelled) return;
+      centerSearchMatchInViewport(viewport.current, activeSearchMatch, searchQuery, searchCaseSensitive);
+    };
+    if (typeof window.requestAnimationFrame === 'function') {
+      frame1 = window.requestAnimationFrame(() => {
+        align();
+        // Second frame catches newly expanded folded reasoning or re-measured long replies.
+        frame2 = window.requestAnimationFrame(align);
+      });
+    } else {
+      align();
+    }
+    return () => {
+      cancelled = true;
+      if (frame1) window.cancelAnimationFrame(frame1);
+      if (frame2) window.cancelAnimationFrame(frame2);
+    };
+  }, [searchOpen, activeSearchMatch, searchQuery, searchCaseSensitive, follow, scrollToRowRef, viewport]);
+
   const jumpToOutlineRow = useCallback(
     (rowIndex: number) => {
       follow.pause();
@@ -290,52 +419,62 @@ export function ConversationTranscript({
             shell mounted first made the virtual core resolve its end anchor
             against an empty list and again on the 0 -> N row swap — the
             visible up/down bounce on entering a session. */}
-          <TranscriptRowContexts
-            project={project}
-            sessionId={draftMode ? '' : routeSessionId}
-            openFile={links.openFile}
-            openFolder={links.openFolder}
-            multiDevice={multiDevice}
-            viewerDevice={viewerDevice}
-            turnChangesSurface={links.turnChangesSurface}
-            rows={timeline.transcriptRows}
-          >
-            {timeline.transcriptListShown && (
-              <TranscriptList
-                key={source.transcriptIdentity.current}
-                sessionKey={sessionKey}
-                rows={timeline.transcriptRows}
-                viewport={viewport}
-                content={content}
-                shouldAnchorBottom={timeline.shouldAnchorTranscriptBottom}
-                markProgrammaticScroll={follow.markProgrammaticScroll}
-                hasScrollGesture={follow.hasScrollGesture}
-                hasTouchScroll={follow.holdsScrollCorrections}
-                touchHoldsCorrections={follow.touchHoldsCorrections}
-                onSelectionAutoScroll={follow.handleSelectionAutoScroll}
-                onSelectionHold={follow.handleSelectionHold}
-                setAnchorBottomRef={view.setTranscriptAnchorBottomRef}
-                scrollToEndRef={view.scrollToEndRef}
-                scrollToRowRef={scrollToRowRef}
-                renderRow={renderRow}
-                surface={agentMode ? agentSurface : 'coding'}
-              />
-            )}
-          </TranscriptRowContexts>
+          <TranscriptSearchContext.Provider value={searchContextValue}>
+            <TranscriptRowContexts
+              project={project}
+              sessionId={draftMode ? '' : routeSessionId}
+              openFile={links.openFile}
+              openFolder={links.openFolder}
+              multiDevice={multiDevice}
+              viewerDevice={viewerDevice}
+              turnChangesSurface={links.turnChangesSurface}
+              rows={displayRows}
+            >
+              {timeline.transcriptListShown && (
+                <TranscriptList
+                  key={source.transcriptIdentity.current}
+                  sessionKey={sessionKey}
+                  rows={displayRows}
+                  viewport={viewport}
+                  content={content}
+                  shouldAnchorBottom={timeline.shouldAnchorTranscriptBottom}
+                  markProgrammaticScroll={follow.markProgrammaticScroll}
+                  hasScrollGesture={follow.hasScrollGesture}
+                  hasTouchScroll={follow.holdsScrollCorrections}
+                  touchHoldsCorrections={follow.touchHoldsCorrections}
+                  onSelectionAutoScroll={follow.handleSelectionAutoScroll}
+                  onSelectionHold={follow.handleSelectionHold}
+                  setAnchorBottomRef={view.setTranscriptAnchorBottomRef}
+                  scrollToEndRef={view.scrollToEndRef}
+                  scrollToRowRef={scrollToRowRef}
+                  renderRow={renderRow}
+                  surface={agentMode ? agentSurface : 'coding'}
+                />
+              )}
+            </TranscriptRowContexts>
+          </TranscriptSearchContext.Provider>
           {!draftMode && routeSessionId && <ImageCheckStatus key={routeSessionId} sessionId={routeSessionId} />}
         </div>
       </div>
       {!draftMode && routeSessionId && (
-        <ReplySelectionMenu
-          key={routeSessionId}
-          viewport={viewport}
-          sessionId={routeSessionId}
-          sideChat={!agentMode}
-        />
+        <ReplySelectionMenu key={routeSessionId} viewport={viewport} sessionId={routeSessionId} sideChat={!agentMode} />
       )}
+      <TranscriptFindBar
+        open={searchOpen}
+        query={searchQuery}
+        caseSensitive={searchCaseSensitive}
+        activeIndex={activeSearchIndex}
+        totalMatches={searchMatches.length}
+        inputRef={findInputRef}
+        onQueryChange={(next) => dispatchSearch({ type: 'set-query', query: next })}
+        onToggleCase={() => dispatchSearch({ type: 'toggle-case' })}
+        onNext={() => dispatchSearch({ type: 'step', delta: 1, totalMatches: searchMatches.length })}
+        onPrev={() => dispatchSearch({ type: 'step', delta: -1, totalMatches: searchMatches.length })}
+        onClose={closeSearch}
+      />
       {!draftMode && (
         <ConversationOutline
-          rows={timeline.transcriptRows}
+          rows={displayRows}
           viewport={viewport}
           revealed={revealed}
           onJumpToRow={jumpToOutlineRow}

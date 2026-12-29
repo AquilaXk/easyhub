@@ -24,6 +24,9 @@ import type { Snapshot, TranscriptItem } from './desktop-types';
 import { ImageRefusalActions } from './ImageRefusalActions';
 import { imageRefusalOf } from './image-refusal';
 import { TranscriptAssistantRow, type TranscriptAssistantRowProps } from './TranscriptAssistantRow';
+import { collectTurnReplyTextFromItems } from './transcript-message-actions';
+import { TranscriptReasoningDisclosure } from './transcript-reasoning';
+import { resolveRowReasoning } from './transcript-reasoning-store';
 import { submissionIdentity, transcriptRowArchived, turnPromptText, type TranscriptRowModel } from './transcript-rows';
 import { showsResponseFooter, TranscriptResponseFooter, TranscriptRow } from './transcript-row';
 import { backgroundWorkCounts, completionActivityKey, hadLiveActivity, LiveActivity } from './transcript-status';
@@ -540,9 +543,22 @@ function errorRowNode(
     );
   }
   const cardsRevealed = turnCards?.revealed !== false;
+  const preservedReasoning = resolveRowReasoning(sessionId, row.item, {
+    rowKey: row.key,
+    turnKey: row.turnKey,
+    allowTurnFallback: true,
+  });
+  const noticeWithReasoning = preservedReasoning ? (
+    <>
+      <TranscriptReasoningDisclosure reasoning={preservedReasoning} />
+      {notice}
+    </>
+  ) : (
+    notice
+  );
   return row.turnChanges || turnCards ? (
     <>
-      {notice}
+      {noticeWithReasoning}
       {cardsRevealed ? seatTurnCards(turnCards) : null}
       {row.turnChanges && cardsRevealed ? (
         <PreviewedTurnChangesCard
@@ -553,7 +569,7 @@ function errorRowNode(
       ) : null}
     </>
   ) : (
-    notice
+    noticeWithReasoning
   );
 }
 
@@ -647,6 +663,8 @@ function assistantRowNode(
     snapshot,
     quietTools,
     turnCards,
+    settledItems,
+    settledTurnKeys,
   }: {
     disclosureScope: string;
     renderAssistantRow?: (props: TranscriptAssistantRowProps) => ReactNode;
@@ -654,6 +672,8 @@ function assistantRowNode(
     snapshot: Snapshot;
     quietTools: boolean;
     turnCards?: TurnCardsSeat;
+    settledItems: readonly TranscriptItem[];
+    settledTurnKeys: readonly string[];
   }
 ): ReactNode {
   const completionRow = row.completion ?? (row.item?.kind === 'turndone' ? row.item : undefined);
@@ -664,6 +684,10 @@ function assistantRowNode(
     (row.completion === latestCompletion || row.item === latestCompletion);
   const sessionId = String(snapshot.sessionId || '').trim();
   const turnIdentity = submissionIdentity(row.turnKey);
+  const fullReplyText =
+    row.item?.kind === 'assistant' && row.completion
+      ? collectTurnReplyTextFromItems(settledItems, settledTurnKeys, row.turnKey, String(row.item.text || ''))
+      : undefined;
   const assistantProps: TranscriptAssistantRowProps = {
     item: row.item,
     live: Boolean(row.live),
@@ -675,6 +699,8 @@ function assistantRowNode(
     animateComplete: hadLiveActivity(sessionId, turnIdentity),
     completionActivityKey: completionActivityKey(sessionId, turnIdentity),
     disclosureScope,
+    fullReplyText,
+    turnKey: row.turnKey,
   };
   // Coding mode: a turn's status line is the last thing of the turn, so with
   // cards the footer follows them instead of sitting inside the message.
@@ -711,6 +737,8 @@ function assistantRowNode(
           animateComplete={assistantProps.animateComplete}
           completionActivityKey={assistantProps.completionActivityKey}
           backgroundWork={assistantProps.backgroundWork}
+          fullReplyText={fullReplyText}
+          turnKey={row.turnKey}
         />
       )}
     </>
@@ -811,6 +839,8 @@ export function transcriptRowNode(
     snapshot,
     quietTools,
     turnCards,
+    settledItems,
+    settledTurnKeys,
   });
 }
 

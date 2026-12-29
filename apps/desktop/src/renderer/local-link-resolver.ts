@@ -1,5 +1,5 @@
 import { t } from './i18n';
-import { isLocalMarkdownLink, localMarkdownPath, projectRelativeFilePath } from './markdown-url';
+import { isLocalMarkdownLink, isUncPath, localMarkdownPath, projectRelativeFilePath } from './markdown-url';
 import { fileErrorCode, PROJECT_UNAVAILABLE } from '../shared/file-error-codes';
 import { localLinkKind } from '../shared/local-files';
 
@@ -96,6 +96,15 @@ export function resolveAbsoluteLocalPath(target: string, sessionId?: string): Pr
  *  is not itself a registered Project open by their absolute location. */
 export async function resolveLocalLink(project: string, path: string, sessionId?: string): Promise<ResolvedLocalLink> {
   if (!isLocalMarkdownLink(path)) throw new Error(t("The file is outside the conversation's Project."));
+  if (isUncPath(path)) {
+    const uncTarget = /^file:/i.test(path)
+      ? (() => {
+          const url = new URL(path);
+          return `//${url.hostname}${decodeURIComponent(url.pathname)}`;
+        })()
+      : path.trim();
+    return resolveAbsolute(uncTarget, path, sessionId);
+  }
   if (/^file:/i.test(path)) {
     const url = new URL(path);
     path = url.hostname && url.hostname !== 'localhost' ? `//${url.hostname}${url.pathname}` : url.href;
@@ -127,8 +136,10 @@ export async function resolveLocalLink(project: string, path: string, sessionId?
       if (!searchable || !missingFile(error)) throw error;
     }
   }
-  const match = uniqueTarget(await findInOtherProjects(project, relative!, searchable), path);
-  if (match) return match;
+  if (relative) {
+    const match = uniqueTarget(await findInOtherProjects(project, relative, searchable), path);
+    if (match) return match;
+  }
   throw new Error(t('File not found in the Project: {{file}}', { file: path }));
 }
 
@@ -190,6 +201,12 @@ const verifications = new WeakMap<object, Map<string, Verification>>();
  *  never queues other calls behind a Project index walk. Resolution results
  *  may be stale, so the resolved file is statted as well. */
 export function verifyLocalLink(project: string, path: string, sessionId?: string): Promise<ResolvedLocalLink> {
+  // UNC network paths must NEVER be auto-probed or prefetched; open ONLY on explicit user click.
+  if (isUncPath(path)) {
+    return Promise.reject(
+      Object.assign(new Error(t('Network paths are only opened when clicked.')), { code: 'UNC_CLICK_ONLY' })
+    );
+  }
   const api = window.easyhubDesktop;
   const statProjectFile = api?.statProjectFile;
   // Never trust the resolver's no-stat compatibility fallback.

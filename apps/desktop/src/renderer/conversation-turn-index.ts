@@ -27,6 +27,8 @@ export type TurnIndexEntry = {
   surfacedBefore: readonly string[];
   /** The text of the turn's final reply part (what its previews look for). */
   replyText: string;
+  /** All visible assistant text blocks of the turn joined together (for Copy response / Quote). */
+  fullReplyText: string;
   /** When the turn's rows were last recorded (ms): its previews' time. */
   endedAt: number;
   /** The turn's changed-files card (on its reply or error row). */
@@ -120,6 +122,12 @@ class TurnRows implements TurnIndexEntry {
 
   get replyText(): string {
     return this.replies.at(-1) ?? '';
+  }
+  get fullReplyText(): string {
+    return this.replies
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+      .join('\n\n');
   }
   get endedAt(): number {
     return this.times.at(-1) ?? 0;

@@ -40,6 +40,7 @@ import {
 } from './transcript-primitives';
 import { defaultSessionLaneStore } from './session-lane-store';
 import { localizedTurnFailureReason } from './transcript-failure-text';
+import { rememberTurnReasoning } from './transcript-reasoning-store';
 import { activityVerb, thinkingEffortLabel } from './activity-verbs';
 import { QuietCue, useLaneSpinnerQuiet } from './quiet-cue';
 import type { QuietProgressParts } from '../../../../packages/protocol-client/src/rows/quiet-progress.mjs';
@@ -628,6 +629,14 @@ export function LiveActivity({
     language,
   });
   const reasoning = publicThinkingSummary(snapshot.thinking);
+  // Preserve streamed reasoning so it survives stops, failures, retries, and reloads.
+  if (reasoning && liveSessionId && turnKey) {
+    rememberTurnReasoning(liveSessionId, `turn:${turnKey}`, {
+      text: reasoning,
+      durationMs: elapsedMs,
+      streaming: true,
+    });
+  }
   return (
     <div className="live-activity" data-mode={mode}>
       <div

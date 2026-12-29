@@ -34,35 +34,39 @@ function rememberStreamingMarkdownAst(text: string, root: MarkdownAstRoot): void
   astCache.set(text, root);
 }
 
-export const HIDDEN_WORKER_RECLAIM_MS = 5 * 60_000;
-let hiddenReclaimTimer: ReturnType<typeof setTimeout> | null = null;
+export const VISIBLE_WORKER_IDLE_MS = 60_000;
+export const HIDDEN_WORKER_RECLAIM_MS = 15_000;
+let idleWorkerTimer: ReturnType<typeof setTimeout> | null = null;
 const observedDocuments = new WeakSet<Document>();
 
-function clearHiddenWorkerReclaim(): void {
-  if (hiddenReclaimTimer !== null) {
-    clearTimeout(hiddenReclaimTimer);
-    hiddenReclaimTimer = null;
+function clearIdleWorkerReclaim(): void {
+  if (idleWorkerTimer !== null) {
+    clearTimeout(idleWorkerTimer);
+    idleWorkerTimer = null;
   }
 }
 
-function scheduleHiddenWorkerReclaim(): void {
-  clearHiddenWorkerReclaim();
-  if (
-    inFlight.size > 0 ||
-    !workerHost.active ||
-    typeof document === 'undefined' ||
-    document.visibilityState !== 'hidden'
-  ) {
+function workerIdleDelayMs(): number {
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+    return HIDDEN_WORKER_RECLAIM_MS;
+  }
+  return VISIBLE_WORKER_IDLE_MS;
+}
+
+function scheduleIdleWorkerReclaim(): void {
+  clearIdleWorkerReclaim();
+  if (inFlight.size > 0 || !workerHost.active) {
     return;
   }
-  hiddenReclaimTimer = setTimeout(() => {
-    hiddenReclaimTimer = null;
-    if (inFlight.size === 0 && typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+  const delay = workerIdleDelayMs();
+  idleWorkerTimer = setTimeout(() => {
+    idleWorkerTimer = null;
+    if (inFlight.size === 0) {
       workerHost.terminateIdle();
     }
-  }, HIDDEN_WORKER_RECLAIM_MS);
-  if (typeof hiddenReclaimTimer === 'object' && hiddenReclaimTimer !== null && 'unref' in hiddenReclaimTimer) {
-    (hiddenReclaimTimer as { unref(): void }).unref();
+  }, delay);
+  if (typeof idleWorkerTimer === 'object' && idleWorkerTimer !== null && 'unref' in idleWorkerTimer) {
+    (idleWorkerTimer as { unref(): void }).unref();
   }
 }
 
@@ -70,8 +74,9 @@ function ensureVisibilityListener(): void {
   if (typeof document === 'undefined' || observedDocuments.has(document)) return;
   observedDocuments.add(document);
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') scheduleHiddenWorkerReclaim();
-    else clearHiddenWorkerReclaim();
+    // Re-arm with the timeout matching the new visibility state (15s hidden / 60s visible).
+    if (workerHost.active && inFlight.size === 0) scheduleIdleWorkerReclaim();
+    else clearIdleWorkerReclaim();
   });
 }
 ensureVisibilityListener();
@@ -79,7 +84,7 @@ ensureVisibilityListener();
 // Parsed markdown is pure derived state: an explicit idle/memory-pressure
 // reclaim drops cached ASTs and terminates the idle worker.
 registerIdleReclaim(() => {
-  clearHiddenWorkerReclaim();
+  clearIdleWorkerReclaim();
   prefetchQueue = [];
   astCache.clear();
   workerHost.terminateIdle();
@@ -91,7 +96,7 @@ export function isMarkdownWorkerActive(): boolean {
 
 export function terminateIdleMarkdownWorker(): boolean {
   const terminated = workerHost.terminateIdle();
-  if (terminated) clearHiddenWorkerReclaim();
+  if (terminated) clearIdleWorkerReclaim();
   return terminated;
 }
 
@@ -253,7 +258,7 @@ export function parseStreamingMarkdownAst(text: string, remember = true): Promis
     if (parsersFail) return Promise.reject<MarkdownAstRoot>(new Error('no parser'));
     if (workerHost.available) {
       ensureVisibilityListener();
-      clearHiddenWorkerReclaim();
+      clearIdleWorkerReclaim();
       return workerHost.parse(value).catch(() => parseMarkdownOnRenderer(value));
     }
     return parseMarkdownOnRenderer(value);
@@ -268,7 +273,7 @@ export function parseStreamingMarkdownAst(text: string, remember = true): Promis
     .catch(() => plainMarkdownAst(value))
     .finally(() => {
       inFlight.delete(value);
-      if (inFlight.size === 0) scheduleHiddenWorkerReclaim();
+      if (inFlight.size === 0) scheduleIdleWorkerReclaim();
     });
   inFlight.set(value, request);
   return request;

@@ -13,9 +13,12 @@ import { readerRows } from './transcript-list-reader-place';
 import type { TranscriptRowModel } from './transcript-rows';
 import {
   activeOutlineTickIndex,
+  adjacentPromptRowIndex,
   buildConversationOutline,
+  isPromptRailNavigationShortcut,
   type OutlineTick,
 } from './conversation-outline-model';
+import { useConversationOutlineEnabled } from './conversation-outline-preference';
 
 type OutlinePopoverState =
   | { readonly kind: 'closed' }
@@ -44,20 +47,28 @@ export function ConversationOutline({
   viewport,
   onJumpToRow,
   revealed = true,
+  enabled: enabledProp,
 }: {
   rows: readonly TranscriptRowModel[];
   viewport: RefObject<HTMLDivElement | null>;
   onJumpToRow: (rowIndex: number) => void;
   revealed?: boolean;
+  /** Optional override for the persisted user toggle preference. */
+  enabled?: boolean;
 }) {
+  const prefEnabled = useConversationOutlineEnabled();
+  const railVisible = enabledProp ?? prefEnabled;
   const ticks = useMemo(() => buildConversationOutline(rows), [rows]);
   const [activeIndex, setActiveIndex] = useState(0);
   const [popover, setPopover] = useState<OutlinePopoverState>({ kind: 'closed' });
   const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const ticksRef = useRef(ticks);
   ticksRef.current = ticks;
+  const rowsRef = useRef(rows);
+  rowsRef.current = rows;
   const rowCountRef = useRef(rows.length);
   rowCountRef.current = rows.length;
+  const lastNavigatedRowRef = useRef<number | null>(null);
 
   // Keep activeIndex in range whenever the tick list shrinks or resets.
   useEffect(() => {
@@ -74,6 +85,7 @@ export function ConversationOutline({
     let frame = 0;
     const syncActive = () => {
       frame = 0;
+      lastNavigatedRowRef.current = null;
       const currentTicks = ticksRef.current;
       if (currentTicks.length === 0) return;
       const range = readerRows(element);
@@ -106,41 +118,74 @@ export function ConversationOutline({
 
   const jumpToTick = useCallback(
     (tick: OutlineTick) => {
+      lastNavigatedRowRef.current = tick.rowIndex;
       setActiveIndex(tick.tickIndex);
       onJumpToRow(tick.rowIndex);
     },
     [onJumpToRow]
   );
 
-  const handleTickKeyDown = useCallback(
-    (event: ReactKeyboardEvent<HTMLButtonElement>, index: number) => {
-      const last = ticksRef.current.length - 1;
-      if (last < 0) return;
-      let targetIndex: number | null = null;
-      if (event.key === 'ArrowDown') targetIndex = Math.min(last, index + 1);
-      else if (event.key === 'ArrowUp') targetIndex = Math.max(0, index - 1);
-      else if (event.key === 'Home') targetIndex = 0;
-      else if (event.key === 'End') targetIndex = last;
-      else if (event.key === 'Escape') {
-        event.preventDefault();
-        setPopover({ kind: 'closed' });
-        return;
+  // Prompt-to-prompt keyboard navigation (Alt+Up/Down; Cmd+Option+Up/Down on macOS).
+  useEffect(() => {
+    if (!revealed) return undefined;
+    const viewportEl = viewport.current;
+    const scopeEl = viewportEl?.closest<HTMLElement>('.conversation') ?? viewportEl;
+    if (!scopeEl) return undefined;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) return;
+      const direction = isPromptRailNavigationShortcut(event);
+      if (!direction) return;
+      const currentRows = rowsRef.current;
+      if (currentRows.length === 0) return;
+      const element = viewport.current;
+      let currentRow = lastNavigatedRowRef.current;
+      if (currentRow === null && element) {
+        const range = readerRows(element);
+        if (range) {
+          currentRow = range.from;
+        } else {
+          const maxScroll = Math.max(0, element.scrollHeight - element.clientHeight);
+          const ratio = maxScroll > 0 ? Math.min(1, Math.max(0, element.scrollTop / maxScroll)) : 1;
+          currentRow = Math.round(ratio * Math.max(0, currentRows.length - 1));
+        }
       }
-      if (targetIndex === null || targetIndex === index) return;
+      const nextRow = adjacentPromptRowIndex(currentRows, currentRow ?? 0, direction);
+      if (nextRow < 0) return;
       event.preventDefault();
-      buttonRefs.current[targetIndex]?.focus();
-      setPopover({ kind: 'preview', tickIndex: targetIndex, via: 'focus' });
-    },
-    []
-  );
+      event.stopPropagation();
+      lastNavigatedRowRef.current = nextRow;
+      const nextTick = activeOutlineTickIndex(ticksRef.current, nextRow);
+      if (nextTick >= 0) setActiveIndex(nextTick);
+      onJumpToRow(nextRow);
+    };
+    scopeEl.addEventListener('keydown', onKeyDown, true);
+    return () => scopeEl.removeEventListener('keydown', onKeyDown, true);
+  }, [onJumpToRow, revealed, viewport]);
 
-  if (!revealed || ticks.length === 0) return null;
+  const handleTickKeyDown = useCallback((event: ReactKeyboardEvent<HTMLButtonElement>, index: number) => {
+    const last = ticksRef.current.length - 1;
+    if (last < 0) return;
+    let targetIndex: number | null = null;
+    if (event.key === 'ArrowDown') targetIndex = Math.min(last, index + 1);
+    else if (event.key === 'ArrowUp') targetIndex = Math.max(0, index - 1);
+    else if (event.key === 'Home') targetIndex = 0;
+    else if (event.key === 'End') targetIndex = last;
+    else if (event.key === 'Escape') {
+      event.preventDefault();
+      setPopover({ kind: 'closed' });
+      return;
+    }
+    if (targetIndex === null || targetIndex === index) return;
+    event.preventDefault();
+    buttonRefs.current[targetIndex]?.focus();
+    setPopover({ kind: 'preview', tickIndex: targetIndex, via: 'focus' });
+  }, []);
+
+  if (!revealed || !railVisible || ticks.length === 0) return null;
 
   const previewTick = previewTickOf(popover, ticks);
   const popoverOffsetPercent =
-    previewTick && ticks.length > 1
-      ? (previewTick.tickIndex / (ticks.length - 1)) * 100
-      : 50;
+    previewTick && ticks.length > 1 ? (previewTick.tickIndex / (ticks.length - 1)) * 100 : 50;
 
   return (
     <nav
@@ -148,7 +193,9 @@ export function ConversationOutline({
       aria-label={t('Conversation outline')}
       data-tick-count={ticks.length}
       onMouseLeave={() =>
-        setPopover((current) => (current.kind === 'preview' && current.via === 'pointer' ? { kind: 'closed' } : current))
+        setPopover((current) =>
+          current.kind === 'preview' && current.via === 'pointer' ? { kind: 'closed' } : current
+        )
       }
     >
       {previewTick && (
@@ -167,12 +214,12 @@ export function ConversationOutline({
           <span className="conversation-outline-popover-text">{previewTick.preview}</span>
         </div>
       )}
-      <div className="conversation-outline-track" role="list">
+      <ul className="conversation-outline-track">
         {ticks.map((tick) => {
           const active = tick.tickIndex === activeIndex;
           const previewed = popover.kind === 'preview' && popover.tickIndex === tick.tickIndex;
           return (
-            <div key={tick.id} className="conversation-outline-item" role="listitem">
+            <li key={tick.id} className="conversation-outline-item">
               <button
                 ref={(node) => {
                   buttonRefs.current[tick.tickIndex] = node;
@@ -193,7 +240,9 @@ export function ConversationOutline({
                 onMouseEnter={() => setPopover({ kind: 'preview', tickIndex: tick.tickIndex, via: 'pointer' })}
                 onFocus={() => setPopover({ kind: 'preview', tickIndex: tick.tickIndex, via: 'focus' })}
                 onBlur={(event) => {
-                  if (!event.currentTarget.closest('.conversation-outline')?.contains(event.relatedTarget as Node | null)) {
+                  if (
+                    !event.currentTarget.closest('.conversation-outline')?.contains(event.relatedTarget as Node | null)
+                  ) {
                     setPopover({ kind: 'closed' });
                   }
                 }}
@@ -205,10 +254,10 @@ export function ConversationOutline({
                   style={{ '--outline-bar-scale': String(tick.barScale) } as CSSProperties}
                 />
               </button>
-            </div>
+            </li>
           );
         })}
-      </div>
+      </ul>
     </nav>
   );
 }

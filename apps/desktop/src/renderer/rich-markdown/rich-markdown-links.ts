@@ -1,5 +1,5 @@
 import { documentRelativePath } from '../MarkdownLink';
-import { isLocalMarkdownLink, projectRelativeFilePath } from '../markdown-url';
+import { isLocalMarkdownLink, isUncPath, projectRelativeFilePath } from '../markdown-url';
 import { parseLocalFileLocation } from '../../shared/local-files';
 
 export type RichMarkdownLinkTarget =
@@ -31,8 +31,9 @@ export function richMarkdownLinkTarget(href: string, projectPath: string, relPat
   return location.line ? { kind: 'file', rel, line: location.line } : { kind: 'file', rel };
 }
 
-/** Local image source as a Project path, resolved like the Markdown preview. */
+/** Local image source as a Project path, resolved like the Markdown preview.
+ *  UNC network paths return null so they are never auto-fetched. */
 export function richMarkdownImagePath(src: string, relPath: string): string | null {
-  if (!isLocalMarkdownLink(src)) return null;
+  if (!isLocalMarkdownLink(src) || isUncPath(src)) return null;
   return documentRelativePath(documentDirectory(relPath), parseLocalFileLocation(src).path);
 }

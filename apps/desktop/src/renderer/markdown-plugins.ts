@@ -1,7 +1,7 @@
 import { decodeString } from 'micromark-util-decode-string';
 import { filePreviewTypeForPath } from '../shared/file-preview';
 import { isOsDocumentExtension, parseLocalFileLocation } from '../shared/local-files';
-import { isLocalMarkdownLink, localMarkdownPath } from './markdown-url';
+import { isLocalMarkdownLink, isUncPath, localMarkdownPath } from './markdown-url';
 
 interface SourcePoint {
   line: number;
@@ -312,21 +312,57 @@ export function trimTrailingCodeNewline() {
   };
 }
 
+/** CommonMark backslash-escapes punctuation (`\_`, `\(`, `\\`, etc.), which
+ *  silently eats backslashes inside Windows drive (`C:\Users\_team\doc.md`) and
+ *  UNC (`\\server\share\doc.md`) paths in prose. Restore the exact raw slice
+ *  from `file.value` whenever a text node's source contains a Windows/UNC path. */
+const WINDOWS_OR_UNC_RAW = /(?:[A-Za-z]:\\|\\\\[^\\/\s]+\\[^\\/\s]+)/;
+
+export function restoreWindowsPathBackslashes() {
+  return (tree: HastLikeNode, file?: SourceFile) => {
+    const source = sourceOf(file);
+    if (!source || !WINDOWS_OR_UNC_RAW.test(source)) return;
+    const visit = (node: HastLikeNode) => {
+      if (node.type === 'code' || node.type === 'inlineCode') return;
+      if (node.type === 'text' && typeof node.value === 'string') {
+        const start = node.position?.start?.offset;
+        const end = node.position?.end?.offset;
+        if (typeof start === 'number' && typeof end === 'number' && end > start) {
+          const raw = source.slice(start, end);
+          if (raw !== node.value && WINDOWS_OR_UNC_RAW.test(raw) && !raw.includes('\n')) {
+            node.value = raw;
+          }
+        }
+        return;
+      }
+      for (const child of node.children ?? []) visit(child);
+    };
+    visit(tree);
+  };
+}
+
 export const PATH_LINK_CLASS = 'markdown-path-link';
 /** Element standing in for a previewable local image (see markdown-local-image). */
 export const LOCAL_IMAGE_TAG = 'mx-local-image';
 const SEGMENT = '[\\p{L}\\p{N}_.@+-]+';
+const WIN_SPACED_SEGMENT = "[\\p{L}\\p{N}_.@+\\-()&'~]+(?: [\\p{L}\\p{N}_.@+\\-()&'~]+)*";
 const PATH_PREFIX = '(?:[A-Za-z]:[\\\\/]|\\.{1,2}[\\\\/]|[\\\\/](?![\\\\/]))';
 const EXTENSION = '\\.[A-Za-z][A-Za-z0-9]{0,11}';
 const LOCATION =
   '(?::(?<line>\\d+)(?::(?<column>\\d+))?(?:-\\d+)?' +
   '|#L(?<hashLine>\\d+)(?:C(?<hashColumn>\\d+))?(?:-L?\\d+(?:C\\d+)?)?)?';
-// Prose: a file needs an extension plus a folder or a ./ ../ / X:\ prefix; a
-// folder needs a trailing separator and must end the word, because "입력/출력"
-// is a slash in running text, not a folder.
+// Prose:
+// 1. UNC network path (`\\server\share\dir\file.ext` or `\\server\share\dir\`)
+// 2. Windows drive path with optional spaces in folder/file names (`C:\Users\Alice Smith\My Docs\report.pdf`)
+// 3. Regular local file path (extension + folder or ./ ../ / prefix)
+// 4. Folder path with trailing separator
 const PROSE_PATH = new RegExp(
   `(?<![\\p{L}\\p{N}_./\\\\:@-])(?:` +
-    `(?<file>(?:${PATH_PREFIX}(?:${SEGMENT}[\\\\/])*|(?:${SEGMENT}[\\\\/])+)(?:${SEGMENT})?${EXTENSION})` +
+    `(?<unc>\\\\\\\\[A-Za-z0-9._-]+\\\\(?:(?:${WIN_SPACED_SEGMENT}\\\\)*${WIN_SPACED_SEGMENT}${EXTENSION}|(?:${WIN_SPACED_SEGMENT}\\\\)+|${SEGMENT}(?:\\\\${SEGMENT})*))` +
+    `${LOCATION}(?![A-Za-z0-9_/\\\\])` +
+    `|(?<winSpaced>[A-Za-z]:\\\\(?:${WIN_SPACED_SEGMENT}\\\\)*${WIN_SPACED_SEGMENT}${EXTENSION})` +
+    `${LOCATION}(?![A-Za-z0-9_/\\\\])` +
+    `|(?<file>(?:${PATH_PREFIX}(?:${SEGMENT}[\\\\/])*|(?:${SEGMENT}[\\\\/])+)(?:${SEGMENT})?${EXTENSION})` +
     `${LOCATION}(?![A-Za-z0-9_/\\\\])` +
     `|(?<folder>${PATH_PREFIX}?(?:${SEGMENT}[\\\\/])+)(?![\\p{L}\\p{N}_/\\\\]))`,
   'gu'
@@ -543,25 +579,27 @@ function codeMention(
 ): (MentionLocation & { path: string; bare: boolean }) | null {
   const match = CODE_LOCATION.exec(text.trim());
   const path = match?.groups?.path?.trim() || '';
-  const drive = /^[A-Za-z]:[\\/]/.test(path);
-  const body = drive ? path.slice(3) : path;
+  const unc = /^\\\\[^\\/\s]+\\[^\\/\s]+/.test(path);
+  const drive = !unc && /^[A-Za-z]:[\\/]/.test(path);
+  const body = drive ? path.slice(3) : unc ? path.slice(2) : path;
   if (
     !path ||
     !/\p{L}/u.test(path) ||
     /\s{2,}/.test(path) ||
     /^\.{1,2}$/.test(path) ||
-    !(drive ? /^[\p{L}\p{N}_.@+\-\\/ ()&',[\]~!]*$/u : /^[\p{L}\p{N}_.@+\-\\/ ()]*$/u).test(body)
+    !(drive || unc ? /^[\p{L}\p{N}_.@+\-\\/ ()&',[\]~!]*$/u : /^[\p{L}\p{N}_.@+\-\\/ ()]*$/u).test(body)
   ) {
     return null;
   }
   const folder = /[\\/]$/.test(path);
-  const hasSeparator = drive || /[\\/]/.test(body);
+  const hasSeparator = drive || unc || /[\\/]/.test(body);
   const name = folder ? '' : body.split(/[\\/]/).at(-1) || '';
   const dot = name.lastIndexOf('.');
   const extension = dot >= 0 ? name.slice(dot + 1).toLowerCase() : '';
-  // A drive path is unambiguous, and Windows folders carry spaces
+  // A drive or UNC path is unambiguous, and Windows folders carry spaces
   // (`바탕 화면`); a relative one with spaces is usually a command.
-  if (/\s/.test(path) && !drive && !isOsDocumentExtension(extension)) return null;
+  if (/\s/.test(path) && !drive && !unc && !isOsDocumentExtension(extension)) return null;
+  if (unc) return { path, bare: false, ...matchedLocation(match?.groups) };
   if (folder) return hasSeparator ? { path, bare: false } : null;
   // Without an extension only well-known names count (`scripts/Dockerfile`,
   // `.gitignore`, `.env.local`): `owner/repo` and `@scope/package` are not files.
@@ -604,10 +642,10 @@ function linkifyText(node: HastLikeNode, source: string | undefined): HastLikeNo
   let last = 0;
   PROSE_PATH.lastIndex = 0;
   for (let match = PROSE_PATH.exec(value); match; match = PROSE_PATH.exec(value)) {
-    const path = match.groups?.file || match.groups?.folder || '';
+    const path = match.groups?.unc || match.groups?.winSpaced || match.groups?.file || match.groups?.folder || '';
     let end = match.index + match[0].length;
     let location = matchedLocation(match.groups);
-    if (!location.line && match.groups?.file) {
+    if (!location.line && (match.groups?.file || match.groups?.winSpaced || match.groups?.unc)) {
       const trailing = trailingLocation(value.slice(end));
       if (trailing) {
         location = trailing;
@@ -654,6 +692,8 @@ function localImageLink(node: HastLikeNode): HastLikeNode | null {
   const src = String(node.properties?.src || '').trim();
   if (!src || !isLocalMarkdownLink(src)) return null;
   const link = pathLink(src, [{ type: 'text', value: src }]);
+  // Never auto-probe or render thumbnail previews for UNC network paths.
+  if (isUncPath(src)) return link;
   if (filePreviewTypeForPath(parseLocalFileLocation(src).path)?.kind !== 'image') return link;
   // The renderer turns this into a thumbnail and falls back to its child, the
   // path link. The path travels in a data property: `src` is stripped from
@@ -690,7 +730,8 @@ export function linkedLocalPaths(markdown: string): string[] {
     });
   PROSE_PATH.lastIndex = 0;
   for (let match = PROSE_PATH.exec(text); match; match = PROSE_PATH.exec(text)) {
-    if (match.groups?.file) add(match.groups.file);
+    const foundPath = match.groups?.winSpaced || match.groups?.file;
+    if (foundPath && !isUncPath(foundPath)) add(foundPath);
   }
   return [...found];
 }

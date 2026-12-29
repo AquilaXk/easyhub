@@ -1,5 +1,13 @@
-import type { VirtualItem } from '@tanstack/react-virtual';
-import { type MutableRefObject, type ReactNode, type RefObject, useEffect, useMemo, useRef } from 'react';
+import {
+  memo,
+  type MutableRefObject,
+  type ReactNode,
+  type RefObject,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { useAnchorOverride } from './transcript-list-anchor-override';
 import { useTranscriptHandles, useRememberVirtualMeasurements, useSelectionDrag } from './transcript-list-handles';
 import { useDeferredResizes } from './transcript-list-deferred-resizes';
@@ -23,7 +31,7 @@ import { useActiveRowIndexes, useTranscriptVirtualizer } from './transcript-list
 import { BandDividerContext, isCompactionDivider, isThreadDivider } from './transcript-primitives';
 import type { TranscriptRowSurface } from './transcript-row-estimates';
 import type { TranscriptRowModel } from './transcript-rows';
-import { readTranscriptVirtualSnapshot } from './transcript-virtual-cache';
+import { readTranscriptVirtualSnapshot, TRANSCRIPT_VIRTUAL_OVERSCAN } from './transcript-virtual-cache';
 
 export { shouldDeferTranscriptScrollAdjustment } from './transcript-list-geometry';
 
@@ -267,6 +275,22 @@ export function TranscriptList({
     [resizeFlushFrame, relearnFrame, provisionalFrame]
   );
 
+  // Render visible rows first on session reopen and defer offscreen overscan row
+  // mounts until post-paint so initial reopen paints immediately without overscan jank.
+  const [overscanReady, setOverscanReady] = useState(
+    () => typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function'
+  );
+  useEffect(() => {
+    if (overscanReady) return undefined;
+    let frame = window.requestAnimationFrame(() => {
+      frame = 0;
+      setOverscanReady(true);
+    });
+    return () => {
+      if (frame) window.cancelAnimationFrame(frame);
+    };
+  }, [overscanReady]);
+
   const virtualRows = virtualizer.getVirtualItems();
   const shown = useSurfaceActive();
   // The core's visible range (overscan excluded), current after the read above.
@@ -276,9 +300,21 @@ export function TranscriptList({
   const rowNodes = useMemo(() => createTranscriptRowNodes(rows, renderRow), [rows, renderRow, shown]);
   // A zero-height viewport has no extracted range, even in the commit
   // that reveals the pane. Its full measurement list still has the pins.
+  const deferOffscreen =
+    !overscanReady &&
+    visible !== null &&
+    rows.length > TRANSCRIPT_VIRTUAL_OVERSCAN * 2 &&
+    virtualizer.getTotalSize() > (virtualizer.scrollRect?.height ?? 0);
+  const activeSet = deferOffscreen ? new Set(activeIndexesRef.current) : null;
   const mounted =
     shown && visible
-      ? virtualRows
+      ? !deferOffscreen
+        ? virtualRows
+        : virtualRows.filter(
+            (item) =>
+              (item.index >= visible.startIndex && item.index <= visible.endIndex) ||
+              Boolean(activeSet?.has(item.index))
+          )
       : activeIndexesRef.current.flatMap((index) => virtualizer.measurementsCache[index] ?? []);
   return (
     <>
@@ -286,16 +322,36 @@ export function TranscriptList({
         A React height prop can commit an older render after a native wheel
         reaches the bottom and temporarily clip one pane at stale geometry. */}
       <div className="transcript-virtual-space" ref={bindSpacer}>
-        {mounted.map((virtualRow) =>
-          renderVirtualRow(
-            virtualRow,
-            rows,
-            measureRow,
-            rowNodes,
-            visible !== null && (virtualRow.index < visible.startIndex || virtualRow.index > visible.endIndex),
-            waiting
-          )
-        )}
+        {mounted.map((virtualRow) => {
+          const row = rows[virtualRow.index];
+          if (!row) return null;
+          const node = rowNodes.nodeAt(virtualRow.index);
+          const steps = rowSteps(row, virtualRow.index, rows, node, rowNodes);
+          const variant = transcriptRowVariant(rows, virtualRow.index, waiting);
+          const offscreen =
+            visible !== null && (virtualRow.index < visible.startIndex || virtualRow.index > visible.endIndex);
+          return (
+            <MemoizedVirtualRow
+              key={virtualRow.key}
+              timelineKey={String(virtualRow.key)}
+              index={virtualRow.index}
+              tag={row._tag}
+              node={node}
+              measureRow={measureRow}
+              offscreen={offscreen}
+              variant={variant}
+              blank={steps.blank}
+              bandSeat={steps.bandSeat}
+              bandLead={steps.bandLead}
+              stepBefore={steps.stepBefore}
+              turnEnd={steps.turnEnd}
+              afterChanges={steps.afterChanges}
+              dividerAbove={steps.dividerAbove}
+              dividerStep={steps.dividerStep}
+              dividerGap={steps.dividerGap}
+            />
+          );
+        })}
       </div>
       <MountedRowMeasurement {...rowMeasurement} />
     </>
@@ -391,30 +447,51 @@ export function rowSteps(
   };
 }
 
-function renderVirtualRow(
-  virtualRow: VirtualItem,
-  rows: readonly TranscriptRowModel[],
-  measureRow: ReturnType<typeof useTranscriptRowRegistration>['measureRow'],
-  rowNodes: TranscriptRowNodes,
-  offscreen: boolean,
-  /** Sessions waiting for the user now (a wait report shows only for them). */
-  waiting: ReadonlySet<string>
-) {
-  const row = rows[virtualRow.index];
-  if (!row) return null;
-  const node = rowNodes.nodeAt(virtualRow.index);
-  const { blank, bandSeat, bandLead, stepBefore, turnEnd, afterChanges, dividerAbove, dividerStep, dividerGap } =
-    rowSteps(row, virtualRow.index, rows, node, rowNodes);
-  // What the row paints from other rows (hand-off lines, a hidden report),
-  // from the same rows as its node: its measurements are recorded under it
-  // (transcript-list-estimates.ts).
-  const variant = transcriptRowVariant(rows, virtualRow.index, waiting);
+interface MemoizedVirtualRowProps {
+  timelineKey: string;
+  index: number;
+  tag: TranscriptRowModel['_tag'];
+  node: ReactNode;
+  measureRow: ReturnType<typeof useTranscriptRowRegistration>['measureRow'];
+  offscreen: boolean;
+  variant: string;
+  blank: boolean;
+  bandSeat: boolean;
+  bandLead: boolean;
+  stepBefore: boolean;
+  turnEnd: boolean;
+  afterChanges: boolean;
+  dividerAbove: string;
+  dividerStep: boolean;
+  dividerGap: boolean;
+}
+
+/** Memoized row boundary: streaming text and tool-event updates on the active
+ *  tail row only re-render the affected row, keeping unaffected settled rows
+ *  strictly untouched. */
+const MemoizedVirtualRow = memo(function MemoizedVirtualRow({
+  timelineKey,
+  index,
+  tag,
+  node,
+  measureRow,
+  offscreen,
+  variant,
+  blank,
+  bandSeat,
+  bandLead,
+  stepBefore,
+  turnEnd,
+  afterChanges,
+  dividerAbove,
+  dividerStep,
+  dividerGap,
+}: MemoizedVirtualRowProps) {
   return (
     <div
       className="transcript-virtual-row"
-      key={virtualRow.key}
-      data-index={virtualRow.index}
-      data-timeline-key={String(virtualRow.key)}
+      data-index={index}
+      data-timeline-key={timelineKey}
       // No IntersectionObserver: any observer in the document makes Chromium run a main-thread frame per vsync while a compositor animation runs.
       data-offscreen={offscreen ? 'true' : undefined}
       ref={measureRow}
@@ -422,8 +499,8 @@ function renderVirtualRow(
       <div
         className="transcript-virtual-row-content"
         data-slot="session-turn-message-container"
-        data-index={virtualRow.index}
-        data-tag={row._tag}
+        data-index={index}
+        data-tag={tag}
         data-turn-end={turnEnd ? 'true' : undefined}
         data-band-seat={bandSeat ? 'true' : undefined}
         data-band-lead={bandLead ? 'true' : undefined}
@@ -434,7 +511,7 @@ function renderVirtualRow(
         data-blank={blank ? 'true' : undefined}
         data-variant={variant || undefined}
       >
-        {row._tag === 'Thinking' ? (
+        {tag === 'Thinking' ? (
           <BandDividerContext.Provider value={dividerAbove}>{node}</BandDividerContext.Provider>
         ) : (
           node
@@ -442,4 +519,4 @@ function renderVirtualRow(
       </div>
     </div>
   );
-}
+});

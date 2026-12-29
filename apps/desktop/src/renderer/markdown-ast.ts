@@ -11,6 +11,7 @@ import {
   htmlLineBreaksToBreaks,
   linkifyLocalPaths,
   repairAdjacentStrongPunctuation,
+  restoreWindowsPathBackslashes,
   sourceOffsets,
   stripHtmlComments,
   trimAutolinkCjkSuffix,
@@ -167,6 +168,7 @@ type MarkdownProcessor = {
 function buildProcessor(mathPlugins?: typeof import('./markdown-math-plugins')): MarkdownProcessor {
   const processor = unified()
     .use(remarkParse)
+    .use(restoreWindowsPathBackslashes)
     .use(repairAdjacentStrongPunctuation)
     .use(remarkGfm, { singleTilde: false })
     .use(trimAutolinkCjkSuffix);

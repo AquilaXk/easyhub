@@ -15,7 +15,7 @@ import {
   Settings2,
   Sparkles,
 } from 'lucide-react';
-import React, { useContext, useEffect, useId, useMemo, useRef } from 'react';
+import React, { useContext, useEffect, useId, useLayoutEffect, useMemo, useRef } from 'react';
 import {
   deriveToolCardModel,
   deriveToolOutcomeTone,
@@ -54,6 +54,8 @@ import {
   toolItemStartedAt,
 } from './transcript-tool/browser-card';
 import {
+  captureAnchorViewportY,
+  restoreAnchorViewportY,
   toolActivityDisclosureKey,
   toolDisclosureKey,
   useRememberedDisclosure,
@@ -139,11 +141,21 @@ export const ToolActivityGroup = React.memo(function ToolActivityGroup({
     calls.some((item) => toolActivityCallExpands(item, mode))
   );
   const userToggledRef = useRef(false);
+  const headerButtonRef = useRef<HTMLButtonElement | null>(null);
+  const pendingAnchorRef = useRef<ReturnType<typeof captureAnchorViewportY>>(null);
   const handleToggleOpen = () => {
+    pendingAnchorRef.current = captureAnchorViewportY(headerButtonRef.current);
     userToggledRef.current = true;
     toggleOpen();
   };
   const { rendered, expanded, animating, onTransitionEnd } = useToolActivityDisclosure(open, userToggledRef);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: open/expanded trigger post-toggle anchor restoration.
+  useLayoutEffect(() => {
+    const anchor = pendingAnchorRef.current;
+    if (!anchor) return;
+    pendingAnchorRef.current = null;
+    restoreAnchorViewportY(anchor);
+  }, [open, expanded]);
   const contentId = useId();
   const outcomeUnknown = useToolOutcomeUnknown();
   const pending = items.some((item) => !toolItemDone(item) && !outcomeUnknown(item.id));
@@ -192,6 +204,7 @@ export const ToolActivityGroup = React.memo(function ToolActivityGroup({
       data-rendered={rendered ? 'true' : 'false'}
     >
       <button
+        ref={headerButtonRef}
         type="button"
         className="tool-header tool-activity-header"
         onPointerDown={(event) => event.stopPropagation()}

@@ -1,11 +1,22 @@
 const safeProtocol = /^(?:https?|ircs?|mailto|xmpp)$/i;
 const windowsPath = /^[a-z]:(?:[/\\]|%2f|%5c)/i;
+const uncBackslashPath = /^(?:\\\\|%5c%5c)[^\\/\s]+[\\/][^\\/\s]+/i;
+const uncFileUrl = /^file:\/\/(?!localhost(?:\/|$))[^/\s]+\/[^/\s]+/i;
+
+/** True for Windows UNC network paths (`\\server\share\...`) and non-localhost
+ *  `file://server/share/...` URLs. Callers must NEVER auto-probe or prefetch
+ *  these paths — open ONLY on explicit user click. */
+export function isUncPath(value: string): boolean {
+  const target = String(value || '').trim();
+  if (!target) return false;
+  return uncBackslashPath.test(target) || uncFileUrl.test(target);
+}
 
 /** Local hrefs must reach the click handler, never a browser navigation. */
 export function isLocalMarkdownLink(value: string): boolean {
   const target = value.trim();
   if (!target || /^[#?]/.test(target) || target.startsWith('//')) return false;
-  if (/^file:/i.test(target) || windowsPath.test(target)) return true;
+  if (/^file:/i.test(target) || windowsPath.test(target) || uncBackslashPath.test(target)) return true;
   return !/^[a-z][a-z\d+.-]*:/i.test(target);
 }
 
@@ -60,7 +71,7 @@ export function projectRelativeFilePath(projectPath: string, path: string): stri
 export function safeMarkdownUrl(value: string, key = 'href'): string {
   // biome-ignore lint/suspicious/noControlCharactersInRegex: rejecting C0 control characters and DEL in URLs is the point.
   if (/[\u0000-\u001f\u007f]/.test(value)) return '';
-  if (key === 'href' && (/^file:/i.test(value) || windowsPath.test(value))) {
+  if (key === 'href' && (/^file:/i.test(value) || windowsPath.test(value) || uncBackslashPath.test(value))) {
     return value;
   }
   const colon = value.indexOf(':');

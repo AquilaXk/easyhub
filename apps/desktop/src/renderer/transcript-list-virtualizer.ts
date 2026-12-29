@@ -6,11 +6,12 @@ import {
   type VirtualItem,
   type VirtualizerOptions,
 } from '@tanstack/react-virtual';
-import { type MutableRefObject, type RefObject, useMemo, useRef } from 'react';
+import { type MutableRefObject, type RefObject, useCallback, useMemo, useRef } from 'react';
 import { holdsWaitingAskUser } from './ask-user-record';
 import { keptFrom } from './list-carry';
 import { useTranscriptRowEstimates } from './transcript-list-estimates';
 import { coreScrollState, SCROLL_END_THRESHOLD_PX, type TranscriptVirtualizer } from './transcript-list-geometry';
+import { firstChangedRowIndex, installIncrementalMeasurementRebuild } from './transcript-list-incremental';
 import { useProvisionalRowResize } from './transcript-list-provisional-resize';
 import type { TouchScrollDeviation } from './transcript-list-touch-deviation';
 import type { TranscriptRowSurface } from './transcript-row-estimates';
@@ -131,11 +132,18 @@ export function useTranscriptVirtualizer({
     estimateRow,
     measureRowSize,
   } = useTranscriptRowEstimates({ rowsRef, viewport, hasScrollGestureRef, surfaceRef });
+  const getItemKey = useCallback((index: number) => rowsRef.current[index]?.key ?? `row:${index}`, [rowsRef]);
+  const previousRowsRef = useRef<readonly TranscriptRowModel[]>(rowsRef.current);
+  const firstChangedRef = useRef(0);
+  if (previousRowsRef.current !== rowsRef.current) {
+    firstChangedRef.current = firstChangedRowIndex(previousRowsRef.current, rowsRef.current);
+    previousRowsRef.current = rowsRef.current;
+  }
   const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
     count,
     getScrollElement: () => viewport.current,
     estimateSize: estimateRow,
-    getItemKey: (index) => rowsRef.current[index]?.key ?? `row:${index}`,
+    getItemKey,
     measureElement: measureRowSize,
     overscan: TRANSCRIPT_VIRTUAL_OVERSCAN,
     rangeExtractor: (range) => {
@@ -195,7 +203,10 @@ export function useTranscriptVirtualizer({
     observeElementOffset: observeTranscriptOffset(noteScrollOffset, domTop, deviation),
     scrollToFn: transcriptScrollTo({ viewport, spacer, domTop, markProgrammaticScrollRef, requestEndPin, deviation }),
   });
-  if (!handedOver.has(virtualizer)) handOverIOSDeferral(virtualizer);
+  if (!handedOver.has(virtualizer)) {
+    handOverIOSDeferral(virtualizer);
+    installIncrementalMeasurementRebuild(virtualizer, () => firstChangedRef.current);
+  }
   const virtualizerRef = useRef(virtualizer);
   virtualizerRef.current = virtualizer;
   virtualizerRefForEstimates.current = virtualizer;

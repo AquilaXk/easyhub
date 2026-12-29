@@ -59,6 +59,40 @@ export function useRememberedDisclosure(
   return [open, () => choose(!open), remembered !== undefined, () => choose(true)];
 }
 
+export interface AnchorViewportSnapshot {
+  readonly element: HTMLElement;
+  readonly scroller: HTMLElement;
+  readonly topBefore: number;
+}
+
+/** Captures a clicked disclosure header's viewport Y position inside the owning
+ *  `.transcript` scroller before expand/collapse mutates layout height. */
+export function captureAnchorViewportY(element: HTMLElement | null): AnchorViewportSnapshot | null {
+  if (!element || typeof element.getBoundingClientRect !== 'function') return null;
+  const scroller = element.closest<HTMLElement>('.transcript');
+  if (!scroller) return null;
+  const topBefore = element.getBoundingClientRect().top;
+  if (!Number.isFinite(topBefore)) return null;
+  return { element, scroller, topBefore };
+}
+
+/** Restores the clicked disclosure header to its exact pre-toggle viewport Y
+ *  coordinate (zero visual jump) by shifting `scroller.scrollTop` by the delta. */
+export function restoreAnchorViewportY(snapshot: AnchorViewportSnapshot | null): number {
+  if (!snapshot?.element.isConnected || !snapshot.scroller.isConnected) return 0;
+  const topAfter = snapshot.element.getBoundingClientRect().top;
+  if (!Number.isFinite(topAfter)) return 0;
+  const delta = topAfter - snapshot.topBefore;
+  if (Math.abs(delta) < 0.5) return 0;
+  const maxScroll = Math.max(0, snapshot.scroller.scrollHeight - snapshot.scroller.clientHeight);
+  const nextTop = Math.max(0, Math.min(maxScroll, snapshot.scroller.scrollTop + delta));
+  const applied = nextTop - snapshot.scroller.scrollTop;
+  if (Math.abs(applied) >= 0.5) {
+    snapshot.scroller.scrollTop = nextTop;
+  }
+  return applied;
+}
+
 const TOOL_DISCLOSURE_FALLBACK_MS = 260;
 
 function prefersReducedMotion(): boolean {

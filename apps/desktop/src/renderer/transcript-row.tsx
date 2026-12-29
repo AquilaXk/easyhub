@@ -1,4 +1,14 @@
-import { ChevronDown, GitCommitHorizontal, GitPullRequest, SlidersHorizontal, Upload } from 'lucide-react';
+import {
+  ChevronDown,
+  FileText,
+  GitCommitHorizontal,
+  GitFork,
+  GitPullRequest,
+  Quote,
+  RotateCcw,
+  SlidersHorizontal,
+  Upload,
+} from 'lucide-react';
 import { parseIslandGitRequestText } from './island-git-request';
 import {
   createContext,
@@ -41,6 +51,15 @@ import {
   syncMarkdownParserLoad,
 } from './markdown-worker-client';
 import { CopyControl } from './transcript-primitives';
+import {
+  quoteWholeReplyToComposer,
+  resolveHostMessageActionHooks,
+  stripMarkdownFormatting,
+  TranscriptMessageActionsContext,
+} from './transcript-message-actions';
+import { TranscriptReasoningDisclosure } from './transcript-reasoning';
+import { resolveRowReasoning } from './transcript-reasoning-store';
+import { TranscriptSearchContext } from './transcript-search';
 import { REVEAL_JOIN_CHARS, useTranscriptTextReveal } from './use-transcript-text-reveal';
 import { type BackgroundWorkCounts, CompletionStatus, ModelSwitchDivider } from './transcript-status';
 import { ToolCard } from './transcript-tool-ui';
@@ -333,6 +352,8 @@ export function TranscriptResponseFooter({
   backgroundWork,
   trailing = false,
   revealKey = '',
+  fullReplyText,
+  turnKey = '',
 }: {
   item: TranscriptItem;
   completion: TranscriptItem;
@@ -344,7 +365,13 @@ export function TranscriptResponseFooter({
   /** Row reveal key of the closing assistant part so a trailing footer waits
    *  until paced text drain / final parse finishes before showing Completed. */
   revealKey?: string;
+  /** Full text across all blocks of a multi-block assistant turn (falls back to `item.text`). */
+  fullReplyText?: string;
+  /** Turn identifier used for optional Undo / Fork hook points. */
+  turnKey?: string;
 }) {
+  const sessionId = useContext(MarkdownSessionContext);
+  const actionHooks = resolveHostMessageActionHooks(useContext(TranscriptMessageActionsContext));
   const subscribe = useCallback(
     (listener: () => void) => (trailing && revealKey ? subscribeRowStreaming(revealKey, listener) : () => {}),
     [trailing, revealKey]
@@ -358,7 +385,13 @@ export function TranscriptResponseFooter({
   // Only the footer shows the time. Formatting it per render cost the live
   // row a locale lookup on every streamed commit.
   const metadata = messageMetadata(item);
-  const text = String(item.text || '');
+  const singleText = String(item.text || '');
+  const copyText = fullReplyText?.trim() ? fullReplyText : singleText;
+  const plainText = copyText ? stripMarkdownFormatting(copyText) : '';
+  const itemId = String(item.id ?? item.messageId ?? '');
+  const archived = item.archived === true;
+  const canMutate = !actionHooks.readOnly && !archived && Boolean(sessionId);
+  const canQuote = Boolean(sessionId) && !actionHooks.readOnly && Boolean(copyText);
   return (
     // biome-ignore lint/a11y/useSemanticElements: the footer names a group of response details; a <fieldset> would restyle it.
     <footer
@@ -373,7 +406,66 @@ export function TranscriptResponseFooter({
         backgroundWork={backgroundWork}
       />
       {metadata?.shortTime && <time className="message-time">{metadata.shortTime}</time>}
-      {text && <CopyControl value={text} label="Copy response" className="message-actions response-copy" />}
+      {copyText && <CopyControl value={copyText} label="Copy response" className="message-actions response-copy" />}
+      {plainText && (
+        <CopyControl
+          value={plainText}
+          label="Copy without formatting"
+          className="message-actions response-copy-plain"
+          icon={<FileText size={14} aria-hidden="true" />}
+        />
+      )}
+      {canQuote && (
+        <button
+          type="button"
+          className="message-actions response-quote"
+          aria-label={t('Quote')}
+          data-tooltip={t('Quote')}
+          data-tooltip-side="top"
+          onClick={() => {
+            quoteWholeReplyToComposer(sessionId, copyText);
+          }}
+        >
+          <Quote size={14} aria-hidden="true" />
+        </button>
+      )}
+      {canMutate && actionHooks.onUndo && (
+        <button
+          type="button"
+          className="message-actions response-undo"
+          aria-label={t('Undo')}
+          data-tooltip={t('Undo')}
+          data-tooltip-side="top"
+          onClick={() => {
+            void actionHooks.onUndo?.({
+              sessionId,
+              itemId,
+              turnKey,
+              checkpointId: typeof completion.checkpointId === 'string' ? completion.checkpointId : undefined,
+            });
+          }}
+        >
+          <RotateCcw size={14} aria-hidden="true" />
+        </button>
+      )}
+      {canMutate && actionHooks.onForkFromHere && (
+        <button
+          type="button"
+          className="message-actions response-fork"
+          aria-label={t('Fork from here')}
+          data-tooltip={t('Fork from here')}
+          data-tooltip-side="top"
+          onClick={() => {
+            void actionHooks.onForkFromHere?.({
+              sessionId,
+              itemId,
+              turnKey,
+            });
+          }}
+        >
+          <GitFork size={14} aria-hidden="true" />
+        </button>
+      )}
     </footer>
   );
 }
@@ -528,6 +620,8 @@ export const TranscriptRow = memo(
     revealKey = '',
     paced = false,
     footerAfterCards = false,
+    fullReplyText,
+    turnKey = '',
   }: {
     /** The turn's cards follow this row: its response footer is rendered by the
      *  caller after them (TranscriptResponseFooter), not inside the message. */
@@ -545,10 +639,15 @@ export const TranscriptRow = memo(
     completionActivityKey?: string;
     attachedUser?: boolean;
     disclosureScope?: string;
+    /** Full text across all blocks of a multi-block assistant turn. */
+    fullReplyText?: string;
+    /** Turn key for reasoning persistence and Undo/Fork hooks. */
+    turnKey?: string;
   }) {
     const multiDevice = useContext(TranscriptDevicesContext);
     const viewerDevice = useContext(TranscriptViewerDeviceContext);
     const sessionScope = useContext(MarkdownSessionContext);
+    const search = useContext(TranscriptSearchContext);
     const { texts: pastedTexts, records: pastedTokenRecords } = useSentPastedTexts(item, sessionScope);
     const rowRef = useRef<HTMLElement>(null);
     const { streaming, revealed, finalRoot, fade, live, announceSettled } = useRowStreaming(
@@ -599,6 +698,22 @@ export const TranscriptRow = memo(
     const appliedSkills = user ? appliedSkillsOf(item) : [];
     const reactions = user ? messageReactionsOf(item) : [];
     const originalMissingNote = user ? originalImagesMissingText(item.originalImagesMissing) : null;
+    const userSendTime = user && !item.pending ? messageMetadata(item).shortTime : '';
+    const reasoning = !user
+      ? resolveRowReasoning(sessionScope || disclosureScope, item, {
+          completion,
+          rowKey: revealKey || String(item.id ?? ''),
+          turnKey,
+          allowTurnFallback: Boolean(completion),
+        })
+      : null;
+    const reasoningSearchExpanded = Boolean(
+      reasoning &&
+        search.query.trim() &&
+        ((search.activeMatch?.source === 'reasoning' &&
+          (search.activeMatch.rowKey === revealKey || search.activeMatch.rowKey === String(item.id ?? ''))) ||
+          (revealKey && search.reasoningRowKeysWithMatches.has(revealKey)))
+    );
     return (
       <>
         <article
@@ -607,6 +722,13 @@ export const TranscriptRow = memo(
           aria-live={streaming || announceSettled ? 'off' : undefined}
           aria-busy={item.pending === true ? 'true' : undefined}
         >
+          {reasoning && (
+            <TranscriptReasoningDisclosure
+              reasoning={reasoning}
+              searchExpanded={reasoningSearchExpanded}
+              searchQuery={search.query}
+            />
+          )}
           {sourceLabel && <small className="message-source">{sourceLabel}</small>}
           {user && item.fromAgent ? <BotSourceLabel agentId={item.fromAgent} /> : null}
           {user && item.room?.to?.length ? <RoomAddressChip room={item.room} fromUser /> : null}
@@ -681,6 +803,12 @@ export const TranscriptRow = memo(
               {originalMissingNote}
             </small>
           ) : null}
+          {user && (userSendTime || text) && !item.pending && (
+            <div className="message-user-meta" role="toolbar" aria-label={t('Message actions')}>
+              {userSendTime && <time className="message-time message-user-time">{userSendTime}</time>}
+              {text && <CopyControl value={text} label="Copy message" className="message-actions message-user-copy" />}
+            </div>
+          )}
           {showFooter && completion && !footerAfterCards && (
             <TranscriptResponseFooter
               item={item}
@@ -688,6 +816,8 @@ export const TranscriptRow = memo(
               animateComplete={animateComplete}
               completionActivityKey={completionActivityKey}
               backgroundWork={backgroundWork}
+              fullReplyText={fullReplyText}
+              turnKey={turnKey}
             />
           )}
         </article>
@@ -710,5 +840,7 @@ export const TranscriptRow = memo(
     previous.footerAfterCards === next.footerAfterCards &&
     previous.revealKey === next.revealKey &&
     previous.paced === next.paced &&
-    previous.disclosureScope === next.disclosureScope
+    previous.disclosureScope === next.disclosureScope &&
+    previous.fullReplyText === next.fullReplyText &&
+    previous.turnKey === next.turnKey
 );

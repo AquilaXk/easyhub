@@ -61,10 +61,7 @@ export function extractOutlinePreview(row: TranscriptRowModel, turnNumber: numbe
  *  Returns an empty array when the conversation has fewer than `minTurns` (default 4) user turns. */
 export function buildConversationOutline(
   rows: readonly TranscriptRowModel[],
-  {
-    maxTicks = MAX_OUTLINE_TICKS,
-    minTurns = MIN_OUTLINE_TURNS,
-  }: { maxTicks?: number; minTurns?: number } = {}
+  { maxTicks = MAX_OUTLINE_TICKS, minTurns = MIN_OUTLINE_TURNS }: { maxTicks?: number; minTurns?: number } = {}
 ): OutlineTick[] {
   const cappedMax = Math.max(2, Math.min(MAX_OUTLINE_TICKS, Math.floor(maxTicks)));
   const chapters: RawTurnChapter[] = [];
@@ -118,7 +115,9 @@ export function buildConversationOutline(
     rowIndex: chapter.rowIndex,
     preview: chapter.preview,
     barScale: Number(
-      (MIN_TICK_SCALE + (Math.min(chapter.weight, maxWeight) / maxWeight) * (MAX_TICK_SCALE - MIN_TICK_SCALE)).toFixed(3)
+      (MIN_TICK_SCALE + (Math.min(chapter.weight, maxWeight) / maxWeight) * (MAX_TICK_SCALE - MIN_TICK_SCALE)).toFixed(
+        3
+      )
     ),
     archived: chapter.archived,
   }));
@@ -136,4 +135,48 @@ export function activeOutlineTickIndex(ticks: readonly OutlineTick[], visibleRow
     else high = mid - 1;
   }
   return low;
+}
+
+export type PromptRailNavDirection = 'prev' | 'next';
+
+/** Recognizes prompt-navigation shortcuts:
+ *  - `Alt+ArrowUp` / `Alt+ArrowDown` on all platforms
+ *  - `Cmd+Option+ArrowUp` / `Cmd+Option+ArrowDown` on macOS */
+export function isPromptRailNavigationShortcut(
+  event: { key: string; altKey?: boolean; metaKey?: boolean; ctrlKey?: boolean; shiftKey?: boolean },
+  isMac?: boolean
+): PromptRailNavDirection | null {
+  if (event.ctrlKey || event.shiftKey || !event.altKey) return null;
+  if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return null;
+  const mac =
+    isMac ??
+    (typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent || ''));
+  if (event.metaKey && !mac) return null;
+  return event.key === 'ArrowUp' ? 'prev' : 'next';
+}
+
+/** Finds the row index of the previous or next settled user prompt relative to `currentRowIndex`. */
+export function adjacentPromptRowIndex(
+  rows: readonly TranscriptRowModel[],
+  currentRowIndex: number,
+  direction: PromptRailNavDirection
+): number {
+  const promptIndexes: number[] = [];
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index];
+    if (row?._tag === 'UserMessage' && row.item?.pending !== true) {
+      promptIndexes.push(index);
+    }
+  }
+  if (promptIndexes.length === 0) return -1;
+  if (direction === 'prev') {
+    for (let i = promptIndexes.length - 1; i >= 0; i -= 1) {
+      if ((promptIndexes[i] as number) < currentRowIndex) return promptIndexes[i] as number;
+    }
+    return promptIndexes[0] as number;
+  }
+  for (let i = 0; i < promptIndexes.length; i += 1) {
+    if ((promptIndexes[i] as number) > currentRowIndex) return promptIndexes[i] as number;
+  }
+  return promptIndexes.at(-1) as number;
 }
