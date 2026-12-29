@@ -34,7 +34,7 @@ fn an_effort_input_is_a_known_level_lowercased_or_auto_or_an_error() {
     assert_eq!(normalize_effort_input(None), Ok(None));
     assert_eq!(
         normalize_effort_input(Some(&json!("turbo"))),
-        Err("effort must be one of auto, none, minimal, low, medium, high, xhigh, max, ultra".to_owned())
+        Err("effort must be one of auto, none, minimal, low, medium, high, xhigh, max, ultra, persistent".to_owned())
     );
 }
 
@@ -96,7 +96,7 @@ fn what_an_endpoint_refused_is_taken_off_the_ladder_but_only_for_a_row_with_an_i
     assert_eq!(effort_options_for("anthropic", &json!({"family": "opus"}), Some(&refused(&["max"]))).len(), 5, "a row without an id is not filtered");
     let named = RejectionEntry { rejected: Vec::new(), allowed: vec!["low".into(), "medium".into()] };
     assert_eq!(effort_options_for("anthropic", &row, Some(&named)), ["low", "medium"], "a list the endpoint named refuses everything outside it");
-    assert_eq!(named.levels(), set(&["none", "minimal", "high", "xhigh", "max", "ultra"]));
+    assert_eq!(named.levels(), set(&["none", "minimal", "high", "xhigh", "max", "ultra", "persistent"]));
     assert_eq!(refused(&["high"]).levels(), set(&["high"]));
     assert!(RejectionEntry::default().levels().is_empty());
 }

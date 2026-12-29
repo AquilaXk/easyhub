@@ -1090,10 +1090,23 @@ impl GoogleAdapter {
     }
 
     async fn exchange_claude(&self, request: &Arc<ModelRequest>, model: &VertexModel) -> Result<Exchanged, ProviderError> {
-        let (mut response, mut attempt) = self.dispatch(request, &self.claude_fitted(request, model, false).await?).await?;
+        let mut wire = self.claude_fitted(request, model, false).await?;
+        let (mut response, mut attempt) = self.dispatch(request, &wire).await?;
         let global = response.status == 404 && self.codec.falls_back_to_global(request);
         if global {
-            (response, attempt) = self.dispatch(request, &self.claude_fitted(request, model, true).await?).await?;
+            wire = self.claude_fitted(request, model, true).await?;
+            (response, attempt) = self.dispatch(request, &wire).await?;
+        }
+        if response.status == 400
+            && let Some(without_summary) = super::claude::strip_thinking_summary(&wire)
+        {
+            let refused = response.read_all().await?;
+            if super::claude::is_thinking_summary_refusal(400, &refused.body) {
+                crate::claude_floors::mark_unsupported(crate::claude_floors::Feature::ProgressUpdates, "vertex-ai", &model.id);
+                (response, attempt) = self.dispatch(request, &without_summary).await?;
+            } else {
+                return Err(super::claude::classify(&refused));
+            }
         }
         Ok(Exchanged { response, queue: VecDeque::new(), global, attempt, cached: None, wire: None })
     }

@@ -723,9 +723,27 @@ fn lower_conversation(
     if turn_scoped { append_turn_reminder(messages, &reminder) } else { append_tail_reminder(messages, &reminder) }
 }
 
+fn is_delegated_subagent(request: &ModelRequest) -> bool {
+    request.options.parent_session_id.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || [request.options.source_type.as_deref(), request.options.request_kind.as_deref()].into_iter().flatten().any(|tag| {
+            let t = tag.trim().to_ascii_lowercase();
+            matches!(t.as_str(), "subagent" | "sub-agent" | "sub_agent" | "delegated" | "worker")
+        })
+}
+
 pub(crate) fn build_body(cfg: &BodyConfig<'_>, request: &ModelRequest) -> Result<BuiltBody, ProviderError> {
     let parameters = request.options.model_parameters.as_ref();
-    let cache = cfg.cache.with_overrides(parameters).ordered();
+    let mut cache = cfg.cache.with_overrides(parameters);
+    // Extend 1-hour prompt caching to delegated sub-agents unless explicitly turned off (`messages: "none"`).
+    if cfg.first_party && is_delegated_subagent(request) {
+        let explicit_none = parameters.and_then(|p| p.get("cacheStrategy")).and_then(|s| s.get("messages")).and_then(Value::as_str) == Some("none");
+        if !explicit_none {
+            cache.system = cache.system.map(|_| CacheTtl::OneHour).or(Some(CacheTtl::OneHour));
+            cache.tier3 = cache.tier3.map(|_| CacheTtl::OneHour).or(Some(CacheTtl::OneHour));
+            cache.messages = Some(CacheTtl::OneHour);
+        }
+    }
+    let cache = cache.ordered();
     let system = system_blocks(cfg.flavor, &system_items(request)?, &cache);
     let reserved = system.iter().filter(|b| b.get("cache_control").is_some()).count();
 
@@ -761,7 +779,10 @@ pub(crate) fn build_body(cfg: &BodyConfig<'_>, request: &ModelRequest) -> Result
     let mut tools = crate::providers::hosted::anthropic_tools(&request.options);
     tools.extend(wire_tools(&request.tools, cfg.provider_name, cfg.first_party, &mut |excluded| report_exclusion(&request.options, excluded)));
     let choice = if tools.is_empty() { None } else { tool_choice(request.options.tool_choice.as_deref(), reasoning.thinking_active(), disable_parallel) };
-    let fast = request.options.fast && !cfg.custom_endpoint && cfg.caps.is_some_and(|c| c.fast_mode) && cfg.fast_mode.available(super::fast_mode::now_ms());
+    let fast = request.options.fast
+        && !cfg.custom_endpoint
+        && cfg.caps.is_some_and(|c| c.fast_mode)
+        && cfg.fast_mode.available_for_model(&request.model, super::fast_mode::now_ms());
 
     let messages_json = Value::Array(messages.iter().map(WireMessage::to_json).collect());
     let fallback = server_fallback(cfg, &request.model, parameters);

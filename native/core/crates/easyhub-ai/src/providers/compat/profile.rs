@@ -427,6 +427,27 @@ const MIMO_AUDIO: &[SeedModel] = &[
     SeedModel { id: "mimo-v2-asr", mode: Some("audio"), supports_reasoning: None, reasoning_levels: &[], output_tokens: None },
 ];
 
+/// StepFun global API endpoint (international).
+pub const STEPFUN_GLOBAL_BASE_URL: &str = "https://api.stepfun.ai/v1";
+/// StepFun China API endpoint.
+pub const STEPFUN_CHINA_BASE_URL: &str = "https://api.stepfun.com/v1";
+/// StepFun global Step Plan API endpoint.
+pub const STEPFUN_GLOBAL_STEP_PLAN_BASE_URL: &str = "https://api.stepfun.ai/step_plan/v1";
+/// StepFun China Step Plan API endpoint.
+pub const STEPFUN_CHINA_STEP_PLAN_BASE_URL: &str = "https://api.stepfun.com/step_plan/v1";
+
+/// Resolves the StepFun API base URL for the selected region (`cn`/`china` vs global)
+/// and whether Step Plan metering is active.
+pub fn stepfun_base_url(region: Option<&str>, step_plan: bool) -> &'static str {
+    let china = region.map(str::trim).is_some_and(|r| r.eq_ignore_ascii_case("cn") || r.eq_ignore_ascii_case("china"));
+    match (china, step_plan) {
+        (true, true) => STEPFUN_CHINA_STEP_PLAN_BASE_URL,
+        (true, false) => STEPFUN_CHINA_BASE_URL,
+        (false, true) => STEPFUN_GLOBAL_STEP_PLAN_BASE_URL,
+        (false, false) => STEPFUN_GLOBAL_BASE_URL,
+    }
+}
+
 impl CompatProfile {
     /// The model table of an instance, carrying this profile's seed facts.
     pub fn model_table(&self) -> Arc<ModelTable> {
@@ -489,6 +510,30 @@ impl CompatProfile {
             seed_models: &[],
             listing: ListingRules { plain_fetch: true, ..ListingRules::COMPAT },
             retry: retry::deepseek,
+        }
+    }
+
+    pub fn stepfun() -> Self {
+        Self {
+            id: "stepfun",
+            base_url: STEPFUN_GLOBAL_BASE_URL,
+            default_model: "step-3.5-flash",
+            default_wire: Wire::Chat,
+            responses: ResponsesShape::Gateway,
+            wires: WireOffer::CHAT_ONLY,
+            headers: &[],
+            chat: ChatDialect {
+                replay_reasoning: true,
+                capture_reasoning: true,
+                effort: EffortDialect::DeclaredOrBasic,
+                tool_choice: ToolChoiceSupport::Forced,
+                parallel_tool_calls: true,
+                ..ChatDialect::PLAIN
+            },
+            credential: CredentialKind::StaticKey { reauth_on_401: false },
+            seed_models: &[],
+            listing: ListingRules { plain_fetch: true, ..ListingRules::COMPAT },
+            retry: retry::unprofiled,
         }
     }
 

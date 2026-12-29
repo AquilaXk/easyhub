@@ -441,6 +441,7 @@ impl ApiUsageService {
     async fn credential_digest(&self, id: &str) -> String {
         let parts: Vec<Option<String>> = match id {
             "deepseek" | "gemini" | "openrouter" => vec![self.agent_key(id).await],
+            "stepfun" => vec![self.agent_key(id).await, self.env.var("STEPFUN_BASE_URL"), self.env.var("STEPFUN_REGION"), self.env.var("STEPFUN_ENDPOINT")],
             "openai" => vec![self.agent_key(id).await, self.usage_session_key().await],
             "anthropic" => vec![
                 self.env_text("ANTHROPIC_ADMIN_API_KEY"),
@@ -559,6 +560,119 @@ impl ApiUsageService {
 
     fn unavailable_message(&self, provider: &str, message: &str) -> Value {
         self.unavailable(provider, &ApiError::plain(message))
+    }
+
+    // StepFun (Step Plan usage metering, global & China endpoints)
+
+    fn stepfun_origin(&self) -> String {
+        if let Some(raw) = self.env.var("STEPFUN_BASE_URL").map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+            && let Ok(parsed) = url::Url::parse(&raw)
+            && let Some(host) = parsed.host_str()
+        {
+            let port = parsed.port().map_or_else(String::new, |p| format!(":{p}"));
+            return format!("{}://{host}{port}", parsed.scheme());
+        }
+        let region = self.env.var("STEPFUN_REGION").or_else(|| self.env.var("STEPFUN_ENDPOINT"));
+        if region.as_deref().map(str::trim).is_some_and(|r| r.eq_ignore_ascii_case("cn") || r.eq_ignore_ascii_case("china")) {
+            "https://api.stepfun.com".to_owned()
+        } else {
+            "https://api.stepfun.ai".to_owned()
+        }
+    }
+
+    fn parse_stepfun_window(row: &Value, default_label: &str) -> Option<Value> {
+        let obj = row.as_object()?;
+        let label = first_present(row, &["label", "window", "name", "period", "meter"])
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_label);
+        let used = num(first_present(row, &["used", "used_tokens", "usedTokens", "used_requests", "usedRequests", "consumed"]), None);
+        let limit = num(first_present(row, &["limit", "total", "quota", "max", "max_tokens", "maxTokens", "max_requests"]), None);
+        let remaining = num(first_present(row, &["remaining", "available"]), None);
+        let direct_pct = num(first_present(row, &["used_pct", "usedPct", "usedPercent", "used_percent", "utilization"]), None);
+        let used_pct =
+            direct_pct.map(|p| if p > 0.0 && p <= 1.0 && obj.contains_key("utilization") { p * 100.0 } else { p }).or_else(|| match (used, limit) {
+                (Some(u), Some(l)) if l > 0.0 => Some((u / l) * 100.0),
+                _ => match (remaining, limit) {
+                    (Some(r), Some(l)) if l > 0.0 => Some(((l - r) / l) * 100.0),
+                    _ => None,
+                },
+            })?;
+        let clamped = used_pct.clamp(0.0, 100.0);
+        let reset_at = num(first_present(row, &["reset_at", "resetAt", "resets_at", "resetsAt", "expires_at", "expiresAt"]), None)
+            .filter(|v| *v > 0.0)
+            .map(|v| if v < 10_000_000_000.0 { v * 1000.0 } else { v });
+        let mut fields =
+            vec![("label", Value::from(label)), ("usedPercent", jn(round(clamped, 2))), ("remainingPercent", jn(round((100.0 - clamped).max(0.0), 2)))];
+        if let Some(u) = used {
+            fields.push(("used", jn(round(u, 4))));
+        }
+        if let Some(l) = limit {
+            fields.push(("limit", jn(round(l, 4))));
+        }
+        if let Some(r) = remaining.or_else(|| match (used, limit) {
+            (Some(u), Some(l)) => Some((l - u).max(0.0)),
+            _ => None,
+        }) {
+            fields.push(("remaining", jn(round(r, 4))));
+        }
+        if let Some(reset) = reset_at {
+            fields.push(("resetAt", jn(reset)));
+        }
+        Some(object(fields))
+    }
+
+    async fn stepfun(&self) -> Lookup {
+        let Some(key) = self.agent_key("stepfun").await else { return Ok(None) };
+        let origin = self.stepfun_origin();
+        let url = format!("{origin}/step_plan/v1/usage");
+        let data = self.fetch_json(&url, auth_headers(&key, accept())).await?;
+        let root = data.get("data").filter(|v| v.is_object()).unwrap_or(&data);
+        let mut quota_windows: Vec<Value> = first_present(root, &["quota_windows", "quotaWindows", "windows", "limits", "plans"])
+            .and_then(Value::as_array)
+            .map(|rows| rows.iter().filter_map(|row| Self::parse_stepfun_window(row, "Step Plan")).collect())
+            .unwrap_or_default();
+        if quota_windows.is_empty() {
+            for (field, label) in
+                [("five_hour", "5H"), ("fiveHour", "5H"), ("daily", "1D"), ("weekly", "7D"), ("seven_day", "7D"), ("sevenDay", "7D"), ("monthly", "30D")]
+            {
+                if let Some(window) = root.get(field).and_then(|row| Self::parse_stepfun_window(row, label)) {
+                    quota_windows.push(window);
+                }
+            }
+        }
+        if quota_windows.is_empty()
+            && let Some(single) = Self::parse_stepfun_window(root, "Step Plan")
+        {
+            quota_windows.push(single);
+        }
+        let default_currency = if origin.contains("api.stepfun.com") { "CNY" } else { "USD" };
+        let currency = first_present(root, &["currency"])
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| default_currency.to_owned(), str::to_uppercase);
+        let balance_val = num(first_present(root, &["balance", "remaining_balance", "remainingBalance", "available_balance", "total_balance"]), None)
+            .or_else(|| root.get("balance").and_then(|b| money_number(Some(b))));
+        if quota_windows.is_empty() && balance_val.is_none() {
+            return Ok(None);
+        }
+        let mut fields =
+            vec![("provider", "stepfun".into()), ("source", "stepfun-step-plan".into()), ("endpoint", Value::from(origin)), ("cachedAt", self.now().into())];
+        if let Some(plan) = first_present(root, &["plan_name", "planName", "plan"]).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            fields.push(("plan", Value::from(plan)));
+        }
+        if !quota_windows.is_empty() {
+            fields.push(("quotaWindows", Value::Array(quota_windows)));
+        }
+        if let Some(remaining) = balance_val {
+            fields.push((
+                "balance",
+                object(vec![("remainingUsd", jn(round(remaining, 4))), ("currency", Value::from(currency)), ("source", "stepfun-step-plan".into())]),
+            ));
+        }
+        Ok(Some(object(fields)))
     }
 
     // DeepSeek
@@ -1034,6 +1148,7 @@ impl ApiUsageService {
         let flight_id = guard.flight_id;
         let looked_up = match id.as_str() {
             "deepseek" => self.deepseek().await,
+            "stepfun" => self.stepfun().await,
             "openai" => self.openai().await,
             "anthropic" => self.anthropic().await,
             "gemini" => self.gemini().await,

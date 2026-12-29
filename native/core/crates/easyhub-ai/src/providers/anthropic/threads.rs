@@ -701,7 +701,7 @@ impl Plan {
             }
             return force_none;
         }
-        if REPLAY_CODES.contains(&code.as_str()) {
+        if REPLAY_CODES.contains(&code.as_str()) || is_compaction_cut_error(&code, &message) {
             // A continue that still cannot be served right after a replay: the API may be unable to store this
             // conversation.
             if code == "thread_not_found" && self.after_replay {
@@ -734,6 +734,16 @@ impl Plan {
 }
 
 // The streamed response as the API stores it
+
+/// Whether an error signals a mid-stream compaction cut on a continued thread, requiring a fresh create.
+pub fn is_compaction_cut_error(code: &str, message: &str) -> bool {
+    let c = code.to_ascii_lowercase();
+    if c.contains("compaction") || c.contains("compact") {
+        return true;
+    }
+    let m = message.to_ascii_lowercase();
+    m.contains("compaction") || m.contains("context_management")
+}
 
 /// The stop reason when the API stored this response: `message_stop` arrived, the stop was a normal one, no
 /// tool call was cut by `max_tokens`, no fallback model wrote it, and every block was recorded completely.

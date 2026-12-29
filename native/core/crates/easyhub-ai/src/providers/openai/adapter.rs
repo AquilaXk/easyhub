@@ -65,7 +65,10 @@ use super::decoder::ResponsesDecoder;
 use super::delta;
 use super::delta::Chain;
 use super::effort::EffortProjection;
-use super::effort_retry::{EffortUpdateSupport, SentUpdates};
+use super::effort_retry::{
+    EffortUpdateSupport, ReasoningFeatureSupport, SentUpdates, is_reasoning_context_error, is_unverified_org_summary_error, strip_reasoning_context,
+    strip_reasoning_summary,
+};
 use super::hedge;
 use super::models::OpenAiModels;
 use super::pool::Checkout;
@@ -220,6 +223,7 @@ pub struct SessionContext {
     states: Mutex<TurnStates>,
     sources: Sources,
     effort_updates: EffortUpdateSupport,
+    reasoning_features: ReasoningFeatureSupport,
 }
 
 impl SessionContext {
@@ -508,7 +512,18 @@ impl OpenAiAdapter {
             .as_ref()
             .filter(|_| !self.context.effort_updates.is_rejected(self.id.as_str(), &request.model))
             .map(EffortProjection::from);
-        self.codec_for(wire).encode_with(request, effort.as_ref())
+        let mut encoded = self.codec_for(wire).encode_with(request, effort.as_ref())?;
+        if self.context.reasoning_features.summary_disabled(self.id.as_str())
+            && let Some(stripped) = strip_reasoning_summary(&encoded)
+        {
+            encoded = stripped;
+        }
+        if self.context.reasoning_features.context_disabled(self.id.as_str())
+            && let Some(stripped) = strip_reasoning_context(&encoded)
+        {
+            encoded = stripped;
+        }
+        Ok(encoded)
     }
 
     fn codec_for(&self, wire: Wire) -> &OpenAiCodec {
@@ -1091,6 +1106,24 @@ impl ResponsesSend {
         }
         if self.wire_kind == Wire::Ws && self.adapter.unknown_model(&error) && self.refresh.take() {
             return self.resend_after_refresh().await;
+        }
+        if replay_safe(&error) && !self.visible_progress {
+            if is_unverified_org_summary_error(error.status, &error.message, None)
+                && let Some(next) = strip_reasoning_summary(&self.wire)
+            {
+                self.adapter.context.reasoning_features.disable_summary(self.adapter.id.as_str());
+                self.wire = next;
+                self.adapter.renew_request_id(self.wire_kind, &mut self.wire);
+                return self.resume(None, true).await;
+            }
+            if is_reasoning_context_error(error.status, &error.message, None)
+                && let Some(next) = strip_reasoning_context(&self.wire)
+            {
+                self.adapter.context.reasoning_features.disable_context(self.adapter.id.as_str());
+                self.wire = next;
+                self.adapter.renew_request_id(self.wire_kind, &mut self.wire);
+                return self.resume(None, true).await;
+            }
         }
         self.resume(Some(Failed { error, handshake: false, effort_rejected }), false).await
     }
@@ -2168,6 +2201,31 @@ impl OpenAiAdapter {
             // The credential this request carried is redacted from whatever the refusal echoes of it (the message, the
             // body's error text), the upgrade rejection included.
             let rejected = scrub_refusal(rejected, &credential);
+            if matches!(rejected.status, Some(400 | 403)) {
+                let parsed = serde_json::from_slice::<Value>(&rejected.body).ok();
+                let err_obj = parsed.as_ref().and_then(|b| b.get("error").or(Some(b)));
+                let param = err_obj.and_then(|e| e.get("param")).and_then(Value::as_str);
+                let raw_text = String::from_utf8_lossy(&rejected.body);
+                let msg = err_obj.and_then(|e| e.get("message")).and_then(Value::as_str).unwrap_or(raw_text.as_ref());
+                if is_unverified_org_summary_error(rejected.status, msg, param)
+                    && let Some(next) = strip_reasoning_summary(wire)
+                {
+                    self.context.reasoning_features.disable_summary(self.id.as_str());
+                    *wire = next;
+                    resending = true;
+                    self.renew_request_id(wire_kind, wire);
+                    continue;
+                }
+                if is_reasoning_context_error(rejected.status, msg, param)
+                    && let Some(next) = strip_reasoning_context(wire)
+                {
+                    self.context.reasoning_features.disable_context(self.id.as_str());
+                    *wire = next;
+                    resending = true;
+                    self.renew_request_id(wire_kind, wire);
+                    continue;
+                }
+            }
             if rejected.status == Some(401) && !auth.spent {
                 // `openai-oauth-dispatch.mjs:205` (HTTP/SSE) and `openai-oauth.mjs:285` (WebSocket).
                 if self.codec.route() == Route::Codex {

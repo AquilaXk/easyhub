@@ -193,7 +193,7 @@ fn asked_providers(requested: &Map<String, Value>) -> Vec<(String, Value)> {
     asked
 }
 
-const API_PROVIDER_IDS: [&str; 8] = ["openrouter", "openai", "anthropic", "gemini", "vertex-ai", "deepseek", "xai", "easyhub-local"];
+const API_PROVIDER_IDS: [&str; 9] = ["openrouter", "openai", "anthropic", "gemini", "vertex-ai", "deepseek", "xai", "stepfun", "easyhub-local"];
 
 const OAUTH_PROVIDER_IDS: [&str; 9] = [
     "openai-oauth",

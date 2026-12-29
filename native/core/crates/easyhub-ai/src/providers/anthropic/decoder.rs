@@ -757,11 +757,11 @@ impl AnthropicDecoder {
         }
     }
 
-    /// Text is about to be relayed. Text that follows a progress update is shown as a paragraph of its own: the break is
-    /// part of what is shown, as an update is, never of the turn's text (Node relayed the two with nothing between them).
+    /// Text is about to be relayed. Text that follows a progress update starts a paragraph of its own
+    /// in the visible reply text so progress updates between tool calls stay readable and preserved on reload/copy.
     fn part_from_update(&mut self, out: &mut Vec<StreamEvent>) {
         if std::mem::take(&mut self.update_shown_last) {
-            out.push(StreamEvent::ProgressDelta("\n\n".to_owned()));
+            out.push(StreamEvent::TextDelta("\n\n".to_owned()));
         }
         self.text_relayed = true;
     }
@@ -815,11 +815,13 @@ impl AnthropicDecoder {
                     // consumer has seen output a replay would repeat.
                     self.exposure.text_emitted = true;
                     if self.relays_updates {
-                        // `relayProgressUpdate`: an update of another block starts a paragraph of its own after what was shown.
+                        // Surface progress text emitted between tool calls as visible reply text (not swallowed into
+                        // thinking) so it persists across reloads and copy while keeping the raw thinking block intact
+                        // for wire replay.
                         let apart = self.progress_index != Some(index) && (self.progress_index.is_some() || self.text_relayed);
                         self.progress_index = Some(index);
                         self.update_shown_last = true;
-                        out.push(StreamEvent::ProgressDelta(format!("{}{piece}", if apart { "\n\n" } else { "" })));
+                        out.push(StreamEvent::TextDelta(format!("{}{piece}", if apart { "\n\n" } else { "" })));
                         out.push(StreamEvent::Progress(ProgressKind::Text));
                     } else {
                         out.push(StreamEvent::ReasoningDelta(piece.to_owned()));
@@ -1228,11 +1230,11 @@ mod tests {
             out
         };
         let relayed = run(true);
-        let updates: Vec<&str> = relayed.iter().filter_map(|e| if let StreamEvent::ProgressDelta(text) = e { Some(text.as_str()) } else { None }).collect();
+        let updates: Vec<&str> = relayed.iter().filter_map(|e| if let StreamEvent::TextDelta(text) = e { Some(text.as_str()) } else { None }).collect();
         assert_eq!(updates, ["Reading ", "the file.", "\n\nNow the tests."]);
         assert!(
-            !relayed.iter().any(|e| matches!(e, StreamEvent::ReasoningDelta(_) | StreamEvent::TextDelta(_))),
-            "an update is neither reasoning nor the reply's text"
+            !relayed.iter().any(|e| matches!(e, StreamEvent::ReasoningDelta(_))),
+            "progress text between tool calls is surfaced as visible reply text, not swallowed into thinking"
         );
         let replay =
             relayed.iter().find_map(|e| if let StreamEvent::ReasoningReplay(replay) = e { Some(replay.items.clone()) } else { None }).expect("the blocks");
@@ -1240,7 +1242,7 @@ mod tests {
         let plain = run(false);
         let reasoning: Vec<&str> = plain.iter().filter_map(|e| if let StreamEvent::ReasoningDelta(text) = e { Some(text.as_str()) } else { None }).collect();
         assert_eq!(reasoning, ["Reading ", "the file.", "Now the tests."]);
-        assert!(!plain.iter().any(|e| matches!(e, StreamEvent::ProgressDelta(_))));
+        assert!(!plain.iter().any(|e| matches!(e, StreamEvent::TextDelta(_))));
     }
 
     #[test]

@@ -188,6 +188,15 @@ pub fn codex_record(row: &Value) -> Option<ModelRecord> {
             .map_or(DEFAULT_OUTPUT_TOKENS, |n| n as u64),
     );
     record.supports_reasoning = (!levels.is_empty()).then_some(true);
+    let lower_id = id.to_ascii_lowercase();
+    let supports_images = if lower_id == "gpt-6.3-astra" || lower_id.starts_with("gpt-6.3-astra-") {
+        Some(true)
+    } else if let Some(modalities) = row.get("input_modalities").and_then(Value::as_array) {
+        Some(modalities.iter().any(|m| m.as_str().is_some_and(|s| s.eq_ignore_ascii_case("image"))))
+    } else {
+        row.get("supports_vision").or_else(|| row.get("supports_images")).and_then(Value::as_bool)
+    };
+    record.supports_images = supports_images;
     // The route's own levels as effort options, so the catalog's never replace them.
     if !levels.is_empty() {
         record.picker.reasoning_options = vec![ReasoningOption { kind: "effort".into(), values: levels.clone() }];

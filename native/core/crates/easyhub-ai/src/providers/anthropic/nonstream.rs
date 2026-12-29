@@ -34,7 +34,7 @@ pub(super) fn body(streaming: &[u8]) -> Option<Vec<u8>> {
     serde_json::to_vec(&body).ok()
 }
 
-pub(super) fn events(owner: &ProviderId, requested: &str, message: &Value) -> Vec<StreamEvent> {
+pub(super) fn events(owner: &ProviderId, requested: &str, message: &Value, relays_updates: bool) -> Vec<StreamEvent> {
     let blocks: Vec<Value> = message.get("content").and_then(Value::as_array).cloned().unwrap_or_default();
     let kind = |block: &Value| block.get("type").and_then(Value::as_str).unwrap_or("").to_owned();
     let fallbacks: Vec<(Value, String)> = blocks.iter().filter_map(fallback_record).collect();
@@ -47,7 +47,23 @@ pub(super) fn events(owner: &ProviderId, requested: &str, message: &Value) -> Ve
     if model != requested {
         out.push(StreamEvent::ServedModel(model));
     }
-    let text: String = blocks.iter().filter(|b| kind(b) == "text").map(|b| b.get("text").and_then(Value::as_str).unwrap_or("")).collect();
+    let mut parts: Vec<&str> = Vec::new();
+    for block in &blocks {
+        match kind(block).as_str() {
+            "text" => {
+                if let Some(t) = block.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    parts.push(t);
+                }
+            }
+            "thinking" if relays_updates => {
+                if let Some(t) = block.get("thinking").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    parts.push(t);
+                }
+            }
+            _ => {}
+        }
+    }
+    let text = if relays_updates { parts.join("\n\n") } else { parts.concat() };
     if !text.is_empty() {
         // The whole text at once: no text delta streamed (`onTextDelta` is not called).
         out.push(StreamEvent::FinalContent(text));

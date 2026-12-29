@@ -29,14 +29,14 @@ use crate::service::admin_route::jnum;
 use crate::service::admin_route::number;
 use crate::service::admin_route::truthy;
 
-const SIMPLE_PREFIXES: [&str; 10] =
-    ["anthropic/", "openai/", "gemini/", "google/", "xai/", "azure_ai/", "deepseek/", "openrouter/anthropic/", "openrouter/openai/", "vertex_ai/"];
+const SIMPLE_PREFIXES: [&str; 11] =
+    ["anthropic/", "openai/", "gemini/", "google/", "xai/", "azure_ai/", "deepseek/", "stepfun/", "openrouter/anthropic/", "openrouter/openai/", "vertex_ai/"];
 const BEDROCK_PREFIXES: [&str; 2] = ["anthropic.", "bedrock/anthropic."];
 
 const CAPABILITY_FLAGS: [&str; 6] =
     ["supportsVision", "supportsFunctionCalling", "supportsWebSearch", "supportsPromptCaching", "supportsFastMode", "supportsReasoning"];
 const GUESSED_FLAGS: [&str; 5] = ["supportsVision", "supportsFunctionCalling", "supportsWebSearch", "supportsPromptCaching", "supportsReasoning"];
-const PRICING_FIELDS: [&str; 17] = [
+const PRICING_FIELDS: [&str; 20] = [
     "inputCostPerM",
     "outputCostPerM",
     "cacheReadCostPerM",
@@ -46,11 +46,14 @@ const PRICING_FIELDS: [&str; 17] = [
     "ultrafastPricing",
     "flexPricing",
     "offPeakMultiplier",
+    "inputAudioCostPerM",
+    "outputAudioCostPerM",
     "outputImageCostPerM",
     "outputVideoCostPerM",
     "outputCostPerImage",
     "outputCostPerSecond",
     "outputCostPerSecondByResolution",
+    "webSearchCostPerCall",
     "pricingSource",
     "pricingProvider",
     "supportsPromptCaching",
@@ -485,6 +488,7 @@ impl Lookup<'_> {
             Some("google") => &["gemini/", "google/"],
             Some("xai") => &["xai/"],
             Some("deepseek") => &["deepseek/"],
+            Some("stepfun") => &["stepfun/"],
             Some("azure") => &["azure_ai/"],
             Some("google-vertex") => &["vertex_ai/"],
             Some(_) => &[],
@@ -740,19 +744,27 @@ impl Lookup<'_> {
     }
 }
 
-/// Cursor's published rates for a model its tables do not price, and its fast-mode rates.
+/// Published fast-mode rates for Cursor-billed models and long-prompt Grok Fast routes.
 fn with_cursor_pricing(mut meta: Option<Obj>, source_provider: &str, id: &str) -> Option<Obj> {
-    let Some(row) = matches!(source_provider, "cursor-oauth" | "cursor-api").then(|| registry::CURSOR_PRICING.get(id)).flatten() else { return meta };
-    if !has_rates(meta.as_ref()) {
+    let is_cursor = matches!(source_provider, "cursor-oauth" | "cursor-api");
+    let is_grok_fast = matches!(source_provider, "xai" | "grok-oauth") && id.starts_with("grok-4.");
+    if !is_cursor && !is_grok_fast {
+        return meta;
+    }
+    let Some(row) = registry::CURSOR_PRICING.get(id) else { return meta };
+    if is_cursor && !has_rates(meta.as_ref()) {
         let mut m = meta.take().unwrap_or_default();
         m.extend(listed_rates(row));
         m.insert("pricingSource".into(), json!("override"));
         meta = Some(m);
     }
     if let Some(fast) = row.get("fast") {
-        let mut m = meta.take().unwrap_or_default();
-        m.insert("fastPricing".into(), Value::Object(listed_rates(fast)));
-        meta = Some(m);
+        let missing_fast = meta.as_ref().and_then(|m| m.get("fastPricing")).is_none_or(|v| !rate_set_has_rates(v));
+        if is_cursor || missing_fast {
+            let mut m = meta.take().unwrap_or_default();
+            m.insert("fastPricing".into(), Value::Object(listed_rates(fast)));
+            meta = Some(m);
+        }
     }
     meta
 }

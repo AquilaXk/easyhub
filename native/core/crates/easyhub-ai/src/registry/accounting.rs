@@ -123,6 +123,10 @@ pub struct Facts {
     pub cached_tokens: f64,
     pub cache_write_tokens: f64,
     pub cache_write_1h_tokens: f64,
+    pub input_audio_tokens: f64,
+    pub web_searches: f64,
+    pub output_image_tokens: f64,
+    pub images: f64,
     pub cost_usd: Option<f64>,
     pub raw_service_tier: Option<String>,
 }
@@ -137,6 +141,10 @@ impl Facts {
         cached_tokens: 0.0,
         cache_write_tokens: 0.0,
         cache_write_1h_tokens: 0.0,
+        input_audio_tokens: 0.0,
+        web_searches: 0.0,
+        output_image_tokens: 0.0,
+        images: 0.0,
         cost_usd: None,
         raw_service_tier: None,
     };
@@ -149,19 +157,63 @@ impl Facts {
         cached_tokens: 0.0,
         cache_write_tokens: 0.0,
         cache_write_1h_tokens: 0.0,
+        input_audio_tokens: 0.0,
+        web_searches: 0.0,
+        output_image_tokens: 0.0,
+        images: 0.0,
         cost_usd: Some(0.0),
         raw_service_tier: None,
     };
 
-    /// Tokens, or a provider-reported cost (a cost-only report is still a billed request).
+    /// Tokens, media/search units, or a provider-reported cost (a cost-only report is still a billed request).
     pub fn recordable(&self) -> bool {
-        let tokens = [self.input_tokens.unwrap_or(0.0), self.output_tokens, self.cached_tokens, self.cache_write_tokens];
-        tokens.iter().any(|t| *t > 0.0) || self.cost_usd.is_some_and(|cost| cost.is_finite() && cost >= 0.0)
+        let units = [self.input_tokens.unwrap_or(0.0), self.output_tokens, self.cached_tokens, self.cache_write_tokens, self.web_searches, self.images];
+        units.iter().any(|t| *t > 0.0) || self.cost_usd.is_some_and(|cost| cost.is_finite() && cost >= 0.0)
     }
+}
+
+fn raw_positive_f64(value: Option<&Value>) -> f64 {
+    value.and_then(Value::as_f64).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+}
+
+fn extract_audio_input_tokens(raw: &Value) -> f64 {
+    let direct = raw_positive_f64(raw.get("inputAudioTokens"))
+        .max(raw_positive_f64(raw.get("input_tokens_details").and_then(|d| d.get("audio_tokens"))))
+        .max(raw_positive_f64(raw.get("prompt_tokens_details").and_then(|d| d.get("audio_tokens"))));
+    if direct > 0.0 {
+        return direct;
+    }
+    raw.get("promptTokensDetails")
+        .or_else(|| raw.get("prompt_tokens_details"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| item.get("modality").and_then(Value::as_str).is_some_and(|m| m.eq_ignore_ascii_case("audio")))
+                .map(|item| raw_positive_f64(item.get("tokenCount").or_else(|| item.get("token_count"))))
+                .sum()
+        })
+        .unwrap_or(0.0)
+}
+
+fn extract_web_searches(raw: &Value) -> f64 {
+    let direct = raw_positive_f64(raw.get("server_tool_use").and_then(|s| s.get("web_search_requests")))
+        .max(raw_positive_f64(raw.get("web_search_requests")))
+        .max(raw_positive_f64(raw.get("webSearches")));
+    if direct > 0.0 {
+        return direct;
+    }
+    raw.get("groundingMetadata")
+        .and_then(|g| g.get("webSearchQueries"))
+        .or_else(|| raw.get("webSearchQueries"))
+        .and_then(Value::as_array)
+        .filter(|q| !q.is_empty())
+        .map_or(0.0, |_| 1.0)
 }
 
 impl From<&Usage> for Facts {
     fn from(usage: &Usage) -> Self {
+        let raw = usage.raw.as_ref();
         Facts {
             input_tokens: Some(usage.input_tokens as f64),
             input_tokens_known: None,
@@ -170,11 +222,15 @@ impl From<&Usage> for Facts {
             cached_tokens: usage.cache_read_tokens as f64,
             cache_write_tokens: usage.cache_write_tokens as f64,
             cache_write_1h_tokens: usage.cache_write_1h_tokens as f64,
+            input_audio_tokens: raw.map_or(0.0, extract_audio_input_tokens),
+            web_searches: raw.map_or(0.0, extract_web_searches),
+            output_image_tokens: raw.map_or(0.0, |r| {
+                raw_positive_f64(r.get("outputImageTokens")).max(raw_positive_f64(r.get("output_tokens_details").and_then(|d| d.get("image_tokens"))))
+            }),
+            images: raw.map_or(0.0, |r| raw_positive_f64(r.get("image_generation_calls")).max(raw_positive_f64(r.get("images")))),
             cost_usd: usage.cost.map(|ticks| ticks.0 as f64 / 10_000_000_000.0),
-            raw_service_tier: usage
-                .raw
-                .as_ref()
-                .and_then(|raw| raw.get("service_tier"))
+            raw_service_tier: raw
+                .and_then(|r| r.get("service_tier").or_else(|| r.get("speed")))
                 .filter(|tier| crate::service::admin_route::truthy(Some(tier)))
                 .map(easyhub_js::value_to_string),
         }
@@ -370,6 +426,14 @@ pub fn make_usage_record_with(args: &RecordArgs, speed_tier: &str, pricing: &dyn
     }
     let kind = route_kind(&provider);
     let facts = &args.facts;
+    let merged_media = if args.media.is_some() || facts.output_image_tokens > 0.0 || facts.images > 0.0 {
+        let mut media = args.media.clone().unwrap_or_default();
+        media.output_image_tokens = pos(media.output_image_tokens).max(pos(facts.output_image_tokens));
+        media.images = pos(media.images).max(pos(facts.images));
+        Some(media)
+    } else {
+        None
+    };
     let priced = pricing.price_usage(&UsageArgs {
         provider: provider.clone(),
         model: model.clone(),
@@ -378,15 +442,17 @@ pub fn make_usage_record_with(args: &RecordArgs, speed_tier: &str, pricing: &dyn
         input_tokens: facts.input_tokens.unwrap_or(0.0),
         input_tokens_inclusive: Some(args.input_tokens_inclusive),
         input_tokens_known: facts.input_tokens_known,
+        input_audio_tokens: facts.input_audio_tokens,
         output_tokens: facts.output_tokens,
         cache_read_tokens: facts.cached_tokens,
         cache_write_tokens: facts.cache_write_tokens,
         cache_write_1h_tokens: facts.cache_write_1h_tokens,
+        web_searches: facts.web_searches,
         request_service_tier: args.request_service_tier.clone(),
         service_tier: args.service_tier.clone(),
         kind: Some(kind.to_owned()),
         ts: Some(args.ts as f64),
-        media: args.media.clone(),
+        media: merged_media,
         ..UsageArgs::default()
     });
     let supplied = facts.cost_usd.filter(|cost| cost.is_finite() && *cost >= 0.0);

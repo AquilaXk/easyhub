@@ -252,11 +252,28 @@ impl Rewriter for CustomRewriter {
 }
 
 impl CustomRewriter {
+    fn configured_max_output_tokens(&self, request: &ModelRequest) -> Option<u32> {
+        request
+            .options
+            .max_output_tokens_override
+            .filter(|n| *n > 0)
+            .or_else(|| {
+                self.reasoning
+                    .rows
+                    .cached_row(&request.model)
+                    .and_then(|row| row.get("maxOutputTokens").or_else(|| row.get("outputTokens")).and_then(Value::as_u64))
+                    .filter(|n| *n > 0)
+                    .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+            })
+            .or_else(|| request.options.model_max_output_tokens.filter(|n| *n > 0))
+    }
+
     fn layer_body(&self, wire: &mut WireRequest, request: &ModelRequest, own: Map<String, Value>, reasoning: Option<Value>) -> Result<(), ProviderError> {
         let model = request.model.as_str();
         let reasoned = self.wire == Protocol::OpenaiResponses;
         let model_extras = self.config.model_body.get(model).and_then(Value::as_object);
-        if !own.is_empty() || !self.config.request_body.is_empty() || model_extras.is_some() || reasoned {
+        let max_out = self.configured_max_output_tokens(request);
+        if !own.is_empty() || !self.config.request_body.is_empty() || model_extras.is_some() || reasoned || max_out.is_some() {
             let mut body: Value = serde_json::from_slice(&wire.body).map_err(|_| invalid("request body is not JSON".to_owned()))?;
             if let Some(object) = body.as_object_mut() {
                 // Node sets the stream flags after these fields on the Chat and Messages wires (`params.stream`
@@ -273,6 +290,23 @@ impl CustomRewriter {
                         let tail = split_from(object, &["instructions", "prompt_cache_key"]);
                         object.insert("reasoning".to_owned(), reasoning);
                         object.extend(tail);
+                    }
+                }
+                if let Some(limit) = max_out {
+                    match self.wire {
+                        Protocol::OpenaiResponses => {
+                            object.entry("max_output_tokens".to_owned()).or_insert_with(|| Value::from(limit));
+                        }
+                        Protocol::OpenaiChat => {
+                            if !object.contains_key("max_tokens") && !object.contains_key("max_completion_tokens") {
+                                object.insert("max_tokens".to_owned(), Value::from(limit));
+                            }
+                        }
+                        Protocol::Anthropic => {
+                            if request.options.max_output_tokens_override.is_none() {
+                                object.insert("max_tokens".to_owned(), Value::from(limit));
+                            }
+                        }
                     }
                 }
                 object.extend(own);

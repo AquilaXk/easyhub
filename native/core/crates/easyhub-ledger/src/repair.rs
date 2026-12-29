@@ -62,10 +62,15 @@ pub fn integrity(conn: &impl ConnectionRef) -> Result<Integrity> {
     Ok(Integrity { records, sha256: format!("{:x}", hash.finalize()) })
 }
 
+/// One-time metadata marker for [`run_historical_correction`].
+pub const HISTORICAL_CORRECTION_KEY: &str = "historicalCorrectionV1";
+
 #[derive(Clone, Debug, Default)]
 pub struct RepairOptions {
     pub through_ts: i64,
     pub since_ts: Option<i64>,
+    /// Optional record id paired with `since_ts` for strict `(ts, id) > (since_ts, since_id)` incremental scans.
+    pub since_id: Option<Vec<u8>>,
     /// `from provider -> to provider`, on operator evidence only.
     pub provider_overrides: BTreeMap<String, String>,
     pub only_unpriced: bool,
@@ -180,13 +185,17 @@ pub fn cost_source(kind: &str, cost: Option<f64>, subscription: bool) -> &'stati
 
 /// The rows a repair examines, with their route signatures.
 pub fn select_candidates(conn: &impl ConnectionRef, options: &RepairOptions) -> Result<Vec<Candidate>> {
-    let since = if options.since_ts.is_some() { "AND e.ts>?2" } else { "" };
+    let since = match (&options.since_ts, &options.since_id) {
+        (Some(_), Some(_)) => "AND (e.ts>?2 OR (e.ts=?2 AND e.id>?3))",
+        (Some(_), None) => "AND e.ts>?2",
+        (None, _) => "",
+    };
     let sql = if options.only_unpriced {
         format!(
             "SELECT e.id,e.ts,e.route,e.input,e.output,e.cache_read,e.cache_write,e.cost_usd,r.signature,c.tokens
              FROM usage_routes r CROSS JOIN usage_events e ON e.route=r.id LEFT JOIN usage_event_cache_1h c ON c.id=e.id
              WHERE json_extract(r.signature,'$[4]')='unpriced' AND e.cost_usd IS NULL AND e.ts<=?1 {since}
-             ORDER BY e.ts,e.route,e.id"
+             ORDER BY e.ts,e.id"
         )
     } else {
         format!(
@@ -211,9 +220,10 @@ pub fn select_candidates(conn: &impl ConnectionRef, options: &RepairOptions) -> 
             cache_write_1h: row.get(9)?,
         })
     };
-    let rows = match options.since_ts {
-        Some(since) => stmt.query_map(params![options.through_ts, since], map)?.collect::<std::result::Result<_, _>>()?,
-        None => stmt.query_map(params![options.through_ts], map)?.collect::<std::result::Result<_, _>>()?,
+    let rows = match (options.since_ts, options.since_id.as_deref()) {
+        (Some(since), Some(since_id)) => stmt.query_map(params![options.through_ts, since, since_id], map)?.collect::<std::result::Result<_, _>>()?,
+        (Some(since), None) => stmt.query_map(params![options.through_ts, since], map)?.collect::<std::result::Result<_, _>>()?,
+        (None, _) => stmt.query_map(params![options.through_ts], map)?.collect::<std::result::Result<_, _>>()?,
     };
     Ok(rows)
 }
@@ -271,8 +281,10 @@ fn reprice_signature(
     // The dispatched speed tier and missing output evidence cannot be rederived by the pricer.
     let sent_speed = old_rates.and_then(|r| optional_text(r, "sentSpeedTier"));
     let output_unknown = rate("outputTokensKnown") == Some(&Value::Bool(false));
+    let preserved_extras: Vec<(&str, Value)> =
+        ["inputAudioTokens", "webSearches", "outputImageTokens", "images"].into_iter().filter_map(|key| rate(key).cloned().map(|val| (key, val))).collect();
     let mut rates = priced.rates;
-    if sent_speed.is_some() || output_unknown {
+    if sent_speed.is_some() || output_unknown || !preserved_extras.is_empty() {
         let parsed = rates.as_deref().and_then(|text| serde_json::from_str::<serde_json::Map<String, Value>>(text).ok());
         if let Some(mut object) = parsed.or_else(|| output_unknown.then(serde_json::Map::new)) {
             if let Some(tier) = sent_speed {
@@ -280,6 +292,9 @@ fn reprice_signature(
             }
             if output_unknown {
                 object.insert("outputTokensKnown".to_string(), Value::Bool(false));
+            }
+            for (key, val) in preserved_extras {
+                object.entry(key.to_string()).or_insert(val);
             }
             rates = Some(easyhub_js::json_stringify(&Value::Object(object)));
         }
@@ -442,6 +457,130 @@ pub fn apply_repair_if_unchanged(
         }
     }
     let report = apply_planned(&tx, report, changes, options, now_ms)?;
+    tx.commit()?;
+    Ok(report)
+}
+
+/// Outcome of the one-time idempotent historical ledger correction pass.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoricalCorrectionReport {
+    pub already_applied: bool,
+    pub repriced: u64,
+    pub reindexed_compaction: u64,
+    pub integrity: Option<Integrity>,
+}
+
+/// One-time idempotent historical ledger correction:
+/// 1. Reprices historical routes affected by served-tier, long Grok Fast, audio input, web-search,
+///    and ChatGPT subscription image pricing fixes (preserving the whole-ledger immutability hash).
+/// 2. Re-indexes historical `compaction` rows out of `daily.conversation = 1` / `day_sessions` and
+///    drops stale `rollup_days` entries.
+///
+/// Guarded by `metadata.key = 'historicalCorrectionV1'` so re-runs are O(1) no-ops.
+pub fn run_historical_correction(
+    conn: &mut Connection,
+    now_ms: i64,
+    price: &mut dyn FnMut(&PriceRequest) -> Result<Priced>,
+) -> Result<HistoricalCorrectionReport> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let existing: Option<String> =
+        tx.prepare_cached("SELECT value FROM metadata WHERE key=?1")?.query_row([HISTORICAL_CORRECTION_KEY], |r| r.get(0)).optional()?;
+    if existing.is_some() {
+        return Ok(HistoricalCorrectionReport { already_applied: true, ..HistoricalCorrectionReport::default() });
+    }
+
+    let compaction_rows: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM usage_routes r CROSS JOIN usage_events e ON e.route=r.id
+         WHERE lower(COALESCE(json_extract(r.signature,'$[3]'),''))='compaction'",
+        [],
+        |r| r.get(0),
+    )?;
+
+    let mut stmt = tx.prepare(
+        "SELECT e.id,e.ts,e.route,e.input,e.output,e.cache_read,e.cache_write,e.cost_usd,r.signature,c.tokens
+         FROM usage_routes r CROSS JOIN usage_events e ON e.route=r.id LEFT JOIN usage_event_cache_1h c ON c.id=e.id
+         WHERE json_extract(r.signature,'$[4]') NOT IN ('none','local','provider','unpriced')
+           AND (
+             json_extract(json_extract(r.signature,'$[5]'),'$.serviceTier') IS NOT NULL
+             OR json_extract(json_extract(r.signature,'$[5]'),'$.requestServiceTier') IS NOT NULL
+             OR json_extract(json_extract(r.signature,'$[5]'),'$.sentSpeedTier') IS NOT NULL
+             OR json_extract(json_extract(r.signature,'$[5]'),'$.inputAudioTokens') IS NOT NULL
+             OR json_extract(json_extract(r.signature,'$[5]'),'$.webSearches') IS NOT NULL
+             OR json_extract(json_extract(r.signature,'$[5]'),'$.outputImageTokens') IS NOT NULL
+             OR json_extract(json_extract(r.signature,'$[5]'),'$.images') IS NOT NULL
+             OR lower(COALESCE(json_extract(r.signature,'$[1]'),'')) LIKE 'grok-4%'
+             OR lower(COALESCE(json_extract(r.signature,'$[1]'),'')) LIKE 'gpt-image-%'
+             OR lower(COALESCE(json_extract(r.signature,'$[1]'),''))='chatgpt-image-latest'
+           )
+         ORDER BY e.ts,e.id",
+    )?;
+    let candidates: Vec<Candidate> = stmt
+        .query_map([], |row| {
+            Ok(Candidate {
+                id: row.get(0)?,
+                ts: row.get(1)?,
+                route: row.get(2)?,
+                input: row.get(3)?,
+                output: row.get(4)?,
+                cache_read: row.get(5)?,
+                cache_write: row.get(6)?,
+                cost_usd: row.get(7)?,
+                signature: row.get(8)?,
+                cache_write_1h: row.get(9)?,
+            })
+        })?
+        .collect::<std::result::Result<_, _>>()?;
+    drop(stmt);
+
+    let mut changes: Vec<Change> = Vec::new();
+    for row in candidates {
+        let mut signature: Vec<Value> = serde_json::from_str(&row.signature)?;
+        let provider = text_at(&signature, 0);
+        let model = text_at(&signature, 1);
+        let kind = if is_agent_route(&provider) { route_kind(&provider).to_string() } else { text_at(&signature, 2) };
+        let old_rates: Option<Value> = match signature.get(5).and_then(Value::as_str) {
+            Some(rates) => Some(serde_json::from_str(rates)?),
+            None => None,
+        };
+        let cost = reprice_signature(&row, &mut signature, &provider, &kind, &model, old_rates.as_ref(), price)?;
+        signature[2] = Value::from(kind.as_str());
+        let encoded = easyhub_js::json_stringify(&Value::Array(signature));
+        if encoded != row.signature || cost != row.cost_usd {
+            changes.push(Change { row, encoded, cost });
+        }
+    }
+
+    let mut report = HistoricalCorrectionReport {
+        already_applied: false,
+        repriced: changes.len() as u64,
+        reindexed_compaction: u64::try_from(compaction_rows.max(0)).unwrap_or(0),
+        integrity: None,
+    };
+
+    if !changes.is_empty() || compaction_rows > 0 {
+        let before = integrity(&tx)?;
+        for change in &changes {
+            tx.prepare_cached("INSERT OR IGNORE INTO usage_routes(signature) VALUES (?1)")?.execute([&change.encoded])?;
+            let route: i64 = tx.prepare_cached("SELECT id FROM usage_routes WHERE signature=?1")?.query_row([&change.encoded], |r| r.get(0))?;
+            tx.prepare_cached("UPDATE usage_events SET route=?1,cost_usd=?2 WHERE id=?3")?.execute(params![route, change.cost, change.row.id])?;
+        }
+        rebuild_indexes(&tx)?;
+        tx.execute_batch("DELETE FROM rollup_days;")?;
+        let after = integrity(&tx)?;
+        if before != after {
+            return Err(LedgerError::RepairIntegrity);
+        }
+        report.integrity = Some(after);
+    }
+
+    let note = serde_json::json!({
+        "at": now_ms,
+        "repriced": report.repriced,
+        "reindexedCompaction": report.reindexed_compaction,
+    });
+    tx.prepare_cached("INSERT INTO metadata VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value")?
+        .execute(params![HISTORICAL_CORRECTION_KEY, note.to_string()])?;
     tx.commit()?;
     Ok(report)
 }

@@ -32,15 +32,25 @@ fn suffixed(keys: &[&str; 4], tail: &str) -> [String; 4] {
     keys.map(|key| format!("{key}{tail}"))
 }
 
-/// The threshold of a `<prefix>_above_<N>k_tokens<suffix>` column, in tokens.
+/// The threshold of a `<prefix>_above_<N>k_tokens<suffix>` or `<prefix><suffix>_above_<N>k_tokens` column, in tokens.
 fn tier_threshold(key: &str, suffix: &str) -> Option<u64> {
     LITELLM_KEYS
         .iter()
         .find_map(|prefix| {
-            let rest = key.strip_prefix(prefix)?.strip_prefix("_above_")?;
-            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-            let (number, tail) = rest.split_at(digits);
-            (digits > 0 && tail.strip_prefix("k_tokens") == Some(suffix)).then(|| number.parse::<u64>().ok()).flatten()
+            let after_prefix = key.strip_prefix(prefix)?;
+            if let Some(rest) = after_prefix.strip_prefix("_above_") {
+                let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+                let (number, tail) = rest.split_at(digits);
+                return (digits > 0 && tail.strip_prefix("k_tokens") == Some(suffix)).then(|| number.parse::<u64>().ok()).flatten();
+            }
+            if !suffix.is_empty()
+                && let Some(rest) = after_prefix.strip_prefix(suffix).and_then(|s| s.strip_prefix("_above_"))
+            {
+                let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+                let (number, tail) = rest.split_at(digits);
+                return (digits > 0 && tail == "k_tokens").then(|| number.parse::<u64>().ok()).flatten();
+            }
+            None
         })
         .map(|k| k * 1000)
 }
@@ -56,8 +66,14 @@ pub fn litellm_pricing(entry: Option<&Value>, suffix: &str) -> Obj {
         .map(|above| {
             let mut tier = Obj::new();
             tier.insert("aboveInputTokens".into(), Value::from(above));
-            let tail = format!("_above_{}k_tokens{suffix}", above / 1000);
-            tier.extend(rates(entry, suffixed(&LITELLM_KEYS, &tail), 1_000_000.0));
+            let k = above / 1000;
+            let tail = format!("_above_{k}k_tokens{suffix}");
+            let alt_tail = format!("{suffix}_above_{k}k_tokens");
+            for (rate_key, litellm_key) in RATE_KEYS.iter().zip(LITELLM_KEYS) {
+                let value = valid_rate(entry.and_then(|e| e.get(format!("{litellm_key}{tail}"))))
+                    .or_else(|| (!suffix.is_empty()).then(|| valid_rate(entry.and_then(|e| e.get(format!("{litellm_key}{alt_tail}"))))).flatten());
+                tier.insert((*rate_key).to_owned(), value.map_or(Value::Null, |n| jnum(n * 1_000_000.0)));
+            }
             Value::Object(tier)
         })
         .collect();
@@ -65,7 +81,7 @@ pub fn litellm_pricing(entry: Option<&Value>, suffix: &str) -> Obj {
     out
 }
 
-/// `litellmMediaPricing(entry)`: non-token media rates.
+/// `litellmMediaPricing(entry)`: non-token media, audio, and hosted web-search rates.
 pub fn litellm_media_pricing(entry: Option<&Value>) -> Obj {
     let per_m = |key: &str| valid_rate(entry.and_then(|e| e.get(key))).map_or(Value::Null, |n| jnum(n * 1_000_000.0));
     let plain = |key: &str| valid_rate(entry.and_then(|e| e.get(key))).map_or(Value::Null, jnum);
@@ -77,12 +93,24 @@ pub fn litellm_media_pricing(entry: Option<&Value>) -> Obj {
             by_resolution.insert(resolution.to_lowercase(), jnum(rate));
         }
     }
+    let web_search_rate = entry.and_then(|e| {
+        valid_rate(e.get("cost_per_web_search")).or_else(|| match e.get("search_context_cost_per_query") {
+            Some(Value::Number(_)) => valid_rate(e.get("search_context_cost_per_query")),
+            Some(Value::Object(map)) => valid_rate(map.get("search_context_size_low"))
+                .or_else(|| valid_rate(map.get("search_context_size_medium")))
+                .or_else(|| valid_rate(map.get("search_context_size_high"))),
+            _ => None,
+        })
+    });
     let mut out = Obj::new();
+    out.insert("inputAudioCostPerM".into(), per_m("input_cost_per_audio_token"));
+    out.insert("outputAudioCostPerM".into(), per_m("output_cost_per_audio_token"));
     out.insert("outputImageCostPerM".into(), per_m("output_cost_per_image_token"));
     out.insert("outputVideoCostPerM".into(), per_m("output_cost_per_video_token"));
     out.insert("outputCostPerImage".into(), plain("output_cost_per_image"));
     out.insert("outputCostPerSecond".into(), plain("output_cost_per_second"));
     out.insert("outputCostPerSecondByResolution".into(), Value::Object(by_resolution));
+    out.insert("webSearchCostPerCall".into(), web_search_rate.map_or(Value::Null, jnum));
     out
 }
 
@@ -115,6 +143,9 @@ pub fn models_dev_pricing(cost: Option<&Value>) -> Obj {
         Some(c) => plain(c),
         None => rates(None, MODELSDEV_KEYS.map(str::to_owned), 1.0),
     };
+    if let Some(audio) = cost.and_then(|c| valid_rate(c.get("input_audio"))) {
+        out.insert("inputAudioCostPerM".into(), jnum(audio));
+    }
     out.insert("pricingTiers".into(), Value::Array(tiers.into_iter().map(|(_, t)| Value::Object(t)).collect()));
     out
 }

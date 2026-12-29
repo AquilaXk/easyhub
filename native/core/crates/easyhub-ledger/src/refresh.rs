@@ -17,6 +17,7 @@ use crate::history::HistoryImporter;
 use crate::history::OriginalTrace;
 use crate::history::Postgres;
 use crate::reader::UsageReader;
+use crate::repair::HISTORICAL_CORRECTION_KEY;
 use crate::repair::PriceRequest;
 use crate::repair::Priced;
 use crate::repair::RepairOptions;
@@ -55,11 +56,12 @@ pub trait Pricer: Send + Sync + 'static {
     }
 }
 
-/// Unpriced records up to a bound: how many, and the newest one's time.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Unpriced records up to a bound: how many, and the newest one's `(ts, id)` cursor.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pending {
     pub count: i64,
     pub latest: Option<i64>,
+    pub latest_id: Option<Vec<u8>>,
 }
 
 /// The unpriced routes first (`CROSS JOIN` keeps that order), then their records through `usage_events_route_time`: only
@@ -67,24 +69,84 @@ pub struct Pending {
 /// the ledger (1.08M records, 64 unpriced routes and 9,274 unpriced records on one ledger: a cold start read most of the
 /// file for it). Before v4 merged the routes (72k of them) the scan was the cheaper plan.
 pub(crate) fn unpriced_pending(conn: &Connection, now: i64) -> Result<Pending> {
-    Ok(conn.query_row(
-        "SELECT COUNT(*),MAX(e.ts) FROM usage_routes r CROSS JOIN usage_events e ON e.route=r.id
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM usage_routes r CROSS JOIN usage_events e ON e.route=r.id
          WHERE json_extract(r.signature,'$[4]')='unpriced' AND e.cost_usd IS NULL AND e.ts<=?1",
         params![now],
-        |r| Ok(Pending { count: r.get(0)?, latest: r.get(1)? }),
-    )?)
+        |r| r.get(0),
+    )?;
+    if count == 0 {
+        return Ok(Pending { count: 0, latest: None, latest_id: None });
+    }
+    let tail: Option<(i64, Vec<u8>)> = conn
+        .query_row(
+            "SELECT e.ts,e.id FROM usage_routes r CROSS JOIN usage_events e ON e.route=r.id
+             WHERE json_extract(r.signature,'$[4]')='unpriced' AND e.cost_usd IS NULL AND e.ts<=?1
+             ORDER BY e.ts DESC, e.id DESC LIMIT 1",
+            params![now],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })?;
+    Ok(Pending { count, latest: tail.as_ref().map(|(ts, _)| *ts), latest_id: tail.map(|(_, id)| id) })
+}
+
+/// Unpriced records appended after `latest` (or after `(latest, latest_id)` when `latest_id` is present),
+/// returning `(count, newest_ts, newest_id)` without scanning earlier records.
+pub(crate) fn unpriced_after_cursor(conn: &Connection, now: i64, latest: i64, latest_id: Option<&[u8]>) -> Result<Pending> {
+    match latest_id {
+        Some(id) => {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM usage_routes r CROSS JOIN usage_events e ON e.route=r.id
+                 WHERE json_extract(r.signature,'$[4]')='unpriced' AND e.cost_usd IS NULL
+                 AND e.ts<=?1 AND (e.ts>?2 OR (e.ts=?2 AND e.id>?3))",
+                params![now, latest, id],
+                |r| r.get(0),
+            )?;
+            if count == 0 {
+                return Ok(Pending { count: 0, latest: None, latest_id: None });
+            }
+            let (ts, newest_id): (i64, Vec<u8>) = conn.query_row(
+                "SELECT e.ts,e.id FROM usage_routes r CROSS JOIN usage_events e ON e.route=r.id
+                 WHERE json_extract(r.signature,'$[4]')='unpriced' AND e.cost_usd IS NULL
+                 AND e.ts<=?1 AND (e.ts>?2 OR (e.ts=?2 AND e.id>?3))
+                 ORDER BY e.ts DESC, e.id DESC LIMIT 1",
+                params![now, latest, id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok(Pending { count, latest: Some(ts), latest_id: Some(newest_id) })
+        }
+        None => {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM usage_routes r CROSS JOIN usage_events e ON e.route=r.id
+                 WHERE json_extract(r.signature,'$[4]')='unpriced' AND e.cost_usd IS NULL
+                 AND e.ts<=?1 AND e.ts>?2",
+                params![now, latest],
+                |r| r.get(0),
+            )?;
+            if count == 0 {
+                return Ok(Pending { count: 0, latest: None, latest_id: None });
+            }
+            let (ts, newest_id): (i64, Vec<u8>) = conn.query_row(
+                "SELECT e.ts,e.id FROM usage_routes r CROSS JOIN usage_events e ON e.route=r.id
+                 WHERE json_extract(r.signature,'$[4]')='unpriced' AND e.cost_usd IS NULL
+                 AND e.ts<=?1 AND e.ts>?2
+                 ORDER BY e.ts DESC, e.id DESC LIMIT 1",
+                params![now, latest],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok(Pending { count, latest: Some(ts), latest_id: Some(newest_id) })
+        }
+    }
 }
 
 /// Unpriced records appended after `latest`. When they account for every new unpriced record,
 /// the rows at or before it were already examined under this price table.
 pub(crate) fn unpriced_after(conn: &Connection, now: i64, latest: i64) -> Result<i64> {
-    Ok(conn.query_row(
-        "SELECT COUNT(*) FROM usage_routes r CROSS JOIN usage_events e ON e.route=r.id
-         WHERE json_extract(r.signature,'$[4]')='unpriced' AND e.cost_usd IS NULL
-         AND e.ts<=?1 AND e.ts>?2",
-        params![now, latest],
-        |r| r.get(0),
-    )?)
+    Ok(unpriced_after_cursor(conn, now, latest, None)?.count)
 }
 
 /// What a refresh did.
@@ -206,6 +268,10 @@ impl UsageRefresher {
         if !self.pricer.ready() {
             return Ok(Refresh::Skipped);
         }
+        // Run the one-time idempotent historical ledger correction once per ledger.
+        if writer.note(HISTORICAL_CORRECTION_KEY).await?.is_none() {
+            let _ = writer.run_historical_correction(self.pricer.clone(), now).await?;
+        }
         let revision = self.pricer.repricing_key();
         // Taken before anything is read: a commit landing later moves the stamp again, so the
         // next refresh can never skip it.
@@ -225,22 +291,55 @@ impl UsageRefresher {
         // examined. Counting every unpriced record instead read about 20 MB of the ledger after each commit (each turn's
         // usage), for an answer that had not moved.
         if let Some(p) = previous.as_ref().filter(|p| p.revision == revision && p.appended == appended) {
-            self.keep(writer, Checked { revision, pending: p.pending, stamp, appended }).await;
+            self.keep(writer, Checked { revision, pending: p.pending.clone(), stamp, appended }).await;
             return Ok(Refresh::Skipped);
         }
-        let pending = reader.unpriced_pending(now).await?;
-        if pending.count == 0 || previous.as_ref().is_some_and(|p| p.revision == revision && p.pending == pending) {
-            self.keep(writer, Checked { revision, pending, stamp, appended }).await;
-            return Ok(Refresh::Skipped);
-        }
-        let incremental_from = match &previous {
-            Some(p) if p.revision == revision => match p.pending.latest {
-                Some(latest) if p.pending.count + reader.unpriced_after(now, latest).await? == pending.count => Some(latest),
-                _ => None,
+        // Fast incremental path: when the price table did not change and we know the previous
+        // cursor and appended counter, inspect ONLY records strictly after the cursor. If they
+        // account for every newly appended unpriced row, skip re-scanning historical rows entirely.
+        let parse_count = |v: Option<&str>| v.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+        let delta_appended = parse_count(appended.as_deref()) - parse_count(previous.as_ref().and_then(|p| p.appended.as_deref()));
+        let incremental_hit = match &previous {
+            Some(p) if p.revision == revision && delta_appended > 0 => match p.pending.latest {
+                Some(latest) => {
+                    let after = reader.unpriced_after_cursor(now, latest, p.pending.latest_id.clone()).await?;
+                    (after.count == delta_appended).then_some((
+                        Pending {
+                            count: p.pending.count + after.count,
+                            latest: after.latest.or(p.pending.latest),
+                            latest_id: after.latest_id.or_else(|| p.pending.latest_id.clone()),
+                        },
+                        latest,
+                        p.pending.latest_id.clone(),
+                    ))
+                }
+                None => None,
             },
             _ => None,
         };
-        let options = RepairOptions { through_ts: now, since_ts: incremental_from, only_unpriced: true, ..RepairOptions::default() };
+        let (pending, incremental_from, incremental_id) = match incremental_hit {
+            Some((pending, since_ts, since_id)) => (pending, Some(since_ts), since_id),
+            None => {
+                let pending = reader.unpriced_pending(now).await?;
+                if pending.count == 0 || previous.as_ref().is_some_and(|p| p.revision == revision && p.pending == pending) {
+                    self.keep(writer, Checked { revision, pending, stamp, appended }).await;
+                    return Ok(Refresh::Skipped);
+                }
+                let (since_ts, since_id) = match &previous {
+                    Some(p) if p.revision == revision => match p.pending.latest {
+                        Some(latest)
+                            if p.pending.count + reader.unpriced_after_cursor(now, latest, p.pending.latest_id.clone()).await?.count == pending.count =>
+                        {
+                            (Some(latest), p.pending.latest_id.clone())
+                        }
+                        _ => (None, None),
+                    },
+                    _ => (None, None),
+                };
+                (pending, since_ts, since_id)
+            }
+        };
+        let options = RepairOptions { through_ts: now, since_ts: incremental_from, since_id: incremental_id, only_unpriced: true, ..RepairOptions::default() };
         let candidates = reader.repair_candidates(options.clone()).await?;
         let (report, changes) = {
             let pricer = self.pricer.clone();
@@ -272,16 +371,17 @@ impl UsageRefresher {
         let text = writer.note(CHECK_NOTE).await.ok().flatten()?;
         let value: serde_json::Value = serde_json::from_str(&text).ok()?;
         let revision = value.get("key")?.as_str()?.to_owned();
-        let pending = Pending { count: value.get("count")?.as_i64()?, latest: value.get("latest").and_then(serde_json::Value::as_i64) };
+        let latest_id = value.get("latestId").and_then(serde_json::Value::as_str).and_then(decode_hex_id);
+        let pending = Pending { count: value.get("count")?.as_i64()?, latest: value.get("latest").and_then(serde_json::Value::as_i64), latest_id };
         let appended = value.get("appended").and_then(serde_json::Value::as_str).map(str::to_owned);
-        self.lock().noted = Some((revision.clone(), pending, appended.clone()));
+        self.lock().noted = Some((revision.clone(), pending.clone(), appended.clone()));
         Some(Checked { revision, pending, stamp: String::new(), appended })
     }
 
     /// Records `checked` as the last check, and in the ledger when its revision or pending moved. A failed write only means
     /// the next start checks again.
     async fn keep(&self, writer: &Arc<UsageWriter>, checked: Checked) {
-        let note = (checked.revision.clone(), checked.pending, checked.appended.clone());
+        let note = (checked.revision.clone(), checked.pending.clone(), checked.appended.clone());
         let changed = {
             let mut state = self.lock();
             state.checked = Some(checked);
@@ -289,10 +389,23 @@ impl UsageRefresher {
             state.noted.as_ref() != Some(&note)
         };
         if changed {
-            let text = serde_json::json!({ "key": note.0, "count": note.1.count, "latest": note.1.latest, "appended": note.2 }).to_string();
+            let latest_id = note.1.latest_id.as_deref().map(encode_hex_id);
+            let text =
+                serde_json::json!({ "key": note.0, "count": note.1.count, "latest": note.1.latest, "latestId": latest_id, "appended": note.2 }).to_string();
             if writer.put_note(CHECK_NOTE, text).await.is_ok() {
                 self.lock().noted = Some(note);
             }
         }
     }
+}
+
+fn encode_hex_id(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn decode_hex_id(text: &str) -> Option<Vec<u8>> {
+    if text.is_empty() || !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok()).collect()
 }

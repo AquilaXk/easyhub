@@ -33,6 +33,8 @@ pub struct Interval {
 pub struct Estimate {
     pub cost_per_percent: f64,
     pub samples: usize,
+    /// Total quota percentage points supporting the estimate.
+    pub points: f64,
 }
 
 /// A rise whose points are all EasyHub's and whose records are all priced.
@@ -51,5 +53,5 @@ pub fn is_value_evidence(row: &Interval) -> bool {
 /// is how many records stand behind them.
 pub fn quota_value(evidence: &[&Interval], samples: usize) -> Option<Estimate> {
     let (cost, points) = evidence.iter().fold((0.0, 0.0), |(cost, points), row| (cost + row.cost_usd, points + row.points));
-    (points > 0.0).then(|| Estimate { cost_per_percent: cost / points, samples })
+    (points > 0.0).then(|| Estimate { cost_per_percent: cost / points, samples, points })
 }

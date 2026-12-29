@@ -22,6 +22,7 @@ use crate::error::LedgerError;
 use crate::error::Result;
 use crate::measure::NO_USAGE_COST_SOURCE;
 use crate::measure::day_text_sql;
+use crate::measure::is_compaction_source;
 use crate::measure::js_number;
 
 /// Records one build step covers, at most (a single session may exceed it: the cursor is a
@@ -280,7 +281,8 @@ pub fn session_usage_sql() -> &'static str {
                     json_extract(r.signature,'$[7]') AS rank,
                     COALESCE(json_extract(json_extract(r.signature,'$[5]'),'$.inputTokensKnown'),1)=0 AS unmeasured,
                     m.turns,m.input,m.output,m.cache_read,m.cache_write,m.cost_usd,m.duration_ms,
-                    m.speed_output,m.speed_ms
+                    m.speed_output,m.speed_ms,
+                    json_extract(r.signature,'$[3]') AS source_type
                 FROM mine m JOIN usage_routes r ON r.id=m.route
                 WHERE json_extract(r.signature,'$[4]')<>'{NO_USAGE_COST_SOURCE}'
             )
@@ -314,31 +316,37 @@ pub(crate) fn read_session_usage(conn: &Connection, session_ids: &[String], owne
     let mut stmt = conn.prepare_cached(session_usage_sql())?;
     let mut rows = stmt.query(params![serde_json::to_string(owner_ids)?, serde_json::to_string(session_ids)?])?;
     let mut total = Bucket::new();
+    let mut compaction = Bucket::new();
     let (mut speed_output, mut speed_ms) = (0.0, 0.0);
     while let Some(row) = rows.next()? {
         let provider: String = row.get(1)?;
         let cost_source: String = row.get(3)?;
-        total.add(
-            &Amount {
-                provider: &provider,
-                turns: row.get(6)?,
-                input: row.get(7)?,
-                output: row.get(8)?,
-                cache_read: row.get(9)?,
-                cache_write: row.get(10)?,
-                cost_usd: row.get(11)?,
-                cost_source: &cost_source,
-                duration_ms: row.get(12)?,
-                unmeasured: row.get::<_, i64>(5)? != 0,
-            },
-            1.0,
-        );
+        let source_type: Option<String> = row.get(15)?;
+        let amount = Amount {
+            provider: &provider,
+            turns: row.get(6)?,
+            input: row.get(7)?,
+            output: row.get(8)?,
+            cache_read: row.get(9)?,
+            cache_write: row.get(10)?,
+            cost_usd: row.get(11)?,
+            cost_source: &cost_source,
+            duration_ms: row.get(12)?,
+            unmeasured: row.get::<_, i64>(5)? != 0,
+        };
+        total.add(&amount, 1.0);
+        if is_compaction_source(source_type.as_deref()) {
+            compaction.add(&amount, 1.0);
+        }
         speed_output += row.get::<_, f64>(13)?;
         speed_ms += row.get::<_, f64>(14)?;
     }
     let mut usage: Map<String, Value> = total.measurements();
     usage.insert("speedOutput".to_string(), js_number(speed_output));
     usage.insert("speedMs".to_string(), js_number(speed_ms));
+    if compaction.turns > 0.0 {
+        usage.insert("compaction".to_string(), Value::Object(compaction.measurements()));
+    }
     Ok(Value::Object(usage))
 }
 

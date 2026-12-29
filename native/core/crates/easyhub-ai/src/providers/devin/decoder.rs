@@ -149,6 +149,19 @@ impl DevinDecoder {
         if let Some(stats) = &msg.usage {
             let read = stats.cache_read_tokens;
             let write = stats.cache_write_tokens;
+            let reasoning = (stats.reasoning_tokens > 0).then_some(stats.reasoning_tokens);
+            let mut raw = json!({
+                "inputTokens": stats.input_tokens,
+                "outputTokens": stats.output_tokens,
+                "cacheReadTokens": read,
+                "cacheWriteTokens": write,
+                "modelUid": stats.model_uid,
+                "billingModelUid": stats.billing_model_uid,
+                "requestedModelUid": stats.requested_model_uid,
+            });
+            if let Some(r) = reasoning {
+                raw["reasoningTokens"] = json!(r);
+            }
             self.usage = Some(Usage {
                 cost: None,
                 // Fresh input only, as the provider reports it.
@@ -157,17 +170,9 @@ impl DevinDecoder {
                 cache_read_tokens: read,
                 cache_write_tokens: write,
                 cache_write_1h_tokens: 0,
-                reasoning_tokens: None,
+                reasoning_tokens: reasoning,
                 reasoning_incomplete: false,
-                raw: Some(json!({
-                    "inputTokens": stats.input_tokens,
-                    "outputTokens": stats.output_tokens,
-                    "cacheReadTokens": read,
-                    "cacheWriteTokens": write,
-                    "modelUid": stats.model_uid,
-                    "billingModelUid": stats.billing_model_uid,
-                    "requestedModelUid": stats.requested_model_uid,
-                })),
+                raw: Some(raw),
             });
         }
         // Each nonzero report replaces its field.

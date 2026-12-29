@@ -339,6 +339,26 @@ impl CredentialFile {
         self.write_job(move |lane, path| publish(lane, path, &document)).await
     }
 
+    /// Runs an atomic read-modify-write under the credential file's lock on the durability lane.
+    /// `mutate` receives the freshly read [`Probe<Document>`] inside the lock and returns
+    /// `(Some(next_document), result)` to atomically publish `next_document`, or `(None, result)` to
+    /// leave the file untouched (e.g., when a compare-and-swap sees a fresher rotation on disk).
+    pub async fn update_locked<R, F>(&self, mutate: F) -> io::Result<R>
+    where
+        R: Send + 'static,
+        F: FnOnce(Probe<Document>) -> io::Result<(Option<Document>, R)> + Send + 'static,
+    {
+        self.write_job(move |lane, path| {
+            let current = read_document(lane, path);
+            let (next, result) = mutate(current)?;
+            if let Some(document) = next {
+                publish(lane, path, &document)?;
+            }
+            Ok(result)
+        })
+        .await
+    }
+
     /// Publishes `update` only if `unchanged` accepts the stored document: a
     /// refresher that read the pair before another process refreshed it must
     /// not overwrite the newer login. A missing file is offered as an empty

@@ -68,6 +68,7 @@ pub use oauth::AnthropicLogin;
 pub use oauth::OAuthSession;
 pub use oauth::StoredOAuth;
 pub(crate) use policy::retry_policy;
+pub use threads::is_compaction_cut_error;
 
 /// The Anthropic module state a send leaves in the process (the gzip latch, the message threads, the fast-mode cooldown
 /// and disabled reason), as a new process has it.

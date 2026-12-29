@@ -22,6 +22,7 @@ use crate::error::Result;
 use crate::measure::NO_USAGE_COST_SOURCE;
 use crate::measure::Ordered;
 use crate::measure::SpeedTier;
+use crate::measure::cache_hit_rate;
 use crate::measure::is_unmeasuring_provider;
 use crate::measure::js_number;
 use crate::measure::round_to;
@@ -46,6 +47,9 @@ const HOUR: f64 = 60.0 * MINUTE;
 // Distinct records a window's value, with the windows before it, must rest on before it is shown
 // in dollars.
 const MIN_VALUE_SAMPLES: usize = 10;
+// Minimum total quota percentage points required before showing 1% plan value so a single small
+// quantized step never fabricates a noisy dollar-per-percent rate.
+const MIN_VALUE_POINTS: f64 = 5.0;
 // Codex reports its reset as a countdown, so one window's reset drifts by the request latency
 // between readings. A later reset, or a meter that fell, opens a new window.
 const RESET_TOLERANCE_MS: f64 = 2.0 * MINUTE;
@@ -693,15 +697,35 @@ fn first_after(events: &[Event], time: f64) -> usize {
     low
 }
 
+/// Providers that draw on the same underlying subscription quota meter and must be counted
+/// together when attributing meter movement to ledger events.
+pub fn shared_meter_providers(provider: &str) -> Vec<&str> {
+    match provider {
+        "openai-oauth" => vec!["openai-oauth", "acp-codex"],
+        "acp-codex" => vec!["acp-codex", "openai-oauth"],
+        "anthropic-oauth" => vec!["anthropic-oauth", "acp-claude"],
+        "acp-claude" => vec!["acp-claude", "anthropic-oauth"],
+        "cursor-oauth" => vec!["cursor-oauth", "cursor-api", "acp-cursor"],
+        "cursor-api" => vec!["cursor-api", "cursor-oauth", "acp-cursor"],
+        "acp-cursor" => vec!["acp-cursor", "cursor-oauth", "cursor-api"],
+        "acp-antigravity" => vec!["acp-antigravity", "acp-antigravity-cli"],
+        "acp-antigravity-cli" => vec!["acp-antigravity-cli", "acp-antigravity"],
+        "opencode-go-oauth" => vec!["opencode-go-oauth", "opencode-go"],
+        "opencode-go" => vec!["opencode-go", "opencode-go-oauth"],
+        other => vec![other],
+    }
+}
+
 /// Records written before accounts were recorded carry none. They were made through the
 /// account the provider was used through when recording began: the one on its earliest record
 /// that names an account.
-fn legacy_account_owner(conn: &Connection, provider: &str) -> Result<Option<String>> {
+fn legacy_account_owner(conn: &Connection, providers_json: &str) -> Result<Option<String>> {
     let mut routes = conn.prepare_cached(
         "SELECT id,json_extract(signature,'$[8]') FROM usage_routes
-         WHERE json_extract(signature,'$[0]')=?1 AND COALESCE(json_extract(signature,'$[8]'),'')<>''",
+         WHERE json_extract(signature,'$[0]') IN (SELECT value FROM json_each(?1))
+           AND COALESCE(json_extract(signature,'$[8]'),'')<>''",
     )?;
-    let named: Vec<(i64, String)> = routes.query_map([provider], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?;
+    let named: Vec<(i64, String)> = routes.query_map([providers_json], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?;
     let mut earliest = conn.prepare_cached("SELECT MIN(ts) FROM usage_events WHERE route=?1")?;
     let mut best: Option<(i64, String)> = None;
     for (route, account) in named {
@@ -718,7 +742,7 @@ fn legacy_account_owner(conn: &Connection, provider: &str) -> Result<Option<Stri
 /// Anthropic's scoped weekly labels are model-family limits, not the whole subscription: the model prefix such a
 /// label selects, else "".
 fn model_family_scope(selection: &Selection) -> String {
-    if selection.provider == "anthropic-oauth" && selection.label.starts_with("7D ") {
+    if matches!(selection.provider.as_str(), "anthropic-oauth" | "acp-claude") && selection.label.starts_with("7D ") {
         let tail = easyhub_js::js_trim(&selection.label[3..]).to_lowercase();
         let separators = easyhub_js::JsRegex::new_static(r"[\s_]+", "g");
         format!("claude-{}", separators.replace_all_with(&tail, |_| "-".to_string()))
@@ -733,35 +757,43 @@ fn day_text(day: i64) -> String {
     format!("{}-{}-{}", &day[..4], &day[4..6], &day[6..])
 }
 
-/// The best (lowest) origin rank of each day in [first_day, last_day] and model of the provider, keyed `day\0model`.
-fn best_origin_ranks(conn: &Connection, provider: &str, first_day: &str, last_day: &str) -> Result<HashMap<String, Option<f64>>> {
+/// The best (lowest) origin rank of each day in [first_day, last_day] and model of the shared-meter providers,
+/// keyed `provider\0day\0model`.
+fn best_origin_ranks(conn: &Connection, providers_json: &str, first_day: &str, last_day: &str) -> Result<HashMap<String, Option<f64>>> {
     let mut best: HashMap<String, Option<f64>> = HashMap::new();
-    let mut ranks = conn.prepare_cached("SELECT day,model,MIN(rank) AS rank FROM daily WHERE provider=?1 AND day BETWEEN ?2 AND ?3 GROUP BY day,model")?;
-    let rows =
-        ranks.query_map(params![provider, first_day, last_day], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<f64>>(2)?)))?;
+    let mut ranks = conn.prepare_cached(
+        "SELECT provider,day,model,MIN(rank) AS rank FROM daily
+         WHERE provider IN (SELECT value FROM json_each(?1)) AND day BETWEEN ?2 AND ?3
+         GROUP BY provider,day,model",
+    )?;
+    let rows = ranks.query_map(params![providers_json, first_day, last_day], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<f64>>(3)?))
+    })?;
     for row in rows {
-        let (day, model, rank) = row?;
-        best.insert(format!("{day}\u{0}{model}"), rank);
+        let (provider, day, model, rank) = row?;
+        best.insert(format!("{provider}\u{0}{day}\u{0}{model}"), rank);
     }
     Ok(best)
 }
 
-/// The records of provider `?1`'s account (`?2`, or unlabeled when `?3` is empty) whose runs reach into [`?4`, `?5`],
-/// summed per end, run and model. A record still running at `?5` ends no later than the longest run of its routes past
-/// it, which bounds the read on the time index.
+/// The records of shared-meter providers `?1` (JSON array) for account (`?2`, or unlabeled when `?3` is empty)
+/// whose runs reach into [`?4`, `?5`], summed per end, run, provider and model. A record still running at `?5`
+/// ends no later than the longest run of its routes past it, which bounds the read on the time index.
 fn quota_events_sql() -> String {
     format!(
         "WITH routes AS (
-            SELECT id,json_extract(signature,'$[1]') AS model,json_extract(signature,'$[7]') AS rank,
+            SELECT id,json_extract(signature,'$[0]') AS provider,json_extract(signature,'$[1]') AS model,
+                json_extract(signature,'$[7]') AS rank,
                 {} AS speed_tier
             FROM usage_routes
-            WHERE json_extract(signature,'$[0]')=?1 AND COALESCE(json_extract(signature,'$[8]'),'') IN (?2,?3)
+            WHERE json_extract(signature,'$[0]') IN (SELECT value FROM json_each(?1))
+                AND COALESCE(json_extract(signature,'$[8]'),'') IN (?2,?3)
                 AND json_extract(signature,'$[4]')<>'{NO_USAGE_COST_SOURCE}'
         ),
         reach AS (
             SELECT ?5+COALESCE(MAX((SELECT MAX(d.duration_ms) FROM usage_events d WHERE d.route=routes.id)),0) AS ms FROM routes
         )
-        SELECT e.ts,e.day,r.model,r.rank,COUNT(*) AS turns,
+        SELECT e.ts,e.day,r.provider,r.model,r.rank,COUNT(*) AS turns,
             SUM(e.input) AS input,SUM(e.output) AS output,SUM(e.cache_read) AS cacheRead,
             SUM(e.cache_write) AS cacheWrite,SUM(e.cost_usd) AS costUsd,COUNT(e.cost_usd) AS priced,
             SUM(CASE WHEN e.duration_ms>0 AND e.output>0 THEN e.output ELSE 0 END) AS speedOutput,
@@ -769,18 +801,19 @@ fn quota_events_sql() -> String {
             r.speed_tier,COALESCE(e.duration_ms,0) AS spanMs
         FROM usage_events e JOIN routes r ON r.id=e.route
         WHERE e.ts>=?4 AND e.ts<=(SELECT ms FROM reach) AND e.ts-COALESCE(e.duration_ms,0)<=?5
-        GROUP BY e.ts,e.day,r.model,r.rank,r.speed_tier,COALESCE(e.duration_ms,0)
+        GROUP BY e.ts,e.day,r.provider,r.model,r.rank,r.speed_tier,COALESCE(e.duration_ms,0)
         ORDER BY e.ts",
         speed_tier_sql("signature")
     )
 }
 
-/// The provider account's token records whose runs reach into [from_ms, to_ms], summed per end, run and model,
-/// keeping the best-ranked origin per day and model like the usage rollups. Records without an
-/// account belong to the legacy owner only, or to every account while no record names one.
+/// The provider account's token records (including companion providers sharing the same quota meter)
+/// whose runs reach into [from_ms, to_ms], summed per end, run and model, keeping the best-ranked origin
+/// per provider, day and model like the usage rollups. Records without an account belong to the legacy
+/// owner only, or to every account while no record names one.
 fn read_quota_events(conn: &Connection, selection: &Selection, from_ms: f64, to_ms: f64) -> Result<Vec<Event>> {
-    let provider = selection.provider.as_str();
-    let owner = legacy_account_owner(conn, provider)?;
+    let providers_json = serde_json::to_string(&shared_meter_providers(&selection.provider))?;
+    let owner = legacy_account_owner(conn, &providers_json)?;
     let unlabeled = match &owner {
         Some(o) if *o != selection.account => selection.account.as_str(),
         _ => "",
@@ -790,6 +823,7 @@ fn read_quota_events(conn: &Connection, selection: &Selection, from_ms: f64, to_
     struct Raw {
         ts: i64,
         day: i64,
+        provider: String,
         model: String,
         rank: Option<f64>,
         turns: f64,
@@ -806,23 +840,24 @@ fn read_quota_events(conn: &Connection, selection: &Selection, from_ms: f64, to_
     }
     let mut stmt = conn.prepare_cached(&sql)?;
     let raws: Vec<Raw> = stmt
-        .query_map(params![provider, selection.account, unlabeled, from_ms, to_ms], |r| {
+        .query_map(params![providers_json, selection.account, unlabeled, from_ms, to_ms], |r| {
             Ok(Raw {
                 ts: r.get(0)?,
                 day: r.get(1)?,
-                model: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                rank: r.get(3)?,
-                turns: r.get::<_, i64>(4)? as f64,
-                input: r.get(5)?,
-                output: r.get(6)?,
-                cache_read: r.get(7)?,
-                cache_write: r.get(8)?,
-                cost_usd: r.get(9)?,
-                priced: r.get::<_, i64>(10)? as f64,
-                speed_output: r.get(11)?,
-                speed_ms: r.get(12)?,
-                tier: r.get(13)?,
-                span_ms: r.get::<_, f64>(14)?,
+                provider: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                model: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                rank: r.get(4)?,
+                turns: r.get::<_, i64>(5)? as f64,
+                input: r.get(6)?,
+                output: r.get(7)?,
+                cache_read: r.get(8)?,
+                cache_write: r.get(9)?,
+                cost_usd: r.get(10)?,
+                priced: r.get::<_, i64>(11)? as f64,
+                speed_output: r.get(12)?,
+                speed_ms: r.get(13)?,
+                tier: r.get(14)?,
+                span_ms: r.get::<_, f64>(15)?,
             })
         })?
         .collect::<std::result::Result<_, _>>()?;
@@ -830,18 +865,18 @@ fn read_quota_events(conn: &Connection, selection: &Selection, from_ms: f64, to_
     let (Some(first_day), Some(last_day)) = (raws.iter().map(|r| r.day).min(), raws.iter().map(|r| r.day).max()) else {
         return Ok(Vec::new());
     };
-    let best = best_origin_ranks(conn, provider, &day_text(first_day), &day_text(last_day))?;
-    let unmeasuring = is_unmeasuring_provider(provider);
+    let best = best_origin_ranks(conn, &providers_json, &day_text(first_day), &day_text(last_day))?;
     let mut events = Vec::with_capacity(raws.len());
     for row in raws {
         let model = row.model.to_lowercase();
         if !scope.is_empty() && model != scope && !model.starts_with(&format!("{scope}-")) {
             continue;
         }
-        let key = format!("{}\u{0}{}", day_text(row.day), row.model);
+        let key = format!("{}\u{0}{}\u{0}{}", row.provider, day_text(row.day), row.model);
         if best.get(&key) != Some(&row.rank) {
             continue;
         }
+        let unmeasuring = is_unmeasuring_provider(&row.provider);
         // `usage.x || 0`: the measurement normalization, then NaN and absent read as zero.
         let (input, cache_read, cache_write, cost_usd, known, unmeasured) = if unmeasuring {
             (0.0, 0.0, 0.0, 0.0, 0.0, row.turns)
@@ -1108,7 +1143,7 @@ fn allocate_quota(all: &mut [Instance], instances: &[usize], events: &[Event], f
         let intervals = window_intervals(&all[index], events, finer);
         let evidence: Vec<&Interval> = prior.iter().chain(&intervals).filter(|i| is_value_evidence(i)).collect();
         let estimate = quota_value(&evidence, covering_records(&evidence, events));
-        let value = estimate.clone().filter(|e| e.samples >= MIN_VALUE_SAMPLES);
+        let value = estimate.clone().filter(|e| e.samples >= MIN_VALUE_SAMPLES && e.points >= MIN_VALUE_POINTS);
         let instance = &mut all[index];
         instance.outside = 0.0;
         instance.outside_cost_usd = 0.0;
@@ -1196,9 +1231,29 @@ fn interval_share(interval: &Interval, from_ms: f64, to_ms: f64) -> f64 {
     max(0.0, min(interval.to_ms, to_ms) - max(interval.from_ms, from_ms)) / (interval.to_ms - interval.from_ms)
 }
 
-/// A period spanning different capacities averages by observed quota, not dollars. A missing
-/// calibration must not silently stand in as zero.
-fn period_quota_rate(instances: &[&Instance], from_ms: f64, to_ms: f64) -> Option<f64> {
+/// Computes 1% plan value from the full period's covered priced usage over its full quota
+/// movement when the period itself holds enough evidence (`MIN_VALUE_SAMPLES` records and
+/// `MIN_VALUE_POINTS` percentage points), rather than relying on a single small step. Falls
+/// back to the calibrated window average for shorter periods that have not yet accumulated
+/// enough points on their own.
+fn period_quota_rate(instances: &[&Instance], from_ms: f64, to_ms: f64, events: &[Event]) -> Option<f64> {
+    let mut period_cost = 0.0;
+    let mut period_points = 0.0;
+    let mut period_evidence: Vec<&Interval> = Vec::new();
+    for instance in instances {
+        for interval in &instance.intervals {
+            let share = interval_share(interval, from_ms, to_ms);
+            if !(share > 0.0) || !is_value_evidence(interval) {
+                continue;
+            }
+            period_cost += interval.cost_usd * share;
+            period_points += interval.points * share;
+            period_evidence.push(interval);
+        }
+    }
+    if period_points >= MIN_VALUE_POINTS && covering_records(&period_evidence, events) >= MIN_VALUE_SAMPLES {
+        return Some(round_to(period_cost / period_points, 6));
+    }
     let (mut value, mut points) = (0.0, 0.0);
     for instance in instances {
         for interval in &instance.intervals {
@@ -1286,7 +1341,7 @@ fn export_usage(usage: &Usage) -> Map<String, Value> {
     out.insert("unmeasuredTurns".into(), js_number(usage.unmeasured_turns));
     out.insert("costUsd".into(), rounded_cost(usage.cost_usd));
     out.insert("costUnpricedTurns".into(), js_number(max(0.0, usage.turns - usage.cost_known_turns)));
-    out.insert("cacheHitRate".into(), if unknown || prompt <= 0.0 { Value::Null } else { js_number(round_to(usage.cache_read / prompt, 4)) });
+    out.insert("cacheHitRate".into(), if unknown || prompt <= 0.0 { Value::Null } else { js_number(cache_hit_rate(usage.cache_read, prompt)) });
     out.insert(
         "outputTokensPerSecond".into(),
         if usage.speed_ms > 0.0 { js_number(round_to((usage.speed_output * 1000.0) / usage.speed_ms, 1)) } else { Value::Null },
@@ -1568,7 +1623,7 @@ fn focus_value(f: &Instance) -> Value {
     Value::Object(o)
 }
 
-fn slot_value(slot: &Slot, points: &[Point], last_point: f64, shown: &[&Instance]) -> Value {
+fn slot_value(slot: &Slot, points: &[Point], last_point: f64, shown: &[&Instance], events: &[Event]) -> Value {
     let mut o = Map::new();
     o.insert("fromMs".into(), js_number(slot.from_ms));
     o.insert("toMs".into(), js_number(slot.to_ms));
@@ -1580,7 +1635,7 @@ fn slot_value(slot: &Slot, points: &[Point], last_point: f64, shown: &[&Instance
     o.insert("unattributed".into(), js_number(round_to(slot.unattributed, 2)));
     o.insert("tokens".into(), js_number(slot.usage.tokens()));
     o.insert("turns".into(), js_number(slot.usage.turns));
-    let slot_rate = period_quota_rate(shown, slot.from_ms, slot.to_ms);
+    let slot_rate = period_quota_rate(shown, slot.from_ms, slot.to_ms, events);
     put_cost_fields(
         &mut o,
         slot.usage.cost_usd,
@@ -1649,7 +1704,7 @@ pub(crate) fn read_quota_history(conn: &Connection, query: &QuotaHistoryQuery, n
     let (mut slots, slot_ms) = quota_slots(domain_from, domain_to, now);
     let (totals, models) = fold_events_into_slots(&events, &pieces, &mut slots, domain_from, domain_to, slot_ms);
     let (outside_total, unattributed_total) = spread_outside_usage(&outside, &mut slots, domain_from, domain_to, slot_ms);
-    let cost_per_percent = period_quota_rate(&shown_refs, domain_from, domain_to);
+    let cost_per_percent = period_quota_rate(&shown_refs, domain_from, domain_to, &events);
     let outside_cost_usd = if cost_per_percent.is_none() || slots.iter().any(|s| s.outside_unpriced > 0.0) {
         None
     } else {
@@ -1712,7 +1767,7 @@ pub(crate) fn read_quota_history(conn: &Connection, query: &QuotaHistoryQuery, n
     out.insert("unattributed".into(), js_number(round_to(unattributed_total, 2)));
     out.insert("models".into(), Value::Array(exported_models));
     out.insert("slotMs".into(), js_number(slot_ms));
-    let slot_values: Vec<Value> = slots.iter().map(|slot| slot_value(slot, &points, last_point as f64, &shown_refs)).collect();
+    let slot_values: Vec<Value> = slots.iter().map(|slot| slot_value(slot, &points, last_point as f64, &shown_refs, &events)).collect();
     out.insert("slots".into(), Value::Array(slot_values));
     out.insert("modelSeries".into(), Value::Array(model_series(&slots, &shown_refs, &layers, now)));
     out.insert("peaks".into(), Value::Array(if view == "window" { Vec::new() } else { peak_values(&peaks) }));

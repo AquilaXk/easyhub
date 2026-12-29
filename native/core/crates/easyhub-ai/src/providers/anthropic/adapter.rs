@@ -2020,26 +2020,35 @@ impl AnthropicAdapter {
         body.get("thinking").cloned()
     }
 
-    /// The body to replay at standard speed after `rejected` refused the fast request `body`, when
-    /// the refusal switches fast mode down (`dropFastSpeedAfter`): the same body without `speed`
-    /// (the betas stay). `None` for a request that did not ask for fast speed or a refusal that
-    /// leaves fast mode alone.
-    fn after_fast_refusal(&self, body: &[u8], rejected: &ErrorResponse) -> Option<Vec<u8>> {
+    /// The wire request to replay at standard speed after `rejected` refused a fast request, when
+    /// the refusal switches fast mode down (`dropFastSpeedAfter`): the same request without `speed`
+    /// (and without the fast-mode beta header when the model itself refused fast mode). `None` for a
+    /// request that did not ask for fast speed or a refusal that leaves fast mode alone.
+    fn after_fast_refusal(&self, model: &str, wire: &WireRequest, rejected: &ErrorResponse) -> Option<WireRequest> {
         // An engine's refusal is its own to surface: no standard-speed replay, no cooldown recorded.
         if self.engine.is_some() {
             return None;
         }
-        let mut parsed: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(body).ok()?;
+        let mut parsed: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&wire.body).ok()?;
         if parsed.get("speed").and_then(serde_json::Value::as_str) != Some("fast") {
             return None;
         }
         let message = String::from_utf8_lossy(&rejected.body);
         let refusal = CapacityError { status: rejected.status.unwrap_or(0), message: &message, headers: &rejected.headers, retry_after_ms: None };
-        if !self.codec.config().fast_mode.note_capacity_error(&refusal, true, fast_mode::now_ms()).downgraded() {
+        let fast_mode = &self.codec.config().fast_mode;
+        if !fast_mode.note_model_error(model, &refusal, true, fast_mode::now_ms()).downgraded() {
             return None;
         }
         parsed.shift_remove("speed");
-        serde_json::to_vec(&parsed).ok()
+        let mut next = wire.clone();
+        next.body = serde_json::to_vec(&parsed).ok()?;
+        if fast_mode.is_model_refused(model)
+            && let Some((_, header)) = next.headers.iter_mut().find(|(name, _)| name.eq_ignore_ascii_case("anthropic-beta"))
+        {
+            let kept: Vec<&str> = header.split(',').map(str::trim).filter(|b| !b.is_empty() && !b.starts_with("fast-mode-")).collect();
+            *header = kept.join(",");
+        }
+        Some(next)
     }
 
     /// Whether `rejected` refused a version-floor feature of the request (`anthropicCapabilityReplay`): the feature is
@@ -2128,9 +2137,10 @@ impl AnthropicAdapter {
             err.message = format!("Anthropic non-streaming response is not JSON: {e}");
             exhausted(err)
         })?;
+        let relays_updates = super::betas::sent_display_updates(&super::codec::beta_names(&wire));
         // The turn's replay is owned as the streamed turn's is (the wire's owner, `createProviderReplay('anthropic', …)`,
         // anthropic-request-utils.mjs:552), so the next request of the same route reads it back.
-        Ok(Box::new(AnthropicStream::ready(super::nonstream::events(self.codec.owner(), &request.model, &message)).with_tail(tail)))
+        Ok(Box::new(AnthropicStream::ready(super::nonstream::events(self.codec.owner(), &request.model, &message, relays_updates)).with_tail(tail)))
     }
 
     /// Asks the session's cache owner to admit one write of `admit.request`, whose body has the cache layout
@@ -2317,37 +2327,43 @@ impl AnthropicAdapter {
                             .with_tail(tail.take())
                             .with_semantic_idle(self.stream_label(), semantic_cap),
                     );
-                    // OAuth replays only a rejected initial response (`_resendAfterRejection`); an engine has no capability
-                    // replay to read the opening for.
-                    if self.codec.flavor() != Flavor::ApiKey || self.engine.is_some() {
+                    // OAuth replays only a rejected initial response (`_resendAfterRejection`), except a threaded
+                    // continue which must inspect for a mid-stream compaction cut before returning. An engine has no
+                    // capability replay to read the opening for.
+                    let is_continued = plan.as_ref().is_some_and(|p| p.mode == Mode::Continue);
+                    if self.engine.is_some() || (self.codec.flavor() != Flavor::ApiKey && !is_continued) {
                         return Ok(stream);
                     }
                     let opened = BeforeOutput::read(stream).await;
-                    if let Some(err) = opened.failure()
-                        && self.floor_rejected(&request, &wire, err.status, &err.message, &mut floor_replays)
-                    {
-                        if err.partial_usage.is_some() {
-                            let mut failed = err.clone();
-                            if !crate::registry::accounted::handoff_abandoned_usage(&mut failed, &request.options.send_identity) {
-                                // No owner can record an internal replay here. Let the caller settle the billed attempt.
-                                return Ok(Box::new(opened));
+                    if let Some(err) = opened.failure() {
+                        let floor_hit =
+                            self.codec.flavor() == Flavor::ApiKey && self.floor_rejected(&request, &wire, err.status, &err.message, &mut floor_replays);
+                        let compaction_cut = is_continued
+                            && !directive.is_some_and(|d| d.replay)
+                            && super::threads::is_compaction_cut_error(err.code.as_deref().unwrap_or(""), &err.message);
+                        if floor_hit || compaction_cut {
+                            if err.partial_usage.is_some() {
+                                let mut failed = err.clone();
+                                if !crate::registry::accounted::handoff_abandoned_usage(&mut failed, &request.options.send_identity) {
+                                    // No owner can record an internal replay here. Let the caller settle the billed attempt.
+                                    return Ok(Box::new(opened));
+                                }
                             }
+                            directive = if compaction_cut { Some(Directive { force: super::threads::Force::Create, replay: true }) } else { None };
+                            plain = self.plain(&request).await?;
+                            continue 'plan;
                         }
-                        // A fresh send (`withAnthropicCapabilityFallback`): its thread is planned again, with no directive.
-                        directive = None;
-                        plain = self.plain(&request).await?;
-                        continue 'plan;
                     }
                     return Ok(Box::new(opened));
                 }
                 // A refused write reports no usage: its permit settles empty, and any replay below is admitted on its own.
                 drop(tail);
                 let rejected = scrub_refusal(response.read_all().await?, &secret);
-                // A fast-pool refusal (or "Fast mode is not enabled") says nothing about standard-speed
-                // capacity: the cooldown is recorded, `speed` is dropped and the request replayed once
+                // A fast-pool refusal (or "Fast mode is not enabled" / per-model refusal) says nothing about
+                // standard-speed capacity: the refusal is recorded, `speed` is dropped and the request replayed once
                 // at once, instead of waiting out a window only the fast pool owns.
-                if !speed_dropped && let Some(standard) = self.after_fast_refusal(&wire.body, &rejected) {
-                    wire.body = standard;
+                if !speed_dropped && let Some(standard) = self.after_fast_refusal(&request.model, &wire, &rejected) {
+                    wire = standard;
                     speed_dropped = true;
                     continue;
                 }

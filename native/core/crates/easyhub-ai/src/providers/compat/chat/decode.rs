@@ -39,6 +39,18 @@ struct ToolEntry {
     kind: String,
     name: String,
     arguments: String,
+    thought_signature: Option<String>,
+}
+
+/// Extracts a per-tool-call thought signature sent by Google's OpenAI-compatible Chat endpoint
+/// (`extra_content.google.thought_signature` / `thoughtSignature` or top-level `thought_signature`).
+fn extract_tool_thought_signature(call: &JsonValue) -> Option<&str> {
+    call.pointer("/extra_content/google/thought_signature")
+        .or_else(|| call.pointer("/extra_content/google/thoughtSignature"))
+        .or_else(|| call.get("thought_signature"))
+        .or_else(|| call.get("thoughtSignature"))
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
 }
 
 /// Reasons the gateway reports in-band as a failure, never as a completion.
@@ -346,6 +358,7 @@ impl ChatDecoder {
                         kind: "function".into(),
                         name: String::new(),
                         arguments: String::new(),
+                        thought_signature: None,
                     });
                     self.tools.len() - 1
                 }
@@ -370,6 +383,9 @@ impl ChatDecoder {
                 }
                 entry.started_id = entry.id.clone();
                 out.push(StreamEvent::ToolCallStart { id: entry.started_id.clone(), name: entry.name.clone() });
+            }
+            if let Some(sig) = extract_tool_thought_signature(call) {
+                entry.thought_signature = Some(sig.to_owned());
             }
             // Argument fragments are deltas: always appended, never snapshots.
             // Keep attributing deltas to the call's emitted start id even after a late real id arrives, so interleaved
@@ -594,9 +610,18 @@ impl ChatDecoder {
         let dialect = &self.profile.chat;
         let source = self.reasoning_source.unwrap_or(Source::ReasoningContent);
         let keeps_details = dialect.reasoning_shape == Some(ReasoningShape::Reasoning) && !self.details.is_empty();
-        if (saw_reasoning && reasoning::captures(dialect, source)) || keeps_details {
+        let mut tool_sigs = serde_json::Map::new();
+        for entry in &self.tools {
+            if !entry.id.is_empty()
+                && let Some(sig) = entry.thought_signature.as_deref().filter(|s| !s.is_empty())
+            {
+                tool_sigs.insert(entry.id.clone(), JsonValue::String(sig.to_owned()));
+            }
+        }
+        if (saw_reasoning && reasoning::captures(dialect, source)) || keeps_details || !tool_sigs.is_empty() {
             let details: &[JsonValue] = if keeps_details { &self.details } else { &[] };
-            out.push(StreamEvent::ReasoningReplay(reasoning::envelope(&self.owner, dialect, &self.reasoning, source, details)));
+            let sigs = (!tool_sigs.is_empty()).then_some(&tool_sigs);
+            out.push(StreamEvent::ReasoningReplay(reasoning::envelope_with_signatures(&self.owner, dialect, &self.reasoning, source, details, sigs)));
         }
         out.push(StreamEvent::Completed { pricing_model: None, request_ms: None, stop: Some(stop_reason(&finish)) });
         self.terminal = true;

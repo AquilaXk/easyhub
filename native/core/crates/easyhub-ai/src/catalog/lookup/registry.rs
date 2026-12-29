@@ -98,12 +98,20 @@ pub static PRICING_OVERRIDES: LazyLock<Value> = LazyLock::new(|| {
         r#"{
   "gemini-3-flash": {"litellm_provider": "gemini", "input_cost_per_token": 5e-7, "output_cost_per_token": 3e-6, "cache_read_input_token_cost": 5e-8, "mode": "chat", "supports_vision": true, "supports_function_calling": true, "supports_prompt_caching": true},
   "gemini-3.1-pro": {"litellm_provider": "gemini", "input_cost_per_token": 2e-6, "input_cost_per_token_above_200k_tokens": 4e-6, "output_cost_per_token": 1.2e-5, "output_cost_per_token_above_200k_tokens": 1.8e-5, "cache_read_input_token_cost": 2e-7, "cache_read_input_token_cost_above_200k_tokens": 4e-7, "mode": "chat", "supports_vision": true, "supports_function_calling": true, "supports_prompt_caching": true},
-  "gemini-4-neon": {"litellm_provider": "gemini", "max_input_tokens": 256000, "max_output_tokens": 65536, "mode": "chat", "supports_vision": true, "supports_function_calling": true, "supports_prompt_caching": true},
-  "gemini-4-argon": {"litellm_provider": "gemini", "max_input_tokens": 256000, "max_output_tokens": 65536, "mode": "chat", "supports_vision": true, "supports_function_calling": true, "supports_prompt_caching": true},
-  "gemini-4-hydrogen": {"litellm_provider": "gemini", "max_input_tokens": 256000, "max_output_tokens": 65536, "mode": "chat", "supports_vision": true, "supports_function_calling": true, "supports_prompt_caching": true},
+  "gemini-4-neon": {"litellm_provider": "gemini", "max_output_tokens": 65536, "mode": "chat", "supports_vision": true, "supports_function_calling": true, "supports_prompt_caching": true},
+  "gemini-4-argon": {"litellm_provider": "gemini", "max_output_tokens": 65536, "mode": "chat", "supports_vision": true, "supports_function_calling": true, "supports_prompt_caching": true},
+  "gemini-4-hydrogen": {"litellm_provider": "gemini", "max_output_tokens": 65536, "mode": "chat", "supports_vision": true, "supports_function_calling": true, "supports_prompt_caching": true},
   "deepseek-flash": {"litellm_provider": "deepseek", "input_cost_per_token": 3e-7, "output_cost_per_token": 1.2e-6, "cache_read_input_token_cost": 6e-9, "off_peak_multiplier": 0.5, "max_input_tokens": 1000000, "max_output_tokens": 384000, "mode": "chat", "supports_vision": true, "supports_function_calling": true, "supports_prompt_caching": true},
   "deepseek-v4-flash": {"litellm_provider": "deepseek", "input_cost_per_token": 3e-7, "output_cost_per_token": 1.2e-6, "cache_read_input_token_cost": 6e-9, "off_peak_multiplier": 0.5, "max_input_tokens": 1000000, "max_output_tokens": 384000, "mode": "chat", "supports_function_calling": true, "supports_prompt_caching": true},
-  "deepseek-v4-pro": {"litellm_provider": "deepseek", "input_cost_per_token": 1.32e-6, "output_cost_per_token": 3.96e-6, "cache_read_input_token_cost": 4.4e-8, "off_peak_multiplier": 0.5, "max_input_tokens": 1000000, "max_output_tokens": 384000, "mode": "chat", "supports_function_calling": true, "supports_prompt_caching": true}
+  "deepseek-v4-pro": {"litellm_provider": "deepseek", "input_cost_per_token": 1.32e-6, "output_cost_per_token": 3.96e-6, "cache_read_input_token_cost": 4.4e-8, "off_peak_multiplier": 0.5, "max_input_tokens": 1000000, "max_output_tokens": 384000, "mode": "chat", "supports_function_calling": true, "supports_prompt_caching": true},
+  "grok-4-fast": {"litellm_provider": "xai", "input_cost_per_token": 2e-7, "input_cost_per_token_above_128k_tokens": 4e-7, "output_cost_per_token": 5e-7, "output_cost_per_token_above_128k_tokens": 1e-6, "cache_read_input_token_cost": 5e-8, "cache_read_input_token_cost_above_128k_tokens": 5e-8, "mode": "chat", "supports_vision": true, "supports_function_calling": true, "supports_prompt_caching": true},
+  "grok-4-fast-reasoning": {"litellm_provider": "xai", "input_cost_per_token": 2e-7, "input_cost_per_token_above_128k_tokens": 4e-7, "output_cost_per_token": 5e-7, "output_cost_per_token_above_128k_tokens": 1e-6, "cache_read_input_token_cost": 5e-8, "cache_read_input_token_cost_above_128k_tokens": 5e-8, "mode": "chat", "supports_vision": true, "supports_function_calling": true, "supports_prompt_caching": true},
+  "grok-4-fast-non-reasoning": {"litellm_provider": "xai", "input_cost_per_token": 2e-7, "input_cost_per_token_above_128k_tokens": 4e-7, "output_cost_per_token": 5e-7, "output_cost_per_token_above_128k_tokens": 1e-6, "cache_read_input_token_cost": 5e-8, "cache_read_input_token_cost_above_128k_tokens": 5e-8, "mode": "chat", "supports_vision": true, "supports_function_calling": true, "supports_prompt_caching": true},
+  "grok-4.1-fast": {"litellm_provider": "xai", "input_cost_per_token": 2e-7, "input_cost_per_token_above_128k_tokens": 4e-7, "output_cost_per_token": 5e-7, "output_cost_per_token_above_128k_tokens": 1e-6, "cache_read_input_token_cost": 5e-8, "cache_read_input_token_cost_above_128k_tokens": 5e-8, "mode": "chat", "supports_vision": true, "supports_function_calling": true, "supports_prompt_caching": true},
+  "gpt-image-1": {"litellm_provider": "openai", "input_cost_per_token": 5e-6, "cache_read_input_token_cost": 1.25e-6, "output_cost_per_token": 1e-5, "output_cost_per_image_token": 4e-5, "output_cost_per_image": 0.04, "mode": "image_generation", "supports_vision": true},
+  "gpt-image-1.5": {"litellm_provider": "openai", "input_cost_per_token": 5e-6, "cache_read_input_token_cost": 1.25e-6, "output_cost_per_token": 1e-5, "output_cost_per_image_token": 3.2e-5, "output_cost_per_image": 0.034, "mode": "image_generation", "supports_vision": true},
+  "gpt-image-1-mini": {"litellm_provider": "openai", "input_cost_per_token": 2e-6, "cache_read_input_token_cost": 2e-7, "output_cost_per_token": 8e-6, "output_cost_per_image_token": 8e-6, "output_cost_per_image": 0.005, "mode": "image_generation", "supports_vision": true},
+  "chatgpt-image-latest": {"litellm_provider": "openai", "input_cost_per_token": 5e-6, "cache_read_input_token_cost": 1.25e-6, "output_cost_per_token": 1e-5, "output_cost_per_image_token": 4e-5, "output_cost_per_image": 0.04, "mode": "image_generation", "supports_vision": true}
 }"#,
     )
 });
@@ -130,7 +138,7 @@ pub struct Variant {
 
 /// `pricedVariant(provider, id)`.
 pub fn priced_variant(provider: &str, id: &str) -> Option<Variant> {
-    if provider == "grok-oauth" && id == "grok-4.7-build-fast" {
+    if matches!(provider, "grok-oauth" | "xai") && matches!(id, "grok-4.7-build-fast" | "grok-4.7-fast") {
         return Some(Variant { base: "grok-4.7".into(), rate_multiplier: 2.0, row_multiplier: None });
     }
     if provider != "vertex-ai" {
@@ -144,12 +152,12 @@ pub fn priced_variant(provider: &str, id: &str) -> Option<Variant> {
     Some(Variant { base: id[..id.len().min(version)].into(), rate_multiplier: 1.0, row_multiplier: None })
 }
 
-/// Actual usable context window cap for Antigravity ACP models and `gemini-4-*` models, reflecting the real
-/// server-side limits (256,000 for Gemini/Claude on Antigravity ACP and `gemini-4-*`; 128,000 for `gpt-oss-*`).
+/// Actual usable context window cap for legacy Antigravity ACP models.
+/// Gemini 4 models (`gemini-4-*`) always respect their API-reported full context window instead of a 256K/128K cap.
 pub fn guess_context_window(model: &str, provider: &str) -> Option<u64> {
     let m = easyhub_js::js_trim(model).to_ascii_lowercase();
     let p = easyhub_js::js_trim(provider).to_ascii_lowercase();
-    if m.is_empty() {
+    if m.is_empty() || m.starts_with("gemini-4-") {
         return None;
     }
     let is_acp_antigravity = matches!(p.as_str(), "acp-antigravity" | "acp-antigravity-cli");
@@ -161,15 +169,18 @@ pub fn guess_context_window(model: &str, provider: &str) -> Option<u64> {
             return Some(256_000);
         }
     }
-    if m.starts_with("gemini-4-") {
-        return Some(256_000);
-    }
     None
 }
 
 /// `VERIFIED_CORRECTIONS[provider][model]`.
 pub fn metadata_correction(provider: &str, model: &str) -> Option<Obj> {
     let key = easyhub_js::js_trim(provider).to_lowercase();
+    let lower_model = easyhub_js::js_trim(model).to_ascii_lowercase();
+    if key == "openai-oauth" && (lower_model == "gpt-6.3-astra" || lower_model.starts_with("gpt-6.3-astra-")) {
+        let mut out = Obj::new();
+        out.insert("supportsVision".into(), json!(true));
+        return Some(out);
+    }
     if key == "muse-code-oauth" && model == "muse-spark-1.3-contributor" {
         let levels = json!(["minimal", "low", "medium", "high", "xhigh", "max"]);
         let mut out = Obj::new();

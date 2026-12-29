@@ -44,9 +44,11 @@ use crate::quota::QuotaReading;
 use crate::quota::record_quota_samples;
 use crate::reader::open_reader;
 use crate::repair::Change;
+use crate::repair::HistoricalCorrectionReport;
 use crate::repair::RepairOptions;
 use crate::repair::RepairReport;
 use crate::repair::apply_repair_if_unchanged;
+use crate::repair::run_historical_correction;
 use crate::reply::ReplyRx;
 use crate::reply::ReplyTx;
 use crate::reply::reply;
@@ -89,6 +91,12 @@ enum Command {
         options: RepairOptions,
         now_ms: i64,
         reply: ReplyTx<Result<RepairReport>>,
+    },
+    /// One-time idempotent historical ledger correction.
+    HistoricalCorrection {
+        pricer: Arc<dyn crate::refresh::Pricer>,
+        now_ms: i64,
+        reply: ReplyTx<Result<HistoricalCorrectionReport>>,
     },
     Settle {
         reply: ReplyTx<()>,
@@ -389,6 +397,21 @@ fn run(mut conn: Connection, commands: mpsc::Receiver<Command>, context: Context
                 }
                 reply.send(applied);
             }
+            Command::HistoricalCorrection { pricer, now_ms, reply } => {
+                let applied = run_historical_correction(&mut conn, now_ms, &mut |req| pricer.price(req));
+                if let Ok(report) = &applied
+                    && (!report.already_applied && (report.repriced > 0 || report.reindexed_compaction > 0))
+                {
+                    if let Some(flight) = build.flight.as_mut() {
+                        flight.stale = true;
+                    }
+                    if context.changed.is_some() {
+                        days_stale = true;
+                        owner_unaware = true;
+                    }
+                }
+                reply.send(applied);
+            }
             Command::Settle { reply } => reply.send(()),
             Command::HistoryState { reply } => reply.send(read_state(&conn)),
             Command::History { write, reply, mark } => {
@@ -564,6 +587,16 @@ impl UsageWriter {
         now_ms: i64,
     ) -> impl Future<Output = Result<RepairReport>> + Send + 'static + use<> {
         let queued = self.enqueue(|reply| Command::Repair { report, changes, options, now_ms, reply });
+        async move { queued?.await? }
+    }
+
+    /// Runs the one-time idempotent historical ledger correction on the writer thread.
+    pub fn run_historical_correction(
+        &self,
+        pricer: Arc<dyn crate::refresh::Pricer>,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<HistoricalCorrectionReport>> + Send + 'static + use<> {
+        let queued = self.enqueue(|reply| Command::HistoricalCorrection { pricer, now_ms, reply });
         async move { queued?.await? }
     }
 }

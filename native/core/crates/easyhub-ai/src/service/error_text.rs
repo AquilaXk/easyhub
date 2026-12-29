@@ -124,6 +124,7 @@ pub fn provider_display_name(provider: &str) -> String {
         "vertex-ai" => "Vertex AI",
         "xai" | "xai-api" => "xAI API",
         "deepseek" | "deepseek-api" => "DeepSeek API",
+        "stepfun" | "stepfun-api" => "StepFun API",
         "opencode-go-oauth" | "opencode-go" => "OpenCode Go OAuth",
         "openrouter" => "OpenRouter",
         "easyhub-local" | "local-provider" => "Local Provider",

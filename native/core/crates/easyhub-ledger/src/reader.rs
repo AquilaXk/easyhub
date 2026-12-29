@@ -18,11 +18,15 @@ use crate::quota::QuotaHistoryOptions;
 use crate::quota::get_quota_history;
 use crate::refresh::Pending;
 use crate::refresh::unpriced_after;
+use crate::refresh::unpriced_after_cursor;
 use crate::refresh::unpriced_pending;
 use crate::repair::Candidate;
 use crate::repair::RepairOptions;
 use crate::repair::select_candidates;
+use crate::requests::IncrementalCursor;
+use crate::requests::IncrementalEvent;
 use crate::requests::RequestQuery;
+use crate::requests::read_events_after;
 use crate::requests::read_request_models;
 use crate::requests::read_request_rows;
 use crate::rollup::RollupQuery;
@@ -301,6 +305,21 @@ impl UsageReader {
     /// Unpriced records appended after `latest`.
     pub async fn unpriced_after(self: &Arc<Self>, now: i64, latest: i64) -> Result<i64> {
         self.run_named("unpriced_after", ReadLane::Maintenance, move |conn| unpriced_after(conn, now, latest)).await
+    }
+
+    /// Unpriced records appended after `(latest, latest_id)`, without scanning earlier history.
+    pub async fn unpriced_after_cursor(self: &Arc<Self>, now: i64, latest: i64, latest_id: Option<Vec<u8>>) -> Result<Pending> {
+        self.run_named("unpriced_after_cursor", ReadLane::Maintenance, move |conn| unpriced_after_cursor(conn, now, latest, latest_id.as_deref())).await
+    }
+
+    /// Reads only newly appended ledger records strictly after `cursor` via `usage_events_time`.
+    pub async fn read_incremental(
+        self: &Arc<Self>,
+        cursor: Option<IncrementalCursor>,
+        through_ts: i64,
+        limit: usize,
+    ) -> Result<(Vec<IncrementalEvent>, Option<IncrementalCursor>)> {
+        self.run_named("read_incremental", ReadLane::Interactive, move |conn| read_events_after(conn, cursor.as_ref(), through_ts, limit)).await
     }
 
     /// The rows a repair examines (`selectUsageRepairCandidates`).

@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use super::rates::Obj;
 
-const LITELLM_NUMBERS: [&str; 11] = [
+const LITELLM_NUMBERS: [&str; 14] = [
     "max_input_tokens",
     "max_tokens",
     "max_output_tokens",
@@ -14,10 +14,13 @@ const LITELLM_NUMBERS: [&str; 11] = [
     "output_cost_per_token",
     "cache_read_input_token_cost",
     "cache_creation_input_token_cost",
+    "input_cost_per_audio_token",
+    "output_cost_per_audio_token",
     "output_cost_per_image",
     "output_cost_per_image_token",
     "output_cost_per_video_token",
     "output_cost_per_second",
+    "cost_per_web_search",
 ];
 const LITELLM_FLAGS: [&str; 7] = [
     "supports_vision",
@@ -38,16 +41,25 @@ fn finite(value: &Value) -> bool {
 /// cache_creation_input_token_cost)(?:_above_\d+k_tokens)?(?:_priority|_ultrafast|_flex)?$`
 fn is_rate_column(field: &str) -> bool {
     const BASES: [&str; 4] = ["input_cost_per_token", "output_cost_per_token", "cache_read_input_token_cost", "cache_creation_input_token_cost"];
+    const SUFFIXES: [&str; 3] = ["_priority", "_ultrafast", "_flex"];
     BASES.iter().any(|base| {
-        let Some(mut rest) = field.strip_prefix(base) else { return false };
+        let Some(rest) = field.strip_prefix(base) else { return false };
+        if matches!(rest, "" | "_priority" | "_ultrafast" | "_flex") {
+            return true;
+        }
         if let Some(tier) = rest.strip_prefix("_above_") {
             let digits = tier.bytes().take_while(u8::is_ascii_digit).count();
-            match tier[digits..].strip_prefix("k_tokens") {
-                Some(tail) if digits > 0 => rest = tail,
-                _ => {}
+            if digits > 0
+                && let Some(tail) = tier[digits..].strip_prefix("k_tokens")
+            {
+                return matches!(tail, "" | "_priority" | "_ultrafast" | "_flex");
             }
         }
-        matches!(rest, "" | "_priority" | "_ultrafast" | "_flex")
+        SUFFIXES.iter().any(|suffix| {
+            let Some(tier) = rest.strip_prefix(suffix).and_then(|s| s.strip_prefix("_above_")) else { return false };
+            let digits = tier.bytes().take_while(u8::is_ascii_digit).count();
+            digits > 0 && &tier[digits..] == "k_tokens"
+        })
     })
 }
 
@@ -81,6 +93,9 @@ pub(crate) fn litellm_row(row: &Value) -> Option<Value> {
     if let Some(options) = row.get("reasoning_options").filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
         out.insert("reasoning_options".into(), options.clone());
     }
+    if let Some(search) = row.get("search_context_cost_per_query").filter(|v| v.is_object() || (v.is_number() && finite(v))) {
+        out.insert("search_context_cost_per_query".into(), search.clone());
+    }
     Some(Value::Object(out))
 }
 
@@ -107,7 +122,7 @@ fn pick_arrays(source: Option<&Value>, fields: &[&str]) -> Option<Obj> {
 pub(crate) fn models_dev_row(row: &Value) -> Option<Value> {
     row.as_object()?;
     let mut out = Obj::new();
-    if let Some(cost) = pick_present(row.get("cost"), &["input", "output", "cache_read", "cache_write", "tiers", "context_over_200k"]) {
+    if let Some(cost) = pick_present(row.get("cost"), &["input", "output", "cache_read", "cache_write", "input_audio", "tiers", "context_over_200k"]) {
         out.insert("cost".into(), Value::Object(cost));
     }
     if let Some(limit) = pick_present(row.get("limit"), &["context", "output"]) {

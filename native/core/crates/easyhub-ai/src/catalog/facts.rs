@@ -171,10 +171,17 @@ fn documented_ultrafast(id: &str) -> bool {
     ["gpt-6-astra", "gpt-6.1-sol"].iter().any(|base| id.strip_prefix(base).is_some_and(dated_or_end))
 }
 
-/// `KNOWN_FAST_MODE_MODELS`: `^claude-opus-(?:4-8|5)(?:$|[-@])`.
+/// `KNOWN_FAST_MODE_MODELS`: `^claude-opus-(?:4-8|5)(?:$|[-@])`, excluding Opus 5.6 which does not support fast mode.
 fn known_anthropic_fast(id: &str) -> bool {
+    if is_opus_5_6(id) {
+        return false;
+    }
     id.strip_prefix("claude-opus-")
         .is_some_and(|tail| ["4-8", "5"].iter().any(|v| tail.strip_prefix(v).is_some_and(|r| r.is_empty() || r.starts_with(['-', '@']))))
+}
+
+fn is_opus_5_6(id: &str) -> bool {
+    id.strip_prefix("claude-opus-5-6").is_some_and(|r| r.is_empty() || r.starts_with(['-', '@']))
 }
 
 /// `SNAPSHOT_SUFFIX` removed: `-\d{4}-\d{2}-\d{2}$`.
@@ -369,7 +376,7 @@ impl CatalogService {
             return cursor_fast(model, effort, params);
         }
         if p == "openai-oauth" {
-            return supports_service_tier(model, "priority");
+            return supports_service_tier(model, "priority") || supports_service_tier(model, "ultrafast");
         }
         if let Some(own) = model.get("supportsFastMode").and_then(Value::as_bool) {
             return own;
@@ -388,7 +395,10 @@ impl CatalogService {
     /// the id pattern is the offline floor for a model it says nothing about.
     pub fn supports_anthropic_fast_mode(&self, model: &str) -> bool {
         let id = model.to_lowercase().replace('.', "-");
-        !id.is_empty() && self.declared_fast("anthropic", &id).unwrap_or_else(|| known_anthropic_fast(&id))
+        if id.is_empty() || is_opus_5_6(&id) {
+            return false;
+        }
+        self.declared_fast("anthropic", &id).unwrap_or_else(|| known_anthropic_fast(&id))
     }
 
     /// `ultrafastCapableFor(provider, model)`.

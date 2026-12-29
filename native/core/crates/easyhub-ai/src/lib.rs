@@ -28,6 +28,8 @@ pub mod netproxy;
 pub mod oauth;
 pub mod pid;
 pub mod providers;
+#[cfg(test)]
+mod providers_track_tests;
 pub mod random;
 pub mod registry;
 pub mod retry;

@@ -6,6 +6,8 @@
 // The ledger's SQL runs on the connection `SqliteStore` lends it, named through `db` as
 // `easyhub-store::sqlite`'s own connection type.
 
+#[cfg(test)]
+mod accuracy_tests;
 pub mod append;
 pub mod bucket;
 pub mod db;

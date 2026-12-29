@@ -70,8 +70,16 @@ fn replay_field(shape: Option<ReasoningShape>, source: Source) -> Option<&'stati
     }
 }
 
-/// The envelope a finished reply leaves for the next request.
-pub fn envelope(owner: &ProviderId, dialect: &ChatDialect, text: &str, source: Source, details: &[JsonValue]) -> ProviderReplay {
+/// The envelope a finished reply leaves for the next request, optionally preserving per-tool-call
+/// thought signatures (`toolCallThoughtSignatures`) for Google's OpenAI-compatible Chat API.
+pub fn envelope_with_signatures(
+    owner: &ProviderId,
+    dialect: &ChatDialect,
+    text: &str,
+    source: Source,
+    details: &[JsonValue],
+    tool_call_signatures: Option<&serde_json::Map<String, JsonValue>>,
+) -> ProviderReplay {
     let mut items = json!({ "reasoningContent": text });
     if let Some(field) = replay_field(dialect.reasoning_shape, source) {
         items["reasoningField"] = field.into();
@@ -79,7 +87,15 @@ pub fn envelope(owner: &ProviderId, dialect: &ChatDialect, text: &str, source: S
     if !details.is_empty() {
         items["reasoningDetails"] = JsonValue::Array(details.to_vec());
     }
+    if let Some(sigs) = tool_call_signatures.filter(|m| !m.is_empty()) {
+        items["toolCallThoughtSignatures"] = JsonValue::Object(sigs.clone());
+    }
     ProviderReplay { owner: owner.clone(), items }
+}
+
+/// Per-tool-call thought signatures stored on a replay envelope, if any.
+pub fn tool_call_signatures(replay: &ProviderReplay) -> Option<&serde_json::Map<String, JsonValue>> {
+    replay.items.get("toolCallThoughtSignatures").and_then(JsonValue::as_object).filter(|m| !m.is_empty())
 }
 
 /// What an assistant message's own envelope says.

@@ -646,7 +646,7 @@ impl AccountRotation {
         let none = HashSet::new();
         let (rows, credits, _, all) = self.roster_exhaustion(&pool, model, &none, None);
         if all && policy::choose_account(&pool, &none, now, model, None).is_none() {
-            for row in &rows {
+            for row in rows.iter().filter(|r| !policy::account_auth_blocked(r, now, model)) {
                 self.store.quota_credential(provider, &row.id).await?;
             }
             return Some(false);
@@ -678,15 +678,18 @@ impl AccountRotation {
         let rows: Vec<Account> = pool.accounts.iter().filter(|r| scope.is_none_or(|s| s.contains(&r.id))).cloned().collect();
         let credits = pool.uses_credits();
         let now = self.now();
-        let all = !rows.is_empty()
-            && rows.iter().all(|row| {
-                if evidenced.contains(&row.id) {
-                    policy::account_exhausted(row, now, model, credits)
-                } else {
-                    let quota_only = row.with_blocks(|b| b.blocked_quota == Some(true));
-                    policy::account_exhausted(&quota_only, now, model, credits)
-                }
-            });
+        let quota_spent = |row: &Account| {
+            if evidenced.contains(&row.id) {
+                policy::account_exhausted(row, now, model, credits)
+            } else {
+                let quota_only = row.with_blocks(|b| b.blocked_quota == Some(true));
+                policy::account_exhausted(&quota_only, now, model, credits)
+            }
+        };
+        // A roster pairing quota-exhausted account(s) with auth-blocked sibling(s) has no
+        // usable quota left on any account and counts as exhausted so fallback advances cleanly.
+        let any_quota = rows.iter().any(quota_spent);
+        let all = !rows.is_empty() && any_quota && rows.iter().all(|row| quota_spent(row) || policy::account_auth_blocked(row, now, model));
         (rows, credits, now, all)
     }
 
@@ -700,9 +703,16 @@ impl AccountRotation {
         ids: Option<&[String]>,
     ) -> PoolError {
         let (rows, credits, now, all) = self.roster_exhaustion(pool, model, evidenced, ids);
+        let all_wide_auth = !rows.is_empty() && rows.iter().all(|r| policy::account_wide_auth_blocked(r, now));
         if all {
+            let mut cause = error.unwrap_or(Cause::AccountsExhausted { use_credits: credits });
+            if let Cause::Provider(err) = &mut cause
+                && pool.policy() != Policy::Manual
+            {
+                err.reauth_required = all_wide_auth;
+            }
             return PoolError {
-                cause: error.unwrap_or(Cause::AccountsExhausted { use_credits: credits }),
+                cause,
                 quota_exhausted: Some(QuotaExhausted {
                     provider: provider.to_owned(),
                     model: model.to_owned(),
@@ -710,7 +720,6 @@ impl AccountRotation {
                 }),
             };
         }
-        let all_wide_auth = !rows.is_empty() && rows.iter().all(|r| policy::account_wide_auth_blocked(r, now));
         if let Some(mut cause) = error {
             if let Cause::Provider(err) = &mut cause
                 && pool.policy() != Policy::Manual

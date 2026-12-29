@@ -214,6 +214,41 @@ pub const PUBLIC_MEDIA_HTTPS_MESSAGE: &str =
     "Media URLs must use HTTPS for public addresses. Use HTTPS, or a loopback or local network address for a local server.";
 const PUBLIC_MEDIA_HTTPS_REASON: &str = "must use HTTPS for public addresses";
 
+/// Resolves a custom provider id (`custom-<uuid>`) or user-assigned display `name`
+/// against the configured `providers` map (exact id -> exact display name -> case-insensitive display name).
+pub fn resolve_custom_provider_by_name(providers: &Obj, name_or_id: &str) -> Option<String> {
+    let query = js_trim(name_or_id);
+    if query.is_empty() {
+        return None;
+    }
+    let is_enabled_custom = |id: &str, entry: &Value| {
+        id.starts_with("custom-") && entry.get("type").and_then(Value::as_str) == Some("custom") && entry.get("enabled") != Some(&Value::Bool(false))
+    };
+    if let Some(entry) = providers.get(query)
+        && is_enabled_custom(query, entry)
+    {
+        return Some(query.to_owned());
+    }
+    let mut exact = None;
+    let mut ci = None;
+    for (id, entry) in providers {
+        if !is_enabled_custom(id, entry) {
+            continue;
+        }
+        let Some(display) = entry.get("name").and_then(Value::as_str).map(js_trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if display == query {
+            exact = Some(id.clone());
+            break;
+        }
+        if ci.is_none() && display.eq_ignore_ascii_case(query) {
+            ci = Some(id.clone());
+        }
+    }
+    exact.or(ci)
+}
+
 /// Whether a normalized-config refusal came from the public plain-HTTP media rule.
 pub fn is_public_media_https_error(error: &str) -> bool {
     error.contains(PUBLIC_MEDIA_HTTPS_REASON)

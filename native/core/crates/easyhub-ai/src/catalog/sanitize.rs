@@ -131,8 +131,14 @@ static PREVIEW: LazyLock<Regex> = LazyLock::new(|| rx(&format!(r"(^|[-_.:/{WS}])
 static GEMINI_TIER: LazyLock<Regex> = LazyLock::new(|| rx(r"(?:^|/)gemini-[0-9]+(?:\.[0-9]+)*-([a-z][a-z0-9-]*)$"));
 /// What follows the tier's name in such an id: a preview marker with its own suffix, or trailing numbers.
 static GEMINI_TIER_SUFFIX: LazyLock<Regex> = LazyLock::new(|| rx(r"-(?:preview|exp|experimental)(?:-.*)?$|(?:-[0-9]+)+$"));
+/// Named GPT-6+ tiers (`gpt-6-luna`, `gpt-6.1-terra`, `gpt-6-sol`, `gpt-6-astra`) are distinct general model lines;
+/// a newer release in one tier must not hide another tier.
+static GPT_TIER: LazyLock<Regex> = LazyLock::new(|| rx(r"(?:^|/)gpt-[0-9]+(?:\.[0-9]+)*-(astra|sol|luna|terra)(?:-|$)"));
+/// Domain-specialized qualifiers (such as Healthcare) form their own staleness line even when only one specialized
+/// model exists, so they never supersede general-purpose models.
+const SPECIALIZED_QUALIFIERS: [&str; 10] = ["healthcare", "health", "medical", "clinical", "legal", "finance", "gov", "government", "cyber", "deep-research"];
 
-const HOSTED: [&str; 16] = [
+const HOSTED: [&str; 17] = [
     "openai",
     "openai-oauth",
     "openai-ws",
@@ -144,6 +150,7 @@ const HOSTED: [&str; 16] = [
     "xai",
     "grok-oauth",
     "deepseek",
+    "stepfun",
     "groq",
     "mistral",
     "opencode-go",
@@ -211,17 +218,31 @@ fn release_epoch(row: &Value) -> Option<i64> {
     Some(date_utc(num(1)?, num(2)? - 1, num(3).unwrap_or(1)))
 }
 
+fn specialized_domain_suffix(id: &str) -> Option<&'static str> {
+    SPECIALIZED_QUALIFIERS.iter().copied().find(|q| {
+        let needle = format!("-{q}");
+        id.ends_with(&needle) || id.contains(&format!("-{q}-"))
+    })
+}
+
 /// `_stalenessFamily`.
 fn staleness_family(row: &Value, id: &str) -> Option<String> {
     let model_id = lower(js_trim(id));
-    if let Some(c) = CLAUDE_FAMILY.captures(&model_id) {
-        return Some(format!("claude-{}", &c[1]));
-    }
-    if let Some(c) = GEMINI_TIER.captures(&model_id) {
-        return Some(format!("gemini-{}", GEMINI_TIER_SUFFIX.replace(&c[1], "")));
-    }
-    let family = row.get("family").and_then(Value::as_str).map(|f| lower(js_trim(f)))?;
-    (!family.is_empty()).then_some(family)
+    let specialized = specialized_domain_suffix(&model_id);
+    let base = if let Some(c) = CLAUDE_FAMILY.captures(&model_id) {
+        Some(format!("claude-{}", &c[1]))
+    } else if let Some(c) = GEMINI_TIER.captures(&model_id) {
+        Some(format!("gemini-{}", GEMINI_TIER_SUFFIX.replace(&c[1], "")))
+    } else if let Some(c) = GPT_TIER.captures(&model_id) {
+        Some(format!("gpt-{}", &c[1]))
+    } else {
+        let family = row.get("family").and_then(Value::as_str).map(|f| lower(js_trim(f)))?;
+        (!family.is_empty()).then_some(family)
+    }?;
+    Some(match specialized {
+        Some(domain) if !base.ends_with(&format!("-{domain}")) => format!("{base}-{domain}"),
+        _ => base,
+    })
 }
 
 /// A catalog model for the family pass: its key, its lowercased id and its [`staleness_family`].

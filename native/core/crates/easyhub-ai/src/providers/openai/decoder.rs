@@ -161,6 +161,10 @@ pub struct ResponsesDecoder {
     flight: ToolFlight,
     /// The ids of the reasoning items collected with encrypted content (`replayItems.hasReasoning`).
     reasoning_ids: HashSet<String>,
+    /// Reasoning items whose text/summary already streamed via delta events.
+    reasoning_delta_items: HashSet<String>,
+    /// Any reasoning delta arrived without an item id.
+    reasoning_delta_seen: bool,
     /// The stream is a compatible route's, folded by Node's compatible events collector.
     compat: bool,
     /// `state.model`: the model the response named (`response.created`, a terminal frame).
@@ -491,6 +495,8 @@ impl ResponsesDecoder {
             output_started: false,
             flight: ToolFlight::default(),
             reasoning_ids: HashSet::new(),
+            reasoning_delta_items: HashSet::new(),
+            reasoning_delta_seen: false,
             compat: false,
             model: None,
             served_emitted: None,
@@ -774,6 +780,11 @@ impl ResponsesDecoder {
                 let delta = str_of(event, "delta");
                 if !delta.is_empty() {
                     self.semantic_seen = true;
+                    let item_id = str_of(event, "item_id");
+                    if !item_id.is_empty() {
+                        self.reasoning_delta_items.insert(item_id.to_owned());
+                    }
+                    self.reasoning_delta_seen = true;
                     out.push(StreamEvent::ReasoningDelta(delta.to_owned()));
                 }
             }
@@ -1124,6 +1135,7 @@ impl ResponsesDecoder {
         self.outcome.output_items.push(item.clone());
         match str_of(item, "type") {
             "message" => self.absorb_refusals(item, &item_id),
+            "reasoning" => self.emit_finished_reasoning(item, &item_id, out),
             kind @ ("function_call" | "custom_tool_call" | "tool_search_call") => {
                 let flavor = match kind {
                     "function_call" => ToolFlavor::Function,
@@ -1133,6 +1145,28 @@ impl ResponsesDecoder {
                 self.tool_done(flavor, item, &item_id, out);
             }
             _ => {}
+        }
+    }
+
+    /// Emits reasoning text from a finished `reasoning` item when the stream delivered no delta events for it.
+    fn emit_finished_reasoning(&mut self, item: &Value, item_id: &str, out: &mut Vec<StreamEvent>) {
+        let already_streamed = if !item_id.is_empty() { self.reasoning_delta_items.contains(item_id) } else { self.reasoning_delta_seen };
+        if already_streamed {
+            return;
+        }
+        let collect = |parts: Option<&Vec<Value>>| -> String {
+            parts.into_iter().flatten().filter_map(|p| p.get("text").and_then(Value::as_str)).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n")
+        };
+        let text = {
+            let summary = collect(item.get("summary").and_then(Value::as_array));
+            if !summary.is_empty() { summary } else { collect(item.get("content").and_then(Value::as_array)) }
+        };
+        if !text.is_empty() {
+            if !item_id.is_empty() {
+                self.reasoning_delta_items.insert(item_id.to_owned());
+            }
+            self.reasoning_delta_seen = true;
+            out.push(StreamEvent::ReasoningDelta(text));
         }
     }
 

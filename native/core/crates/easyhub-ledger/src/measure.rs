@@ -91,13 +91,31 @@ pub fn json_or_zero(value: Option<&Value>) -> f64 {
 
 pub use easyhub_js::json_number as js_number;
 
-const BACKGROUND_SOURCES: [&str; 5] = ["memory-cycle", "schedule", "webhook", "native-web-search", "cache-warm"];
+const BACKGROUND_SOURCES: [&str; 6] = ["memory-cycle", "schedule", "webhook", "native-web-search", "cache-warm", "compaction"];
 
-/// A turn belongs to the user's conversation unless it came from a background runner. An
-/// unknown source counts as conversation on purpose.
+/// A turn belongs to the user's conversation unless it came from a background runner or
+/// compaction summary. An unknown source counts as conversation on purpose.
 pub fn is_conversation_source(source_type: Option<&str>) -> bool {
     let id = source_type.map_or_else(String::new, |s| easyhub_js::js_trim(s).to_lowercase());
     !BACKGROUND_SOURCES.contains(&id.as_str())
+}
+
+/// Whether `source_type` identifies a compaction summary turn.
+pub fn is_compaction_source(source_type: Option<&str>) -> bool {
+    source_type.is_some_and(|s| easyhub_js::js_trim(s).eq_ignore_ascii_case("compaction"))
+}
+
+/// Prompt cache-hit ratio rounded to 4 decimal places. Reports `1.0` (100%) ONLY when the
+/// entire prompt hit cache (`cache_read >= prompt` with `prompt > 0`); any uncached input or
+/// cache write caps the rounded ratio below `1.0` (`0.9999`) so near-100% prompts never round up.
+pub fn cache_hit_rate(cache_read: f64, prompt: f64) -> f64 {
+    if prompt <= 0.0 || cache_read <= 0.0 {
+        return 0.0;
+    }
+    if cache_read >= prompt {
+        return 1.0;
+    }
+    round_to(cache_read / prompt, 4).min(0.9999)
 }
 
 /// Cursor's native agent protocol reports output deltas and context occupancy, not
@@ -106,16 +124,18 @@ pub fn is_unmeasuring_provider(provider: &str) -> bool {
     provider == "cursor-oauth" || provider == "cursor-api"
 }
 
-/// Classify from the tier sent on the request, not picker settings or the response alone.
-/// As in 1.4.5 accounting, a reported `default` downgrades API calls, not subscription calls.
+/// Classify from the served or sent speed tier on the route signature.
+/// A reported `default`/`standard` downgrades API calls, not subscription calls.
 pub(crate) fn speed_tier_sql(signature: &str) -> String {
     format!(
         "CASE
             WHEN json_extract({signature},'$[2]')='api'
-                AND json_extract(json_extract({signature},'$[5]'),'$.serviceTier')='default'
+                AND json_extract(json_extract({signature},'$[5]'),'$.serviceTier') IN ('default','standard')
                 THEN 'standard'
-            ELSE CASE COALESCE(json_extract(json_extract({signature},'$[5]'),'$.sentSpeedTier'),
-                    json_extract(json_extract({signature},'$[5]'),'$.requestServiceTier'))
+            ELSE CASE COALESCE(
+                    json_extract(json_extract({signature},'$[5]'),'$.sentSpeedTier'),
+                    json_extract(json_extract({signature},'$[5]'),'$.requestServiceTier')
+                )
                 WHEN 'ultrafast' THEN 'ultrafast'
                 WHEN 'priority' THEN 'fast'
                 WHEN 'fast' THEN 'fast'

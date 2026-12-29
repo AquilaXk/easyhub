@@ -49,11 +49,26 @@ enum ThinkingMode {
     Disabled,
 }
 
+fn deepseek_requested_effort(request: &ModelRequest) -> Option<&str> {
+    parameter(request, "deepseekReasoningEffort").and_then(JsonValue::as_str).or(effort(request))
+}
+
+fn deepseek_mapped_effort(requested: Option<&str>) -> Option<&'static str> {
+    // `ultra` is DeepSeek's alias for max; `minimal` for low;
+    // `medium`/`xhigh` for high. `low` is never promoted.
+    match requested.map(lower).as_deref() {
+        Some("max" | "ultra") => Some("max"),
+        Some("low" | "minimal") => Some("low"),
+        Some("medium" | "high" | "xhigh") => Some("high"),
+        _ => None,
+    }
+}
+
 /// DeepSeek's thinking switch as the request carries it, or `None` when
 /// nothing sets it.
 fn deepseek_thinking(request: &ModelRequest) -> Option<ThinkingMode> {
     let thinking = requested_thinking(request);
-    let effort = effort(request);
+    let effort = deepseek_requested_effort(request);
     if thinking.is_none() && effort.is_none() {
         return None;
     }
@@ -65,6 +80,23 @@ fn deepseek_thinking(request: &ModelRequest) -> Option<ThinkingMode> {
     };
     let disabled = thinking == Some(&JsonValue::Bool(false)) || matches!(mode.as_deref(), Some("disabled" | "none"));
     Some(if disabled { ThinkingMode::Disabled } else { ThinkingMode::Enabled })
+}
+
+/// DeepSeek's 4 reasoning effort levels (`none`, `low`, `high`, `max`) mapped
+/// onto the Anthropic Messages wire (`thinking` + `output_config.effort`).
+pub fn deepseek_messages_reasoning(request: &ModelRequest) -> JsonObject {
+    let mut fields = JsonObject::new();
+    let Some(mode) = deepseek_thinking(request) else {
+        return fields;
+    };
+    let kind = if mode == ThinkingMode::Enabled { "enabled" } else { "disabled" };
+    fields.insert("thinking".into(), json!({ "type": kind }));
+    if mode == ThinkingMode::Enabled
+        && let Some(level) = deepseek_mapped_effort(deepseek_requested_effort(request))
+    {
+        fields.insert("output_config".into(), json!({ "effort": level }));
+    }
+    fields
 }
 
 use easyhub_js::json_number as number_value;
@@ -94,18 +126,10 @@ fn apply_effort(dialect: &ChatDialect, request: &ModelRequest, info: Option<&Com
             };
             let kind = if mode == ThinkingMode::Enabled { "enabled" } else { "disabled" };
             body.insert("thinking".into(), json!({ "type": kind }));
-            if mode == ThinkingMode::Enabled {
-                // `ultra` is DeepSeek's alias for max; `minimal` for low;
-                // `medium`/`xhigh` for high. `low` is never promoted.
-                let mapped = match requested.map(lower).as_deref() {
-                    Some("max" | "ultra") => Some("max"),
-                    Some("low" | "minimal") => Some("low"),
-                    Some("medium" | "high" | "xhigh") => Some("high"),
-                    _ => None,
-                };
-                if let Some(level) = mapped {
-                    body.insert("reasoning_effort".into(), level.into());
-                }
+            if mode == ThinkingMode::Enabled
+                && let Some(level) = deepseek_mapped_effort(deepseek_requested_effort(request))
+            {
+                body.insert("reasoning_effort".into(), level.into());
             }
         }
         EffortDialect::OpenRouter => {

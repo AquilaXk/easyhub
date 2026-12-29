@@ -236,15 +236,23 @@ fn lower_messages(dialect: &ChatDialect, owner: &ProviderId, messages: &[Message
                     other => other,
                 },
             );
+            let tool_sigs = message.replay_for(owner).filter_map(reasoning::tool_call_signatures).last();
             let calls: Vec<JsonValue> = message
                 .tool_calls
                 .iter()
                 .map(|call| {
-                    json!({
-                        "id": wire_id(&call.id),
+                    let wid = wire_id(&call.id);
+                    let mut entry = json!({
+                        "id": wid,
                         "type": "function",
                         "function": {"name": call.name, "arguments": call.arguments.to_string()},
-                    })
+                    });
+                    if let Some(sig) =
+                        tool_sigs.and_then(|map| map.get(&call.id).or_else(|| map.get(&wid))).and_then(JsonValue::as_str).filter(|s| !s.is_empty())
+                    {
+                        entry["extra_content"] = json!({ "google": { "thought_signature": sig } });
+                    }
+                    entry
                 })
                 .collect();
             msg.insert("tool_calls".into(), JsonValue::Array(calls));

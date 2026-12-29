@@ -448,7 +448,9 @@ async fn mixed_roster_reauth_required_is_false_regardless_of_attempt_order() {
         "usage-exhausted A -> B 401 must not surface reauth_required = true: {:?}",
         err3.cause
     );
-    assert!(err3.quota_exhausted.is_none());
+    // Pairing a quota-exhausted account (A) with an auth-blocked sibling (B) marks the roster
+    // quota-exhausted so route fallback advances cleanly without falsely requiring reauth.
+    assert_eq!(err3.quota_exhausted.expect("quota exhaustion proof from A").reset_at, Some(now3 + 3_600_000));
 }
 
 #[tokio::test]

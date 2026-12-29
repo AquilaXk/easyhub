@@ -20,7 +20,7 @@ use crate::service::admin_route::truthy;
 
 /// Every effort name a session may carry, weakest first (`ALL_EFFORT_LEVELS`,
 /// and the rejection store's `EFFORT_ORDER`).
-pub const ALL_EFFORT_LEVELS: [&str; 8] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+pub const ALL_EFFORT_LEVELS: [&str; 9] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
 
 /// Per-provider request fields that can carry the effort next to `effort`.
 const EFFORT_OPT_KEYS: [&str; 3] = ["xaiReasoningEffort", "openRouterReasoningEffort", "deepseekReasoningEffort"];
@@ -29,6 +29,7 @@ const EFFORT_OPT_KEYS: [&str; 3] = ["xaiReasoningEffort", "openRouterReasoningEf
 fn provider_options(provider: &str) -> Option<&'static [&'static str]> {
     Some(match provider {
         "openai" => &["none", "low", "medium", "high", "xhigh"],
+        "deepseek" => &["none", "low", "high", "max"],
         // xAI Grok 4.6+: reasoning cannot be disabled.
         "xai" => &["low", "medium", "high", "xhigh"],
         "mimo-oauth" => &["minimal", "low", "medium", "high"],
@@ -54,6 +55,7 @@ fn family_options(family: &str) -> Option<&'static [&'static str]> {
 /// The levels to try, in order, when the requested one is not offered.
 fn fallbacks(effort: &str) -> &'static [&'static str] {
     match effort {
+        "persistent" => &["persistent", "ultra", "max", "xhigh", "high", "medium", "low", "minimal"],
         "ultra" => &["ultra", "max", "xhigh", "high", "medium", "low", "minimal"],
         "max" => &["max", "xhigh", "high", "medium", "low", "minimal"],
         "xhigh" => &["xhigh", "high", "medium", "low", "minimal"],
@@ -76,6 +78,7 @@ fn label(level: &str) -> Option<&'static str> {
         "xhigh" => "Extra High",
         "max" => "Max",
         "ultra" => "Ultra",
+        "persistent" => "Persistent (∞)",
         _ => return None,
     })
 }
@@ -290,7 +293,11 @@ pub fn parse_rejections(bytes: Option<&[u8]>) -> std::collections::HashMap<Strin
 
 /// `normalizeEffortInput`: `None` for empty / `auto`; a level, or the error text.
 pub fn normalize_effort_input(value: Option<&Value>) -> Result<Option<String>, String> {
-    let v = clean(value).to_lowercase();
+    let raw = clean(value);
+    if raw == "∞" || raw.eq_ignore_ascii_case("/persistent") {
+        return Ok(Some("persistent".to_owned()));
+    }
+    let v = raw.to_lowercase();
     if v.is_empty() || v == "auto" {
         return Ok(None);
     }
@@ -417,6 +424,17 @@ fn catalog_values(values: Vec<String>) -> Vec<String> {
     out
 }
 
+fn gpt_6_3_persistent_eligible(provider: &str, model: &Value) -> bool {
+    let id = lower_clean(model.get("id").unwrap_or(&Value::Null));
+    if provider == "openai" {
+        return id == "gpt-6.3" || id.starts_with("gpt-6.3-");
+    }
+    if provider == "openai-oauth" {
+        return model.get("supportsPersistentReasoning").and_then(Value::as_bool) == Some(true);
+    }
+    false
+}
+
 fn catalog_effort_options(provider: &str, model: &Value) -> Vec<String> {
     // Custom-provider rows declare their levels authoritatively: no
     // family/provider fallback.
@@ -438,16 +456,22 @@ fn catalog_effort_options(provider: &str, model: &Value) -> Vec<String> {
         .unwrap_or_default();
     // Catalog first: declared values are trusted as they are; the provider and
     // family lists are fallbacks for catalog-empty models.
-    if !option_values.is_empty() {
-        return catalog_values(option_values);
+    let mut out = if !option_values.is_empty() {
+        catalog_values(option_values)
+    } else if !declared.is_empty() {
+        catalog_values(declared)
+    } else if let Some(list) = family_options(&family) {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    } else {
+        provider_options(provider).map_or_else(Vec::new, |list| list.iter().map(|s| (*s).to_owned()).collect())
+    };
+    if provider == "deepseek" && !out.is_empty() && !out.iter().any(|l| l == "none") {
+        out.insert(0, "none".to_owned());
     }
-    if !declared.is_empty() {
-        return catalog_values(declared);
+    if !out.is_empty() && gpt_6_3_persistent_eligible(provider, model) && !out.iter().any(|l| l == "persistent") {
+        out.push("persistent".to_owned());
     }
-    if let Some(list) = family_options(&family) {
-        return list.iter().map(|s| (*s).to_owned()).collect();
-    }
-    provider_options(provider).map_or_else(Vec::new, |list| list.iter().map(|s| (*s).to_owned()).collect())
+    out
 }
 
 /// `effortOptionsFor`: the efforts a route offers, minus the levels its

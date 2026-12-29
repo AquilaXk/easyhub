@@ -41,6 +41,9 @@ const VERSION: i64 = 2;
 const CODEX_VERSION: i64 = 7;
 /// `MODEL_CACHE_TTL_MS`, and the Codex cache's `ttlMs`: both 24 h.
 const TTL_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
+/// Background revalidation threshold: cached rosters older than 5 minutes are served immediately
+/// and revalidated in the background so additions reach open pickers without restart.
+pub const REVALIDATE_AFTER_MS: f64 = 5.0 * 60.0 * 1000.0;
 
 type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
@@ -229,8 +232,11 @@ fn codex_row_extras(listed: &ModelRecord, row: &mut Map<String, Value>) {
 /// What one identity's roster file holds.
 #[derive(Debug)]
 pub enum Cached {
-    /// A fetched roster of this schema version within its TTL.
+    /// A fetched roster of this schema version within the 5-minute background-revalidation window.
     Fresh(Vec<ModelRecord>),
+    /// A fetched roster within its 24 h TTL but older than 5 minutes: served immediately while a
+    /// background refresh revalidates it and pushes any additions to open pickers.
+    FreshRevalidate(Vec<ModelRecord>),
     /// A fetched roster of this schema version past its TTL.
     Stale(Vec<ModelRecord>),
     /// A fetched roster of this schema version within its TTL but fetched for an older client than the one asking (or for
@@ -400,7 +406,7 @@ impl OauthModelCache {
     /// The fresh roster of `identity`, none otherwise.
     pub async fn load_for(&self, identity: &RosterIdentity) -> Option<Vec<ModelRecord>> {
         match self.read_for(identity).await {
-            Cached::Fresh(rows) => Some(rows),
+            Cached::Fresh(rows) | Cached::FreshRevalidate(rows) => Some(rows),
             _ => None,
         }
     }
@@ -494,10 +500,13 @@ impl OauthModelCache {
                 sent.is_none_or(|sent| crate::client_versions::compare_semver(current, sent) == std::cmp::Ordering::Greater)
             })
         };
-        if (self.now_ms)() as f64 - fetched_at > self.roster.ttl_ms() {
+        let age_ms = (self.now_ms)() as f64 - fetched_at;
+        if age_ms > self.roster.ttl_ms() {
             Cached::Stale(rows)
         } else if older_client {
             Cached::OlderClient(rows)
+        } else if age_ms > REVALIDATE_AFTER_MS {
+            Cached::FreshRevalidate(rows)
         } else {
             Cached::Fresh(rows)
         }

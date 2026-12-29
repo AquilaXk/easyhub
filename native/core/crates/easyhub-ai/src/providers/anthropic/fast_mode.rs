@@ -6,6 +6,7 @@
 //! terminal for the process. The state is process-wide because the pool is per account, not per
 //! session ([`process`]); [`FastMode`] is the state itself, so a test owns its own.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex;
@@ -70,6 +71,7 @@ pub struct CapacityError<'a> {
 struct State {
     cooldown_until_ms: f64,
     disabled_reason: Option<String>,
+    unsupported_models: HashSet<String>,
 }
 
 /// The cooldown and the disabled reason.
@@ -101,8 +103,8 @@ fn server_window_ms(error: &CapacityError<'_>) -> Option<f64> {
 }
 
 impl FastMode {
-    pub const fn new() -> Self {
-        Self { state: Mutex::new(State { cooldown_until_ms: 0.0, disabled_reason: None }) }
+    pub fn new() -> Self {
+        Self { state: Mutex::new(State::default()) }
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -113,6 +115,50 @@ impl FastMode {
     pub fn available(&self, now_ms: f64) -> bool {
         let state = self.state();
         state.disabled_reason.is_none() && now_ms >= state.cooldown_until_ms
+    }
+
+    /// Whether `model` may ask for `speed: "fast"` (respects both account cooldown/disable and per-model refusals).
+    pub fn available_for_model(&self, model: &str, now_ms: f64) -> bool {
+        let state = self.state();
+        let key = crate::claude_floors::model_key(model);
+        state.disabled_reason.is_none() && now_ms >= state.cooldown_until_ms && !state.unsupported_models.contains(&key)
+    }
+
+    /// Whether `model` previously refused fast mode in this process.
+    pub fn is_model_refused(&self, model: &str) -> bool {
+        let key = crate::claude_floors::model_key(model);
+        self.state().unsupported_models.contains(&key)
+    }
+
+    /// Records that `model` refused fast mode so subsequent turns send standard speed without an extra round-trip.
+    pub fn mark_model_refused(&self, model: &str) {
+        let key = crate::claude_floors::model_key(model);
+        if !key.is_empty() {
+            self.state().unsupported_models.insert(key);
+        }
+    }
+
+    /// Records a fast-mode rejection for a specific model: per-model 400 rejections remember the refusal for that
+    /// model and downgrade to standard speed; account-level or capacity rejections delegate to [`Self::note_capacity_error`].
+    pub fn note_model_error(&self, model: &str, error: &CapacityError<'_>, fast: bool, now_ms: f64) -> Capacity {
+        if !fast {
+            return Capacity::Ignored;
+        }
+        let lower = error.message.to_ascii_lowercase();
+        if error.status == 400 && !lower.contains(NOT_ENABLED_TEXT) {
+            let mentions_fast = lower.contains("fast") || lower.contains("speed");
+            let mentions_rejection = lower.contains("not supported")
+                || lower.contains("unsupported")
+                || lower.contains("does not support")
+                || lower.contains("not available")
+                || lower.contains("unavailable")
+                || lower.contains("invalid");
+            if mentions_fast && mentions_rejection {
+                self.mark_model_refused(model);
+                return Capacity::Downgrade;
+            }
+        }
+        self.note_capacity_error(error, fast, now_ms)
     }
 
     /// `fastModeCooldownRemainingMs(now)`; infinite once disabled.

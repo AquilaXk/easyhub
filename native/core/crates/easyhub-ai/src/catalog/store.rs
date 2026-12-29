@@ -914,9 +914,10 @@ impl ProviderCatalog {
         claimed
     }
 
-    /// Whether `source`'s roster currency depends on a live client version checked at picker open (Codex).
+    /// Whether `source` checks its cached roster on picker open (Codex live client version,
+    /// or any cached OAuth roster that revalidates in the background after 5 minutes).
     pub fn revalidates_on_open(source: &ModelSource) -> bool {
-        source.provider().as_str() == "openai-oauth"
+        source.provider().as_str() == "openai-oauth" || source.has_oauth_cache()
     }
 
     /// Revalidates providers whose roster currency depends on a live client version, bounded by [`LIST_DEADLINE`] and

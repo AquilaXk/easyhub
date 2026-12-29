@@ -570,13 +570,17 @@ pub fn hydrate_provider_model_row(cfg: &Obj, row: &Value, facts: &dyn HydrationF
     let auto = (facts.effort_configuration_mode(&provider_raw, &id, &Value::Object(opts)) && ladder_nonempty)
         || facts.custom_auto_effort_capable(&provider_raw, provider_config.and_then(|c| c.get("protocol")), row);
     out.insert("autoEffortCapable".into(), Value::Bool(auto));
+    if !auto {
+        out.insert("effortAuto".into(), Value::Bool(false));
+    }
     out.insert("savedEffort".into(), or_null(saved.get("effort")));
     if has_fast {
         out.insert("savedFast".into(), Value::Bool(saved.get("fast") == Some(&Value::Bool(true))));
     }
     if !saved.is_empty() {
-        let mode = crate::effort::EffortAuto::resolve(&saved, crate::service::admin_route::config_default_auto_effort(cfg));
-        out.insert("savedEffortAuto".into(), Value::Bool(mode.as_bool()));
+        let mode =
+            if auto { crate::effort::EffortAuto::resolve(&saved, crate::service::admin_route::config_default_auto_effort(cfg)).as_bool() } else { false };
+        out.insert("savedEffortAuto".into(), Value::Bool(mode));
     }
     out.insert("savedModelParameters".into(), if truthy(saved.get("modelParameters")) { saved["modelParameters"].clone() } else { json!({}) });
     for (key, source) in [("savedContextPercent", "contextPercent"), ("savedContextTokens", "contextTokens")] {

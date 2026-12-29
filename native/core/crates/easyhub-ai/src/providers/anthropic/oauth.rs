@@ -198,23 +198,70 @@ async fn load_stored(file: &CredentialFile) -> Result<Option<StoredOAuth>, Provi
     }
 }
 
-/// Writes `next` only if the stored login is still `from`: its token pair, for its account. Returns whether it was
-/// written. Another process may have refreshed meanwhile, or a sign-in stored the same pair for another account.
+/// Merges `next` onto the current on-disk `claudeAiOauth` object, preserving any inner fields added
+/// concurrently by another process and clearing legacy `expires_at` / stale `reauthRequired`.
+fn merge_oauth_entry(current_entry: Option<&Value>, next: &StoredOAuth) -> Result<Value, ProviderError> {
+    let mut merged = current_entry.and_then(Value::as_object).cloned().unwrap_or_default();
+    let Value::Object(next_map) = serde_json::to_value(next).map_err(|e| file_error(&e))? else {
+        return Err(file_error(&"serialized Anthropic OAuth credential is not an object"));
+    };
+    merged.shift_remove("expires_at");
+    if next.reauth_required.is_none() {
+        merged.shift_remove("reauthRequired");
+    }
+    merged.extend(next_map);
+    Ok(Value::Object(merged))
+}
+
+/// Atomically locks, verifies compare-and-swap, and merges `next` into `claudeAiOauth` only if the
+/// stored login is still `from` (its token pair and account identity). Returns whether it was written.
+/// Concurrent processes that already rotated the access/refresh tokens are never clobbered, and
+/// sibling inner/top-level metadata fields survive the merge.
 async fn publish(file: &CredentialFile, from: &StoredOAuth, next: &StoredOAuth) -> Result<bool, ProviderError> {
     file.keep(&[&next.access_token, &next.refresh_token]);
     let (access, refresh, owner) = (from.access_token.clone(), from.refresh_token.clone(), from.identity.clone());
-    let mut update = Map::new();
-    update.insert(DOCUMENT_KEY.to_owned(), serde_json::to_value(next).map_err(|e| file_error(&e))?);
-    file.replace_if(
-        move |document| {
-            document.get(DOCUMENT_KEY).is_some_and(|stored| {
-                stored.get("accessToken").and_then(Value::as_str) == Some(access.as_str())
-                    && stored.get("refreshToken").and_then(Value::as_str) == Some(refresh.as_str())
-                    && stored.get("identity").filter(|identity| !identity.is_null()) == owner.as_ref()
-            })
-        },
-        update,
-    )
+    let next_owned = next.clone();
+    file.update_locked(move |probe| {
+        let mut document = match probe {
+            crate::oauth::Probe::Present(map) => map,
+            crate::oauth::Probe::Absent => return Ok((None, false)),
+            crate::oauth::Probe::Unreadable => return Err(std::io::Error::from(std::io::ErrorKind::InvalidData)),
+        };
+        let matches = document.get(DOCUMENT_KEY).is_some_and(|stored| {
+            stored.get("accessToken").and_then(Value::as_str) == Some(access.as_str())
+                && stored.get("refreshToken").and_then(Value::as_str) == Some(refresh.as_str())
+                && stored.get("identity").filter(|identity| !identity.is_null()) == owner.as_ref()
+        });
+        if !matches {
+            return Ok((None, false));
+        }
+        let merged = merge_oauth_entry(document.get(DOCUMENT_KEY), &next_owned).map_err(|e| std::io::Error::other(e.into_message()))?;
+        document.insert(DOCUMENT_KEY.to_owned(), merged);
+        Ok((Some(document), true))
+    })
+    .await
+    .map_err(|e| Unusable::from(&e).provider_error(format!("Anthropic OAuth credential file: {e}")))
+}
+
+/// Atomically locks and merges non-token metadata fields (e.g. `subscriptionType`, `identity`) into
+/// `claudeAiOauth` without ever overwriting `accessToken`, `refreshToken`, `expiresAt`, or `expires_at`
+/// rotated concurrently by another process.
+pub async fn merge_metadata(file: &CredentialFile, mut patch: Map<String, Value>) -> Result<bool, ProviderError> {
+    for protected in ["accessToken", "refreshToken", "access_token", "refresh_token", "expiresAt", "expires_at"] {
+        patch.shift_remove(protected);
+    }
+    file.update_locked(move |probe| {
+        let mut document = match probe {
+            crate::oauth::Probe::Present(map) => map,
+            crate::oauth::Probe::Absent => return Ok((None, false)),
+            crate::oauth::Probe::Unreadable => return Err(std::io::Error::from(std::io::ErrorKind::InvalidData)),
+        };
+        let Some(entry) = document.get_mut(DOCUMENT_KEY).and_then(Value::as_object_mut) else {
+            return Ok((None, false));
+        };
+        entry.extend(patch);
+        Ok((Some(document), true))
+    })
     .await
     .map_err(|e| Unusable::from(&e).provider_error(format!("Anthropic OAuth credential file: {e}")))
 }
@@ -805,8 +852,18 @@ impl PkceProvider for AnthropicLogin {
         let base = existing.unwrap_or_else(blank_credential);
         let credential = self.token_exchange(request, &base, &[code, verifier, &state], &version).await?;
         self.file.keep(&[&credential.access_token, &credential.refresh_token]);
+        let next_owned = credential.clone();
         self.file
-            .save(&Document { oauth: credential })
+            .update_locked(move |probe| {
+                let mut document = match probe {
+                    crate::oauth::Probe::Present(map) => map,
+                    crate::oauth::Probe::Absent => Map::new(),
+                    crate::oauth::Probe::Unreadable => return Err(std::io::Error::from(std::io::ErrorKind::InvalidData)),
+                };
+                let merged = merge_oauth_entry(document.get(DOCUMENT_KEY), &next_owned).map_err(|e| std::io::Error::other(e.into_message()))?;
+                document.insert(DOCUMENT_KEY.to_owned(), merged);
+                Ok((Some(document), ()))
+            })
             .await
             .map_err(|e| LoginFailure::Failed { code: "credential_write_failed".into(), message: e.kind().to_string() })?;
         Ok(None)

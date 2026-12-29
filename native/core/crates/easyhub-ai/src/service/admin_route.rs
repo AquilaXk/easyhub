@@ -322,9 +322,24 @@ pub fn config_default_auto_effort(config: &Obj) -> bool {
     config_default_auto_effort_with(config, env_val.as_deref(), onnx_supported)
 }
 
+/// Resolves a provider specifier, mapping a custom provider's user-assigned display name
+/// to its `custom-<uuid>` id when matched in `config.providers`.
+pub fn resolve_provider_ref(config: &Obj, provider: &str) -> String {
+    let trimmed = js_trim(provider);
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(providers) = config.get("providers").and_then(Value::as_object)
+        && let Some(custom_id) = crate::providers::custom::config::resolve_custom_provider_by_name(providers, trimmed)
+    {
+        return custom_id;
+    }
+    trimmed.to_owned()
+}
+
 /// `resolveRoute(config, request)`.
 pub fn resolve_route(config: &Obj, request: &Obj, is_known: &dyn Fn(&str, &Obj) -> bool) -> Result<Obj, String> {
-    let explicit_provider = clean(request.get("provider"));
+    let explicit_provider = resolve_provider_ref(config, &clean(request.get("provider")));
     let explicit_model = clean(request.get("model"));
     let has_effort = request.contains_key("effort");
     let explicit_effort = if has_effort { normalize_effort_input(request.get("effort"))? } else { None };
@@ -398,7 +413,7 @@ pub fn resolve_route(config: &Obj, request: &Obj, is_known: &dyn Fn(&str, &Obj) 
     if explicit_provider.is_empty() {
         let key = if explicit_model.is_empty() { config.get("default").cloned() } else { Some(Value::from(explicit_model.as_str())) };
         if let Some(preset) = find_preset(config, key.as_ref()) {
-            let p = clean(preset.get("provider"));
+            let p = resolve_provider_ref(config, &clean(preset.get("provider")));
             let m = clean(preset.get("model"));
             if !p.is_empty() && !m.is_empty() {
                 let saved = model_settings_for(config, &p, &m);
@@ -592,6 +607,13 @@ pub fn route_model_display(config: &Obj, route: &Obj, meta: Option<&Value>) -> S
 /// `fastCapableFor(provider, meta, effort, modelParameters)`.
 pub type FastCapable<'a> = &'a dyn Fn(&str, &Value, Option<&str>, &Value) -> bool;
 
+/// Whether an `openai-oauth` model row carries Codex service-tier metadata (after an account switch,
+/// a fallback or enriched row can lack tier lists until the new account's Codex roster loads).
+fn openai_oauth_tiers_loaded(meta: &Value) -> bool {
+    let non_empty = |key: &str| meta.get(key).and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+    non_empty("serviceTiers") || non_empty("additionalSpeedTiers") || meta.get("defaultServiceTier").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+}
+
 /// `resolveRouteEffortState` (route-state.mjs:11): the effective effort (`null` when none) and
 /// whether the route may run Fast.
 pub fn resolve_route_effort_state(target: &Obj, meta: Option<&Value>, fast: FastCapable<'_>) -> (Value, bool) {
@@ -609,7 +631,14 @@ pub fn resolve_route_effort_state(target: &Obj, meta: Option<&Value>, fast: Fast
     let provider = target.get("provider").and_then(Value::as_str).unwrap_or("");
     let effective = requested.as_str().and_then(|e| crate::effort::coerce_effort_for(provider, meta, e, None));
     let params = target.get("modelParameters").cloned().unwrap_or(Value::Null);
-    let capable = fast(provider, meta, effective.as_deref(), &params);
+    // After an OpenAI account switch, preserve an explicit Fast/Ultrafast serviceTier parameter
+    // while the new account's Codex tier metadata has not yet populated on the row.
+    let explicit_tier = params.get("serviceTier").and_then(Value::as_str).is_some_and(|t| matches!(t, "priority" | "ultrafast"));
+    let capable = if provider == "openai-oauth" && explicit_tier && !openai_oauth_tiers_loaded(meta) && target.get("fast") == Some(&Value::Bool(true)) {
+        true
+    } else {
+        fast(provider, meta, effective.as_deref(), &params)
+    };
     (effective.map_or(Value::Null, Value::String), capable)
 }
 
@@ -656,6 +685,29 @@ pub fn refresh_route_fields(
     let active = effective_effort.as_str().map(str::to_owned);
     route.insert("effectiveEffort".into(), effective_effort);
     let items = crate::effort::effort_items_for(live_provider, meta.unwrap_or(&Value::Null), active.as_deref(), None);
+    let item_values: Vec<&str> = items.iter().map(|i| i.value.as_str()).collect();
+    if model_meta_looks_resolved(meta)
+        && (meta.and_then(|m| m.get("autoEffortCapable")) == Some(&Value::Bool(false)) || crate::effort::auto_effort_ladder(&item_values).is_empty())
+    {
+        route.insert("effortAuto".into(), Value::Bool(false));
+    }
+    // Preserve Fast vs Ultrafast across OpenAI account switches: keep `modelParameters.serviceTier` intact
+    // while tier metadata is pending or matches, and fall back to `"priority"` only when a freshly loaded
+    // account row explicitly lacks `"ultrafast"` while still supporting Fast (`"priority"`).
+    if clean(target.get("provider")) == "openai-oauth"
+        && let Some(meta) = meta.filter(|m| openai_oauth_tiers_loaded(m))
+        && let Some(params) = route.get_mut("modelParameters").and_then(Value::as_object_mut)
+        && params.get("serviceTier").and_then(Value::as_str) == Some("ultrafast")
+    {
+        let has_tier = |tier: &str| {
+            meta.get("serviceTiers").and_then(Value::as_array).is_some_and(|a| a.iter().any(|t| t.get("id").and_then(Value::as_str) == Some(tier)))
+                || meta.get("additionalSpeedTiers").and_then(Value::as_array).is_some_and(|a| a.iter().any(|t| t.as_str() == Some(tier)))
+                || meta.get("defaultServiceTier").and_then(Value::as_str) == Some(tier)
+        };
+        if !has_tier("ultrafast") && has_tier("priority") {
+            params.insert("serviceTier".into(), Value::String("priority".to_owned()));
+        }
+    }
     route.insert(
         "effortOptions".into(),
         Value::Array(items.into_iter().map(|i| serde_json::json!({ "value": i.value, "label": i.label, "description": i.description })).collect()),

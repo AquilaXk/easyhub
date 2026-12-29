@@ -437,7 +437,8 @@ fn declare_tools(lowering: ToolLowering, custom: bool, tools: &[ToolDefinition])
 }
 
 fn wire_effort(spec: &ReasoningSpec, requested: Option<&str>) -> Option<String> {
-    let requested = requested.unwrap_or("").trim().to_ascii_lowercase();
+    let raw = requested.unwrap_or("").trim();
+    let requested = if raw == "∞" || raw.eq_ignore_ascii_case("/persistent") { "persistent".to_owned() } else { raw.to_ascii_lowercase() };
     let effort = if requested.is_empty() { spec.default_effort.clone()? } else { requested };
     Some(spec.effort_aliases.iter().find(|(from, _)| from == &effort).map_or(effort, |(_, to)| to.clone()))
 }

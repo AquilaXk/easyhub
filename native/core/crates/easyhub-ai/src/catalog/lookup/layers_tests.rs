@@ -147,21 +147,26 @@ fn enrichment_adds_the_catalogs_facts_to_a_listed_row_and_keeps_the_rows_own_lim
 fn antigravity_and_gemini_4_context_windows_are_capped_accurately() {
     let tables = Tables::new(json!({}), json!({}), Vec::new());
     let lookup = tables.lookup();
-    for model in ["gemini-4-neon", "gemini-4-neon-high", "gemini-4-argon", "gemini-4-hydrogen", "claude-opus-5.5"] {
+    for model in ["gemini-3.1-pro", "claude-opus-5.5"] {
         let meta = lookup.lookup(model, "acp-antigravity", None).expect("known Antigravity ACP cap");
         assert_eq!(meta["contextWindow"], json!(256_000), "{model}");
         let enriched = enrich_model(&lookup, &json!({ "id": model, "provider": "acp-antigravity", "contextWindow": 1_048_576, "maxContextWindow": 1_048_576 }));
         assert_eq!(enriched["contextWindow"], json!(256_000), "enriched {model} capped below 1M");
         assert_eq!(enriched["maxContextWindow"], json!(256_000), "enriched {model} maxContextWindow capped consistently");
     }
+    for model in ["gemini-4-neon", "gemini-4-neon-high", "gemini-4-argon", "gemini-4-hydrogen"] {
+        assert_eq!(super::guess_context_window(model, "gemini"), None, "{model} must not be artificially capped");
+        let enriched = enrich_model(&lookup, &json!({ "id": model, "provider": "gemini", "contextWindow": 1_048_576, "maxContextWindow": 1_048_576 }));
+        assert_eq!(enriched["contextWindow"], json!(1_048_576), "{model} keeps API-reported full context window");
+        assert_eq!(enriched["maxContextWindow"], json!(1_048_576), "{model} keeps API-reported maxContextWindow");
+    }
     let oss = lookup.lookup("gpt-oss-120b-medium", "acp-antigravity-cli", None).expect("known gpt-oss cap");
     assert_eq!(oss["contextWindow"], json!(128_000));
-    assert_eq!(super::guess_context_window("gemini-4-neon", "gemini"), Some(256_000));
     assert_eq!(super::guess_context_window("gpt-oss-120b-medium", "acp-antigravity-cli"), Some(128_000));
 }
 
 #[test]
-fn capability_only_override_keeps_litellm_rates_and_capped_limits() {
+fn capability_only_override_keeps_litellm_rates_and_full_gemini_4_limits() {
     let litellm = json!({
         "gemini/gemini-4-neon": {
             "litellm_provider": "gemini",
@@ -174,12 +179,18 @@ fn capability_only_override_keeps_litellm_rates_and_capped_limits() {
     });
     let tables = Tables::new(litellm, json!({}), Vec::new());
     let lookup = tables.lookup();
-    for provider in ["gemini", "acp-antigravity"] {
-        let meta = lookup.lookup("gemini-4-neon", provider, None).expect("priced neon");
-        assert_eq!(meta["contextWindow"], json!(256_000), "{provider}");
-        assert!(close(&meta["inputCostPerM"], 3.0), "{provider}: {meta:?}");
-        assert!(close(&meta["outputCostPerM"], 15.0), "{provider}: {meta:?}");
-        assert!(close(&meta["cacheReadCostPerM"], 0.3), "{provider}: {meta:?}");
-        assert_eq!(meta["pricingSource"], json!("litellm"), "{provider}");
-    }
+    let meta = lookup.lookup("gemini-4-neon", "gemini", None).expect("priced neon");
+    assert_eq!(meta["contextWindow"], json!(1_048_576), "gemini respects full API/catalog context window");
+    assert!(close(&meta["inputCostPerM"], 3.0), "gemini: {meta:?}");
+    assert!(close(&meta["outputCostPerM"], 15.0), "gemini: {meta:?}");
+    assert!(close(&meta["cacheReadCostPerM"], 0.3), "gemini: {meta:?}");
+    assert_eq!(meta["pricingSource"], json!("litellm"), "gemini");
+
+    let acp_listed = json!({ "id": "gemini-4-neon", "provider": "acp-antigravity", "contextWindow": 1_048_576, "maxContextWindow": 1_048_576 });
+    let acp_meta = lookup.lookup("gemini-4-neon", "acp-antigravity", Some(&acp_listed)).expect("priced acp neon");
+    assert_eq!(acp_meta["contextWindow"], json!(1_048_576), "acp-antigravity respects API-reported full context window");
+    assert!(close(&acp_meta["inputCostPerM"], 3.0), "acp-antigravity: {acp_meta:?}");
+    assert!(close(&acp_meta["outputCostPerM"], 15.0), "acp-antigravity: {acp_meta:?}");
+    assert!(close(&acp_meta["cacheReadCostPerM"], 0.3), "acp-antigravity: {acp_meta:?}");
+    assert_eq!(acp_meta["pricingSource"], json!("litellm"), "acp-antigravity");
 }

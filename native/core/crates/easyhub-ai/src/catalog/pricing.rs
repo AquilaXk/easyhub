@@ -118,16 +118,18 @@ impl CatalogService {
         report
     }
 }
-/// Media billed outside the text token slots (`args.media`).
+/// Media, audio, and hosted tool units billed alongside or outside text token slots (`args.media`).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Media {
     /// A provider-billed figure: the price, with or without a catalog row.
     pub reported_cost_usd: Option<f64>,
+    pub input_audio_tokens: f64,
     pub output_image_tokens: f64,
     pub output_video_tokens: f64,
     pub images: f64,
     pub seconds: f64,
+    pub web_searches: f64,
     pub resolution: Option<String>,
 }
 
@@ -144,10 +146,12 @@ pub struct UsageArgs {
     pub input_tokens_inclusive: Option<bool>,
     pub input_tokens_known: Option<bool>,
     pub uncached_input_tokens: Option<f64>,
+    pub input_audio_tokens: f64,
     pub output_tokens: f64,
     pub cache_read_tokens: f64,
     pub cache_write_tokens: f64,
     pub cache_write_1h_tokens: f64,
+    pub web_searches: f64,
     pub request_service_tier: Option<String>,
     pub service_tier: Option<String>,
     pub kind: Option<String>,
@@ -221,8 +225,23 @@ struct Charges {
     rates: Obj,
 }
 
+/// Default per-call hosted web-search fee (USD) when the catalog row omits one.
+fn default_web_search_cost(provider: &str, model: &str) -> Option<f64> {
+    let p = provider.to_ascii_lowercase();
+    let m = model.to_ascii_lowercase();
+    if p == "anthropic" || p == "anthropic-oauth" || p == "openai" || p == "openai-oauth" || (p == "vertex-ai" && m.contains("claude")) {
+        Some(0.01)
+    } else if p == "gemini" || p == "vertex-ai" {
+        Some(0.035)
+    } else if p == "xai" || p == "grok-oauth" {
+        Some(0.005)
+    } else {
+        None
+    }
+}
+
 /// `mediaCharges`: a used unit without a catalog rate is reported missing, never free.
-fn media_charges(meta: &Obj, media: &Media, image_out: f64, video_out: f64) -> Charges {
+fn media_charges(provider: &str, meta: &Obj, media: &Media, image_out: f64, video_out: f64) -> Charges {
     let mut out = Charges { usd: 0.0, charged: false, missing: Vec::new(), rates: Obj::new() };
     let mut bill = |amount: f64, key: &'static str, rate: Option<f64>, scale: f64| {
         if amount <= 0.0 {
@@ -237,9 +256,12 @@ fn media_charges(meta: &Obj, media: &Media, image_out: f64, video_out: f64) -> C
             }
         }
     };
-    bill(image_out, "outputImageCostPerM", num(meta, "outputImageCostPerM"), 1_000_000.0);
+    let is_openai = provider.eq_ignore_ascii_case("openai-oauth") || provider.eq_ignore_ascii_case("openai");
+    let img_tok_rate = num(meta, "outputImageCostPerM").or_else(|| is_openai.then_some(40.0));
+    let img_unit_rate = num(meta, "outputCostPerImage").or_else(|| is_openai.then_some(0.04));
+    bill(image_out, "outputImageCostPerM", img_tok_rate, 1_000_000.0);
     bill(video_out, "outputVideoCostPerM", num(meta, "outputVideoCostPerM"), 1_000_000.0);
-    bill(n(media.images), "outputCostPerImage", num(meta, "outputCostPerImage"), 1.0);
+    bill(n(media.images), "outputCostPerImage", img_unit_rate, 1.0);
     let resolution = media.resolution.as_deref().unwrap_or("").to_lowercase();
     let per_second = meta
         .get("outputCostPerSecondByResolution")
@@ -347,23 +369,30 @@ impl PricingCatalog {
         };
 
         let prompt_tokens = input + cached + written;
-        // The tier the request carried decides its rate; only the OpenAI API
-        // bills a ramp-downgraded Priority request at Standard rates.
-        let sent_tier = args.request_service_tier.as_deref().unwrap_or("");
-        let premium =
-            matches!(sent_tier, "priority" | "ultrafast" | "fast") && !(args.kind.as_deref() == Some("api") && args.service_tier.as_deref() == Some("default"));
+        // Price by served tier/speed when the provider reports a concrete tier (priority/fast/ultrafast/flex
+        // or an API downgrade to default/standard); otherwise follow the requested tier.
+        let sent_tier = args.request_service_tier.as_deref().unwrap_or("").to_ascii_lowercase();
+        let served_tier = args.service_tier.as_deref().unwrap_or("").to_ascii_lowercase();
+        let effective_tier = match served_tier.as_str() {
+            "flex" | "priority" | "fast" | "ultrafast" => served_tier.as_str(),
+            "default" | "standard" if args.kind.as_deref() == Some("api") || sent_tier.is_empty() => "standard",
+            _ => sent_tier.as_str(),
+        };
+        let premium = matches!(effective_tier, "priority" | "ultrafast" | "fast");
         // Anthropic fast mode is a flat 2x on fast-capable Opus; every other
         // premium request needs the model's published Fast/Priority rates.
-        let anthropic_fast = premium && sent_tier == "fast" && self.service.supports_anthropic_fast_mode(&pricing_model);
+        let anthropic_fast = premium && effective_tier == "fast" && self.service.supports_anthropic_fast_mode(&pricing_model);
         let empty = Obj::new();
-        let rate_meta: &Obj = if args.service_tier.as_deref() == Some("flex") {
+        let rate_meta: &Obj = if effective_tier == "flex" {
             section(&meta, "flexPricing", &empty)
         } else if premium && !anthropic_fast {
-            section(&meta, if sent_tier == "ultrafast" { "ultrafastPricing" } else { "fastPricing" }, &empty)
+            section(&meta, if effective_tier == "ultrafast" { "ultrafastPricing" } else { "fastPricing" }, &empty)
         } else {
             &meta
         };
-        let has_tiers_over = rate_meta
+        let has_own_tiers = rate_meta.get("pricingTiers").and_then(Value::as_array).is_some_and(|tiers| !tiers.is_empty());
+        let tier_source = if has_own_tiers { rate_meta } else { &meta };
+        let has_tiers_over = tier_source
             .get("pricingTiers")
             .and_then(Value::as_array)
             .is_some_and(|tiers| tiers.iter().any(|t| t.as_object().and_then(|t| num(t, "aboveInputTokens")).is_some_and(|above| prompt_tokens > above)));
@@ -383,10 +412,27 @@ impl PricingCatalog {
         if anthropic_fast {
             multiplier *= 2.0;
         }
+        let audio_in = n(args.input_audio_tokens).max(media.map_or(0.0, |m| n(m.input_audio_tokens))).min(input);
+        let text_input = (input - audio_in).max(0.0);
+        let web_searches = n(args.web_searches).max(media.map_or(0.0, |m| n(m.web_searches)));
         let image_out = media.map_or(0.0, |m| n(m.output_image_tokens).min(n(args.output_tokens)));
         let video_out = media.map_or(0.0, |m| n(m.output_video_tokens).min(n(args.output_tokens) - image_out));
-        let tokens = [input, n(args.output_tokens) - image_out - video_out, cached, written - written_1h];
-        let tier_rates = rates_for_prompt(rate_meta, prompt_tokens);
+        let tokens = [text_input, n(args.output_tokens) - image_out - video_out, cached, written - written_1h];
+        let mut tier_rates = rates_for_prompt(rate_meta, prompt_tokens);
+        // When a premium tier lacks its own long-prompt breakpoints, scale its rates by the base
+        // model's crossed-tier ratio so long Fast/Priority prompts retain long-context pricing.
+        if !has_own_tiers && premium && !anthropic_fast && has_tiers_over {
+            let base_plain = RATE_KEYS.map(|key| num(&meta, key));
+            let base_crossed = rates_for_prompt(&meta, prompt_tokens);
+            for i in 0..4 {
+                if let (Some(rate), Some(plain), Some(crossed)) = (tier_rates[i], base_plain[i], base_crossed[i])
+                    && plain > 0.0
+                    && crossed > plain
+                {
+                    tier_rates[i] = Some(rate * (crossed / plain));
+                }
+            }
+        }
         let mut rates = provenance;
         let mut priced: [Option<f64>; 4] = [None; 4];
         for (i, key) in RATE_KEYS.iter().enumerate() {
@@ -402,12 +448,38 @@ impl PricingCatalog {
         if cache_write_1h == Some(None) {
             missing.push("cacheWrite1hCostPerM");
         }
+        let mut extra_usd = 0.0;
+        let mut extra_charged = false;
+        if audio_in > 0.0 {
+            extra_charged = true;
+            let audio_rate = num(&meta, "inputAudioCostPerM").map(|r| r * multiplier).or(priced[0]);
+            match audio_rate {
+                Some(rate) => {
+                    extra_usd += (audio_in * rate) / 1_000_000.0;
+                    rates.insert("inputAudioTokens".into(), jnum(audio_in));
+                    rates.insert("inputAudioCostPerM".into(), jnum(rate));
+                }
+                None => missing.push("inputAudioCostPerM"),
+            }
+        }
+        if web_searches > 0.0 {
+            extra_charged = true;
+            let search_rate = num(&meta, "webSearchCostPerCall").or_else(|| default_web_search_cost(provider, &pricing_model));
+            match search_rate {
+                Some(rate) => {
+                    extra_usd += web_searches * rate;
+                    rates.insert("webSearches".into(), jnum(web_searches));
+                    rates.insert("webSearchCostPerCall".into(), jnum(rate));
+                }
+                None => missing.push("webSearchCostPerCall"),
+            }
+        }
         let charge = match media {
-            Some(media) => media_charges(&meta, media, image_out, video_out),
+            Some(media) => media_charges(provider, &meta, media, image_out, video_out),
             None => Charges { usd: 0.0, charged: false, missing: Vec::new(), rates: Obj::new() },
         };
         missing.extend(&charge.missing);
-        if media.is_some() && !charge.charged && tokens.iter().all(|amount| *amount == 0.0) && written_1h == 0.0 {
+        if media.is_some() && !charge.charged && !extra_charged && tokens.iter().all(|amount| *amount == 0.0) && written_1h == 0.0 {
             return unpriced(rates, "usage-not-reported");
         }
         if !missing.is_empty() {
@@ -417,7 +489,7 @@ impl PricingCatalog {
         }
         let sum = tokens.iter().zip(priced).fold(0.0, |sum, (amount, rate)| sum + amount * rate.unwrap_or(0.0));
         let one_hour = written_1h * cache_write_1h.flatten().unwrap_or(0.0);
-        let cost = (sum + one_hour) / 1_000_000.0 + charge.usd;
+        let cost = (sum + one_hour) / 1_000_000.0 + charge.usd + extra_usd;
         rates.extend(charge.rates);
         PricedUsage { input, cost_usd: Some(round6(cost)), rates }
     }

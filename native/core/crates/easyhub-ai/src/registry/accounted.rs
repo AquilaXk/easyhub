@@ -12,7 +12,7 @@
 //! Billed attempts abandoned by a provider replay, account rotation or loop retry get their
 //! own rows within the logical send. Settlement never polls or reissues the provider request.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -59,6 +59,12 @@ struct Report {
     fallback: bool,
     response_id: Option<String>,
     output_at: Option<i64>,
+    /// Distinct hosted web-search call IDs observed on `ProviderMetadata` for this single request.
+    web_search_ids: HashSet<String>,
+    /// Fallback count when a hosted web-search metadata item has no ID.
+    web_search_unnamed: u64,
+    /// Distinct hosted image-generation call IDs observed on `ProviderMetadata` for this single request.
+    image_gen_ids: HashSet<String>,
 }
 
 impl Report {
@@ -200,14 +206,17 @@ pub trait SendScope: Send + Sync {
 /// The scope a request states itself: its session id and request kind.
 pub struct RequestScope;
 
+fn is_compaction_request(request: &ModelRequest) -> bool {
+    request.options.request_kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("compaction"))
+        || request.options.session_id.as_deref().is_some_and(|id| id.contains(":compact"))
+}
+
 impl SendScope for RequestScope {
     fn of(&self, _provider: &str, request: &ModelRequest) -> Scope {
         let RequestOptions { session_id, usage_session_id, source_type, request_kind, .. } = &request.options;
-        Scope {
-            session_id: usage_session_id.clone().or_else(|| session_id.clone()),
-            source_type: source_type.clone().or_else(|| request_kind.clone()).unwrap_or_default(),
-            ..Scope::default()
-        }
+        let resolved_source =
+            if is_compaction_request(request) { "compaction".to_owned() } else { source_type.clone().or_else(|| request_kind.clone()).unwrap_or_default() };
+        Scope { session_id: usage_session_id.clone().or_else(|| session_id.clone()), source_type: resolved_source, ..Scope::default() }
     }
 }
 
@@ -373,6 +382,7 @@ impl AccountedAdapter {
         let started_at = (deps.now)();
         let model = request.model.as_str();
         let (requested_provider, requested_model, route_hop) = requested_route(scope.primary, provider, model);
+        let source_type = if is_compaction_request(request) { "compaction".to_owned() } else { scope.source_type };
         let identity = SendIdentity {
             provider: provider.to_owned(),
             model: model.to_owned(),
@@ -381,7 +391,7 @@ impl AccountedAdapter {
             route_hop,
             session_id: scope.session_id,
             owner_session_id: scope.owner_session_id,
-            source_type: scope.source_type,
+            source_type,
             input_tokens_inclusive: !self.inner.input_excludes_cache().unwrap_or_else(|| input_excludes_cache(provider)),
             request_service_tier: String::new(),
             account: Ok(String::new()),
@@ -675,8 +685,21 @@ impl ModelStream for AccountedStream {
                 let (accounting, report) = self.pending.close();
                 let ended = (self.now)();
                 let (partial, model) = report.partial();
+                let observed_searches = report.web_search_ids.len() as u64 + report.web_search_unnamed;
+                let observed_images = report.image_gen_ids.len() as u64;
+                let mut facts = report.usage.as_ref().or(partial).map(Facts::from);
+                if let Some(ref mut f) = facts {
+                    // Use metadata-observed hosted search count only when the provider usage payload
+                    // did not already report one, preventing double-counting on a single request row.
+                    if f.web_searches == 0.0 && observed_searches > 0 {
+                        f.web_searches = observed_searches as f64;
+                    }
+                    if f.images == 0.0 && observed_images > 0 {
+                        f.images = observed_images as f64;
+                    }
+                }
                 let done = Completed {
-                    facts: report.usage.as_ref().or(partial).map(Facts::from),
+                    facts,
                     model: report.served.clone().or_else(|| model.map(str::to_owned)),
                     fallback: report.fallback,
                     response_id: report.response_id,
@@ -697,7 +720,28 @@ impl ModelStream for AccountedStream {
                 report.note_billing_event(&event);
                 match &event {
                     StreamEvent::ProviderMetadata(metadata) => {
-                        report.fallback = metadata.get("anthropicFallbacks").and_then(Value::as_array).is_some_and(|f| !f.is_empty());
+                        if metadata.get("anthropicFallbacks").and_then(Value::as_array).is_some_and(|f| !f.is_empty()) {
+                            report.fallback = true;
+                        }
+                        if let Some(calls) = metadata.get("webSearchCalls").and_then(Value::as_array) {
+                            for call in calls {
+                                match call.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+                                    Some(id) => {
+                                        report.web_search_ids.insert(id.to_owned());
+                                    }
+                                    None => {
+                                        report.web_search_unnamed = report.web_search_unnamed.saturating_add(1);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(calls) = metadata.get("imageGenerationCalls").and_then(Value::as_array) {
+                            for call in calls {
+                                if let Some(id) = call.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+                                    report.image_gen_ids.insert(id.to_owned());
+                                }
+                            }
+                        }
                     }
                     StreamEvent::ResponseId(id) => report.response_id = Some(id.clone()),
                     StreamEvent::OutputStarted => {

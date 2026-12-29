@@ -343,6 +343,98 @@ fn request_value(conn: &Connection, row: &Row, route_cache: &mut BTreeMap<i64, R
     Ok(Value::Object(out))
 }
 
+/// Forward cursor over `usage_events` ordered by `(ts, id)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncrementalCursor {
+    pub ts: i64,
+    pub id: Vec<u8>,
+}
+
+/// One newly appended ledger event returned by [`read_events_after`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct IncrementalEvent {
+    pub id: Vec<u8>,
+    pub ts: i64,
+    pub provider: String,
+    pub model: String,
+    pub source_type: String,
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+    pub cost_usd: Option<f64>,
+    pub duration_ms: f64,
+}
+
+/// Reads ONLY ledger records appended strictly after `cursor` (ordered by `(ts, id)` via
+/// `usage_events_time`), returning the newly appended records and the advanced cursor.
+pub fn read_events_after(
+    conn: &Connection,
+    cursor: Option<&IncrementalCursor>,
+    through_ts: i64,
+    limit: usize,
+) -> Result<(Vec<IncrementalEvent>, Option<IncrementalCursor>)> {
+    let cap = i64::try_from(limit.max(1)).unwrap_or(i64::MAX);
+    let rows: Vec<IncrementalEvent> = match cursor {
+        Some(c) => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT e.id,e.ts,json_extract(r.signature,'$[0]'),json_extract(r.signature,'$[1]'),
+                        json_extract(r.signature,'$[3]'),e.input,e.output,e.cache_read,e.cache_write,
+                        e.cost_usd,e.duration_ms
+                 FROM usage_events e INDEXED BY usage_events_time
+                 JOIN usage_routes r ON r.id=e.route
+                 WHERE e.ts>=?1 AND e.ts<=?2 AND (e.ts>?1 OR e.id>?3)
+                 ORDER BY e.ts ASC, e.id ASC LIMIT ?4",
+            )?;
+            stmt.query_map(rusqlite::params![c.ts, through_ts, c.id, cap], |row| {
+                Ok(IncrementalEvent {
+                    id: row.get(0)?,
+                    ts: row.get(1)?,
+                    provider: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    model: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    source_type: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                    input: row.get(5)?,
+                    output: row.get(6)?,
+                    cache_read: row.get(7)?,
+                    cache_write: row.get(8)?,
+                    cost_usd: row.get(9)?,
+                    duration_ms: row.get(10)?,
+                })
+            })?
+            .collect::<std::result::Result<_, _>>()?
+        }
+        None => {
+            let mut stmt = conn.prepare_cached(
+                "SELECT e.id,e.ts,json_extract(r.signature,'$[0]'),json_extract(r.signature,'$[1]'),
+                        json_extract(r.signature,'$[3]'),e.input,e.output,e.cache_read,e.cache_write,
+                        e.cost_usd,e.duration_ms
+                 FROM usage_events e INDEXED BY usage_events_time
+                 JOIN usage_routes r ON r.id=e.route
+                 WHERE e.ts<=?1
+                 ORDER BY e.ts ASC, e.id ASC LIMIT ?2",
+            )?;
+            stmt.query_map(rusqlite::params![through_ts, cap], |row| {
+                Ok(IncrementalEvent {
+                    id: row.get(0)?,
+                    ts: row.get(1)?,
+                    provider: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    model: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    source_type: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                    input: row.get(5)?,
+                    output: row.get(6)?,
+                    cache_read: row.get(7)?,
+                    cache_write: row.get(8)?,
+                    cost_usd: row.get(9)?,
+                    duration_ms: row.get(10)?,
+                })
+            })?
+            .collect::<std::result::Result<_, _>>()?
+        }
+    };
+    let next_cursor = rows.last().map(|r| IncrementalCursor { ts: r.ts, id: r.id.clone() }).or_else(|| cursor.cloned());
+    Ok((rows, next_cursor))
+}
+
 #[cfg(test)]
 #[allow(clippy::disallowed_methods, reason = "test fixture: temporary ledger files")]
 mod tests {

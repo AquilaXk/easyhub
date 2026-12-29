@@ -1050,6 +1050,16 @@ impl DefaultProviderBuilder {
             "xai" => (CompatProfile::xai(), self.key_source(name, cfg), None),
             "deepseek" => (CompatProfile::deepseek(), self.key_source(name, cfg), None),
             "openrouter" => (CompatProfile::openrouter(), self.key_source(name, cfg), None),
+            "stepfun" => {
+                let region = text(cfg, "region").or_else(|| text(cfg, "endpoint"));
+                let step_plan = cfg.get("stepPlan") == Some(&Value::Bool(true))
+                    || text(cfg, "plan").is_some_and(|p| p.eq_ignore_ascii_case("step_plan") || p.eq_ignore_ascii_case("step-plan"));
+                let configured_base = text(cfg, "baseURL").or_else(|| text(cfg, "baseUrl"));
+                let resolved = configured_base
+                    .map(str::to_owned)
+                    .or_else(|| (region.is_some() || step_plan).then(|| crate::providers::compat::profile::stepfun_base_url(region, step_plan).to_owned()));
+                (CompatProfile::stepfun(), self.key_source(name, cfg), resolved)
+            }
             "mimo-oauth" => (CompatProfile::mimo_oauth(), Arc::new(MimoKey { file: self.file(name)?, http: self.env.http.clone() }), None),
             "command-code-oauth" => (CompatProfile::command_code_oauth(), Arc::new(FileKey { file: self.file(name)?, provider: "command-code-oauth" }), None),
             "muse-code-oauth" => (CompatProfile::muse_code_oauth(), Arc::new(FileKey { file: self.file(name)?, provider: "muse-code-oauth" }), None),
@@ -1126,7 +1136,11 @@ impl DefaultProviderBuilder {
             "muse-code-oauth" => (vec![(Wire::Responses, responses())], WirePick::Fixed(Wire::Responses), false),
             "deepseek" => {
                 let base = format!("{}/anthropic", messages_base(&chat_base));
-                let engine = self.gateway_messages_engine(name, base, keyed("x-api-key", false), identifying.clone(), Arc::new(anthropic_http()), &untuned);
+                let deepseek_tune = |config: &mut AnthropicConfig| {
+                    config.custom_reasoning = Some(Arc::new(crate::providers::compat::chat::deepseek_messages_reasoning));
+                };
+                let engine =
+                    self.gateway_messages_engine(name, base, keyed("x-api-key", false), identifying.clone(), Arc::new(anthropic_http()), &deepseek_tune);
                 (vec![(Wire::Messages, Arc::new(engine))], WirePick::Routed, false)
             }
             "openrouter" => {
@@ -1607,7 +1621,7 @@ impl DefaultProviderBuilder {
             "openai" | "openai-oauth" => self.build_openai(name, cfg),
             "gemini" => self.build_gemini(name, cfg).await,
             "vertex-ai" => self.build_vertex(name, cfg).await,
-            "xai" | "deepseek" | "openrouter" | "mimo-oauth" | "command-code-oauth" | "muse-code-oauth" | "opencode-go-oauth" => {
+            "xai" | "deepseek" | "openrouter" | "stepfun" | "mimo-oauth" | "command-code-oauth" | "muse-code-oauth" | "opencode-go-oauth" => {
                 self.build_compat(name, cfg).await
             }
             "grok-oauth" => {
@@ -1875,6 +1889,7 @@ pub fn buildable_names() -> HashSet<&'static str> {
         "xai",
         "deepseek",
         "openrouter",
+        "stepfun",
         "mimo-oauth",
         "command-code-oauth",
         "muse-code-oauth",

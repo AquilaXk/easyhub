@@ -205,8 +205,18 @@ pub fn block_covered_by_credits(usage: &Option<Usage>, block: &Block) -> bool {
     !block_evidence_windows(usage, block).into_iter().any(|w| window_without_credits(w) && w.used_pct.is_none_or(|p| p >= 100.0))
 }
 
+/// A quota refusal that named no meter (`blocked_limit` empty) and no scoped
+/// window matched its model: holds only the refused model itself rather than
+/// unrelated models on the same account.
+fn unnamed_quota_block_model(block: &Block) -> Option<String> {
+    let limit = js_trim(block.blocked_limit.as_deref().unwrap_or(""));
+    let earned = js_trim(block.blocked_model.as_deref().unwrap_or(""));
+    (limit.is_empty() && !earned.is_empty() && !is_auth_block(block)).then(|| earned.to_owned())
+}
+
 /// A refusal earned by one model must not idle a model drawing on another
-/// meter. With no scoped meter to attribute it to, the block is account-wide.
+/// meter. When a quota refusal names no meter and no scoped window matches it,
+/// scope it to the refused model rather than blocking unrelated models.
 fn block_applies_to_model(usage: &Option<Usage>, block: &Block, model: &str) -> bool {
     let earned = js_trim(block.blocked_model.as_deref().unwrap_or(""));
     if model.is_empty() {
@@ -224,7 +234,10 @@ fn block_applies_to_model(usage: &Option<Usage>, block: &Block, model: &str) -> 
     if earned.is_empty() || earned == model {
         return true;
     }
-    windows.is_empty() || windows.iter().any(|w| quota_window_applies_to_model(w, model))
+    if windows.is_empty() {
+        return unnamed_quota_block_model(block).is_none();
+    }
+    windows.iter().any(|w| quota_window_applies_to_model(w, model))
 }
 
 /// Whether `row` is currently held by an automatic-pool auth/entitlement block for `model`.
@@ -368,8 +381,15 @@ pub fn account_limit(row: &Account, now: i64, use_credits: bool) -> Option<Limit
     let windows = windows_of(&row.usage);
     let blocks = row.blocks();
     let covered = credits_cover_windows(row, use_credits);
-    let covering: Vec<(Vec<&Window>, Option<String>)> =
-        blocks.iter().filter(|b| b.blocked_until > now).map(|b| (block_windows(&row.usage, b), claim_family(b).or_else(|| auth_block_model(b)))).collect();
+    let has_windows = !windows.is_empty();
+    let covering: Vec<(Vec<&Window>, Option<String>)> = blocks
+        .iter()
+        .filter(|b| b.blocked_until > now)
+        .map(|b| {
+            let scoped = claim_family(b).or_else(|| auth_block_model(b)).or_else(|| has_windows.then(|| unnamed_quota_block_model(b)).flatten());
+            (block_windows(&row.usage, b), scoped)
+        })
+        .collect();
     if covering.iter().any(|(meters, family)| (meters.is_empty() && family.is_none()) || meters.iter().any(|w| !is_scoped(w))) {
         return Some(Limit::Account);
     }
@@ -522,9 +542,11 @@ mod tests {
         assert_eq!(account_blocked_until(&acct, ""), Some(NOW + 20));
         let evidence = block_evidence_windows(&acct.usage, &late);
         assert!(evidence.iter().all(|w| w.used_pct == Some(100.0)));
-        // The inferred block of m1 has no narrower meter, so it holds every
-        // model and its end is unknown.
-        assert_eq!(accounts_reset_at(&[acct.clone()], NOW, "other", false), None);
+        // The unnamed block of m1 scopes to m1 (leaving m1's reset unknown)
+        // without blocking unrelated models; "other" is held only by the
+        // account-wide `late` block whose retry-after is NOW + 20.
+        assert_eq!(accounts_reset_at(&[acct.clone()], NOW, "m1", false), None);
+        assert_eq!(accounts_reset_at(&[acct.clone()], NOW, "other", false), Some(NOW + 20));
         acct.set_blocks(vec![late]);
         assert_eq!(accounts_reset_at(&[acct.clone()], NOW, "other", false), Some(NOW + 20));
         assert_eq!(accounts_reset_at(&[acct], NOW, "other", true), Some(NOW + 20));

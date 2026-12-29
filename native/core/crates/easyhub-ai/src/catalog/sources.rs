@@ -456,18 +456,40 @@ impl ModelSource {
             }
             return match answer {
                 Answer::Rows { rows, complete, reason, rest, effect } => Ok(SourceListing { complete, reason, rest, ..self.shown(rows, effect) }),
-                Answer::Saved(rows) => Ok(SourceListing { saved: true, ..self.shown(rows, None) }),
+                Answer::Saved { rows, rest } => Ok(SourceListing { saved: true, rest, ..self.shown(rows, None) }),
                 Answer::Failed { error, previous, within_ttl } => self.roster_failed(cache.roster(), error, previous, within_ttl, &env),
             };
         }
+    }
+
+    pub fn has_oauth_cache(&self) -> bool {
+        self.cache.is_some()
     }
 
     /// The answer of a kept roster to a listing for `identity` (its key `sampled`), not yet delivered; `None` when the fetch
     /// was made with another account's credential.
     async fn answer_for(&self, cache: &OauthModelCache, identity: &RosterIdentity, sampled: Option<&str>) -> Option<Answer> {
         let (previous, within_ttl) = match cache.read_for(identity).await {
-            Cached::Fresh(rows) if !self.bypass_cache => return Some(Answer::Saved(rows)),
-            Cached::Fresh(rows) | Cached::OlderClient(rows) => (Some(rows), true),
+            Cached::Fresh(rows) if !self.bypass_cache => return Some(Answer::Saved { rows, rest: None }),
+            Cached::FreshRevalidate(rows) if !self.bypass_cache => {
+                // Serve the cached roster immediately as saved and revalidate in the background so
+                // newly added models reach open pickers without restart.
+                let cache = cache.clone();
+                let listing = self.listing.clone();
+                let sampled_owned = sampled.map(str::to_owned);
+                let rest = RosterRest::new(move || {
+                    let (cache, listing, sampled) = (cache.clone(), listing.clone(), sampled_owned.clone());
+                    async move {
+                        let refreshed = cache.refresh(listing, sampled.as_deref()).await.ok()?;
+                        if refreshed.listed.rows.is_empty() {
+                            return None;
+                        }
+                        Some(refreshed.listed.clone())
+                    }
+                });
+                return Some(Answer::Saved { rows, rest: Some(rest) });
+            }
+            Cached::Fresh(rows) | Cached::FreshRevalidate(rows) | Cached::OlderClient(rows) => (Some(rows), true),
             Cached::Stale(rows) => (Some(rows), false),
             Cached::Missing | Cached::Damaged(_) => (None, false),
         };
@@ -497,7 +519,7 @@ impl ModelSource {
             // A newer fetch of this roster was written first: that is the roster, not this older answer, whose own state
             // the adapter does not take on.
             (Provenance::Fetched, Published::Superseded) => match cache.read_for(&listed.identity).await {
-                Cached::Fresh(rows) | Cached::OlderClient(rows) | Cached::Stale(rows) => {
+                Cached::Fresh(rows) | Cached::FreshRevalidate(rows) | Cached::OlderClient(rows) | Cached::Stale(rows) => {
                     Answer::Rows { rows, complete: true, reason: None, rest: None, effect: None }
                 }
                 Cached::Missing | Cached::Damaged(_) => Answer::Rows { rows: listed.rows.clone(), complete: true, reason: None, rest: None, effect },
@@ -622,8 +644,9 @@ enum Answer {
         rest: Option<RosterRest>,
         effect: Option<RosterEffect>,
     },
-    /// The saved roster, fresh enough to answer without a fetch.
-    Saved(Vec<easyhub_core_api::domain::provider::ModelRecord>),
+    /// The saved roster, fresh enough to answer without a blocking fetch (optionally carrying a
+    /// background revalidator to push additions to open pickers).
+    Saved { rows: Vec<easyhub_core_api::domain::provider::ModelRecord>, rest: Option<RosterRest> },
     /// The fetch failed: the account's kept roster, and whether it is within its TTL.
     Failed { error: ProviderError, previous: Option<Vec<easyhub_core_api::domain::provider::ModelRecord>>, within_ttl: bool },
 }

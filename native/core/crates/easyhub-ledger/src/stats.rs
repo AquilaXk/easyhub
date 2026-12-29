@@ -19,6 +19,7 @@ use crate::maintenance::cached_rollup;
 use crate::measure::Ordered;
 use crate::measure::SpeedTier;
 use crate::measure::amount;
+use crate::measure::cache_hit_rate;
 use crate::measure::is_true;
 use crate::measure::js_number;
 use crate::measure::known_cost_turns;
@@ -430,6 +431,14 @@ fn measured_ratio(unmeasured: f64, numerator: f64, denominator: f64, digits: i32
     js_number(if denominator > 0.0 { round_to(numerator / denominator, digits) } else { 0.0 })
 }
 
+/// Prompt cache-hit ratio: `null` while any turn is unmeasured, `1.0` (100%) only when the entire prompt hit cache.
+fn measured_cache_hit_rate(unmeasured: f64, cache_read: f64, prompt: f64) -> Value {
+    if unmeasured > 0.0 {
+        return Value::Null;
+    }
+    js_number(cache_hit_rate(cache_read, prompt))
+}
+
 fn output_speed(tally: &Tally) -> Value {
     let ms = num(tally.speed_ms);
     if ms > 0.0 { js_number(round_to(num(tally.speed_output) * 1000.0 / ms, 1)) } else { Value::Null }
@@ -466,7 +475,20 @@ pub fn session_usage_snapshot(bucket: &Value) -> Value {
     out.insert("costUsd".into(), js_number(round_to(tally.cost_usd, 6)));
     out.insert("costKnownTurns".into(), js_number(tally.cost_known_turns));
     out.insert("costUnpricedTurns".into(), js_number((tally.turns - tally.cost_known_turns).max(0.0)));
-    out.insert("cacheHitRate".into(), measured_ratio(tally.unmeasured_turns, tally.cache_read, tally.input + tally.cache_read + tally.cache_write, 4));
+    // Exclude compaction summary usage from conversation cache-hit rate when present.
+    let (chat_input, chat_cache_read, chat_cache_write, chat_unmeasured) = match bucket.get("compaction").filter(|v| v.is_object()) {
+        Some(compaction) => (
+            (tally.input - field(compaction, "input")).max(0.0),
+            (tally.cache_read - field(compaction, "cacheRead")).max(0.0),
+            (tally.cache_write - field(compaction, "cacheWrite")).max(0.0),
+            (tally.unmeasured_turns - field(compaction, "unmeasuredTurns")).max(0.0),
+        ),
+        None => (tally.input, tally.cache_read, tally.cache_write, tally.unmeasured_turns),
+    };
+    out.insert("cacheHitRate".into(), measured_cache_hit_rate(chat_unmeasured, chat_cache_read, chat_input + chat_cache_read + chat_cache_write));
+    if let Some(compaction) = bucket.get("compaction").filter(|v| v.is_object()) {
+        out.insert("compaction".into(), compaction.clone());
+    }
     Value::Object(out)
 }
 
@@ -498,7 +520,7 @@ fn export_route(route: &Route, total_tokens: f64) -> Map<String, Value> {
     put("costUnpricedTurns", js_number((t.turns - num(t.cost_known_turns)).max(0.0)));
     put("costCoverage", js_number(if t.turns > 0.0 { num(t.cost_known_turns) / t.turns } else { 0.0 }));
     put("share", measured_ratio(unmeasured, tokens, total_tokens, 6));
-    put("cacheHitRate", measured_ratio(unmeasured, t.cache_read, prompt, 4));
+    put("cacheHitRate", measured_cache_hit_rate(unmeasured, t.cache_read, prompt));
     put("costPerMTokens", js_number(if fresh > 0.0 { round_to(t.cost_usd / (fresh / 1_000_000.0), 4) } else { 0.0 }));
     put("outputPerTurn", js_number(if t.turns > 0.0 { round(t.output / t.turns) } else { 0.0 }));
     put("outputTokensPerSecond", output_speed(t));
@@ -665,7 +687,7 @@ fn export_totals(state: &State, effective_days: f64, session_totals: &[f64]) -> 
     put("cacheWrite", js_number(t.cache_write));
     put("cacheTokens", js_number(cache_tokens));
     put("totalTokens", js_number(total_tokens));
-    put("cacheHitRate", measured_ratio(t.unmeasured_turns, t.cache_read, t.input + t.cache_read + t.cache_write, 4));
+    put("cacheHitRate", measured_cache_hit_rate(t.unmeasured_turns, t.cache_read, t.input + t.cache_read + t.cache_write));
     put("costUsd", js_number(round_to(t.cost_usd, 6)));
     put("costKnownTurns", js_number(t.cost_known_turns));
     put("costUnpricedTurns", js_number((t.turns - t.cost_known_turns).max(0.0)));

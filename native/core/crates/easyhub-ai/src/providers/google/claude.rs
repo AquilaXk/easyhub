@@ -36,6 +36,25 @@ pub fn wire(caps: &CapsLookup, request: &ModelRequest, model: &VertexModel, base
     let (mut body, tool_search) = vertex_body(caps, request, &model.id)?;
     body.shift_remove("model");
     body.insert("anthropic_version".into(), json!(VERTEX_ANTHROPIC_VERSION));
+    // Vertex AI Claude: request summarized thinking display when adaptive thinking is active and this model has
+    // not rejected thinking summaries on Vertex; if Vertex refuses it, `exchange_claude` strips `thinking.display`
+    // and retries once.
+    if let Some(thinking) = body.get_mut("thinking").and_then(Value::as_object_mut)
+        && thinking.get("type").and_then(Value::as_str) == Some("adaptive")
+        && thinking.get("display").is_none()
+        && request.options.model_parameters.as_ref().and_then(|p| p.get("thinkingSummary")) != Some(&Value::Bool(false))
+        && crate::claude_floors::enabled(crate::claude_floors::Feature::ProgressUpdates, "vertex-ai", &model.id)
+    {
+        let display = request
+            .options
+            .model_parameters
+            .as_ref()
+            .and_then(|p| p.get("thinkingDisplay"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("summarized");
+        thinking.insert("display".into(), json!(display));
+    }
     // `vertexClaudeBetas`: interleaved thinking only for a manual budget with tools on a model that documents it.
     let mut betas = Vec::new();
     let manual = body.get("thinking").and_then(|t| t.get("type")).and_then(Value::as_str) == Some("enabled");
@@ -62,6 +81,42 @@ pub fn wire(caps: &CapsLookup, request: &ModelRequest, model: &VertexModel, base
         headers: vec![("Content-Type".into(), "application/json".into())],
         body,
     })
+}
+
+/// Whether a Vertex AI Claude refusal specifically rejects thinking summary / `thinking.display`.
+pub fn is_thinking_summary_refusal(status: u16, body: &[u8]) -> bool {
+    if status != 400 {
+        return false;
+    }
+    let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+    text.contains("thinking.display")
+        || text.contains("thinking.adaptive.display")
+        || text.contains("thinking_summary")
+        || text.contains("thinking summary")
+        || (text.contains("thinking") && (text.contains("display") || text.contains("summarized")))
+}
+
+/// Removes `thinking.display` (and any `thinking-display-*` beta) from a Vertex AI Claude wire request.
+/// Returns `None` if no thinking summary/display field was present.
+pub fn strip_thinking_summary(wire: &WireRequest) -> Option<WireRequest> {
+    let mut body: serde_json::Map<String, Value> = serde_json::from_slice(&wire.body).ok()?;
+    let mut changed = false;
+    if let Some(thinking) = body.get_mut("thinking").and_then(Value::as_object_mut)
+        && thinking.shift_remove("display").is_some()
+    {
+        changed = true;
+    }
+    if let Some(betas) = body.get_mut("anthropic_beta").and_then(Value::as_array_mut) {
+        let before = betas.len();
+        betas.retain(|b| b.as_str().is_none_or(|s| !s.starts_with("thinking-display-")));
+        if betas.len() != before {
+            changed = true;
+        }
+        if betas.is_empty() {
+            body.shift_remove("anthropic_beta");
+        }
+    }
+    changed.then(|| WireRequest { body: serde_json::to_vec(&body).unwrap_or_else(|_| wire.body.clone()), ..wire.clone() })
 }
 
 /// A refused Claude send: Vertex's error body read as Anthropic's (`applyAnthropicErrorContract` over the body text).
