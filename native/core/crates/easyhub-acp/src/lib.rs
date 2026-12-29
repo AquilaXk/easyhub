@@ -13,9 +13,14 @@
 //! - [`mcp`], [`mcp_bridge`]: the session's tools handed to its agent, and the stdio end of that
 //!   server for an agent that takes no HTTP one.
 
+pub mod accounts;
 pub mod agents;
+#[cfg(test)]
+mod antigravity_tests;
 pub mod connection;
+pub mod fallback;
 pub mod files;
+pub mod guards;
 mod host;
 pub mod image;
 pub mod login;

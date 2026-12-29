@@ -393,6 +393,7 @@ impl Reply<'_> {
             self.withheld_tool_results.push(WithheldToolResult { tool_name: reply.ask.name.clone(), is_error, content });
             return Ok(Some(reply.ask));
         }
+        self.step_context.record_unmetered_tokens(handing);
         self.appended += handing;
         self.deliver_answer(reply.ask, reply.answer, reply.due, reply.handed_off).await.map(|()| None)
     }

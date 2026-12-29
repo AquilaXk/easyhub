@@ -116,6 +116,23 @@ impl Models {
     }
 }
 
+/// Extracts an advertised effort config option id (`thought_level` / `reasoning_effort` / `effort`) and its current value.
+fn effort_option_from_options(options: &[Value]) -> (Option<String>, Option<String>) {
+    let found = options.iter().find(|opt| {
+        let cat = opt.get("category").and_then(Value::as_str).unwrap_or_default();
+        let id = opt.get("id").and_then(Value::as_str).unwrap_or_default();
+        matches!(cat, "thought_level" | "reasoning_effort" | "effort") || matches!(id, "thought_level" | "reasoning_effort" | "effort")
+    });
+    match found {
+        Some(opt) => (opt.get("id").and_then(Value::as_str).map(str::to_owned), opt.get("currentValue").and_then(Value::as_str).map(str::to_owned)),
+        None => (None, None),
+    }
+}
+
+fn effort_option_from_answer(answer: &Value) -> (Option<String>, Option<String>) {
+    answer.get("configOptions").and_then(Value::as_array).map_or((None, None), |options| effort_option_from_options(options))
+}
+
 /// The select option of `category` among a session's `configOptions`.
 fn option_of<'a>(options: &'a [Value], category: &str) -> Option<&'a Value> {
     options.iter().find(|option| option.get("category").and_then(Value::as_str) == Some(category) && option.get("options").is_some_and(Value::is_array))
@@ -250,6 +267,13 @@ pub struct Background {
     pub tool: AgentTool,
 }
 
+/// Why a stored ACP session could not be reopened and fell back to `session/new`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestartCause {
+    pub method: Reopen,
+    pub reason: String,
+}
+
 /// Where a session runs.
 enum Host {
     /// A process of its own, ended by force.
@@ -271,6 +295,8 @@ pub struct AgentSession {
     pub cwd: AbsPath,
     /// The stored session could not be reopened and a new one was started.
     pub restarted: bool,
+    /// Why a stored session fell back to `session/new` (e.g. `session/load` or `session/resume` error).
+    pub restart_cause: Option<RestartCause>,
     /// True from `session/new` until a prompt carrying any conversation handoff is actually sent on this handle.
     handoff_pending: AtomicBool,
     /// What the user approved for the rest of the EasyHub session, each under the policy's key of the action
@@ -311,10 +337,18 @@ pub struct AgentSession {
     open_tools_digest: Option<String>,
     told_unconnected: AtomicBool,
     models: Mutex<Models>,
+    /// Separate effort config option (`thought_level` / `reasoning_effort` / `effort`) id and current value, when advertised.
+    effort_option: Mutex<(Option<String>, Option<String>)>,
     routing: Mutex<Routing>,
     /// Calls of EasyHub tools that went on past the agent's deadline for them, each as its tool, its arguments and its
     /// background task.
     kept: Mutex<Vec<(String, Value, String)>>,
+    /// Active detached background tool task ids whose running work keeps the ACP host process alive.
+    detached_tools: Mutex<HashSet<String>>,
+    /// Normalized announcements received during this session; cleared on rejection or model/route switch.
+    announcements: Mutex<Vec<crate::guards::NormalizedAnnouncement>>,
+    /// Last observed protocol/turn activity timestamp for idle server tree release (17-minute policy).
+    last_activity_at: Mutex<tokio::time::Instant>,
     /// Attached files linked into this session's prompts from outside `cwd`, readable only while this session lives.
     attached: Mutex<HashSet<AbsPath>>,
     /// Told when the agent closed a cancelled prompt.
@@ -777,6 +811,7 @@ impl AgentSession {
         };
         let remote_open = async {
             let mut restarted = false;
+            let mut restart_cause = None;
             let mut opened = None;
             let rules_changed = prompt != open.held && !(appended.is_some() && quirks.reopen_takes_prompt);
             if let Some(stored) = open.stored.as_ref().filter(|_| !rules_changed) {
@@ -786,6 +821,8 @@ impl AgentSession {
                         open.preset.id
                     );
                     restarted = true;
+                    restart_cause =
+                        Some(RestartCause { method: quirks.reopen, reason: "its earlier prompt or cancel is still open on the shared server".to_owned() });
                 } else {
                     let method = match quirks.reopen {
                         Reopen::Resume => "session/resume",
@@ -806,6 +843,7 @@ impl AgentSession {
                         Err(Fault::Rpc(error)) if error.code != crate::agents::AUTH_REQUIRED => {
                             tracing::warn!("[acp] {} could not reopen its session: {}", open.preset.id, error.message);
                             restarted = true;
+                            restart_cause = Some(RestartCause { method: quirks.reopen, reason: error.message.clone() });
                             if let Some(replayed) = replayed {
                                 drop_replayed(&connection, replayed).await;
                             }
@@ -827,10 +865,10 @@ impl AgentSession {
                     (id, answer)
                 }
             };
-            Ok((session_id, answer, restarted, opened_fresh))
+            Ok((session_id, answer, restarted, restart_cause, opened_fresh))
         };
         let opening = tokio::time::Instant::now();
-        let (session_id, answer, restarted, opened_fresh) = remote_open.await?;
+        let (session_id, answer, restarted, restart_cause, opened_fresh) = remote_open.await?;
         easyhub_rt::turn_trace!(
             "[acp] agent session {session_id} opened: the tools' digest took {}ms, the agent's answer {}ms",
             digested.as_millis(),
@@ -850,6 +888,7 @@ impl AgentSession {
             session_id,
             cwd: open.cwd,
             restarted,
+            restart_cause,
             handoff_pending: AtomicBool::new(opened_fresh),
             grants: open.grants,
             handed,
@@ -870,8 +909,12 @@ impl AgentSession {
             open_tools_digest,
             told_unconnected: AtomicBool::new(false),
             models: Mutex::new(Models::of(&answer)),
+            effort_option: Mutex::new(effort_option_from_answer(&answer)),
             routing: Mutex::default(),
             kept: Mutex::default(),
+            detached_tools: Mutex::default(),
+            announcements: Mutex::default(),
+            last_activity_at: Mutex::new(tokio::time::Instant::now()),
             attached: Mutex::default(),
             closed_prompt: tokio::sync::Notify::new(),
             wake,
@@ -963,6 +1006,12 @@ impl AgentSession {
         }
     }
 
+    /// Snapshot of the slash commands the agent last listed for the session.
+    #[cfg(test)]
+    pub(crate) fn listed_commands(&self) -> Option<Vec<String>> {
+        self.commands.borrow().clone()
+    }
+
     /// Whether the agent lists the slash command `name` for the session, once it listed its commands: waits for that
     /// list, which the agent sends with the session's open.
     pub(crate) async fn lists_command(&self, name: &str) -> bool {
@@ -971,16 +1020,69 @@ impl AgentSession {
         listed.is_ok_and(|listed| listed.as_ref().is_some_and(|names| names.iter().any(|listed| listed == name)))
     }
 
-    /// Whether this session has no turn running, no unanswered cancelled prompt, nothing that wakes a turn, and no
-    /// background tool call still running. What waits without waking a turn (a report, the last update of a background
-    /// call that ended) is shown by the next turn, and keeps no process alive until then.
+    /// Whether this session has no turn running, no unanswered cancelled prompt, nothing that wakes a turn, no
+    /// agent background tool call still running, and no detached EasyHub background tool still running.
+    /// What waits without waking a turn (a report, the last update of a background call that ended) is shown by
+    /// the next turn, and keeps no process alive until then.
     pub(crate) fn is_idle(&self) -> bool {
+        if !lock(&self.detached_tools).is_empty() {
+            return false;
+        }
         let routing = lock(&self.routing);
         routing.turn.is_none()
             && !routing.detaching
             && !routing.woken
             && routing.unanswered.is_none()
             && !routing.background.values().any(|call| !call.tool.ended())
+    }
+
+    /// Marks a detached background tool task as running so the ACP host process stays alive until it finishes.
+    pub fn track_detached_tool(&self, task_id: String) {
+        self.touch_activity();
+        lock(&self.detached_tools).insert(task_id);
+    }
+
+    /// Marks a detached background tool task as finished.
+    pub fn finish_detached_tool(&self, task_id: &str) {
+        lock(&self.detached_tools).remove(task_id);
+        self.touch_activity();
+    }
+
+    /// Whether any detached background tool task associated with this session is still running.
+    pub fn has_running_detached_tools(&self) -> bool {
+        !lock(&self.detached_tools).is_empty()
+    }
+
+    /// Updates the session's last activity instant (used by the 17-minute idle server tree releaser).
+    pub fn touch_activity(&self) {
+        *lock(&self.last_activity_at) = tokio::time::Instant::now();
+    }
+
+    /// Duration elapsed since the session's last observed activity at `now`.
+    pub fn idle_elapsed(&self, now: tokio::time::Instant) -> Duration {
+        let last = *lock(&self.last_activity_at);
+        now.saturating_duration_since(last)
+    }
+
+    /// Normalizes and stores an announcement on this session.
+    pub fn record_announcement(&self, kind: &str, text: &str, raw_meta: Option<&Value>) -> Option<crate::guards::NormalizedAnnouncement> {
+        let normalized = crate::guards::normalize_announcement_payload(kind, text, raw_meta)?;
+        let mut stored = lock(&self.announcements);
+        if stored.len() >= crate::guards::MAX_SESSION_ANNOUNCEMENTS {
+            stored.remove(0);
+        }
+        stored.push(normalized.clone());
+        Some(normalized)
+    }
+
+    /// Returns normalized announcements currently retained on this session.
+    pub fn announcements(&self) -> Vec<crate::guards::NormalizedAnnouncement> {
+        lock(&self.announcements).clone()
+    }
+
+    /// Clears announcements after a turn refusal/rejection or model/route switch.
+    pub fn clear_announcements(&self) {
+        lock(&self.announcements).clear();
     }
 
     /// Marks this session's shared server as actively in use by a turn or RPC; `Err(())` once the server is retiring or exited.
@@ -1009,6 +1111,7 @@ impl AgentSession {
     /// Sends the turn's prompt `blocks`: the agent's answer to it arrives as [`Incoming::Response`] under the returned id,
     /// on a shared server to this session alone.
     pub async fn prompt(&self, blocks: Vec<Value>) -> Result<u64, Fault> {
+        self.touch_activity();
         let id = self.connection.reserve();
         if let Host::Shared(shared) = &self.host {
             shared.owns_prompt(id, &self.session_id);
@@ -1099,20 +1202,63 @@ impl AgentSession {
         self.settle_shared();
     }
 
-    /// Puts the agent on `model`; a model it is already on asks nothing.
+    /// Puts the agent on `model`; a model it is already on asks nothing. Verifies that any returned
+    /// model/effort metadata actually matches what was requested before reporting success, and clears
+    /// stale announcements when switching models.
     pub async fn select_model(&self, model: &str) -> Result<(), Fault> {
+        self.select_model_with_effort(model, None).await
+    }
+
+    /// Puts the agent on `model` and verifies that `requested_effort` (or the effort encoded in `model`)
+    /// actually took effect before reporting success.
+    pub async fn select_model_with_effort(&self, model: &str, requested_effort: Option<&str>) -> Result<(), Fault> {
         let models = self.models();
-        if models.current.as_deref() == Some(model) {
+        let requested_effort = requested_effort.map(str::trim).filter(|e| !e.is_empty());
+        let (effort_opt_id, current_effort) = lock(&self.effort_option).clone();
+        let need_model_switch = models.current.as_deref() != Some(model);
+        let need_effort_switch =
+            effort_opt_id.is_some() && requested_effort.is_some_and(|req| current_effort.as_deref().is_none_or(|cur| !cur.eq_ignore_ascii_case(req)));
+        if !need_model_switch && !need_effort_switch {
             return Ok(());
         }
         let _use = self.try_enter_use().map_err(|()| self.closed())?;
-        match &models.config_option {
-            Some(option) => {
-                self.connection.request("session/set_config_option", json!({ "sessionId": self.session_id, "configId": option, "value": model })).await?
+        self.touch_activity();
+        if need_model_switch {
+            let response = match &models.config_option {
+                Some(option) => {
+                    self.connection.request("session/set_config_option", json!({ "sessionId": self.session_id, "configId": option, "value": model })).await?
+                }
+                None => self.connection.request("session/set_model", json!({ "sessionId": self.session_id, "modelId": model })).await?,
+            };
+            if let Some(options) = response.get("configOptions").and_then(Value::as_array) {
+                lock(&self.models).refresh(options);
+                *lock(&self.effort_option) = effort_option_from_options(options);
             }
-            None => self.connection.request("session/set_model", json!({ "sessionId": self.session_id, "modelId": model })).await?,
-        };
-        lock(&self.models).current = Some(model.to_owned());
+            let verify_effort = if need_effort_switch { None } else { requested_effort };
+            if let Err(err) = crate::guards::verify_model_and_effort_response(model, verify_effort, &self.preset.quirks.effort_tiers, &response) {
+                if let Some(actual) = err.actual_model.clone() {
+                    lock(&self.models).current = Some(actual);
+                }
+                return Err(Fault::Rpc(RpcError { code: -32602, message: err.to_string(), data: response }));
+            }
+            lock(&self.models).current = Some(model.to_owned());
+            self.clear_announcements();
+        }
+        if need_effort_switch
+            && let Some(effort_opt) = effort_opt_id
+            && let Some(effort) = requested_effort
+        {
+            let effort_response =
+                self.connection.request("session/set_config_option", json!({ "sessionId": self.session_id, "configId": effort_opt, "value": effort })).await?;
+            if let Some(options) = effort_response.get("configOptions").and_then(Value::as_array) {
+                lock(&self.models).refresh(options);
+                *lock(&self.effort_option) = effort_option_from_options(options);
+            }
+            if let Err(err) = crate::guards::verify_model_and_effort_response(model, Some(effort), &self.preset.quirks.effort_tiers, &effort_response) {
+                return Err(Fault::Rpc(RpcError { code: -32602, message: err.to_string(), data: effort_response }));
+            }
+            lock(&self.effort_option).1 = Some(effort.to_owned());
+        }
         Ok(())
     }
 
@@ -1138,6 +1284,7 @@ impl AgentSession {
     /// order it made them: all were made before the queue's (one the queue holds is told from it, in its place there), and one
     /// the agent makes from then on reaches the turn in its stream, behind what it sent before it.
     pub fn attach_reported(&self, prompt: bool) -> (Vec<Incoming>, mpsc::UnboundedReceiver<Incoming>, Vec<(u64, ContextUse)>) {
+        self.touch_activity();
         let (tx, rx) = mpsc::unbounded_channel();
         let mut routing = lock(&self.routing);
         routing.turn = (!routing.ended).then_some(tx);
@@ -1214,6 +1361,7 @@ impl AgentSession {
         if end {
             self.end();
         } else {
+            self.touch_activity();
             self.settle_shared();
         }
         end
@@ -1388,6 +1536,7 @@ impl AgentSession {
             session_id: session_id.to_owned(),
             cwd,
             restarted: false,
+            restart_cause: None,
             handoff_pending: AtomicBool::new(false),
             grants: Arc::default(),
             handed: None,
@@ -1408,8 +1557,12 @@ impl AgentSession {
             open_tools_digest: None,
             told_unconnected: AtomicBool::new(false),
             models: Mutex::default(),
+            effort_option: Mutex::default(),
             routing: Mutex::default(),
             kept: Mutex::default(),
+            detached_tools: Mutex::default(),
+            announcements: Mutex::default(),
+            last_activity_at: Mutex::new(tokio::time::Instant::now()),
             attached: Mutex::default(),
             closed_prompt: tokio::sync::Notify::new(),
             wake: Arc::new(|| {}),
@@ -1434,6 +1587,7 @@ impl AgentSession {
     }
 
     pub(crate) fn take(&self, mut incoming: Incoming) -> Routed {
+        self.touch_activity();
         // What the agent reports of its context, and of the model it is on, is the session's, whichever turn it arrives
         // in or between.
         let mut reported = None;
@@ -1445,13 +1599,18 @@ impl AgentSession {
             match is_update(&incoming) {
                 Some("usage_update") => reported = ContextUse::of(update),
                 Some("available_commands_update") => {
-                    let listed = update.get("availableCommands").and_then(Value::as_array).into_iter().flatten();
-                    let names = listed
-                        .filter_map(|command| command.get("name").and_then(Value::as_str))
-                        .filter_map(|raw| sanitize_command_name(raw, false))
-                        .take(MAX_AVAILABLE_COMMANDS)
-                        .collect();
+                    let entries = update.get("availableCommands").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+                    let names = crate::guards::normalize_command_announcements(entries, true);
                     self.commands.send_replace(Some(names));
+                }
+                Some("announcement" | "system_announcement") => {
+                    let text = update
+                        .get("text")
+                        .or_else(|| update.get("message"))
+                        .or_else(|| update.pointer("/content/text"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    self.record_announcement("announcement", text, update.get("metadata").or_else(|| update.get("_meta")));
                 }
                 Some("config_option_update") => {
                     if let Some(options) = update.get("configOptions").and_then(Value::as_array) {
@@ -1869,6 +2028,7 @@ mod tests {
             session_id: "sess-stalled".into(),
             cwd: here(),
             restarted: false,
+            restart_cause: None,
             handoff_pending: AtomicBool::new(false),
             grants: Arc::default(),
             handed: None,
@@ -1889,8 +2049,12 @@ mod tests {
             open_tools_digest: None,
             told_unconnected: AtomicBool::new(false),
             models: Mutex::default(),
+            effort_option: Mutex::default(),
             routing: Mutex::default(),
             kept: Mutex::default(),
+            detached_tools: Mutex::default(),
+            announcements: Mutex::default(),
+            last_activity_at: Mutex::new(tokio::time::Instant::now()),
             attached: Mutex::default(),
             closed_prompt: tokio::sync::Notify::new(),
             wake: Arc::new(|| {}),

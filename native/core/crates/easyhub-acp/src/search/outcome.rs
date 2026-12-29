@@ -126,19 +126,11 @@ pub(crate) fn map_turn_outcome(
 }
 
 pub(super) fn is_capacity_failure(message: &str, code: Option<i64>) -> bool {
-    if matches!(code, Some(429 | 503)) {
+    if matches!(code, Some(429 | 503)) || crate::fallback::is_quota_exhaustion_text(message) {
         return true;
     }
     let lower = message.to_ascii_lowercase();
-    lower.contains("resource_exhausted")
-        || lower.contains("rate limit")
-        || lower.contains("rate_limit")
-        || lower.contains("too many requests")
-        || lower.contains("quota exceeded")
-        || lower.contains("capacity")
-        || lower.contains("(code 429)")
-        || lower.contains("status 429")
-        || lower.contains("http 429")
+    lower.contains("rate limit") || lower.contains("rate_limit") || lower.contains("capacity")
 }
 
 pub(super) fn fault_code(fault: &Fault) -> Option<i64> {

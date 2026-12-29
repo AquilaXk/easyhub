@@ -107,6 +107,8 @@ pub(super) struct Reply<'a> {
     /// The estimated tokens of the tool answers handed to the agent since that occupancy was told: what its next
     /// request holds beyond the reading.
     pub(super) appended: u64,
+    /// Per-step context tracker accumulating unmetered tool step tokens between live `usage_update` readings.
+    pub(super) step_context: crate::guards::StepContextTracker,
     /// Mid-turn compaction state once the agent's context, as read or as its next request is estimated, reaches EasyHub's trigger.
     pub(super) mid_turn_compact: Option<MidTurnCompact>,
     /// Whether this segment has already observed a live `usage_update` with `used > 0`.
@@ -117,9 +119,8 @@ pub(super) struct Reply<'a> {
     pub(super) withheld_tool_results: Vec<WithheldToolResult>,
     /// The cost the agent reported in `usage_update` during this turn.
     pub(super) cost: Option<UsdTicks>,
-    /// The last text chunk, held back while it has the form of the agent's notice of a failure of its own: the prompt's
-    /// end tells whether it is one, and anything the agent sends after it shows it as the reply's.
-    pub(super) held: Option<String>,
+    /// Chunk-safe buffer holding potential failure/quota notices across split stream chunks before emitting to the user.
+    pub(super) notice_buf: crate::fallback::QuotaNoticeBuffer,
     pub(super) draft: Draft,
 }
 
@@ -220,6 +221,9 @@ impl Reply<'_> {
             if is_live && context.used > 0 {
                 // The reading is of a request the agent made with every answer handed to it before.
                 self.appended = 0;
+            }
+            if is_live {
+                self.step_context.record_metered(context.used, context.size);
             }
             if occupancy_changed || cost_changed {
                 if context.used > 0 {
@@ -370,12 +374,13 @@ impl Reply<'_> {
         }
     }
 
-    /// Shows the chunk held back as a possible notice: the agent went on after it, so it is the reply's.
+    /// Shows any buffered non-quota text held back as a possible notice: the agent went on after it, so it is the reply's.
     pub(super) async fn show_held(&mut self) -> Result<(), RunError> {
-        match self.held.take() {
-            Some(held) => self.text(&held).await,
-            None => Ok(()),
+        let flushed = self.notice_buf.flush_non_quota();
+        if !flushed.is_empty() {
+            return self.text(&flushed).await;
         }
+        Ok(())
     }
 
     /// An item is opened by the first chunk that shows something, so none is left open with nothing to commit.
@@ -705,6 +710,12 @@ impl Reply<'_> {
             }
             return Ok(());
         }
+        let step_tokens = easyhub_js::token_estimate::estimate_tokens(&fallback_text);
+        if instead.is_none() && step_tokens > 0 {
+            self.step_context.record_unmetered_tokens(step_tokens);
+            self.next_request_due(step_tokens);
+            self.appended = self.appended.saturating_add(step_tokens);
+        }
         let row = rows::tool_result(new_item_id(), &call_id, fallback_text, failed, diff.clone());
         self.result_told(diff);
         surface.commit(row).await
@@ -780,17 +791,29 @@ impl Reply<'_> {
     pub(super) async fn update(&mut self, update: &Value, report: Option<(u64, ContextUse)>, is_live: bool) -> Result<(), RunError> {
         let kind = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or_default();
         let chunk = || update.pointer("/content/text").and_then(Value::as_str).filter(|text| !text.is_empty());
-        if matches!(kind, "agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update" | "plan") {
+        if matches!(kind, "agent_thought_chunk" | "tool_call" | "tool_call_update" | "plan") {
             self.show_held().await?;
         }
         match kind {
             "agent_message_chunk" => match chunk() {
-                Some(text) if self.session.preset.quirks.failure_notice(text).is_some() => {
-                    self.held = Some(text.to_owned());
-                    Ok(())
+                Some(text) => match self.notice_buf.push(&self.session.preset.quirks, text) {
+                    crate::fallback::ChunkScan::Emit(safe) => {
+                        if !safe.is_empty() {
+                            self.text(&safe).await?;
+                        }
+                        Ok(())
+                    }
+                    crate::fallback::ChunkScan::CapturedNotice { emit_before, .. } => {
+                        if !emit_before.is_empty() {
+                            self.text(&emit_before).await?;
+                        }
+                        Ok(())
+                    }
+                },
+                None => {
+                    self.show_held().await?;
+                    self.content_chunk(update.get("content")).await
                 }
-                Some(text) => self.text(text).await,
-                None => self.content_chunk(update.get("content")).await,
             },
             "agent_thought_chunk" => {
                 match chunk().map(str::to_owned).or_else(|| update.get("content").and_then(|c| rows::block_text(c).or_else(|| rows::image_fallback_text(c)))) {

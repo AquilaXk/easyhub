@@ -192,12 +192,13 @@ async fn a_calls_answer_gives_the_agent_the_turn_back_as_it_is_sent_and_a_step_t
         window: None,
         occupancy: None,
         appended: 0,
+        step_context: crate::guards::StepContextTracker::default(),
         mid_turn_compact: None,
         saw_live_usage: false,
         mid_turn_disabled: false,
         withheld_tool_results: Vec::new(),
         cost: None,
-        held: None,
+        notice_buf: crate::fallback::QuotaNoticeBuffer::default(),
         draft: Draft::default(),
     };
     // The agent's call is launched 1 s into the turn, as `handed` launches one, and runs for 4 s.
@@ -855,12 +856,13 @@ async fn deliver_answer_preserves_committed_steers_on_stop_and_bounds_pre_dequeu
         window: None,
         occupancy: None,
         appended: 0,
+        step_context: crate::guards::StepContextTracker::default(),
         mid_turn_compact: None,
         saw_live_usage: false,
         mid_turn_disabled: false,
         withheld_tool_results: Vec::new(),
         cost: None,
-        held: None,
+        notice_buf: crate::fallback::QuotaNoticeBuffer::default(),
         draft: Draft::default(),
     };
     let (answer_tx, answer_rx) = tokio::sync::oneshot::channel();
@@ -980,12 +982,13 @@ async fn deliver_answer_attaches_task_notifications_with_sibling_running_and_hol
         window: None,
         occupancy: None,
         appended: 0,
+        step_context: crate::guards::StepContextTracker::default(),
         mid_turn_compact: None,
         saw_live_usage: false,
         mid_turn_disabled: false,
         withheld_tool_results: Vec::new(),
         cost: None,
-        held: None,
+        notice_buf: crate::fallback::QuotaNoticeBuffer::default(),
         draft: Draft::default(),
     };
 
@@ -1801,12 +1804,13 @@ async fn next_request_due_waits_for_first_live_usage_after_rollover() {
         window: Some(256_000),
         occupancy: Some(255_999),
         appended: 0,
+        step_context: crate::guards::StepContextTracker::default(),
         mid_turn_compact: None,
         saw_live_usage: false,
         mid_turn_disabled: false,
         withheld_tool_results: Vec::new(),
         cost: None,
-        held: None,
+        notice_buf: crate::fallback::QuotaNoticeBuffer::default(),
         draft: Draft::default(),
     };
 

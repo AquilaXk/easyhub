@@ -1318,17 +1318,21 @@ async fn run_image_turn(
     match ended {
         Ok(answer) => {
             let usage = media_usage_of(&answer);
-            if let Some(held) = state.held.take() {
-                if usage.is_none()
-                    && let Some(said) = quirks.failure_notice(&held)
-                {
-                    let end = classify_reported_failure(quirks, said, None, None);
-                    return state.into_outcome(end, usage, cancelled_prompt);
-                }
-                state.answer.push_str(&held);
+            let (notice, is_quota, trailing) = state.notice_buf.finish(quirks, usage.is_some());
+            if let Some(said) = notice {
+                let code = is_quota.then_some(429);
+                let end = classify_reported_failure(quirks, said, None, code);
+                return state.into_outcome(end, usage, cancelled_prompt);
+            }
+            if !trailing.is_empty() {
+                state.answer.push_str(&trailing);
             }
             let final_text = state.answer.trim().to_owned();
             let tool_calls = state.order.len() as u64;
+            if tool_calls == 0 && !final_text.is_empty() && crate::fallback::is_quota_exhaustion_text(&final_text) {
+                let end = classify_reported_failure(quirks, final_text, None, Some(429));
+                return state.into_outcome(end, usage, cancelled_prompt);
+            }
             if tool_calls == 0 && !final_text.is_empty() && quirks.account_refusals.iter().any(|marker| final_text.contains(marker.as_str())) {
                 return state.into_outcome(TurnEnd::Refused { message: final_text }, usage, cancelled_prompt);
             }
@@ -1357,7 +1361,7 @@ impl ImageTurnOutcome {
 #[derive(Default)]
 struct ImageTurnState {
     answer: String,
-    held: Option<String>,
+    notice_buf: crate::fallback::QuotaNoticeBuffer,
     order: Vec<String>,
     tools: HashMap<String, AgentTool>,
     mcp_tools: HashSet<String>,
@@ -1367,8 +1371,9 @@ struct ImageTurnState {
 
 impl ImageTurnState {
     fn flush_held(&mut self) {
-        if let Some(held) = self.held.take() {
-            self.answer.push_str(&held);
+        let flushed = self.notice_buf.flush_non_quota();
+        if !flushed.is_empty() {
+            self.answer.push_str(&flushed);
         }
     }
 
@@ -1389,7 +1394,7 @@ impl ImageTurnState {
 
     fn handle_update(&mut self, quirks: &Quirks, update: &Value) {
         let kind = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or_default();
-        if matches!(kind, "agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update" | "plan") {
+        if matches!(kind, "agent_thought_chunk" | "tool_call" | "tool_call_update" | "plan") {
             self.flush_held();
         }
         match kind {
@@ -1397,14 +1402,18 @@ impl ImageTurnState {
                 if let Some(content) = update.get("content") {
                     if content.get("type").and_then(Value::as_str) == Some("text") {
                         if let Some(text) = content.get("text").and_then(Value::as_str).filter(|t| !t.is_empty()) {
-                            if quirks.failure_notice(text).is_some() {
-                                self.held = Some(text.to_owned());
-                            } else {
-                                self.answer.push_str(text);
+                            match self.notice_buf.push(quirks, text) {
+                                crate::fallback::ChunkScan::Emit(safe) => self.answer.push_str(&safe),
+                                crate::fallback::ChunkScan::CapturedNotice { emit_before, .. } => {
+                                    self.answer.push_str(&emit_before);
+                                }
                             }
                         }
-                    } else if let Some(text) = block_text(content) {
-                        self.answer.push_str(&text);
+                    } else {
+                        self.flush_held();
+                        if let Some(text) = block_text(content) {
+                            self.answer.push_str(&text);
+                        }
                     }
                 }
             }
@@ -1639,20 +1648,11 @@ fn classify_reported_failure(quirks: &Quirks, message: String, data: Option<Stri
 }
 
 fn is_capacity_failure(message: &str, code: Option<i64>) -> bool {
-    if matches!(code, Some(429 | 503)) {
+    if matches!(code, Some(429 | 503)) || crate::fallback::is_quota_exhaustion_text(message) {
         return true;
     }
     let lower = message.to_ascii_lowercase();
-    lower.contains("resource_exhausted")
-        || lower.contains("rate limit")
-        || lower.contains("rate_limit")
-        || lower.contains("too many requests")
-        || lower.contains("quota exceeded")
-        || lower.contains("quota exhausted")
-        || lower.contains("capacity")
-        || lower.contains("(code 429)")
-        || lower.contains("status 429")
-        || lower.contains("http 429")
+    lower.contains("rate limit") || lower.contains("rate_limit") || lower.contains("capacity")
 }
 
 fn is_policy_refusal(message: &str) -> bool {

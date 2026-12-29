@@ -589,17 +589,14 @@ async fn settle_agent_completion(
     answer: Option<Result<Value, RpcError>>,
 ) -> TurnEnd {
     let answer = answer.and_then(Result::ok);
-    // The agent's notice of a failure of its own closes a prompt it answers with no usage: a chunk of that form
-    // anywhere else is the reply's.
+    // Finalize the chunk-safe notice buffer: detects failure/quota notices even when split across
+    // multiple stream chunks, before broken text ever reaches the user surface.
     let quirks = &ctx.session.preset.quirks;
-    let notice = match (reply.held.take(), &answer) {
-        (Some(held), Some(answer)) if answer.get("usage").is_none() => quirks.failure_notice(&held),
-        (Some(held), _) => {
-            let _ = reply.text(&held).await;
-            None
-        }
-        (None, _) => None,
-    };
+    let has_usage = answer.as_ref().is_some_and(|answer| answer.get("usage").is_some());
+    let (notice, _notice_is_quota, trailing) = reply.notice_buf.finish(quirks, has_usage);
+    if !trailing.is_empty() {
+        let _ = reply.text(&trailing).await;
+    }
     let stop_reason = answer.as_ref().and_then(|answer| answer.get("stopReason").and_then(Value::as_str)).map(str::to_owned);
     let short = cut_short(stop_reason.as_deref());
     reply.report_tool_exclusions().await;
@@ -608,21 +605,27 @@ async fn settle_agent_completion(
         quirks.account_refusals.iter().any(|refusal| said.contains(&refusal.to_lowercase()))
     };
     let refused_by_text = notice.is_none() && ctx.tool_calls == 0 && refuses(&reply.said);
+    let synthetic_tool =
+        (notice.is_none() && short.is_none() && !refused_by_text).then(|| crate::guards::detect_synthetic_tool_call(&reply.said, ctx.tool_calls)).flatten();
     // A call still open when the agent closes its turn normally is work it keeps running in its own process;
-    // on a refusal, token/request limit, or failure notice, open calls are closed with why it stopped.
+    // on a refusal, token/request limit, synthetic tool hallucination, or failure notice, open calls are closed.
     let (background, close_err) = if let Some(why) = short {
         reply.launches_ended(ctx.surface.as_ref(), ctx.stop, launched_rows).await;
         let text = format!("{} stopped before this call ended ({why}).", ctx.session.preset.label);
         // The "stopped early" notice follows the reply below, so this reply is committed unmarked.
         let close_err = reply.close(ctx.surface.as_ref(), (&text, true), TextClose::Plain).await.err();
         (Vec::new(), close_err)
-    } else if notice.is_some() {
+    } else if notice.is_some() || synthetic_tool.is_some() {
+        ctx.session.clear_announcements();
         reply.launches_ended(ctx.surface.as_ref(), ctx.stop, launched_rows).await;
         let _ = reply.close(ctx.surface.as_ref(), ("The agent's turn failed before this call ended.", true), TextClose::Plain).await;
         (Vec::new(), None)
     } else {
         reply.launches_ended(ctx.surface.as_ref(), ctx.release, launched_rows).await;
         let mode = if refused_by_text { TextClose::Plain } else { TextClose::FinalOrDefer };
+        if refused_by_text {
+            ctx.session.clear_announcements();
+        }
         match reply.close(ctx.surface.as_ref(), ("Still running in the agent's background.", false), mode).await {
             Ok(background) => (background, None),
             Err(err) => (Vec::new(), Some(err)),
@@ -633,6 +636,13 @@ async fn settle_agent_completion(
     let timing = timing_of(ctx.started_at_ms, reply.model_time.worked_ms(ctx.answered_at), (ctx.context.now_ms)());
     if let Some(usage) = usage_of(&answer, ctx.reported, reply.cost, ctx.context, timing, ctx.tool_calls) {
         let _ = ctx.surface.usage(usage).await;
+    }
+    if let Some(synthetic) = synthetic_tool {
+        return TurnEnd::Failed {
+            message: format!("Rejected turn: model printed synthetic tool call/result text ({}) without invoking any tool.", synthetic.kind),
+            code: None,
+            reported: false,
+        };
     }
     // A reply, or a notice, that is the agent's word that the account may not use it is no answer to the
     // prompt: the turn is refused, in the agent's own words. A notice of another failure fails the turn.
@@ -661,6 +671,7 @@ async fn settle_turn_end(
     let cancelled_by_agent = matches!(&ended, Ended::Agent(Some(Ok(answer))) if answer.get("stopReason").and_then(Value::as_str) == Some("cancelled"));
     match ended {
         Ended::Agent(Some(Err(error))) => {
+            ctx.session.clear_announcements();
             reply.launches_ended(ctx.surface.as_ref(), ctx.stop, launched_rows).await;
             reply.report_tool_exclusions().await;
             let _ = reply.show_held().await;
@@ -773,12 +784,13 @@ async fn run_inner(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, a
         window: None,
         occupancy: None,
         appended: 0,
+        step_context: crate::guards::StepContextTracker::default(),
         mid_turn_compact: None,
         saw_live_usage: false,
         mid_turn_disabled: false,
         withheld_tool_results: Vec::new(),
         cost: None,
-        held: None,
+        notice_buf: crate::fallback::QuotaNoticeBuffer::default(),
         draft: Draft::default(),
     };
     let Some(prompt) = send_turn_prompt(session, &surface, &context, ask, record).await else {

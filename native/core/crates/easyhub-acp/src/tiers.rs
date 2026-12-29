@@ -36,32 +36,47 @@ fn tiered<'a>(model: &AgentModel, tiers: &'a [String]) -> Option<(&'a str, Strin
     })
 }
 
+// WHY: Default unselected Antigravity model families (`gemini-*`, `claude-*`) to `"high"` reasoning effort when offered.
+const ANTIGRAVITY_DEFAULT_EFFORT: &str = "high";
+
+fn is_antigravity_model(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    lower.starts_with("gemini-") || lower.starts_with("claude-")
+}
+
 /// The agent's models grouped by the id they share, each with every tier the agent lists it at.
 fn grouped(models: &Models, tiers: &[String]) -> Vec<Listed> {
-    let mut rows: Vec<Listed> = Vec::new();
+    let mut rows: Vec<(Listed, bool)> = Vec::new();
     for model in &models.available {
         // An id the agent also lists bare is that model's own, not a tier of it.
         let read = tiered(model, tiers).filter(|(_, id, _)| !models.available.iter().any(|other| other.id == *id));
         let Some((tier, id, name)) = read else {
-            rows.push(Listed { id: model.id.clone(), name: model.name.clone(), efforts: Vec::new(), default_effort: None });
+            rows.push((Listed { id: model.id.clone(), name: model.name.clone(), efforts: Vec::new(), default_effort: None }, false));
             continue;
         };
         let on_it = models.current.as_deref() == Some(model.id.as_str());
-        match rows.iter_mut().find(|row| row.id == id && !row.efforts.is_empty()) {
-            Some(row) => {
+        match rows.iter_mut().find(|(row, _)| row.id == id && !row.efforts.is_empty()) {
+            Some((row, has_current)) => {
                 row.efforts.push((tier.to_owned(), model.id.clone()));
                 if on_it {
                     row.default_effort = Some(tier.to_owned());
+                    *has_current = true;
                 }
             }
-            None => rows.push(Listed { id, name, efforts: vec![(tier.to_owned(), model.id.clone())], default_effort: Some(tier.to_owned()) }),
+            None => rows.push((Listed { id, name, efforts: vec![(tier.to_owned(), model.id.clone())], default_effort: Some(tier.to_owned()) }, on_it)),
         }
     }
     let rank = |tier: &str| tiers.iter().position(|known| known == tier);
-    for row in &mut rows {
-        row.efforts.sort_by_key(|(tier, _)| rank(tier));
-    }
-    rows
+    rows.into_iter()
+        .map(|(mut row, has_current)| {
+            row.efforts.sort_by_key(|(tier, _)| rank(tier));
+            // Default unselected Antigravity models to `high` when that effort tier is available.
+            if !has_current && is_antigravity_model(&row.id) && row.efforts.iter().any(|(tier, _)| tier == ANTIGRAVITY_DEFAULT_EFFORT) {
+                row.default_effort = Some(ANTIGRAVITY_DEFAULT_EFFORT.to_owned());
+            }
+            row
+        })
+        .collect()
 }
 
 /// A model the agent lists at one tier only has no effort to choose: the tier is the model's own.
@@ -163,8 +178,8 @@ mod tests {
                 // No tier in the id: listed as the agent lists them, a parenthesis in the name left alone.
                 ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)", vec![], None),
                 ("gemini-pro-orchestrator", "Orchestrator (Carbon)", vec![], None),
-                // The first tier the agent listed.
-                ("claude-opus-5-5", "Claude Opus 5.5", vec!["low", "medium", "high"], Some("low")),
+                // Unselected Antigravity models default to `high` when offered.
+                ("claude-opus-5-5", "Claude Opus 5.5", vec!["low", "medium", "high"], Some("high")),
                 // One tier only: nothing to choose.
                 ("gpt-oss-120b", "GPT-OSS 120B", vec![], None),
             ]
@@ -192,9 +207,9 @@ mod tests {
         let (agy, tiers) = (agy(), tiers());
         assert_eq!(agent_model(&agy, &tiers, "gemini-4-neon", Some("xhigh")), "gemini-4-neon-xhigh");
         assert_eq!(agent_model(&agy, &tiers, "claude-opus-5-5", Some("medium")), "claude-opus-5-5-medium");
-        // No effort, or one the model has no tier of: the model's default.
+        // No effort, or one the model has no tier of: the model's default (`high` for unselected Antigravity models).
         assert_eq!(agent_model(&agy, &tiers, "gemini-4-neon", None), "gemini-4-neon-high");
-        assert_eq!(agent_model(&agy, &tiers, "claude-opus-5-5", Some("xhigh")), "claude-opus-5-5-low");
+        assert_eq!(agent_model(&agy, &tiers, "claude-opus-5-5", Some("xhigh")), "claude-opus-5-5-high");
         // A route saved under the agent's own id of one tier is that model at that tier, until it names an effort.
         assert_eq!(agent_model(&agy, &tiers, "claude-opus-5-5-high", None), "claude-opus-5-5-high");
         assert_eq!(agent_model(&agy, &tiers, "claude-opus-5-5-high", Some("low")), "claude-opus-5-5-low");
@@ -280,7 +295,8 @@ mod tests {
         assert_eq!(sent("gemini-4-neon", Some("low")), "gemini-4-neon-low");
         assert_eq!(sent("gemini-4-neon", Some("xhigh")), "gemini-4-neon-xhigh");
         assert_eq!(sent("gemini-4-carbon", Some("medium")), "gemini-4-carbon-medium");
-        assert_eq!(sent("gemini-4-carbon", Some("xhigh")), "gemini-4-carbon-medium");
+        assert_eq!(sent("gemini-4-carbon", Some("xhigh")), "gemini-4-carbon-high");
+        assert_eq!(sent("gemini-4-carbon", None), "gemini-4-carbon-high");
         // Routes saved earlier: a tiered id, and a bare id of the lone-tier model, with or without an effort.
         assert_eq!(sent("gemini-4-hydrogen-low", None), "gemini-4-hydrogen-low");
         assert_eq!(sent("gpt-oss-120b", Some("high")), "gpt-oss-120b-medium");

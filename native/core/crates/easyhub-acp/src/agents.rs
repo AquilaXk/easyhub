@@ -38,8 +38,14 @@ pub(crate) const AUTH_REQUIRED: i64 = -32000;
 /// The model id of the agent's own default model, which a route or a call that names no model runs on.
 pub const DEFAULT_MODEL: &str = "default";
 
-/// How long a new turn waits for an agent to close a previously cancelled prompt before dropping the stuck session.
+// WHY: How long a new turn waits for an agent to close a previously cancelled prompt before dropping the stuck session.
 const CANCEL_CLOSE_GRACE: Duration = Duration::from_secs(2);
+// WHY: Release idle ACP server process trees after 17 minutes of inactivity while keeping session state for transparent resume.
+pub const IDLE_TREE_RELEASE_AFTER: Duration = Duration::from_secs(17 * 60);
+// WHY: Check interval for the periodic idle server tree reaper (60 seconds).
+const IDLE_REAPER_TICK: Duration = Duration::from_secs(60);
+// WHY: Persist tracked probe session ids so leaked Antigravity probe session files are swept on daemon restart.
+const PROBE_SESSIONS_FILE: &str = "probe-sessions.json";
 
 /// What happened to the account an agent's CLI is signed in with, as the core is told of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -364,6 +370,14 @@ pub struct Agents {
     /// The sessions' tools, handed to every agent started once they are bound; unbound, an agent is handed none.
     tools: OnceLock<Arc<dyn crate::mcp::SessionTools>>,
     cancel_close_grace_ms: AtomicU64,
+    /// Multi-account pools keyed by preset id (e.g. `antigravity-cli`, `antigravity`).
+    pub(crate) account_pools: Mutex<HashMap<String, crate::accounts::AccountPool>>,
+    /// Automatic quota fallback and cache-aware stickiness state across routes and threads.
+    pub(crate) fallbacks: Mutex<crate::fallback::FallbackTracker>,
+    /// Temporary session ids created during model-list probes, tracked by preset id for leaked-file cleanup.
+    pub(crate) probe_sessions: Mutex<HashMap<String, Vec<String>>>,
+    /// Idle duration threshold before releasing idle ACP server process trees (defaults to [`IDLE_TREE_RELEASE_AFTER`]).
+    idle_tree_release_after_ms: AtomicU64,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -466,7 +480,282 @@ impl Agents {
             wake: OnceLock::new(),
             tools: OnceLock::new(),
             cancel_close_grace_ms: AtomicU64::new(CANCEL_CLOSE_GRACE.as_millis() as u64),
+            account_pools: Mutex::default(),
+            fallbacks: Mutex::default(),
+            probe_sessions: Mutex::default(),
+            idle_tree_release_after_ms: AtomicU64::new(IDLE_TREE_RELEASE_AFTER.as_millis() as u64),
         })
+    }
+
+    /// Configures the multi-account pool for `preset_id`.
+    pub fn configure_account_pool(&self, preset_id: &str, pool: crate::accounts::AccountPool) {
+        lock(&self.account_pools).insert(preset_id.to_owned(), pool);
+    }
+
+    /// Returns a snapshot of `preset_id`'s configured multi-account pool, if any.
+    pub fn account_pool(&self, preset_id: &str) -> Option<crate::accounts::AccountPool> {
+        lock(&self.account_pools).get(preset_id).cloned()
+    }
+
+    /// Selects an account for a turn on `preset_id` / `model`, honoring per-model pins, manual
+    /// selection, per-account usage caps, and `switch_at_limit` / `most_headroom_first`.
+    pub fn select_account_for_turn(&self, preset_id: &str, model: &str, session_account_id: Option<&str>, now_ms: i64) -> crate::accounts::AccountSelection {
+        match lock(&self.account_pools).get(preset_id) {
+            Some(pool) => pool.select(model, session_account_id, now_ms),
+            None => crate::accounts::AccountSelection::NoAccounts,
+        }
+    }
+
+    /// Builds isolated per-account environment variables forcing file token storage
+    /// (`AGY_ACP_FORCE_FILE_STORAGE=1`) and isolated per-account config/token paths.
+    pub fn account_env_for(&self, preset_id: &str, account_id: &str) -> Option<Vec<(String, String)>> {
+        crate::accounts::AccountStoragePaths::for_account(&self.parts.data_dir, preset_id, account_id).map(|paths| paths.env_vars())
+    }
+
+    /// Records a refusal/quota block on `account_id` in `preset_id`'s pool.
+    pub fn record_account_block(&self, preset_id: &str, account_id: &str, block: crate::accounts::ModelBlock) -> bool {
+        lock(&self.account_pools).get_mut(preset_id).is_some_and(|pool| pool.record_block(account_id, block))
+    }
+
+    /// Applies a live `/usage` report to `account_id`, immediately clearing any quota block whose
+    /// refusing window has refilled inside its cycle and unblocking primary fallback routing for
+    /// new sessions on those unblocked models.
+    pub fn record_account_usage_report(
+        &self,
+        preset: &AgentPreset,
+        account_id: &str,
+        report: &Value,
+        now_ms: i64,
+    ) -> Option<crate::accounts::RefillUnblockResult> {
+        let result = lock(&self.account_pools).get_mut(&preset.id)?.record_live_usage_report(account_id, report, now_ms)?;
+        if !result.cleared_blocks.is_empty() {
+            let mut fallbacks = lock(&self.fallbacks);
+            for cleared in &result.cleared_blocks {
+                if !cleared.is_auth {
+                    fallbacks.clear_primary_block(&preset.provider, cleared.model.as_deref());
+                }
+            }
+        }
+        Some(result)
+    }
+
+    /// Configures a fallback route for `(primary_provider, primary_model)` (use `"*"` for provider-wide).
+    pub fn configure_fallback_route(&self, primary_provider: &str, primary_model: &str, fallback: crate::fallback::FallbackRoute) {
+        lock(&self.fallbacks).configure(primary_provider, primary_model, fallback);
+    }
+
+    /// Looks up the configured fallback route for `(primary_provider, primary_model)`.
+    pub fn fallback_route_for(&self, primary_provider: &str, primary_model: &str) -> Option<crate::fallback::FallbackRoute> {
+        lock(&self.fallbacks).configured_for(primary_provider, primary_model)
+    }
+
+    /// Activates quota fallback for `(primary_provider, primary_model)`, steering both the current
+    /// thread and new sessions onto `fallback` until reset/refill.
+    pub fn activate_quota_fallback(&self, activation: crate::fallback::FallbackActivation<'_>) -> crate::fallback::SessionFallbackState {
+        lock(&self.fallbacks).activate(activation)
+    }
+
+    /// Resolves whether `thread` (or a new session when `None`) should run on the primary route or
+    /// stay on/start on an active fallback (honoring warm-cache stickiness and unloaded worker preservation).
+    pub fn effective_route_for_session(
+        &self,
+        thread: Option<&ThreadId>,
+        primary_provider: &str,
+        primary_model: &str,
+        persisted: Option<&crate::fallback::SessionFallbackState>,
+        now_ms: i64,
+    ) -> crate::fallback::RouteDecision {
+        lock(&self.fallbacks).resolve(thread, primary_provider, primary_model, persisted, now_ms)
+    }
+
+    /// Refreshes the warm prompt-cache window for `thread`'s active fallback session.
+    pub fn record_fallback_cache_warm(&self, thread: &ThreadId, now_ms: i64) {
+        lock(&self.fallbacks).record_cache_activity(thread, now_ms);
+    }
+
+    /// Returns `thread`'s active fallback session state, if any.
+    pub fn session_fallback_state(&self, thread: &ThreadId) -> Option<crate::fallback::SessionFallbackState> {
+        lock(&self.fallbacks).session_state(thread).cloned()
+    }
+
+    /// Configured idle duration threshold before releasing idle ACP server process trees.
+    pub fn idle_tree_release_after(&self) -> Duration {
+        Duration::from_millis(self.idle_tree_release_after_ms.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Overrides the idle server tree release duration (primarily for tests using virtual clocks).
+    pub fn set_idle_tree_release_after(&self, after: Duration) {
+        self.idle_tree_release_after_ms.store(after.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Releases every idle ACP server process tree whose session has been inactive for at least
+    /// [`Self::idle_tree_release_after`] (17 minutes by default), preserving session state (`carried`,
+    /// `grants`, `SESSION_KEY`, and active fallback state) for transparent resume. Sessions with active
+    /// turns, agent background calls, or detached EasyHub background tools are never released.
+    pub fn release_idle_trees(&self, now: tokio::time::Instant) -> Vec<ThreadId> {
+        let threshold = self.idle_tree_release_after();
+        let candidates: Vec<ThreadId> = {
+            let sessions = lock(&self.sessions);
+            sessions.iter().filter(|(_, session)| session.is_idle() && session.idle_elapsed(now) >= threshold).map(|(thread, _)| thread.clone()).collect()
+        };
+        let mut released = Vec::new();
+        for thread in candidates {
+            self.release_idle(&thread);
+            if lock(&self.sessions).get(&thread).is_none() {
+                released.push(thread);
+            }
+        }
+        released
+    }
+
+    /// Spawns a background task on the virtual-clock-aware timer (`easyhub_rt::time::interval`) that
+    /// periodically releases idle ACP server process trees after [`Self::idle_tree_release_after`].
+    pub fn start_idle_reaper(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let agents = self.clone();
+        let stop = self.stop_token.clone();
+        easyhub_rt::spawn("acp.idle.reaper", easyhub_rt::TaskClass::Work, async move {
+            let tick = agents.idle_tree_release_after().min(IDLE_REAPER_TICK).max(Duration::from_millis(50));
+            let mut interval = easyhub_rt::time::interval(tick);
+            // Consume immediate first tick.
+            let _ = interval.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => return,
+                    _ = interval.tick() => {
+                        let _ = agents.release_idle_trees(tokio::time::Instant::now());
+                    }
+                }
+            }
+        })
+    }
+
+    /// Records a temporary session id created during a model-list probe so it can be swept even after a crash.
+    pub(crate) async fn record_probe_session(&self, preset: &AgentPreset, session_id: &str) {
+        let Some(clean) = safe_probe_session_id(session_id) else { return };
+        let snapshot = {
+            let mut map = lock(&self.probe_sessions);
+            let list = map.entry(preset.id.clone()).or_default();
+            if !list.iter().any(|existing| existing == clean) {
+                list.push(clean.to_owned());
+            }
+            map.clone()
+        };
+        self.persist_probe_sessions(&snapshot).await;
+    }
+
+    /// Removes temporary/leaked Antigravity session files created for a model-list probe `session_id`,
+    /// protecting sign-in credentials under the preset's home.
+    pub async fn sweep_probe_session_for(&self, preset: &AgentPreset, session_id: &str) {
+        let Some(clean) = safe_probe_session_id(session_id) else { return };
+        let homes = self.probe_session_homes(preset);
+        let protected: Vec<String> = match &preset.distribution {
+            crate::preset::Distribution::Registry { sign_in_files, .. } => sign_in_files.clone(),
+            crate::preset::Distribution::Cli { .. } => vec!["antigravity-acp/settings.json".into(), "antigravity-acp/acp_token.json".into()],
+        };
+        for home in homes {
+            let Some(home_abs) = AbsPath::new(home.clone()) else { continue };
+            let protected_paths: Vec<std::path::PathBuf> = protected.iter().map(|rel| home.join(rel)).collect();
+            let dir_candidates = [
+                home.join("antigravity-acp").join("brain").join(clean),
+                home.join("antigravity-acp").join("sessions").join(clean),
+                home.join("sessions").join(clean),
+            ];
+            for dir in dir_candidates {
+                if protected_paths.iter().any(|p| p.starts_with(&dir) || dir == *p) {
+                    continue;
+                }
+                if let Some(abs) = AbsPath::new(dir)
+                    && abs.as_path().starts_with(home_abs.as_path())
+                {
+                    let _ = self.parts.files.remove_folder(abs).await;
+                }
+            }
+            let file_candidates = [
+                home.join("antigravity-acp").join("sessions").join(format!("{clean}.json")),
+                home.join("antigravity-acp").join("conversations").join(format!("{clean}.pb")),
+                home.join("sessions").join(format!("{clean}.json")),
+            ];
+            for file in file_candidates {
+                if protected_paths.contains(&file) {
+                    continue;
+                }
+                if let Some(abs) = AbsPath::new(file)
+                    && abs.as_path().starts_with(home_abs.as_path())
+                {
+                    let _ = self.parts.files.remove_file(abs).await;
+                }
+            }
+        }
+        let snapshot = {
+            let mut map = lock(&self.probe_sessions);
+            if let Some(list) = map.get_mut(&preset.id) {
+                list.retain(|existing| existing != clean);
+                if list.is_empty() {
+                    map.remove(&preset.id);
+                }
+            }
+            map.clone()
+        };
+        self.persist_probe_sessions(&snapshot).await;
+    }
+
+    /// Sweeps all recorded temporary/leaked Antigravity probe session files (both in-memory and
+    /// persisted from an earlier crashed daemon run).
+    pub async fn sweep_probe_session_files(&self) {
+        if let Some(path) = AbsPath::new(self.parts.data_dir.join(PROBE_SESSIONS_FILE))
+            && let Ok(text) = self.parts.files.read(path).await
+            && let Ok(Value::Object(stored)) = serde_json::from_str::<Value>(&text)
+        {
+            let mut map = lock(&self.probe_sessions);
+            for (preset_id, ids) in stored {
+                let entry = map.entry(preset_id).or_default();
+                for id in ids.as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    if let Some(clean) = safe_probe_session_id(id)
+                        && !entry.iter().any(|existing| existing == clean)
+                    {
+                        entry.push(clean.to_owned());
+                    }
+                }
+            }
+        }
+        let pending: Vec<(AgentPreset, Vec<String>)> = {
+            let map = lock(&self.probe_sessions);
+            map.iter()
+                .filter_map(|(preset_id, ids)| {
+                    let preset = self.parts.presets.iter().find(|p| p.id == *preset_id)?.clone();
+                    Some((preset, ids.clone()))
+                })
+                .collect()
+        };
+        for (preset, ids) in pending {
+            for id in ids {
+                self.sweep_probe_session_for(&preset, &id).await;
+            }
+        }
+    }
+
+    fn probe_session_homes(&self, preset: &AgentPreset) -> Vec<std::path::PathBuf> {
+        let mut homes = Vec::new();
+        match preset.distribution {
+            crate::preset::Distribution::Registry { .. } => homes.push(self.home(preset)),
+            crate::preset::Distribution::Cli { .. } => {
+                if let Some(gemini_home) = (self.parts.env)(crate::accounts::GEMINI_HOME_ENV).filter(|v| !v.trim().is_empty()) {
+                    homes.push(std::path::PathBuf::from(gemini_home));
+                }
+                homes.push(self.home(preset));
+            }
+        }
+        homes
+    }
+
+    async fn persist_probe_sessions(&self, snapshot: &HashMap<String, Vec<String>>) {
+        let Some(path) = AbsPath::new(self.parts.data_dir.join(PROBE_SESSIONS_FILE)) else { return };
+        if snapshot.is_empty() {
+            let _ = self.parts.files.remove_file(path).await;
+            return;
+        }
+        let _ = self.parts.files.replace(path, json!(snapshot).to_string()).await;
     }
 
     fn cancel_close_grace(&self) -> Duration {
@@ -1323,6 +1612,7 @@ impl Agents {
     /// reopened on a new server before the thread's next turn.
     pub fn release_idle(&self, thread: &ThreadId) {
         self.end_ahead(thread);
+        lock(&self.fallbacks).mark_unloaded(thread);
         let session = {
             let mut sessions = lock(&self.sessions);
             self.stop_resuming(thread);
@@ -1350,6 +1640,7 @@ impl Agents {
         let _sessions = lock(&self.sessions);
         self.stop_resuming(thread);
         lock(&self.unloaded).insert(thread.clone());
+        lock(&self.fallbacks).mark_unloaded(thread);
     }
 
     /// Ends the reopen of `thread`'s session a retired server held, where one is under way: what it opens is not kept.
@@ -1467,6 +1758,7 @@ impl Agents {
     /// for the session goes with it.
     pub fn release(&self, thread: &ThreadId) {
         self.end_ahead(thread);
+        lock(&self.fallbacks).forget_thread(thread);
         let session = {
             let mut sessions = lock(&self.sessions);
             lock(&self.unloaded).remove(thread);
@@ -1535,6 +1827,22 @@ impl easyhub_core_session::session::purge::SessionAgentProcesses for Agents {
 
     fn unloaded(&self, session_id: &str) {
         Agents::unloaded(self, &ThreadId::from(session_id));
+    }
+}
+
+/// Validates a probe session id as a single safe path component (no traversal, separators, or control chars).
+fn safe_probe_session_id(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+    if trimmed.bytes().any(|b| b.is_ascii_control() || matches!(b, b'/' | b'\\')) {
+        return None;
+    }
+    let mut comps = std::path::Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Some(trimmed),
+        _ => None,
     }
 }
 

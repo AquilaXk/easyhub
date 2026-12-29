@@ -254,17 +254,32 @@ pub(super) async fn run_search_turn(session: &Arc<AgentSession>, quirks: &Quirks
     match ended {
         Ok(answer) => {
             let usage = usage_of(&answer, state.seen_context.map(|(_, ctx)| ctx), state.cost, &request.model, started_at_ms, run_ms, calls.len() as u64);
-            // A trailing failure notice with no usage is the agent reporting a failure inside the reply.
-            if let Some(held) = state.held.take() {
-                if usage.is_none()
-                    && let Some(said) = quirks.failure_notice(&held)
-                {
-                    let end = classify_reported_failure(quirks, said, None, None);
-                    return SearchTurnOutcome { end, calls, citations, usage, cancelled_prompt };
-                }
-                state.answer.push_str(&held);
+            // Finalize chunk-safe notice buffer so quota-exhaustion notices split across chunks or
+            // arriving during search tool calls are caught before surfacing broken output.
+            let (notice, is_quota, trailing) = state.notice_buf.finish(quirks, usage.is_some());
+            if let Some(said) = notice {
+                let code = is_quota.then_some(429);
+                let end = classify_reported_failure(quirks, said, None, code);
+                return SearchTurnOutcome { end, calls, citations, usage, cancelled_prompt };
+            }
+            if !trailing.is_empty() {
+                state.answer.push_str(&trailing);
+            }
+            // Detect quota-exhaustion notices inside failed search tool outputs when no successful call ran.
+            if calls.is_empty()
+                && let Some(tool_quota) = state.tools.values().find_map(|tool| {
+                    let result = tool.result_text();
+                    crate::fallback::is_quota_exhaustion_text(&result).then_some(result)
+                })
+            {
+                let end = classify_reported_failure(quirks, tool_quota, None, Some(429));
+                return SearchTurnOutcome { end, calls, citations, usage, cancelled_prompt };
             }
             let final_text = state.answer.trim().to_owned();
+            if calls.is_empty() && !final_text.is_empty() && crate::fallback::is_quota_exhaustion_text(&final_text) {
+                let end = classify_reported_failure(quirks, final_text, None, Some(429));
+                return SearchTurnOutcome { end, calls, citations, usage, cancelled_prompt };
+            }
             if calls.is_empty() && !final_text.is_empty() && quirks.account_refusals.iter().any(|marker| final_text.contains(marker.as_str())) {
                 return SearchTurnOutcome { end: TurnEnd::Refused { message: final_text }, calls, citations, usage, cancelled_prompt };
             }

@@ -236,6 +236,7 @@ pub(crate) fn report_of(said: &str) -> Result<Value, String> {
         if !indented {
             let id = match label {
                 "Gemini Models" => "gemini",
+                "Gemini Argon" | "Argon Models" | "Gemini Argon Models" => "gemini-argon-wtu",
                 "Claude and GPT models" => "3p",
                 _ => return Err(format!("an unknown group {label:?}")),
             };
@@ -243,9 +244,10 @@ pub(crate) fn report_of(said: &str) -> Result<Value, String> {
             continue;
         }
         let label = label.trim_end_matches(':');
-        let window = match label {
-            "Weekly Limit Remaining" => "weekly",
-            "Five Hour Limit Remaining" => "5h",
+        let (bucket_id_override, window) = match label {
+            "Weekly Limit Remaining" => (None, "weekly"),
+            "Five Hour Limit Remaining" => (None, "5h"),
+            "Argon Weekly Limit Remaining" | "7D Argon" => (Some("gemini-argon-wtu-weekly"), "weekly"),
             _ => return Err(format!("an unknown limit {label:?}")),
         };
         let (_, id, buckets) = groups.last_mut().ok_or_else(|| format!("a limit outside a group: {line:?}"))?;
@@ -255,7 +257,8 @@ pub(crate) fn report_of(said: &str) -> Result<Value, String> {
         if !(0.0..=100.0).contains(&percent) {
             return Err(format!("a remaining share out of range in {line:?}"));
         }
-        let mut bucket = json!({ "id": format!("{id}-{window}"), "name": label, "window": window, "remaining_fraction": percent / 100.0 });
+        let bucket_id = bucket_id_override.map_or_else(|| format!("{id}-{window}"), str::to_owned);
+        let mut bucket = json!({ "id": bucket_id, "name": label, "window": window, "remaining_fraction": percent / 100.0 });
         let after = after.trim();
         if !after.is_empty() {
             let reset = after.strip_prefix("(resets ").and_then(|reset| reset.strip_suffix(')')).ok_or_else(|| format!("an unread reset in {line:?}"))?;
@@ -316,6 +319,27 @@ mod tests {
         let windows = crate::agents::report_windows(&report);
         assert_eq!(windows.len(), 4, "{windows:?}");
         assert!(windows.iter().any(|window| window["usedPct"].as_f64().is_some_and(|used| (used - 35.0).abs() < 1e-6)), "{windows:?}");
+    }
+
+    #[test]
+    fn specialized_argon_weekly_bucket_parses_separately_from_general_7d_window() {
+        let with_argon = concat!(
+            "### Quota Limits\n",
+            "- **Gemini Models**\n",
+            "  - **Weekly Limit Remaining:** 80% remaining (resets Dec 08, 2026, 15:10 UTC)\n",
+            "  - **Argon Weekly Limit Remaining:** 25% remaining (resets Dec 08, 2026, 15:10 UTC)\n",
+            "  - **Five Hour Limit Remaining:** 100% remaining\n",
+            "- **Claude and GPT models**\n",
+            "  - **Weekly Limit Remaining:** 65% remaining",
+        );
+        let report = report_of(with_argon).expect("report with argon bucket");
+        let windows = crate::agents::report_windows(&report);
+        let argon = windows.iter().find(|w| w["label"] == "7D Argon").expect("7D Argon window");
+        assert_eq!(argon["usedPct"].as_f64(), Some(75.0));
+        assert_eq!(argon["models"], json!(["argon"]));
+        let general = windows.iter().find(|w| w["label"] == "7D").expect("general 7D window");
+        assert_eq!(general["usedPct"].as_f64(), Some(20.0));
+        assert_eq!(general["except"], json!(["argon"]));
     }
 
     /// What a model would write to the command is no report: nothing is read from it.

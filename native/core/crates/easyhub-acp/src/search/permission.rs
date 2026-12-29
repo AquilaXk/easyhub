@@ -18,7 +18,7 @@ use super::extract::collect_sources_from_content_block;
 #[derive(Default)]
 pub(super) struct SearchTurnState {
     pub(super) answer: String,
-    pub(super) held: Option<String>,
+    pub(super) notice_buf: crate::fallback::QuotaNoticeBuffer,
     pub(super) order: Vec<String>,
     pub(super) tools: HashMap<String, AgentTool>,
     pub(super) derived_search_tools: HashSet<String>,
@@ -32,8 +32,9 @@ pub(super) struct SearchTurnState {
 
 impl SearchTurnState {
     fn flush_held(&mut self) {
-        if let Some(held) = self.held.take() {
-            self.answer.push_str(&held);
+        let flushed = self.notice_buf.flush_non_quota();
+        if !flushed.is_empty() {
+            self.answer.push_str(&flushed);
         }
     }
 
@@ -75,7 +76,7 @@ impl SearchTurnState {
     /// `report` is the reading of a report of its context as the session routed it.
     pub(super) fn handle_update(&mut self, quirks: &Quirks, update: &Value, report: Option<(u64, ContextUse)>) {
         let kind = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or_default();
-        if matches!(kind, "agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update" | "plan") {
+        if matches!(kind, "agent_thought_chunk" | "tool_call" | "tool_call_update" | "plan") {
             self.flush_held();
         }
         match kind {
@@ -84,17 +85,20 @@ impl SearchTurnState {
                     match content.get("type").and_then(Value::as_str) {
                         Some("text") => {
                             if let Some(text) = content.get("text").and_then(Value::as_str).filter(|t| !t.is_empty()) {
-                                if quirks.failure_notice(text).is_some() {
-                                    self.held = Some(text.to_owned());
-                                } else {
-                                    self.answer.push_str(text);
+                                match self.notice_buf.push(quirks, text) {
+                                    crate::fallback::ChunkScan::Emit(safe) => self.answer.push_str(&safe),
+                                    crate::fallback::ChunkScan::CapturedNotice { emit_before, .. } => {
+                                        self.answer.push_str(&emit_before);
+                                    }
                                 }
                             }
                         }
                         Some("resource_link" | "resource") => {
+                            self.flush_held();
                             collect_sources_from_content_block(content, &mut self.chunk_citations);
                         }
                         _ => {
+                            self.flush_held();
                             if let Some(text) = block_text(content) {
                                 self.answer.push_str(&text);
                             }

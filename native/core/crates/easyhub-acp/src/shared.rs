@@ -1127,6 +1127,7 @@ impl Agents {
         self.sweep_search_sandboxes().await;
         self.sweep_image_sandboxes().await;
         self.sweep_builds().await;
+        self.sweep_probe_session_files().await;
     }
 
     /// Clears away the temporary folders of the agents' servers that daemons gone since left behind: what their servers

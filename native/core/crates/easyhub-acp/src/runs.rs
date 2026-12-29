@@ -466,7 +466,20 @@ pub(crate) async fn prompt_blocks_with_text_limit(
 /// session opened and recorded, its model chosen, and the input sent as a prompt, or, for the wake an agent's own
 /// reply asked for, that reply shown. Every wait in it ends with the turn's cancel or the agent's exit.
 pub async fn serve(agents: &Arc<Agents>, preset: &AgentPreset, request: TurnRequest, surface: Arc<dyn TurnSurface>, context: TurnContext) -> TurnEnd {
-    Box::pin(serve_with_refusal(agents, preset, request, surface, context)).await.0
+    Box::pin(serve_with_refusal(agents, preset, request, surface, context, crate::guards::RecoveryPolicy::disabled(), false)).await.0
+}
+
+/// Like [`serve`], additionally applying output-limit auto-continuation, single refusal retry per
+/// `recovery`, and automatic mid-turn quota fallback handover when a fallback route is configured.
+pub async fn serve_with_recovery(
+    agents: &Arc<Agents>,
+    preset: &AgentPreset,
+    request: TurnRequest,
+    surface: Arc<dyn TurnSurface>,
+    context: TurnContext,
+    recovery: crate::guards::RecoveryPolicy,
+) -> TurnEnd {
+    Box::pin(serve_with_refusal(agents, preset, request, surface, context, recovery, true)).await.0
 }
 
 /// Wraps a [`TurnSurface`] to record whether the turn emitted any visible output.
@@ -667,6 +680,8 @@ async fn serve_with_refusal(
     request: TurnRequest,
     surface: Arc<dyn TurnSurface>,
     context: TurnContext,
+    recovery: crate::guards::RecoveryPolicy,
+    enable_quota_fallback: bool,
 ) -> (TurnEnd, bool) {
     let surface: Arc<dyn TurnSurface> = match &context.output_produced {
         Some(output_produced) => Arc::new(TrackedSurface { inner: surface, output_produced: output_produced.clone() }),
@@ -693,7 +708,7 @@ async fn serve_with_refusal(
         };
         return (crate::turn::run(&session, surface, Ask::Reply, context).await, false);
     }
-    let Begun { mut session, mut session_use, mut prompt, mut record, attached, attachment_blocks, mut compaction_failed, rolled_over } =
+    let Begun { mut session, mut session_use, mut prompt, mut record, attached, attachment_blocks, original_blocks, mut compaction_failed, rolled_over } =
         match begin(agents, preset, request, &surface, &context).await {
             Ok(begun) => begun,
             // The turn ended before the agent was asked anything: what the agent queued for it is answered here, whatever
@@ -709,8 +724,13 @@ async fn serve_with_refusal(
                 return (end, pre_prompt_refusal);
             }
         };
-    let model = context.model.clone();
+    let mut active_preset = preset.clone();
+    let mut active_model = context.model.clone();
+    let mut active_effort = context.effort.clone();
     let mut accumulated_tool_calls: u64 = 0;
+    let mut accumulated_text = String::new();
+    let mut recovery_tracker = crate::guards::RecoveryTracker::new(recovery);
+    let mut fallback_attempted = false;
     let mut after_rollover = rolled_over;
     let mut needs_settle: bool;
     let left_behind = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -720,12 +740,14 @@ async fn serve_with_refusal(
         let reports = session.reported_context_reports();
         let compaction = (!compaction_failed).then(|| mid_turn_compaction_for(&conversation, after_rollover, &left_behind));
         let mut segment_context = clone_turn_context(&context, record.take(), compaction);
+        segment_context.model = active_model.clone();
+        segment_context.effort = active_effort.clone();
         segment_context.defer_final = Some(defer_slot.clone());
         let segment_end = crate::turn::run(&session, surface.clone(), Ask::Prompt(prompt), segment_context).await;
         // Only a window the agent reported in this turn is the turn's model's.
         if let Some(reported) = session.context_use().filter(|_| session.reported_context_reports() > reports) {
-            let capped = preset.quirks.effective_context_window_for(&model, session.models().current.as_deref(), reported.size);
-            agents.window_reported(preset, &model, capped).await;
+            let capped = active_preset.quirks.effective_context_window_for(&active_model, session.models().current.as_deref(), reported.size);
+            agents.window_reported(&active_preset, &active_model, capped).await;
         }
         match segment_end {
             TurnEnd::CompactNeeded { due, effective_window, tool_calls, withheld_tool_results } => {
@@ -737,8 +759,8 @@ async fn serve_with_refusal(
                     biased;
                     () = context.cancel.cancelled() => {
                         drop(session_use.take());
-                        if preset.scope == ProcessScope::Shared {
-                            agents.abandon_shared(preset, &session.session_id);
+                        if active_preset.scope == ProcessScope::Shared {
+                            agents.abandon_shared(&active_preset, &session.session_id);
                         }
                         agents.end_process(&thread);
                         break TurnEnd::Interrupted;
@@ -751,7 +773,7 @@ async fn serve_with_refusal(
                         easyhub_rt::turn_trace!(
                             "[acp] session={} easyhub compaction mid-turn: {} at {} of trigger {} tokens (window {}), left agent session {} in {}ms",
                             thread.as_str(),
-                            preset.id,
+                            active_preset.id,
                             due.used,
                             due.trigger,
                             effective_window,
@@ -764,7 +786,7 @@ async fn serve_with_refusal(
                     Ok(None) => {
                         tracing::warn!(
                             "[acp] {}'s context reached the mid-turn compaction trigger ({} of {} tokens) with nothing to compact; continuing on agent session {}",
-                            preset.id,
+                            active_preset.id,
                             due.used,
                             due.trigger,
                             session.session_id
@@ -780,7 +802,7 @@ async fn serve_with_refusal(
                     Err(why) => {
                         tracing::warn!(
                             "[acp] {}'s context reached the mid-turn compaction trigger ({} of {} tokens) and was not summarized: {why}; continuing on agent session {}",
-                            preset.id,
+                            active_preset.id,
                             due.used,
                             due.trigger,
                             session.session_id
@@ -790,7 +812,7 @@ async fn serve_with_refusal(
                             .notice(
                                 format!(
                                     "EasyHub could not summarize the conversation mid-turn for {} ({why}); continuing in the current session.",
-                                    preset.label
+                                    active_preset.label
                                 ),
                                 true,
                             )
@@ -806,8 +828,8 @@ async fn serve_with_refusal(
                 after_rollover = true;
                 let held = session.hold_server();
                 drop(session_use.take());
-                if preset.scope == ProcessScope::Shared {
-                    agents.abandon_shared(preset, &session.session_id);
+                if active_preset.scope == ProcessScope::Shared {
+                    agents.abandon_shared(&active_preset, &session.session_id);
                 }
                 agents.end_process(&thread);
                 let (rules, cwd) = after_summary(conversation.as_ref(), session.rules.clone(), session.cwd.clone());
@@ -817,12 +839,12 @@ async fn serve_with_refusal(
                         drop(held);
                         break TurnEnd::Interrupted;
                     }
-                    opened = agents.open_session(&thread, preset, cwd, None, rules) => match opened {
+                    opened = agents.open_session(&thread, &active_preset, cwd, None, rules) => match opened {
                         Ok(opened) => opened,
                         Err(refusal) => {
                             drop(held);
                             break TurnEnd::Failed {
-                                message: refusal.message(preset),
+                                message: refusal.message(&active_preset),
                                 code: refusal.signed_out().then_some(AUTH_REQUIRED),
                                 reported: false,
                             };
@@ -830,24 +852,25 @@ async fn serve_with_refusal(
                     },
                 };
                 drop(held);
-                if context.model != DEFAULT_MODEL {
-                    let agent_model = crate::tiers::agent_model(&new_session.models(), &preset.quirks.effort_tiers, &context.model, context.effort.as_deref());
+                if active_model != DEFAULT_MODEL {
+                    let agent_model =
+                        crate::tiers::agent_model(&new_session.models(), &active_preset.quirks.effort_tiers, &active_model, active_effort.as_deref());
                     let selected = tokio::select! {
                         biased;
                         () = context.cancel.cancelled() => {
                             drop(new_use);
-                            cancel_started_session(agents, preset, &thread, &new_session.session_id, None, &surface).await;
+                            cancel_started_session(agents, &active_preset, &thread, &new_session.session_id, None, &surface).await;
                             break TurnEnd::Interrupted;
                         }
-                        selected = new_session.select_model(&agent_model) => selected,
+                        selected = new_session.select_model_with_effort(&agent_model, active_effort.as_deref()) => selected,
                     };
                     if let Err(fault) = selected {
                         drop(new_use);
-                        if preset.scope == ProcessScope::Shared {
-                            agents.abandon_shared(preset, &new_session.session_id);
+                        if active_preset.scope == ProcessScope::Shared {
+                            agents.abandon_shared(&active_preset, &new_session.session_id);
                         }
                         agents.end_process(&thread);
-                        break TurnEnd::Failed { message: Refusal::Fault(fault).message(preset), code: None, reported: false };
+                        break TurnEnd::Failed { message: Refusal::Fault(fault).message(&active_preset), code: None, reported: false };
                     }
                 }
                 for path in &attached {
@@ -861,8 +884,27 @@ async fn serve_with_refusal(
                     new_session.take_unsent_prompt().into_iter().chain([lead]).map(|text| json!({ "type": "text", "text": text })).collect();
                 next_prompt.extend(attachment_blocks.iter().cloned());
                 next_prompt.push(json!({ "type": "text", "text": continuation }));
+                if let Some(limit) = crate::guards::effective_target_request_limit(
+                    &active_preset.quirks,
+                    &active_model,
+                    agents.reported_window(&active_preset, &active_model),
+                    context.selected_window,
+                    Some(effective_window),
+                    false,
+                ) && let Err(err) = crate::guards::check_replay_budget(&next_prompt, limit, &active_model)
+                {
+                    drop(new_use);
+                    if active_preset.scope == ProcessScope::Shared {
+                        agents.abandon_shared(&active_preset, &new_session.session_id);
+                    }
+                    agents.end_process(&thread);
+                    break TurnEnd::Failed { message: err.to_string(), code: None, reported: false };
+                }
+                let _ = surface
+                    .notice(format!("Replaced {}'s ACP session with a fresh session seeded from a conversation summary.", active_preset.label), false)
+                    .await;
                 let next_record = {
-                    let value = json!({ "agent": preset.id, "sessionId": new_session.session_id, "prompt": new_session.prompt });
+                    let value = json!({ "agent": active_preset.id, "sessionId": new_session.session_id, "prompt": new_session.prompt });
                     HeaderChange { set: std::iter::once((SESSION_KEY.to_owned(), value)).collect(), unset: Vec::new(), patch: Default::default() }
                 };
                 session = new_session;
@@ -871,8 +913,137 @@ async fn serve_with_refusal(
                 record = Some(next_record);
             }
             TurnEnd::Completed { text, stop_reason, tool_calls } => {
-                needs_settle = false;
-                break TurnEnd::Completed { text, stop_reason, tool_calls: accumulated_tool_calls + tool_calls };
+                accumulated_tool_calls += tool_calls;
+                match recovery_tracker.next_action(stop_reason.as_deref()) {
+                    crate::guards::RecoveryAction::ContinueOutputLimit { prompt: cont, .. } => {
+                        if !text.is_empty() {
+                            accumulated_text.push_str(&text);
+                        }
+                        let deferred = defer_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                        if let Some(item) = deferred {
+                            let _ = surface.commit(item).await;
+                        }
+                        prompt = vec![json!({ "type": "text", "text": cont })];
+                        continue;
+                    }
+                    crate::guards::RecoveryAction::RetryRefusal { prompt: retry } => {
+                        let _ = defer_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                        session.clear_announcements();
+                        prompt = vec![json!({ "type": "text", "text": retry })];
+                        continue;
+                    }
+                    crate::guards::RecoveryAction::Stop => {
+                        if !text.is_empty() {
+                            if !accumulated_text.is_empty() {
+                                accumulated_text.push('\n');
+                            }
+                            accumulated_text.push_str(&text);
+                        }
+                        if agents.session_fallback_state(&thread).is_some() {
+                            agents.record_fallback_cache_warm(&thread, (context.now_ms)());
+                        }
+                        needs_settle = false;
+                        break TurnEnd::Completed { text: accumulated_text, stop_reason, tool_calls: accumulated_tool_calls };
+                    }
+                }
+            }
+            TurnEnd::Failed { message, code, reported }
+                if enable_quota_fallback && !fallback_attempted && crate::fallback::is_quota_exhaustion_text(&message) =>
+            {
+                let fallback_target = agents.fallback_route_for(&active_preset.provider, &active_model).and_then(|route| {
+                    let target_preset = agents
+                        .parts
+                        .presets
+                        .iter()
+                        .find(|p| p.provider == route.provider)
+                        .cloned()
+                        .or_else(|| (route.provider == active_preset.provider).then(|| active_preset.clone()))?;
+                    Some((route, target_preset))
+                });
+                let Some((fb_route, fb_preset)) = fallback_target else {
+                    needs_settle = false;
+                    break TurnEnd::Failed { message, code, reported };
+                };
+                fallback_attempted = true;
+                needs_settle = true;
+                let now_ms = (context.now_ms)();
+                let fb_state = agents.activate_quota_fallback(crate::fallback::FallbackActivation {
+                    thread: Some(&thread),
+                    primary_provider: &active_preset.provider,
+                    primary_model: &active_model,
+                    fallback: fb_route.clone(),
+                    reset_at_ms: None,
+                    now_ms,
+                    cache_ttl_ms: None,
+                });
+                let _ = defer_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                session.clear_announcements();
+                let prev_cwd = session.cwd.clone();
+                let prev_rules = session.rules.clone();
+                let prev_model = active_model.clone();
+                drop(session_use.take());
+                if active_preset.scope == ProcessScope::Shared {
+                    agents.abandon_shared(&active_preset, &session.session_id);
+                }
+                agents.end_process(&thread);
+                let (new_session, new_use) = tokio::select! {
+                    biased;
+                    () = context.cancel.cancelled() => {
+                        break TurnEnd::Interrupted;
+                    }
+                    opened = agents.open_session(&thread, &fb_preset, prev_cwd, None, prev_rules) => match opened {
+                        Ok(opened) => opened,
+                        Err(refusal) => {
+                            break TurnEnd::Failed {
+                                message: refusal.message(&fb_preset),
+                                code: refusal.signed_out().then_some(AUTH_REQUIRED),
+                                reported: false,
+                            };
+                        }
+                    },
+                };
+                if fb_route.model != DEFAULT_MODEL {
+                    let agent_model =
+                        crate::tiers::agent_model(&new_session.models(), &fb_preset.quirks.effort_tiers, &fb_route.model, fb_route.effort.as_deref());
+                    let selected = tokio::select! {
+                        biased;
+                        () = context.cancel.cancelled() => {
+                            drop(new_use);
+                            cancel_started_session(agents, &fb_preset, &thread, &new_session.session_id, None, &surface).await;
+                            break TurnEnd::Interrupted;
+                        }
+                        selected = new_session.select_model_with_effort(&agent_model, fb_route.effort.as_deref()) => selected,
+                    };
+                    if let Err(fault) = selected {
+                        drop(new_use);
+                        if fb_preset.scope == ProcessScope::Shared {
+                            agents.abandon_shared(&fb_preset, &new_session.session_id);
+                        }
+                        agents.end_process(&thread);
+                        break TurnEnd::Failed { message: Refusal::Fault(fault).message(&fb_preset), code: None, reported: false };
+                    }
+                }
+                for path in &attached {
+                    new_session.allow_attached(path);
+                }
+                let snapshot = crate::fallback::TurnWorkSnapshot { partial_text: accumulated_text.clone(), completed_tools: Vec::new() };
+                let handoff_blocks = crate::fallback::build_fallback_handoff_prompt(&original_blocks, &snapshot, &prev_model);
+                let mut next_prompt: Vec<Value> = new_session.take_unsent_prompt().into_iter().map(|text| json!({ "type": "text", "text": text })).collect();
+                next_prompt.extend(handoff_blocks);
+                let _ = surface
+                    .notice(format!("{prev_model} reached its quota limit; switching to fallback {} ({}).", fb_preset.label, fb_route.model), false)
+                    .await;
+                let mut set = serde_json::Map::new();
+                set.insert(SESSION_KEY.to_owned(), json!({ "agent": fb_preset.id, "sessionId": new_session.session_id, "prompt": new_session.prompt }));
+                set.insert(crate::fallback::FALLBACK_SESSION_KEY.to_owned(), fb_state.to_json());
+                let next_record = HeaderChange { set, unset: Vec::new(), patch: Default::default() };
+                active_preset = fb_preset;
+                active_model = fb_route.model;
+                active_effort = fb_route.effort;
+                session = new_session;
+                session_use = new_use;
+                prompt = next_prompt;
+                record = Some(next_record);
             }
             other => {
                 needs_settle = false;
@@ -941,7 +1112,7 @@ async fn serve_with_refusal(
     if needs_settle {
         context.settle_progress(&end);
     }
-    account_learned(agents, preset, &end).await;
+    account_learned(agents, &active_preset, &end).await;
     // The agent's session is gone: the conversation stops naming it, and the next turn starts a new one with the
     // conversation handed over. A record that cannot be dropped fails to reopen there, which hands it over too.
     if matches!(end, TurnEnd::Failed { code: Some(crate::turn::SESSION_NOT_FOUND), .. }) {
@@ -951,7 +1122,7 @@ async fn serve_with_refusal(
     // The agent's session was cancelled for a rollover that never came: it holds answers given only to move on to a
     // fresh session, so the conversation stops naming it and the next turn hands the conversation over to a new one.
     if left_behind.load(std::sync::atomic::Ordering::SeqCst) {
-        agents.abandon_shared(preset, &session.session_id);
+        agents.abandon_shared(&active_preset, &session.session_id);
         agents.end_process(&thread);
         unset_session(&surface).await;
     }
@@ -1003,6 +1174,7 @@ struct Begun {
     record: Option<HeaderChange>,
     attached: Vec<String>,
     attachment_blocks: Vec<Value>,
+    original_blocks: Vec<Value>,
     compaction_failed: bool,
     rolled_over: bool,
 }
@@ -1018,6 +1190,7 @@ async fn begin(
     context: &TurnContext,
 ) -> Result<Begun, (TurnEnd, bool)> {
     let TurnRequest { thread, mut cwd, stored, mut rules, input, conversation, attachments, last_context_tokens, context_window } = request;
+    let prior_model = agents.running(&thread).filter(|running| running.preset.id == preset.id).and_then(|running| running.models().current);
     let refused = |refusal: Refusal| {
         let eligible = !matches!(refusal, Refusal::Closed);
         (TurnEnd::Failed { message: refusal.message(preset), code: refusal.signed_out().then_some(AUTH_REQUIRED), reported: false }, eligible)
@@ -1229,7 +1402,13 @@ async fn begin(
                 // An automatic compaction shows as a provider's does, by the divider of what it stored;
                 // a fresh hand-over emits no notice, only a restarted session that could not be reopened does.
                 if !automatic && session.restarted {
-                    let notice = format!("{} could not reopen its earlier session: the conversation above was summarized for the new one.", preset.label);
+                    let notice = match session.restart_cause.as_ref() {
+                        Some(cause) if cause.method == crate::preset::Reopen::Load => format!(
+                            "{} could not reload its earlier session via session/load ({}): started a fresh session with a summary of the earlier conversation.",
+                            preset.label, cause.reason
+                        ),
+                        _ => format!("{} could not reopen its earlier session: the conversation above was summarized for the new one.", preset.label),
+                    };
                     let _ = surface.notice(notice, false).await;
                 }
                 // The summary's fold may have moved the prompt or the tools the session was opened with, and the session's
@@ -1278,7 +1457,15 @@ async fn begin(
                     );
                 }
             }
-            Ok(None) => {}
+            Ok(None) => {
+                if !automatic
+                    && session.restarted
+                    && let Some(cause) = session.restart_cause.as_ref().filter(|cause| cause.method == crate::preset::Reopen::Load)
+                {
+                    let notice = format!("{} could not reload its earlier session via session/load ({}): started a fresh session.", preset.label, cause.reason);
+                    let _ = surface.notice(notice, false).await;
+                }
+            }
             Err(why) => {
                 drop(session_use);
                 agents.end_process(&thread);
@@ -1306,7 +1493,7 @@ async fn begin(
                 cancel_started_session(agents, preset, &thread, &session.session_id, stored.as_ref(), surface).await;
                 return Err((TurnEnd::Interrupted, false));
             }
-            selected = session.select_model(&model) => selected,
+            selected = session.select_model_with_effort(&model, context.effort.as_deref()) => selected,
         };
         if let Err(fault) = selected {
             return Err(refused(Refusal::Fault(fault)));
@@ -1315,11 +1502,34 @@ async fn begin(
     for path in &attached {
         session.allow_attached(path);
     }
+    let original_blocks = blocks.clone();
     // An agent whose system prompt takes nothing from its client is given EasyHub's prompt in the text of the first
     // prompt its session gets, and again when the prompt changed.
-    let mut prompt: Vec<Value> = session.take_unsent_prompt().into_iter().chain(lead).map(|text| json!({ "type": "text", "text": text })).collect();
+    let mut prompt: Vec<Value> =
+        session.take_unsent_prompt().into_iter().chain(lead.iter().cloned()).map(|text| json!({ "type": "text", "text": text })).collect();
     prompt.append(&mut blocks);
-    Ok(Begun { session, session_use, prompt, record, attached, attachment_blocks, compaction_failed, rolled_over })
+    // Reject oversized history replays pre-send after compaction/handover, applying the post-switch
+    // model's own request limit rather than the prior model's limit.
+    if fresh && !lead.is_empty() {
+        let switched_model = prior_model.as_deref().is_some_and(|prior| prior != context.model && !prior.starts_with(&format!("{}-", context.model)));
+        if let Some(limit) = crate::guards::effective_target_request_limit(
+            &preset.quirks,
+            &context.model,
+            agents.reported_window(preset, &context.model),
+            context.selected_window,
+            context_window,
+            switched_model,
+        ) && let Err(err) = crate::guards::check_replay_budget(&prompt, limit, &context.model)
+        {
+            drop(session_use);
+            if newly_opened {
+                session.close().await;
+                agents.end_process(&thread);
+            }
+            return Err((TurnEnd::Failed { message: err.to_string(), code: None, reported: false }, false));
+        }
+    }
+    Ok(Begun { session, session_use, prompt, record, attached, attachment_blocks, original_blocks, compaction_failed, rolled_over })
 }
 
 /// One turn of a session on `preset`'s agent, begun.
@@ -1386,11 +1596,23 @@ pub async fn drive(agents: &Arc<Agents>, preset: &AgentPreset, now_ms: Arc<dyn F
         return failed("The session has no working folder to start the agent in.".to_owned(), "acpAgent");
     };
     let thread_id = thread.clone();
-    let pictures = Pictures { keep: attachments.clone(), files: agents.parts.files.clone(), homes: agent_homes(agents, preset) };
+    let clock = now_ms.clone();
+    let requested_model = header.get("model").and_then(Value::as_str).unwrap_or(DEFAULT_MODEL).to_owned();
+    let requested_effort = header.get("effort").and_then(Value::as_str).filter(|effort| !effort.is_empty()).map(str::to_owned);
+    let persisted_fallback = header.get(crate::fallback::FALLBACK_SESSION_KEY).and_then(crate::fallback::SessionFallbackState::from_json);
+    let (active_preset, model, effort, using_fallback) =
+        match agents.effective_route_for_session(Some(&thread_id), &preset.provider, &requested_model, persisted_fallback.as_ref(), clock()) {
+            crate::fallback::RouteDecision::UseFallback { route, .. } => {
+                let target_preset = agents.parts.presets.iter().find(|p| p.provider == route.provider).cloned().unwrap_or_else(|| preset.clone());
+                (target_preset, route.model, route.effort.or(requested_effort), true)
+            }
+            crate::fallback::RouteDecision::UsePrimary => (preset.clone(), requested_model, requested_effort, false),
+        };
+    let pictures = Pictures { keep: attachments.clone(), files: agents.parts.files.clone(), homes: agent_homes(agents, &active_preset) };
     let request = TurnRequest {
         thread,
         cwd,
-        stored: stored_session(&header, preset),
+        stored: stored_session(&header, &active_preset),
         rules,
         input,
         conversation,
@@ -1398,9 +1620,6 @@ pub async fn drive(agents: &Arc<Agents>, preset: &AgentPreset, now_ms: Arc<dyn F
         last_context_tokens: header_context_tokens(&header),
         context_window: header_context_window(&header),
     };
-    let model = header.get("model").and_then(Value::as_str).unwrap_or(DEFAULT_MODEL).to_owned();
-    let effort = header.get("effort").and_then(Value::as_str).filter(|effort| !effort.is_empty()).map(str::to_owned);
-    let clock = now_ms.clone();
     let selected_window = header.get("selectedContextWindow").and_then(Value::as_u64).filter(|window| *window > 0);
     let context = TurnContext {
         turn,
@@ -1422,7 +1641,16 @@ pub async fn drive(agents: &Arc<Agents>, preset: &AgentPreset, now_ms: Arc<dyn F
         fit: agents.parts.fit.clone(),
     };
     let stop = context.cancel.clone();
-    match serve_with_refusal(agents, preset, request, surface, context).await {
+    let result = serve_with_refusal(agents, &active_preset, request, surface.clone(), context, crate::guards::RecoveryPolicy::default(), true).await;
+    if using_fallback && matches!(result.0, TurnEnd::Completed { .. }) {
+        agents.record_fallback_cache_warm(&thread_id, clock());
+        if let Some(state) = agents.session_fallback_state(&thread_id) {
+            let mut set = serde_json::Map::new();
+            set.insert(crate::fallback::FALLBACK_SESSION_KEY.to_owned(), state.to_json());
+            let _ = surface.save_header(HeaderChange { set, unset: Vec::new(), patch: Default::default() }).await;
+        }
+    }
+    match result {
         (TurnEnd::Failed { message, code, reported }, pre_prompt_refusal) => {
             // Only what the agent itself reported for the prompt is the account's quota speaking; a lost session is not.
             let current = agents.running(&thread_id).and_then(|session| session.models().current);
@@ -1438,9 +1666,9 @@ pub async fn drive(agents: &Arc<Agents>, preset: &AgentPreset, now_ms: Arc<dyn F
             } else {
                 json!({ "reason": "acpAgent", "code": code })
             };
-            RunOutcome::Failed(agents.failure(preset, message, code, data, check).await)
+            RunOutcome::Failed(agents.failure(&active_preset, message, code, data, check).await)
         }
-        (end, _) => outcome(&preset.provider, end, transcript.as_ref()),
+        (end, _) => outcome(&active_preset.provider, end, transcript.as_ref()),
     }
 }
 
@@ -1590,7 +1818,7 @@ pub async fn ask_once<'a>(
     let answered = async {
         if model != DEFAULT_MODEL {
             let model = crate::tiers::agent_model(&session.models(), &preset.quirks.effort_tiers, model, effort);
-            session.select_model(&model).await.map_err(|fault| Refusal::Fault(fault).message(preset))?;
+            session.select_model_with_effort(&model, effort).await.map_err(|fault| Refusal::Fault(fault).message(preset))?;
         }
         let surface = Unshown::default();
         let blocks = session.take_unsent_prompt().into_iter().chain([prompt.to_owned()]).map(|text| json!({ "type": "text", "text": text })).collect();

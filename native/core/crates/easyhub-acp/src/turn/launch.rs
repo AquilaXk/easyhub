@@ -352,6 +352,7 @@ impl Launch {
                 };
                 let task = keep(
                     &handover,
+                    &session,
                     &cwd,
                     &ask.name,
                     KeptCall { calls, id: id.clone(), pending, running },
@@ -388,11 +389,24 @@ struct KeptStores<'a> {
     artifacts: Option<Arc<dyn easyhub_agent::offload::ArtifactStore>>,
 }
 
+/// RAII guard keeping `task_id` registered on `session` while a detached background tool runs so the
+/// ACP host process stays alive until the detached tool finishes or is aborted.
+struct DetachedToolGuard {
+    session: Arc<AgentSession>,
+    task_id: String,
+}
+
+impl Drop for DetachedToolGuard {
+    fn drop(&mut self) {
+        self.session.finish_detached_tool(&self.task_id);
+    }
+}
+
 /// Lets `running`, a call of the EasyHub tool `tool` that the turn's `calls` let go of under its id, go on as a
 /// background task of the session on its table of tool calls, which its `task` tool reads: the task ends with the call
 /// and keeps its result whole, images included, its end is delivered to the session, and a cancel of the task stops
 /// the call. However the call ends, what it still asks the person is closed. The task's id.
-fn keep(handed: &Handover, cwd: &str, tool: &str, call: KeptCall, stores: KeptStores<'_>) -> String {
+fn keep(handed: &Handover, session: &Arc<AgentSession>, cwd: &str, tool: &str, call: KeptCall, stores: KeptStores<'_>) -> String {
     let KeptCall { calls, id, pending, running } = call;
     let KeptStores { image_output, fit, attachments, artifacts } = stores;
     let (supports_images, max_raw_bytes, max_inline_text_bytes) =
@@ -401,6 +415,9 @@ fn keep(handed: &Handover, cwd: &str, tool: &str, call: KeptCall, stores: KeptSt
     let stop = call.abort_handle();
     let render: Arc<dyn Fn(&Value) -> String + Send + Sync> = Arc::new(|result: &Value| result["content"].as_str().unwrap_or_default().to_owned());
     let tool_name = tool.to_owned();
+    let detached_key = format!("detached-tool:{id}");
+    session.track_detached_tool(detached_key.clone());
+    let detached_guard = DetachedToolGuard { session: session.clone(), task_id: detached_key };
     let job = NewJob {
         operation: tool.to_owned(),
         owner: JobOwner { caller_session_id: Some(handed.thread.as_str().to_owned()), ..JobOwner::default() },
@@ -410,6 +427,7 @@ fn keep(handed: &Handover, cwd: &str, tool: &str, call: KeptCall, stores: KeptSt
         ..NewJob::default()
     };
     let started = handed.tools.tasks().start(job, move |_| async move {
+        let _keep_host_alive = detached_guard;
         let ended = call.await;
         if let Some((result_iid, committed_rx)) = pending
             && committed_rx.await.is_ok()

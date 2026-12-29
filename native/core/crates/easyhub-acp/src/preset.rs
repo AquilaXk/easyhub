@@ -191,16 +191,19 @@ impl Quirks {
         self.context_window_cap(model).map_or(reported, |cap| reported.min(cap))
     }
 
-    /// Caps a server-reported context window size using the active session model when available, falling back to the
-    /// route model and [`Self::default_context_window_cap`] on the `"default"` route.
+    /// Caps a server-reported context window size using the target route model when explicitly named
+    /// (applying a post-switch model's limit rather than a stale prior model's limit), falling back to
+    /// the active session model and [`Self::default_context_window_cap`] on the `"default"` route.
     pub fn effective_context_window_for(&self, route_model: &str, active_model: Option<&str>, reported: u64) -> u64 {
         if reported == 0 {
             return 0;
         }
-        let cap = active_model
-            .and_then(|model| self.context_window_cap(model))
-            .or_else(|| self.context_window_cap(route_model))
-            .or_else(|| route_model.trim().eq_ignore_ascii_case(crate::agents::DEFAULT_MODEL).then_some(self.default_context_window_cap).flatten());
+        let is_default = route_model.trim().is_empty() || route_model.trim().eq_ignore_ascii_case(crate::agents::DEFAULT_MODEL);
+        let cap = if is_default {
+            active_model.and_then(|model| self.context_window_cap(model)).or(self.default_context_window_cap)
+        } else {
+            self.context_window_cap(route_model).or_else(|| active_model.and_then(|model| self.context_window_cap(model)))
+        };
         cap.map_or(reported, |cap| reported.min(cap))
     }
 }
@@ -949,7 +952,9 @@ pub fn builtin() -> Vec<AgentPreset> {
         // The CLI spawns `--bg-updater` detached (`DETACHED_PROCESS`), which opens a visible console on Windows for
         // its `--version` check and can replace the binary under a running session; `agy` checks
         // `AGY_CLI_DISABLE_AUTO_UPDATE == "true"` literally, not `"1"`.
-        env: vec![("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into())],
+        // Also force file token storage (`AGY_ACP_FORCE_FILE_STORAGE=1`) instead of macOS login Keychain to prevent
+        // Keychain prompt loops and cross-account collisions.
+        env: vec![("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into()), (crate::accounts::FORCE_FILE_STORAGE_ENV.into(), "1".into())],
         distribution: Distribution::Cli {
             installer: Some(antigravity_installer()),
             installed_at: antigravity_installed_at(),

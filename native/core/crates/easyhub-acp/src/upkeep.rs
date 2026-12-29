@@ -830,7 +830,8 @@ impl Agents {
         }
     }
 
-    /// Probes a resolved CLI binary via ACP `initialize` + `session/new` within `PROBE_LIMIT`.
+    /// Probes a resolved CLI binary via ACP `initialize` + `session/new` within `PROBE_LIMIT`,
+    /// sweeping any temporary session files created by the model-list probe afterward.
     async fn probe_cli_program(&self, preset: &AgentPreset, program: &Program, cwd: &AbsPath) -> Result<Probe, Fault> {
         let (connection, _incoming) = Connection::start(self.parts.processes.clone(), launch(preset, program, cwd.clone())).await?;
         let opened = tokio::select! {
@@ -838,7 +839,17 @@ impl Agents {
             () = easyhub_rt::time::sleep(PROBE_LIMIT) => Err(Fault::Start(format!("it did not open a session within {} s", PROBE_LIMIT.as_secs()))),
             opened = open_probe(&connection, cwd, None) => opened,
         };
+        let probe_session_id = match &opened {
+            Ok(Probe::Opened { answer, .. }) => answer.get("sessionId").and_then(Value::as_str).map(str::to_owned),
+            _ => None,
+        };
+        if let Some(id) = probe_session_id.as_deref() {
+            self.record_probe_session(preset, id).await;
+        }
         connection.kill();
+        if let Some(id) = probe_session_id.as_deref() {
+            self.sweep_probe_session_for(preset, id).await;
+        }
         opened
     }
 
@@ -986,6 +997,10 @@ impl Agents {
         .await;
         match probed {
             Ok(Probe::Opened { capabilities, answer }) => {
+                if let Some(session_id) = answer.get("sessionId").and_then(Value::as_str) {
+                    self.record_probe_session(preset, session_id).await;
+                    self.sweep_probe_session_for(preset, session_id).await;
+                }
                 let probed = told(preset, &capabilities, &answer, version);
                 let (version, models) = (probed.version.clone(), probed.models.clone());
                 // Of an account left where it changed hands while the check ran: the check's end shows nothing of it.
@@ -1006,7 +1021,13 @@ impl Agents {
         let version = capabilities.pointer("/agentInfo/version").and_then(Value::as_str)?.to_owned();
         let answer = easyhub_rt::time::timeout(PROBE_LIMIT, open_told(connection, &cwd, capabilities)).await;
         match answer {
-            Ok(Ok(answer)) => Some(told(preset, capabilities, &answer, version)),
+            Ok(Ok(answer)) => {
+                if let Some(session_id) = answer.get("sessionId").and_then(Value::as_str) {
+                    self.record_probe_session(preset, session_id).await;
+                    self.sweep_probe_session_for(preset, session_id).await;
+                }
+                Some(told(preset, capabilities, &answer, version))
+            }
             Ok(Err(fault)) => {
                 tracing::warn!("[acp] {}'s sign-in server opened no session after the sign-in: {fault}", preset.label);
                 None
