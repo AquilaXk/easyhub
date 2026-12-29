@@ -10,6 +10,7 @@ use easyhub_rt::{LaneTokens, TaskClass};
 
 use super::router::Routes;
 use super::upgrade::{REGISTER_RATE_LIMIT, REGISTER_RATE_WINDOW_MS, Upgrades};
+use crate::close_codes::{RELAY_RESTART, reconnect_jitter_ms, restart_close_reason};
 use crate::config::Config;
 use crate::diagnostics::{SocketDiagnostics, start_socket_diagnostics};
 use crate::feedback::{FeedbackEndpoint, FeedbackOptions, FeedbackSender, FeedbackService, Mailer};
@@ -159,8 +160,18 @@ impl Running {
         close_feedback(&self.feedback).await;
         // The live desktops and the phones attached to them, then the hook legs and the requests parked on them.
         self.hub.shutdown_graceful().await;
-        for leg in self.hooks.legs() {
-            leg.socket().terminate();
+        let hook_legs = self.hooks.legs();
+        for leg in &hook_legs {
+            if leg.socket().is_open() {
+                let reason = restart_close_reason(reconnect_jitter_ms());
+                let _ = leg.socket().close(RELAY_RESTART, &reason);
+            }
+        }
+        if !hook_legs.is_empty() {
+            easyhub_rt::time::sleep_unrefed(std::time::Duration::from_millis(25)).await;
+            for leg in hook_legs {
+                leg.socket().terminate();
+            }
         }
         self.hooks.fail_pending_and_clear();
         // Flush any debounced device registration before the process goes away (skip redundant write when clean).

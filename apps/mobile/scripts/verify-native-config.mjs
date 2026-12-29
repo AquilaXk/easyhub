@@ -297,6 +297,21 @@ check(
     !swiftPendingActions.includes('func takePendingAction'),
   'ios retires cross-host takePendingAction'
 );
+const androidForgetBody = sliceSection(nativeHost, 'case "forgetHost":', 'case "hasClipboardImage":');
+const swiftForgetBody = sliceSection(swiftBridge, 'case "forgetHost":', 'case "getNativeCapabilities":');
+check(
+  androidForgetBody.includes('if (!bundledPage) return "false";') &&
+    androidForgetBody.includes('case "clearForgottenHost":') &&
+    androidForgetBody.includes('purgeForgottenOrigin(') &&
+    nativeHost.includes('WebStorage.getInstance().deleteOrigin('),
+  'android forgetHost/clearForgottenHost enforce bundled-origin guard and origin storage purge'
+);
+check(
+  swiftForgetBody.includes('guard EasyHubOriginPolicy.bundled.contains(origin)') &&
+    swiftForgetBody.includes('case "clearForgottenHost":') &&
+    swiftBridge.includes('WKWebsiteDataStore.default()'),
+  'ios forgetHost/clearForgottenHost enforce bundled-origin guard and WKWebsiteDataStore purge'
+);
 const policyCases = JSON.parse(read('test-vectors/origin-policy.json'));
 check(policyCases.allowed.length > 0 && policyCases.origin.length > 0, 'origin policy cases');
 

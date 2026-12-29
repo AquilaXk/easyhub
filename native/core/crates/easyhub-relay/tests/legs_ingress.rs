@@ -627,3 +627,37 @@ async fn releasing_a_leg_is_idempotent_and_lets_go_of_its_socket() {
     eventually("the frame", || peer.delivered_count() == 1).await;
     assert_eq!(harness.pool.stats().reserved, 0);
 }
+
+#[tokio::test]
+async fn small_frame_delivery_preserves_reservation_held_for_trailing_large_frame() {
+    let harness = Harness::new(MAX_WS_PAYLOAD_BYTES as u64);
+    let reservation = 256 * 1024;
+    let limits = IngressLimits { ceiling: reservation, reservation, window: 16 * 1024, ..IngressLimits::default() };
+    let peer = harness.desktop(limits).await;
+    harness.pool.reset_stats();
+
+    // Send a small frame followed in the same chunk by the first half of a large frame exceeding the free window.
+    let small = text("hi");
+    let big = text(&"B".repeat(200 * 1024));
+    let mut chunk = small;
+    chunk.extend_from_slice(&big[..64 * 1024]);
+    peer.send(chunk);
+
+    // Wait for the small frame to be delivered and for the large frame's header to take the reservation.
+    eventually("small frame delivered", || peer.delivered_count() == 1).await;
+    eventually("reservation held for trailing large frame", || peer.leg.is_holding()).await;
+    assert_eq!(harness.pool.stats().reserved, reservation, "delivering the preceding small frame must not release the active large frame's reservation");
+
+    // A second leg trying to send a large frame must park because the reservation is still held.
+    let waiter = harness.desktop(limits).await;
+    waiter.send(big[..64 * 1024].to_vec());
+    eventually("second leg parks", || waiter.leg.is_waiting()).await;
+
+    // Completing the large frame delivers it, releases the reservation, and wakes the waiting leg.
+    peer.send(big[64 * 1024..].to_vec());
+    eventually("large frame delivered", || peer.delivered_count() == 2).await;
+    eventually("waiter admitted", || waiter.leg.is_holding()).await;
+    waiter.send(big[64 * 1024..].to_vec());
+    eventually("waiter delivered", || waiter.delivered_count() == 1).await;
+    eventually("pool drained", || harness.pool.stats().reserved == 0).await;
+}

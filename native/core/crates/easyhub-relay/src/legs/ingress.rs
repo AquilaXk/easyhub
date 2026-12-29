@@ -121,6 +121,8 @@ struct DeliveredQueue {
     entries: VecDeque<(bool, bool)>,
     /// How many completed messages still awaiting `note_delivery` required an ingress reservation.
     reserved_queued: usize,
+    /// Whether the message currently arriving on the wire exceeded the free window.
+    current_reserved: bool,
 }
 
 struct LegShared {
@@ -132,9 +134,8 @@ struct LegShared {
     /// [`IngressLeg::release`], which breaks the cycle through the socket's own tap.
     socket: Mutex<Option<WebSocket>>,
     /// Per-message delivery bookkeeping (`announced` + whether the message used an ingress reservation).
+    /// Lock order is strictly `pool -> delivered` whenever both locks are held.
     delivered: Mutex<DeliveredQueue>,
-    /// Whether the message currently arriving on the wire exceeded the free window.
-    current_reserved: AtomicBool,
     holding: AtomicBool,
     waiting: AtomicBool,
     progress_ms: AtomicU64,
@@ -160,11 +161,11 @@ impl LegShared {
             return;
         }
         let pending_bytes = usize::try_from(pending).unwrap_or(usize::MAX);
-        if pending_bytes > self.limits.window {
-            self.current_reserved.store(true, Ordering::SeqCst);
-        }
         let now = self.pool.now_ms();
         let mut pool = self.pool.lock();
+        if pending_bytes > self.limits.window {
+            lock(&self.delivered).current_reserved = true;
+        }
         let decision = admit_ingress(&AdmitQuery {
             pending: pending_bytes,
             holding: self.holding.load(Ordering::SeqCst),
@@ -215,8 +216,8 @@ impl MeterEvents for LegEvents<'_> {
     }
 
     fn completed(&mut self, announced: bool) {
-        let msg_reserved = self.leg.current_reserved.swap(false, Ordering::SeqCst);
         let mut queue = lock(&self.leg.delivered);
+        let msg_reserved = std::mem::take(&mut queue.current_reserved);
         queue.entries.push_back((announced, msg_reserved));
         if msg_reserved {
             queue.reserved_queued += 1;
@@ -264,7 +265,6 @@ impl IngressLeg {
             gate: socket.gate().clone(),
             socket: Mutex::new(Some(socket.clone())),
             delivered: Mutex::new(DeliveredQueue::default()),
-            current_reserved: AtomicBool::new(false),
             holding: AtomicBool::new(false),
             waiting: AtomicBool::new(false),
             progress_ms: AtomicU64::new(pool.now_ms()),
@@ -276,23 +276,25 @@ impl IngressLeg {
     }
 
     /// `noteIngressDelivery`: the parser delivered a message, so this leg's reservation goes back only once no other
-    /// queued or currently arriving message on this leg still needs it. Returns whether THIS message was already refused
-    /// while it was arriving: one queued answer per completed message, taken in delivery order.
+    /// queued or currently arriving message on this leg still needs it. Holding `pool` across the `delivered` check
+    /// and `release_reservation` (strict lock order `pool -> delivered`) prevents a concurrent `evaluate()` or
+    /// `completed()` from racing with reservation release.
     pub fn note_delivery(&self) -> bool {
         let shared = &self.shared;
         let now = shared.pool.now_ms();
         shared.progress_ms.store(now, Ordering::SeqCst);
+        let mut pool = shared.pool.lock();
         let (announced, should_release) = {
             let mut queue = lock(&shared.delivered);
             let (announced, msg_reserved) = queue.entries.pop_front().unwrap_or((false, false));
             if msg_reserved {
                 queue.reserved_queued = queue.reserved_queued.saturating_sub(1);
             }
-            let still_held = queue.reserved_queued > 0 || shared.current_reserved.load(Ordering::SeqCst);
+            let still_held = queue.reserved_queued > 0 || queue.current_reserved;
             (announced, !still_held)
         };
         if should_release {
-            shared.pool.lock().release_reservation(shared, now);
+            pool.release_reservation(shared, now);
         }
         announced
     }
@@ -302,14 +304,14 @@ impl IngressLeg {
     pub fn release(&self) {
         let shared = &self.shared;
         let now = shared.pool.now_ms();
-        shared.current_reserved.store(false, Ordering::SeqCst);
-        {
-            let mut queue = lock(&shared.delivered);
-            queue.entries.clear();
-            queue.reserved_queued = 0;
-        }
         {
             let mut pool = shared.pool.lock();
+            {
+                let mut queue = lock(&shared.delivered);
+                queue.current_reserved = false;
+                queue.entries.clear();
+                queue.reserved_queued = 0;
+            }
             if shared.waiting.swap(false, Ordering::SeqCst) {
                 pool.remove_waiting(shared);
             }

@@ -379,18 +379,35 @@ test('a saved PC that fails to open falls back to the picker', async () => {
   assert.equal(b.navigations.length, 0);
 });
 
-test('forgetting a saved PC removes it from storage and notifies the native host bridge', async () => {
+test('forgetting a saved PC removes it from storage and notifies the native host bridge with purgeOrigin', async () => {
   const b = await boot({ saved: SAVED_TWO, search: '?manage', settle: (x) => x.actions().length > 0 });
-  const forgetBtn = b.screen.querySelector<HTMLButtonElement>('button[data-action="forget-pc"]');
-  assert.ok(forgetBtn);
-  forgetBtn.click();
+  const firstForget = b.screen.querySelector<HTMLButtonElement>('button[data-action="forget-pc"]');
+  assert.ok(firstForget);
+  firstForget.click();
   await settleUntil(() => b.mx.nativeCalls.some((c) => c.method === 'forgetHost'));
   const saved = JSON.parse(b.mx.stored ?? '{}') as { hosts?: { deviceId: string }[] };
   assert.deepEqual(
     saved.hosts?.map((h) => h.deviceId),
     [ID2]
   );
-  assert.ok(b.mx.nativeCalls.some((c) => c.method === 'forgetHost' && (c.args as { hostId?: string })?.hostId === ID));
+  // First forget: ID2 still shares https://relay.example.com, so purgeOrigin is false.
+  const firstCall = b.mx.nativeCalls.find((c) => c.method === 'forgetHost');
+  assert.deepEqual(firstCall?.args, { hostId: ID, origin: 'https://relay.example.com', purgeOrigin: false });
+
+  // Second forget: no remaining saved PC uses https://relay.example.com, so purgeOrigin is true.
+  const secondForget = b.screen.querySelector<HTMLButtonElement>('button[data-action="forget-pc"]');
+  assert.ok(secondForget);
+  secondForget.click();
+  await settleUntil(() => b.mx.nativeCalls.filter((c) => c.method === 'forgetHost').length === 2);
+  const secondCall = b.mx.nativeCalls.filter((c) => c.method === 'forgetHost')[1];
+  assert.deepEqual(secondCall?.args, { hostId: ID2, origin: 'https://relay.example.com', purgeOrigin: true });
+});
+
+test('reopening a PC clears its native forgotten-host suppression entry before navigating', async () => {
+  const b = await boot({ saved: SAVED, settle: (x) => x.navigations.length > 0 });
+  assert.ok(
+    b.mx.nativeCalls.some((c) => c.method === 'clearForgottenHost' && (c.args as { hostId?: string })?.hostId === ID)
+  );
 });
 
 test('a refused navigation ends in the retry screen after the 20 s watchdog', async () => {

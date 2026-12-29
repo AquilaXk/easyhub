@@ -36,13 +36,26 @@ export interface QueuedControlItem<T> {
   readonly onCancel?: (reason: 'timeout' | 'cleared') => void;
 }
 
-/** Three-lane FIFO priority queue with clean timeout pruning. */
+export const DEFAULT_PRIORITY_QUEUE_MAX_SIZE = 512;
+
+/** Three-lane FIFO priority queue with clean timeout pruning and bounded capacity. */
 export class PriorityOutboundQueue<T> {
   private readonly high: Array<QueuedControlItem<T>> = [];
   private readonly normal: Array<QueuedControlItem<T>> = [];
   private readonly bulk: Array<QueuedControlItem<T>> = [];
+  private readonly maxSize: number;
 
-  enqueue(item: QueuedControlItem<T>): void {
+  constructor(maxSize = DEFAULT_PRIORITY_QUEUE_MAX_SIZE) {
+    this.maxSize = Math.max(1, maxSize);
+  }
+
+  enqueue(item: QueuedControlItem<T>, nowMs = Date.now()): void {
+    if (this.size >= this.maxSize) {
+      this.pruneExpired(nowMs);
+    }
+    if (this.size >= this.maxSize) {
+      throw new Error(`PriorityOutboundQueue capacity (${this.maxSize}) exceeded.`);
+    }
     this.lane(item.priority).push(item);
   }
 

@@ -209,6 +209,14 @@ export interface LiveMutationGate {
 /** Blocks mutating actions while showing cached cold-start state until a live connection is established. */
 export function createLiveMutationGate(initialLive = false): LiveMutationGate {
   let live = initialLive;
+  const assertLiveForMutation = (actionName: string): void => {
+    if (!live) {
+      throw new ColdStartCacheError(
+        `Cannot run mutating action "${actionName}" while reconnecting with cached state.`,
+        COLD_START_MUTATION_BLOCKED_CODE
+      );
+    }
+  };
   return {
     isLive: () => live,
     isMutationBlocked: () => !live,
@@ -218,16 +226,9 @@ export function createLiveMutationGate(initialLive = false): LiveMutationGate {
     markDisconnected() {
       live = false;
     },
-    assertLiveForMutation(actionName: string): void {
-      if (!live) {
-        throw new ColdStartCacheError(
-          `Cannot run mutating action "${actionName}" while reconnecting with cached state.`,
-          COLD_START_MUTATION_BLOCKED_CODE
-        );
-      }
-    },
+    assertLiveForMutation,
     async runMutation<T>(actionName: string, action: () => Promise<T>): Promise<T> {
-      this.assertLiveForMutation(actionName);
+      assertLiveForMutation(actionName);
       return action();
     },
   };

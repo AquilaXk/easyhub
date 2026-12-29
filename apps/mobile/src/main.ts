@@ -239,6 +239,13 @@ async function openHost(
       },
       saveBook,
       syncOrigins,
+      clearForgottenHost: async (deviceId) => {
+        try {
+          await updateBridge('clearForgottenHost', { hostId: deviceId });
+        } catch {
+          // Older native shell without clearForgottenHost handler.
+        }
+      },
       isCurrent: () => attempt === openGeneration,
       onRedeemed: (name) => {
         ui = { ...ui, pc: name || undefined };
@@ -506,8 +513,16 @@ async function forgetSaved(url: string): Promise<void> {
   await syncOrigins();
   if (link) {
     clearColdStartCacheForHost(link.deviceId);
+    const remainingOrigins = new Set(originsOfBook(book));
+    let origin = '';
     try {
-      await updateBridge('forgetHost', { hostId: link.deviceId });
+      origin = new URL(link.url).origin;
+    } catch {
+      origin = '';
+    }
+    const purgeOrigin = Boolean(origin) && !remainingOrigins.has(origin);
+    try {
+      await updateBridge('forgetHost', { hostId: link.deviceId, origin, purgeOrigin });
     } catch {
       // Older native shell without forgetHost handler: local state is already cleared.
     }

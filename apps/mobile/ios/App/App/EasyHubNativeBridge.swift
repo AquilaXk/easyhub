@@ -256,23 +256,26 @@ final class EasyHubNativeBridge: NSObject, WKScriptMessageHandlerWithReply, UNUs
         }
     }
 
+    private var wasBackgrounded = false
+
     func onSceneForeground() {
-        refreshRegistration()
+        guard wasBackgrounded else { return }
+        wasBackgrounded = false
         DispatchQueue.main.async { [weak self] in
             self?.viewController?.webView?.evaluateJavaScript(
                 "window.dispatchEvent(new Event('easyhubnativeforeground'))", completionHandler: nil)
         }
-        notifyWeb()
     }
 
     func onSceneBackground() {
+        wasBackgrounded = true
         DispatchQueue.main.async { [weak self] in
             self?.viewController?.webView?.evaluateJavaScript(
                 "window.dispatchEvent(new Event('easyhubnativebackground'))", completionHandler: nil)
         }
     }
 
-    private func forgetHost(_ hostId: String) {
+    private func forgetHost(_ hostId: String, origin: String, purgeOrigin: Bool) {
         guard !hostId.isEmpty else { return }
         EasyHubKeychain.forgetHost(hostId)
         EasyHubPendingActions.clear(hostId: hostId)
@@ -283,6 +286,22 @@ final class EasyHubNativeBridge: NSObject, WKScriptMessageHandlerWithReply, UNUs
                 .map { $0.request.identifier }
             if !ids.isEmpty {
                 center.removeDeliveredNotifications(withIdentifiers: ids)
+            }
+        }
+        guard purgeOrigin, !origin.isEmpty else { return }
+        let sanitized = EasyHubOriginPolicy.sanitize([origin])
+        guard let safeOrigin = sanitized.first,
+              !EasyHubOriginPolicy.bundled.contains(safeOrigin),
+              let host = URL(string: safeOrigin)?.host?.lowercased(),
+              !host.isEmpty
+        else { return }
+        DispatchQueue.main.async {
+            let store = WKWebsiteDataStore.default()
+            let types = WKWebsiteDataStore.allWebsiteDataTypes()
+            store.fetchDataRecords(ofTypes: types) { records in
+                let matching = records.filter { $0.displayName.lowercased() == host }
+                guard !matching.isEmpty else { return }
+                store.removeData(ofTypes: types, for: matching) {}
             }
         }
     }
@@ -334,8 +353,26 @@ final class EasyHubNativeBridge: NSObject, WKScriptMessageHandlerWithReply, UNUs
             openHostPicker()
             replyHandler(true, nil)
         case "forgetHost":
+            // Only the bundled pairing screen may forget a saved PC or purge relay origin data.
+            guard EasyHubOriginPolicy.bundled.contains(origin) else {
+                replyHandler(false, nil)
+                return
+            }
             let args = body?["args"] as? [String: Any]
-            forgetHost(args?["hostId"] as? String ?? "")
+            forgetHost(
+                args?["hostId"] as? String ?? "",
+                origin: args?["origin"] as? String ?? "",
+                purgeOrigin: args?["purgeOrigin"] as? Bool ?? false
+            )
+            replyHandler(true, nil)
+        case "clearForgottenHost":
+            // Only the bundled pairing screen may re-enable pushes for a re-paired PC.
+            guard EasyHubOriginPolicy.bundled.contains(origin) else {
+                replyHandler(false, nil)
+                return
+            }
+            let args = body?["args"] as? [String: Any]
+            EasyHubKeychain.clearForgottenHost(args?["hostId"] as? String ?? "")
             replyHandler(true, nil)
         case "getNativeCapabilities":
             replyHandler(["fileSave": 1], nil)

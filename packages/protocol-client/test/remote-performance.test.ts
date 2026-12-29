@@ -120,6 +120,14 @@ test('prioritizes approvals, Stop, and typing control frames ahead of bulk trans
   assert.equal(queue.dequeue(150)?.payload, 'chunk-1');
   assert.equal(queue.dequeue(150), undefined);
   assert.deepEqual(cancelled, [{ id: 2, reason: 'timeout' }]);
+
+  // Bounded capacity prunes expired entries before rejecting overflow fail-closed.
+  const bounded = new PriorityOutboundQueue<string>(2);
+  bounded.enqueue({ id: 'a', priority: 'normal', payload: 'p1', deadlineMs: 10 }, 0);
+  bounded.enqueue({ id: 'b', priority: 'normal', payload: 'p2', deadlineMs: 100 }, 0);
+  bounded.enqueue({ id: 'c', priority: 'high', payload: 'p3', deadlineMs: 100 }, 50);
+  assert.equal(bounded.size, 2);
+  assert.throws(() => bounded.enqueue({ id: 'd', priority: 'bulk', payload: 'p4' }, 50), /capacity \(2\) exceeded/);
 });
 
 test('timed-out control call clears cleanly and late response does not trigger protocol violation', async () => {

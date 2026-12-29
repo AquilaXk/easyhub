@@ -214,8 +214,11 @@ final class EasyHubDictation {
   private boolean start(int id, String format) {
     if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
         != PackageManager.PERMISSION_GRANTED) return false;
-    if (active != null) finish(active);
-    active = null;
+    if (active != null) {
+      finish(active);
+      active = null;
+      abandonAudioFocus();
+    }
     preserved = null;
     int minimum =
         AudioRecord.getMinBufferSize(

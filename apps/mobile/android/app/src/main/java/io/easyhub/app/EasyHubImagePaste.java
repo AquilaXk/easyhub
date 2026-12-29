@@ -83,10 +83,13 @@ final class EasyHubImagePaste {
    * Each media item (image, audio, video) of `clip` is opened here, while the grant that came with
    * it holds, and read off the UI thread. False when none of its items opens.
    */
+  private static final int MAX_CLIP_ITEMS = 8;
+
   private boolean deliver(ClipData clip) {
     ContentResolver resolver = activity.getContentResolver();
     boolean any = false;
-    for (int i = 0; i < clip.getItemCount(); i++) {
+    int count = Math.min(clip.getItemCount(), MAX_CLIP_ITEMS);
+    for (int i = 0; i < count; i++) {
       Uri uri = clip.getItemAt(i).getUri();
       String type = uri == null ? null : resolver.getType(uri);
       if (!isSupportedMediaType(type)) continue;

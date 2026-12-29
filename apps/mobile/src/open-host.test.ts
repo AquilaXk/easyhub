@@ -35,9 +35,14 @@ function harness(cancelAt: 'never' | 'save' | 'sync') {
   return { deps, nav, saved, book: () => book };
 }
 
-test('an uncancelled attempt saves the host and navigates', async () => {
+test('an uncancelled attempt saves the host, clears forgotten-host state, and navigates', async () => {
   const h = harness('never');
+  const cleared: string[] = [];
+  h.deps.clearForgottenHost = async (id) => {
+    cleared.push(id);
+  };
   await openHostFlow(h.deps, URL_, { name: 'PC', ticket: 't' });
+  assert.deepEqual(cleared, ['0123456789abcdef0123456789abcdef']);
   assert.equal(h.nav.length, 1);
   assert.ok(h.nav[0].includes('#pair=t'));
 });

@@ -43,10 +43,6 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         )
     }
 
-    func sceneDidBecomeActive(_ scene: UIScene) {
-        EasyHubNativeBridge.shared.onSceneForeground()
-    }
-
     func sceneWillEnterForeground(_ scene: UIScene) {
         EasyHubNativeBridge.shared.onSceneForeground()
     }

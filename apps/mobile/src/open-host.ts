@@ -5,6 +5,8 @@ export interface OpenHostDeps {
   setBook(book: HostBook): void;
   saveBook(): Promise<void>;
   syncOrigins(): Promise<void>;
+  /** Clears any native "forgotten PC" push-suppression entry when re-pairing or reopening a host. */
+  clearForgottenHost?(deviceId: string): Promise<void>;
   /** False once the pairing attempt was cancelled; checked after every await. */
   isCurrent(): boolean;
   onRedeemed(name: string): void;
@@ -27,6 +29,8 @@ export async function openHostFlow(
   await deps.saveBook();
   if (!deps.isCurrent()) return rollback(deps, previous, mine);
   await deps.syncOrigins();
+  if (!deps.isCurrent()) return rollback(deps, previous, mine);
+  await deps.clearForgottenHost?.(link.deviceId);
   if (!deps.isCurrent()) return rollback(deps, previous, mine);
   if (redeemed) deps.onRedeemed(redeemed.name);
   // The one-time ticket rides the fragment (never sent to the relay with the

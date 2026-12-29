@@ -116,8 +116,13 @@ test('live mutation gate blocks mutating actions while reconnecting with cold-st
   assert.equal(executed, true);
   assert.equal(result, 'sent');
 
-  // Re-disconnecting blocks mutations again.
+  // Re-disconnecting blocks mutations again (also works when runMutation is destructured).
   gate.markDisconnected();
+  const { runMutation } = gate;
+  await assert.rejects(
+    runMutation('thread/approval/answer', async () => 'never'),
+    (err: unknown) => err instanceof ColdStartCacheError && err.code === COLD_START_MUTATION_BLOCKED_CODE
+  );
   assert.throws(
     () => gate.assertLiveForMutation('thread/approval/answer'),
     (err: unknown) => err instanceof ColdStartCacheError && err.code === COLD_START_MUTATION_BLOCKED_CODE

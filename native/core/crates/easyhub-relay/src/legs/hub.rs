@@ -12,7 +12,7 @@
 //! and the read-only questions at the end of this file; the desktop leg is [`super::desktop`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -325,54 +325,52 @@ impl Drop for PhoneSlot {
 /// one slow phone never stalls a sibling or the shared desktop socket.
 pub(super) struct UplinkFlow {
     socket: SocketRef,
-    bytes: AtomicUsize,
-    epoch: AtomicU64,
     state: Mutex<FlowState>,
 }
 
 #[derive(Default)]
 struct FlowState {
+    bytes: usize,
+    epoch: u64,
     paused: bool,
     timer: Option<AbortHandle>,
 }
 
 impl UplinkFlow {
     fn new(socket: SocketRef) -> Arc<Self> {
-        Arc::new(Self { socket, bytes: AtomicUsize::new(0), epoch: AtomicU64::new(0), state: Mutex::new(FlowState::default()) })
-    }
-
-    fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::SeqCst)
+        Arc::new(Self { socket, state: Mutex::new(FlowState::default()) })
     }
 
     fn queued(&self) -> usize {
-        self.bytes.load(Ordering::SeqCst)
+        lock(&self.state).bytes
     }
 
-    fn add(&self, size: usize) {
-        self.bytes.fetch_add(size, Ordering::SeqCst);
+    /// Charge `size` bytes to the current desktop epoch and return `(epoch, new_queued)`.
+    fn charge(&self, size: usize) -> (u64, usize) {
+        let mut state = lock(&self.state);
+        state.bytes = state.bytes.saturating_add(size);
+        (state.epoch, state.bytes)
     }
 
     /// One of the phone's frames was flushed (or failed): lift the stop once the backlog is small again.
-    /// Callbacks from a superseded desktop epoch are ignored so they cannot corrupt fresh session accounting.
+    /// Checking `epoch` and updating `bytes` under the same lock eliminates any preemption race with `reset_uplink`.
     fn settled(&self, size: usize, epoch: u64) {
-        if self.epoch.load(Ordering::SeqCst) != epoch {
+        let mut state = lock(&self.state);
+        if state.epoch != epoch {
             return;
         }
-        let before = match self.bytes.try_update(Ordering::SeqCst, Ordering::SeqCst, |held| Some(held.saturating_sub(size))) {
-            Ok(before) | Err(before) => before,
-        };
-        let left = before.saturating_sub(size);
-        if !policy::uplink_pause_due(left) {
-            self.resume();
+        state.bytes = state.bytes.saturating_sub(size);
+        if !policy::uplink_pause_due(state.bytes) {
+            Self::resume_locked(&self.socket, &mut state);
         }
     }
 
     /// Release stale uplink accounting and resume paused reads when the desktop leg is superseded or closes.
     pub(super) fn reset_uplink(&self) {
-        self.epoch.fetch_add(1, Ordering::SeqCst);
-        self.bytes.store(0, Ordering::SeqCst);
-        self.resume();
+        let mut state = lock(&self.state);
+        state.epoch = state.epoch.wrapping_add(1);
+        state.bytes = 0;
+        Self::resume_locked(&self.socket, &mut state);
     }
 
     /// `pauseLeg`: stop reading this phone until its own frames flush. The safety net is a flush that never comes (the peer died
@@ -394,6 +392,10 @@ impl UplinkFlow {
 
     fn resume(&self) {
         let mut state = lock(&self.state);
+        Self::resume_locked(&self.socket, &mut state);
+    }
+
+    fn resume_locked(socket: &SocketRef, state: &mut FlowState) {
         if !state.paused {
             return;
         }
@@ -401,7 +403,7 @@ impl UplinkFlow {
         if let Some(timer) = state.timer.take() {
             timer.abort();
         }
-        self.socket.hold_uplink(false);
+        socket.hold_uplink(false);
     }
 
     /// The leg is gone: its safety timer goes with it.
@@ -592,8 +594,7 @@ fn send_uplink(phone: &mut Phone, desktop: &Conn, payload: Uplink) -> bool {
         return false;
     }
     let flow = Arc::clone(&phone.shared.flow);
-    let epoch = flow.epoch();
-    flow.add(size);
+    let (epoch, after_queued) = flow.charge(size);
     let release = desktop.charge.charge(size);
     let settle_flow = Arc::clone(&flow);
     let settle: FlushCallback = Box::new(move |_| {
@@ -604,7 +605,7 @@ fn send_uplink(phone: &mut Phone, desktop: &Conn, payload: Uplink) -> bool {
         Uplink::Text(text) => desktop.socket.send_text(Bytes::from(text), Some(settle)),
         Uplink::Binary(bytes) => desktop.socket.send_binary(Bytes::from(bytes), Some(settle)),
     }
-    if policy::uplink_pause_due(flow.queued()) {
+    if policy::uplink_pause_due(after_queued) {
         flow.pause();
     }
     true

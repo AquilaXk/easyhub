@@ -7,6 +7,8 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Looper;
 import android.provider.Settings;
+import android.webkit.CookieManager;
+import android.webkit.WebStorage;
 import android.webkit.WebView;
 import androidx.core.app.ActivityCompat;
 import androidx.core.app.NotificationManagerCompat;
@@ -322,9 +324,20 @@ public final class EasyHubNativeHost implements WebViewCompat.WebMessageListener
           activity.openHostPicker();
           return "true";
         case "forgetHost": {
+          // Only the bundled pairing screen may forget a saved PC or clear its origin storage.
+          if (!bundledPage) return "false";
           String hostId = args.optString("hostId", "");
+          String rawOrigin = args.optString("origin", "");
+          boolean purgeOrigin = args.optBoolean("purgeOrigin", false);
           EasyHubPushStore.forgetHost(activity, hostId);
           EasyHubNotifications.cancelForHost(activity, hostId);
+          purgeForgottenOrigin(rawOrigin, hostId, purgeOrigin);
+          return "true";
+        }
+        case "clearForgottenHost": {
+          // Only the bundled pairing screen may re-enable pushes for a re-paired PC.
+          if (!bundledPage) return "false";
+          EasyHubPushStore.clearForgottenHost(activity, args.optString("hostId", ""));
           return "true";
         }
         case "hasClipboardImage":
@@ -339,5 +352,49 @@ public final class EasyHubNativeHost implements WebViewCompat.WebMessageListener
     } catch (Exception e) {
       return "null";
     }
+  }
+
+  /**
+   * Purges WebView localStorage/IndexedDB/Cache API and cookies for a forgotten relay origin when
+   * no remaining saved PC shares it (or expires the device cookie matching `hostId` on a shared
+   * origin). Never touches the bundled app origin.
+   */
+  private void purgeForgottenOrigin(String rawOrigin, String hostId, boolean purgeOrigin) {
+    if (rawOrigin == null || rawOrigin.isEmpty()) return;
+    List<String> sanitized = OriginPolicy.sanitize(Collections.singletonList(rawOrigin));
+    if (sanitized.isEmpty()) return;
+    String safeOrigin = sanitized.get(0);
+    if (OriginPolicy.isBundled(safeOrigin)) return;
+    activity.runOnUiThread(
+        () -> {
+          if (purgeOrigin) {
+            try {
+              WebStorage.getInstance().deleteOrigin(safeOrigin);
+            } catch (Exception ignored) {
+              // WebStorage may be unavailable before WebView initialization.
+            }
+          }
+          try {
+            CookieManager cookies = CookieManager.getInstance();
+            String existing = cookies.getCookie(safeOrigin);
+            if (existing != null && !existing.isEmpty()) {
+              String secureAttr = safeOrigin.startsWith("https://") ? "; Secure" : "";
+              for (String pair : existing.split(";")) {
+                int eq = pair.indexOf('=');
+                if (eq <= 0) continue;
+                String name = pair.substring(0, eq).trim();
+                String val = pair.substring(eq + 1).trim();
+                if (name.isEmpty()) continue;
+                if (purgeOrigin || ("easyhub_device".equals(name) && hostId.equals(val))) {
+                  cookies.setCookie(
+                      safeOrigin, name + "=; Max-Age=0; Path=/" + secureAttr + "; SameSite=Lax");
+                }
+              }
+              cookies.flush();
+            }
+          } catch (Exception ignored) {
+            // CookieManager unavailable in headless environments.
+          }
+        });
   }
 }
