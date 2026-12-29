@@ -67,10 +67,11 @@ fn receipt_of(session: &ReviewSession, receipts: &dyn Receipts, preview: &Value,
             rendered.push(page);
         }
     }
-    if !rendered.is_empty() && (rendered.len() as f64) < count_of(preview.get("pageCount")) {
-        if let Some(slides) = receipt.get_mut("slides").and_then(Value::as_array_mut) {
-            slides.retain(|slide| rendered.contains(&to_number_of(slide.get("slide"))));
-        }
+    if !rendered.is_empty()
+        && (rendered.len() as f64) < count_of(preview.get("pageCount"))
+        && let Some(slides) = receipt.get_mut("slides").and_then(Value::as_array_mut)
+    {
+        slides.retain(|slide| rendered.contains(&to_number_of(slide.get("slide"))));
     }
     Some(receipts.for_delivery(receipt))
 }

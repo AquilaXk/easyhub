@@ -90,7 +90,7 @@ pub(crate) fn aes_decrypt(mode: Mode, key: &[u8], iv: &[u8], data: &[u8]) -> Res
     if mode == Mode::Cbc && iv.len() != AES_BLOCK {
         return Err(CryptoError::InvalidInitializationVector);
     }
-    if data.len() % AES_BLOCK != 0 {
+    if !data.len().is_multiple_of(AES_BLOCK) {
         return Err(CryptoError::WrongFinalBlockLength);
     }
     let mut plain = data.to_vec();
@@ -98,7 +98,7 @@ pub(crate) fn aes_decrypt(mode: Mode, key: &[u8], iv: &[u8], data: &[u8]) -> Res
     if mode == Mode::Cbc {
         previous.copy_from_slice(iv);
     }
-    for (chunk, cipher_block) in plain.chunks_exact_mut(AES_BLOCK).zip(data.chunks_exact(AES_BLOCK)) {
+    for (chunk, cipher_block) in plain.as_chunks_mut::<AES_BLOCK>().0.iter_mut().zip(data.as_chunks::<AES_BLOCK>().0.iter()) {
         cipher.decrypt_block(chunk);
         if mode == Mode::Cbc {
             for (byte, mask) in chunk.iter_mut().zip(previous) {

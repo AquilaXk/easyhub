@@ -963,6 +963,28 @@ impl<P: WriteProof> MediaStoreLane<'_, P> {
         Value::Object(MEDIA_KINDS.iter().map(|k| ((*k).to_owned(), self.pin_of(k))).collect())
     }
 
+    /// Resolves Auto media selection for `kind`: honors an explicit Settings pin first, and
+    /// otherwise returns the last-used generator remembered for that media kind.
+    pub fn resolve_auto_selection(&self, kind: &str) -> Value {
+        let pinned = self.pin_of(kind);
+        if !pinned.is_null() {
+            let mut obj = pinned;
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("source".into(), json!("pinned"));
+            }
+            return obj;
+        }
+        let remembered = self.get_default(Some(&json!(kind)));
+        if !remembered.is_null() {
+            let mut obj = remembered;
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("source".into(), json!("lastUsed"));
+            }
+            return obj;
+        }
+        Value::Null
+    }
+
     /// Pins one kind; an empty `lane` returns it to auto.
     pub fn set_pin(&self, p: &Value) -> Result<Value, MediaError> {
         let key = Self::kind_key(p.get("kind"))?;

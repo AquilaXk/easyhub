@@ -83,7 +83,7 @@ fn layout_lines(page: &PageLayout) -> Vec<Line<'_>> {
     for line in &mut lines {
         let (vertical, reversed) = (line.vertical, line.reversed);
         let along = move |item: &LayoutItem| if vertical { item.top } else { item.x };
-        js_sort_by(&mut line.items, |left, right| if reversed { along(*right) - along(*left) } else { along(*left) - along(*right) });
+        js_sort_by(&mut line.items, |left, right| if reversed { along(right) - along(left) } else { along(left) - along(right) });
     }
     // Row order follows the normal to the reading direction, not display y: rotating a page must not turn its last
     // row into the first match.

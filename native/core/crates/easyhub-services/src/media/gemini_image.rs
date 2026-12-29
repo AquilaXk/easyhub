@@ -74,10 +74,102 @@ pub(super) fn encode_uri_component(text: &str) -> String {
     out
 }
 
+/// Whether options request transparent-background image output.
+pub fn wants_transparent_background(options: &Value) -> bool {
+    options.get("transparentBackground").and_then(Value::as_bool) == Some(true)
+        || options.get("background").and_then(Value::as_str).is_some_and(|b| b.eq_ignore_ascii_case("transparent"))
+}
+
+/// Result of attempting post-generation background removal for transparent output.
+#[derive(Debug, Clone)]
+pub enum TransparentOutcome {
+    Transparent { png_bytes: Vec<u8> },
+    Fallback { reason: String },
+}
+
+/// Flood-fills a uniform solid border backdrop to alpha=0, returning a transparent RGBA PNG.
+/// If the image cannot be decoded or the border is not a uniform removable backdrop, returns
+/// `TransparentOutcome::Fallback` with a reason so the caller returns the original image without losing it.
+pub fn remove_solid_background_png(bytes: &[u8]) -> TransparentOutcome {
+    let Ok(decoded) = image::load_from_memory(bytes) else {
+        return TransparentOutcome::Fallback { reason: "generated image could not be decoded for background removal".to_owned() };
+    };
+    let mut rgba = decoded.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w < 2 || h < 2 {
+        return TransparentOutcome::Fallback { reason: "image is too small for background removal".to_owned() };
+    }
+    let corners = [rgba.get_pixel(0, 0), rgba.get_pixel(w - 1, 0), rgba.get_pixel(0, h - 1), rgba.get_pixel(w - 1, h - 1)];
+    let ref_px = *corners[0];
+    let color_dist = |a: [u8; 4], b: [u8; 4]| -> u16 {
+        (i16::from(a[0]) - i16::from(b[0])).unsigned_abs()
+            + (i16::from(a[1]) - i16::from(b[1])).unsigned_abs()
+            + (i16::from(a[2]) - i16::from(b[2])).unsigned_abs()
+    };
+    const BORDER_TOLERANCE: u16 = 45;
+    if !corners.iter().all(|c| color_dist(c.0, ref_px.0) <= BORDER_TOLERANCE) {
+        return TransparentOutcome::Fallback { reason: "generated image border is not a uniform solid backdrop; returning original image".to_owned() };
+    }
+    let total_pixels = (w as usize) * (h as usize);
+    let mut visited = vec![false; total_pixels];
+    let mut queue = std::collections::VecDeque::new();
+    for x in 0..w {
+        for y in [0, h - 1] {
+            let idx = (y as usize) * (w as usize) + (x as usize);
+            if !visited[idx] && color_dist(rgba.get_pixel(x, y).0, ref_px.0) <= BORDER_TOLERANCE {
+                visited[idx] = true;
+                queue.push_back((x, y));
+            }
+        }
+    }
+    for y in 0..h {
+        for x in [0, w - 1] {
+            let idx = (y as usize) * (w as usize) + (x as usize);
+            if !visited[idx] && color_dist(rgba.get_pixel(x, y).0, ref_px.0) <= BORDER_TOLERANCE {
+                visited[idx] = true;
+                queue.push_back((x, y));
+            }
+        }
+    }
+    let mut removed = 0usize;
+    while let Some((x, y)) = queue.pop_front() {
+        rgba.get_pixel_mut(x, y).0[3] = 0;
+        removed += 1;
+        for (nx, ny) in [
+            (x.checked_sub(1), Some(y)),
+            (x.checked_add(1).filter(|&v| v < w), Some(y)),
+            (Some(x), y.checked_sub(1)),
+            (Some(x), y.checked_add(1).filter(|&v| v < h)),
+        ] {
+            if let (Some(nx), Some(ny)) = (nx, ny) {
+                let idx = (ny as usize) * (w as usize) + (nx as usize);
+                if !visited[idx] && color_dist(rgba.get_pixel(nx, ny).0, ref_px.0) <= BORDER_TOLERANCE {
+                    visited[idx] = true;
+                    queue.push_back((nx, ny));
+                }
+            }
+        }
+    }
+    if removed == 0 || removed >= total_pixels {
+        return TransparentOutcome::Fallback { reason: "background removal could not separate foreground from backdrop; returning original image".to_owned() };
+    }
+    let mut out = Vec::new();
+    let mut cursor = std::io::Cursor::new(&mut out);
+    if image::DynamicImage::ImageRgba8(rgba).write_to(&mut cursor, image::ImageFormat::Png).is_err() {
+        return TransparentOutcome::Fallback { reason: "failed to encode transparent PNG; returning original image".to_owned() };
+    }
+    TransparentOutcome::Transparent { png_bytes: out }
+}
+
 /// `geminiImageRequestBody(prompt, options, references)`.
 pub fn gemini_image_request_body(prompt: &str, options: &Value, references: &[ImageReference]) -> Value {
     let mut parts: Vec<Value> = references.iter().map(|r| json!({ "inlineData": { "mimeType": r.mime(), "data": r.base64() } })).collect();
-    parts.push(json!({ "text": prompt }));
+    let effective_prompt = if wants_transparent_background(options) {
+        format!("{prompt}\nRender the subject cleanly isolated on a flat uniform solid #00FF00 chroma-key background with no drop shadow.")
+    } else {
+        prompt.to_owned()
+    };
+    parts.push(json!({ "text": effective_prompt }));
     let mut config = Map::new();
     config.insert("responseModalities".into(), json!(["TEXT", "IMAGE"]));
     let chosen = |key: &str| options.get(key).filter(|value| truthy(Some(value))).map(value_to_string).filter(|value| value != "auto");
@@ -184,6 +276,56 @@ pub async fn generate_image(
         .and_then(Value::as_str)
         .filter(|html| !html.trim().is_empty())
         .map(str::to_owned);
-    let image = pick_gemini_image_part_with_finish(&parts, "Gemini", blocked, safety_reason, gemini_usage(data.get("usageMetadata").unwrap_or(&Value::Null)))?;
+    let mut image =
+        pick_gemini_image_part_with_finish(&parts, "Gemini", blocked, safety_reason, gemini_usage(data.get("usageMetadata").unwrap_or(&Value::Null)))?;
+    if wants_transparent_background(options) {
+        match remove_solid_background_png(&image.bytes) {
+            TransparentOutcome::Transparent { png_bytes } => {
+                image.bytes = png_bytes;
+                image.mime = "image/png".to_owned();
+            }
+            TransparentOutcome::Fallback { reason } => {
+                let note = format!("Transparent background removal failed: {reason}");
+                image.revised_prompt = match image.revised_prompt.take() {
+                    Some(existing) if !existing.is_empty() => Some(format!("{existing}\n{note}")),
+                    _ => Some(note),
+                };
+            }
+        }
+    }
     Ok((image, suggestions))
+}
+
+#[cfg(test)]
+mod transparent_tests {
+    use super::*;
+
+    #[test]
+    fn removes_uniform_backdrop_and_falls_back_with_reason_on_complex_border() {
+        // 16x16 image with uniform green border and red center square -> transparent corners, opaque center.
+        let mut img = image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 255, 0, 255]));
+        for y in 4..12 {
+            for x in 4..12 {
+                img.put_pixel(x, y, image::Rgba([220, 20, 20, 255]));
+            }
+        }
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let out = remove_solid_background_png(&png);
+        match out {
+            TransparentOutcome::Transparent { png_bytes } => {
+                let decoded = image::load_from_memory(&png_bytes).unwrap().to_rgba8();
+                assert_eq!(decoded.get_pixel(0, 0).0[3], 0);
+                assert_eq!(decoded.get_pixel(8, 8).0[3], 255);
+            }
+            TransparentOutcome::Fallback { reason } => panic!("expected transparent output, got fallback: {reason}"),
+        }
+
+        // Non-uniform corners -> graceful fallback with reason (original image preserved by caller).
+        let mut complex = image::RgbaImage::from_pixel(8, 8, image::Rgba([10, 10, 10, 255]));
+        complex.put_pixel(7, 7, image::Rgba([250, 250, 250, 255]));
+        let mut c_png = Vec::new();
+        image::DynamicImage::ImageRgba8(complex).write_to(&mut std::io::Cursor::new(&mut c_png), image::ImageFormat::Png).unwrap();
+        assert!(matches!(remove_solid_background_png(&c_png), TransparentOutcome::Fallback { .. }));
+    }
 }

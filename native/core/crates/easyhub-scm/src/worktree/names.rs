@@ -16,6 +16,35 @@ pub const SLUG_MAX_LENGTH: usize = 40;
 const FALLBACK_SLUG: &str = "task";
 const NAME_MAX_LENGTH: usize = 64;
 
+const ADJECTIVES: [&str; 24] = [
+    "amber", "brisk", "calm", "clear", "coral", "crisp", "fern", "gentle", "golden", "hollow", "ivory", "keen", "lively", "misty", "noble", "olive", "quiet",
+    "rapid", "silver", "steady", "sunny", "swift", "velvet", "warm",
+];
+const NOUNS: [&str; 24] = [
+    "anchor", "brook", "cedar", "cliff", "compass", "cove", "delta", "falcon", "fjord", "glade", "grove", "harbor", "horizon", "lantern", "meadow", "orchard",
+    "pebble", "pine", "ridge", "river", "spruce", "summit", "timber", "valley",
+];
+
+/// Produces a readable, Windows-safe two-word worktree name (e.g. `amber-harbor`) from `seed`.
+pub fn readable_two_word_name(seed: u64) -> String {
+    let adj = ADJECTIVES[(seed as usize) % ADJECTIVES.len()];
+    let noun = NOUNS[((seed / ADJECTIVES.len() as u64) as usize) % NOUNS.len()];
+    format!("{adj}-{noun}")
+}
+
+/// Picks the first untaken readable two-word worktree name, falling back to [`unique_slug`] if
+/// every pair in the window is taken.
+pub fn unique_two_word_slug(seed: u64, is_taken: impl Fn(&str) -> bool) -> String {
+    let total_pairs = (ADJECTIVES.len() * NOUNS.len()) as u64;
+    for offset in 0..total_pairs {
+        let candidate = readable_two_word_name(seed.wrapping_add(offset));
+        if name_error(&candidate).is_none() && !is_taken(&candidate) {
+            return candidate;
+        }
+    }
+    unique_slug(&readable_two_word_name(seed), is_taken)
+}
+
 /// Why `name` cannot be a worktree slug (folder name and branch component), or `None`.
 pub fn name_error(name: &str) -> Option<&'static str> {
     if name.is_empty() {
@@ -186,5 +215,15 @@ mod tests {
         for bad in ["a..b", "trail.", "x.lock", "X.LOCK"] {
             assert_eq!(name_error(bad), Some("not a valid git branch component"), "{bad}");
         }
+    }
+
+    #[test]
+    fn readable_two_word_names_are_valid_and_unique() {
+        let first = readable_two_word_name(0);
+        assert!(first.contains('-'));
+        assert!(name_error(&first).is_none());
+        let second = unique_two_word_slug(0, |c| c == first);
+        assert_ne!(second, first);
+        assert!(name_error(&second).is_none());
     }
 }

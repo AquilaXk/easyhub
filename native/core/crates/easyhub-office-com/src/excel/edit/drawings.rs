@@ -30,10 +30,11 @@ fn excel_drawing(sheet: &Com, op: &Value) -> Result<Com> {
         return Err(Error::host(format!("{} requires drawing: the name the snapshot reports, or its 1-based index on the sheet.", text_of(op, "op"))));
     }
     let shapes = items_of(&sheet.member("Shapes")?)?;
-    if let Some(ordinal) = convert::try_parse_int(&wanted_text) {
-        if ordinal >= 1 && usize::try_from(ordinal).is_ok_and(|ordinal| ordinal <= shapes.len()) {
-            return Ok(shapes[(ordinal - 1) as usize].clone());
-        }
+    if let Some(ordinal) = convert::try_parse_int(&wanted_text)
+        && ordinal >= 1
+        && usize::try_from(ordinal).is_ok_and(|ordinal| ordinal <= shapes.len())
+    {
+        return Ok(shapes[(ordinal - 1) as usize].clone());
     }
     for shape in &shapes {
         if payload::names_equal(&string_of_com(&shape.member("Name")?), &wanted_text) {

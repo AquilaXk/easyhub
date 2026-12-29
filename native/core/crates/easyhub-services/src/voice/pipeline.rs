@@ -13,8 +13,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::cleanup::clean_transcript;
 use super::language::{detect_device_language, normalize_whisper_language};
+use super::prompt::{PromptContext, build_prompt_hint};
 use super::runtime::{RuntimeManifest, VoiceRuntime, VoiceRuntimeInfo, resolve_voice_runtime, voice_runtime_info};
 use super::single_flight::SingleFlight;
+use super::vad::{VadConfig, detect_speech_wav};
 use super::wav::{ONSET_SILENCE_SECONDS, prepend_wav_silence};
 use crate::lane::in_lane;
 
@@ -46,12 +48,29 @@ pub struct VoiceSettings {
     pub thread_count: Option<usize>,
     pub sample_rate: u32,
     pub channels: u32,
+    pub vad_enabled: bool,
+    pub silero_vad_model_path: Option<PathBuf>,
+    pub custom_vocabulary: Vec<String>,
 }
 
 impl VoiceSettings {
     pub fn from_section(section: &Value) -> Self {
         let transcription = section.get("transcription");
         let number = |key: &str| transcription.and_then(|t| t.get(key)).and_then(Value::as_f64);
+        let custom_vocabulary = section
+            .get("customVocabulary")
+            .or_else(|| transcription.and_then(|t| t.get("customVocabulary")))
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect())
+            .unwrap_or_default();
+        let vad_enabled = section.get("vadEnabled").or_else(|| transcription.and_then(|t| t.get("vadEnabled"))).and_then(Value::as_bool).unwrap_or(true);
+        let silero_vad_model_path = section
+            .get("sileroVadModelPath")
+            .or_else(|| transcription.and_then(|t| t.get("sileroVadModelPath")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
         Self {
             enabled: section.get("enabled") == Some(&Value::Bool(true)),
             language: section.get("language").and_then(Value::as_str).map(str::to_owned),
@@ -60,6 +79,9 @@ impl VoiceSettings {
             thread_count: number("threadCount").map(|n| n.max(1.0) as usize),
             sample_rate: number("sampleRate").map_or(16000, |n| n as u32),
             channels: number("channels").map_or(1, |n| n as u32),
+            vad_enabled,
+            silero_vad_model_path,
+            custom_vocabulary,
         }
     }
 
@@ -197,6 +219,34 @@ fn file_size<P: easyhub_fsio::ReadProof>(lane: &P, path: &Path) -> Option<u64> {
 
 fn file_exists<P: easyhub_fsio::ReadProof>(lane: &P, path: &Path) -> bool {
     easyhub_fsio::exists(lane, path).unwrap_or(false)
+}
+
+/// Computes the converted WAV output path without colliding with an input that is already `.wav`
+/// (e.g. Android voice takes recorded as WAV, which would otherwise fail or truncate in-place).
+pub fn converted_wav_path(audio: &Path) -> PathBuf {
+    let is_wav = audio.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+    if is_wav {
+        let stem = audio.file_stem().and_then(|s| s.to_str()).unwrap_or("audio");
+        audio.with_file_name(format!("{stem}.whisper.wav"))
+    } else {
+        audio.with_extension("wav")
+    }
+}
+
+fn merge_prompt_with_custom_vocabulary(prompt: Option<String>, custom_vocabulary: &[String]) -> Option<String> {
+    if custom_vocabulary.is_empty() {
+        return prompt;
+    }
+    let vocab_hint = build_prompt_hint(&PromptContext { custom_vocabulary: custom_vocabulary.to_vec(), ..Default::default() });
+    match (prompt, vocab_hint) {
+        (Some(base), Some(vocab)) => {
+            let trimmed = base.trim().trim_end_matches('.');
+            if trimmed.is_empty() { Some(vocab) } else { Some(format!("{trimmed}, {vocab}")) }
+        }
+        (Some(base), None) => Some(base),
+        (None, Some(vocab)) => Some(vocab),
+        (None, None) => None,
+    }
 }
 
 /// Prepends the onset silence to the converted WAV in place.
@@ -456,9 +506,21 @@ impl VoicePipeline {
         let settings = self.settings();
         let (runtime, contract) = self.contract(&settings).await?;
         let language = self.language(&settings);
+        let effective_prompt = merge_prompt_with_custom_vocabulary(prompt, &settings.custom_vocabulary);
         let wav = self.ensure_wav(&audio, run.as_ref(), session_id, &runtime, &settings).await?;
+        if settings.vad_enabled {
+            let wav_for_vad = wav.clone();
+            let model_for_vad = settings.silero_vad_model_path.clone();
+            let vad = in_lane(self.lane, move |lane| detect_speech_wav(lane, &wav_for_vad, model_for_vad.as_deref(), &VadConfig::default()))
+                .await
+                .map_err(|e| VoiceError(format!("VAD check failed: {e}")))?
+                .map_err(VoiceError)?;
+            if !vad.has_speech {
+                return Ok(None);
+            }
+        }
         self.engine.ensure_ready(&contract).await?;
-        let text = self.engine.transcribe(&wav, Some(&language), prompt.as_deref()).await?;
+        let text = self.engine.transcribe(&wav, Some(&language), effective_prompt.as_deref()).await?;
         let text = clean_transcript(&text);
         if text.is_empty() {
             return Ok(None);
@@ -491,7 +553,7 @@ impl VoicePipeline {
                 self.wav_by_attachment.lock().unwrap().remove(id);
             }
         }
-        let wav = audio.with_extension("wav");
+        let wav = converted_wav_path(audio);
         let key = attachment_id.map_or_else(|| wav.to_string_lossy().into_owned(), str::to_owned);
         let ffmpeg = runtime.ffmpeg_path.clone().expect("installed implies ffmpeg");
         let threads = settings.whisper_threads();
@@ -552,15 +614,23 @@ pub(crate) mod tests {
     impl AudioTools for FakeTools {
         async fn convert_to_wav(&self, _: &Path, _: &Path, wav: &Path, rate: u32, _: u32, _: usize) -> Result<(), VoiceError> {
             self.converts.fetch_add(1, Ordering::SeqCst);
-            let mut w = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+            let sample_count = 2_048usize;
+            let data_len = (sample_count * 2) as u32;
+            let mut w = b"RIFF".to_vec();
+            w.extend((36 + data_len).to_le_bytes());
+            w.extend(b"WAVEfmt ");
             w.extend(16u32.to_le_bytes());
             w.extend([1, 0, 1, 0]);
             w.extend(rate.to_le_bytes());
             w.extend((rate * 2).to_le_bytes());
             w.extend([2, 0, 16, 0]);
             w.extend(b"data");
-            w.extend(2u32.to_le_bytes());
-            w.extend([9, 0]);
+            w.extend(data_len.to_le_bytes());
+            for i in 0..sample_count {
+                let t = i as f32 / rate.max(1) as f32;
+                let sample = ((2.0 * std::f32::consts::PI * 220.0 * t).sin() * 12_000.0) as i16;
+                w.extend(sample.to_le_bytes());
+            }
             std::fs::write(wav, w).unwrap();
             Ok(())
         }
@@ -973,5 +1043,68 @@ pub(crate) mod tests {
             pipeline(dir.path(), json!({}), FakeTools::default(), FakeEngine { text: "빌드 돌려줘. 빌드 돌려줘. 빌드 돌려줘.".into(), ..Default::default() });
         let out = p.transcribe_with_prompt(&audio, None, None, &CancellationToken::new()).await.unwrap();
         assert_eq!(out.as_deref(), Some("빌드 돌려줘."));
+    }
+
+    #[tokio::test]
+    async fn vad_drops_silence_custom_vocab_merges_and_android_wav_avoids_inplace_collision() {
+        // Android .wav input must not overwrite itself in-place.
+        assert_eq!(converted_wav_path(Path::new("/tmp/android_take.wav")), PathBuf::from("/tmp/android_take.whisper.wav"));
+        assert_eq!(converted_wav_path(Path::new("/tmp/take.ogg")), PathBuf::from("/tmp/take.wav"));
+
+        struct SilentTools;
+        #[async_trait]
+        impl AudioTools for SilentTools {
+            async fn convert_to_wav(&self, _: &Path, _: &Path, wav: &Path, rate: u32, _: u32, _: usize) -> Result<(), VoiceError> {
+                let sample_count = 4_096usize;
+                let data_len = (sample_count * 2) as u32;
+                let mut w = b"RIFF".to_vec();
+                w.extend((36 + data_len).to_le_bytes());
+                w.extend(b"WAVEfmt ");
+                w.extend(16u32.to_le_bytes());
+                w.extend([1, 0, 1, 0]);
+                w.extend(rate.to_le_bytes());
+                w.extend((rate * 2).to_le_bytes());
+                w.extend([2, 0, 16, 0]);
+                w.extend(b"data");
+                w.extend(data_len.to_le_bytes());
+                w.extend(vec![0u8; sample_count * 2]);
+                std::fs::write(wav, w).unwrap();
+                Ok(())
+            }
+            async fn probe_duration_sec(&self, _: &Path) -> Option<f64> {
+                None
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        install(dir.path());
+        let audio = dir.path().join("silent.ogg");
+        std::fs::write(&audio, b"silent").unwrap();
+        let engine = Arc::new(FakeEngine { text: "should not run".into(), ..Default::default() });
+        let p = Arc::new(VoicePipeline::new(
+            dir.path().to_path_buf(),
+            manifest(),
+            Arc::new(Fixed(json!({ "language": "ko-KR", "vadEnabled": true }))),
+            engine.clone(),
+            Arc::new(SilentTools),
+            easyhub_rt::testing::tokens().durability_io,
+        ));
+        let out = p.transcribe(&audio, None, &CancellationToken::new()).await.unwrap();
+        assert_eq!(out, None, "pure silence must be dropped by VAD before Whisper");
+        assert_eq!(engine.runs.load(Ordering::SeqCst), 0);
+
+        // Custom dictation vocabulary merges into Whisper initial_prompt.
+        let voiced = dir.path().join("spoken.wav");
+        std::fs::write(&voiced, b"spoken").unwrap();
+        let (p2, _, engine2) = pipeline(
+            dir.path(),
+            json!({ "language": "en", "customVocabulary": ["EasyHub", "SileroVAD"] }),
+            FakeTools::default(),
+            FakeEngine { text: "hello EasyHub".into(), ..Default::default() },
+        );
+        let out2 = p2.transcribe(&voiced, None, &CancellationToken::new()).await.unwrap();
+        assert_eq!(out2.as_deref(), Some("hello EasyHub"));
+        let sent_prompt = engine2.last_prompt.lock().unwrap().clone().unwrap_or_default();
+        assert!(sent_prompt.contains("EasyHub") && sent_prompt.contains("SileroVAD"), "got: {sent_prompt}");
     }
 }

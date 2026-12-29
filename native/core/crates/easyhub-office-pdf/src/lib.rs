@@ -10,6 +10,7 @@ pub mod document;
 pub mod edit_document;
 mod flatten;
 pub mod forms;
+pub mod hangul;
 pub mod limits;
 pub mod marks;
 pub mod ocr;

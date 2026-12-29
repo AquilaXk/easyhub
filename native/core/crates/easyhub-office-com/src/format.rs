@@ -109,10 +109,10 @@ pub fn issues_document(drivers: &Drivers<'_>, env: &Env<'_>, document: &Obj, for
             ("issues", Value::Array(issues)),
         ],
     );
-    if let (Value::Object(source), Value::Object(object)) = (&inspection, &mut result) {
-        if let Some(coverage) = source.get("auditCoverage") {
-            object.set("auditCoverage", coverage.clone());
-        }
+    if let (Value::Object(source), Value::Object(object)) = (&inspection, &mut result)
+        && let Some(coverage) = source.get("auditCoverage")
+    {
+        object.set("auditCoverage", coverage.clone());
     }
     Ok(result)
 }

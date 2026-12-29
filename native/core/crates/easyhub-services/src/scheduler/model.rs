@@ -35,6 +35,11 @@ pub struct Schedule {
     pub description: String,
     pub when_at: Option<Ts>,
     pub when_cron: Option<String>,
+    /// Fixed interval in milliseconds counted from `interval_anchor_at` (first run / creation).
+    #[serde(alias = "everyMs")]
+    pub when_every_ms: Option<i64>,
+    /// Anchor timestamp for fixed-interval schedules so subsequent runs count from first run.
+    pub interval_anchor_at: Option<Ts>,
     pub timezone: Option<String>,
     pub cwd: Option<String>,
     pub attachments: Option<Value>,
@@ -67,6 +72,8 @@ impl Default for Schedule {
             description: String::new(),
             when_at: None,
             when_cron: None,
+            when_every_ms: None,
+            interval_anchor_at: None,
             timezone: None,
             cwd: None,
             attachments: None,
@@ -94,8 +101,8 @@ impl Default for Schedule {
 }
 
 impl Schedule {
-    /// Checks the row invariants: exactly one of `whenAt`/`whenCron`, a valid cron
-    /// expression and a known timezone.
+    /// Checks the row invariants: exactly one of `whenAt`, `whenCron`, or `whenEveryMs`,
+    /// a valid cron expression (preserving custom expressions verbatim), and a known timezone.
     pub fn validate(&self) -> Result<(), String> {
         if self.name.is_empty() {
             return Err("schedule name is required".into());
@@ -103,19 +110,61 @@ impl Schedule {
         if self.prompt.is_empty() {
             return Err("schedule prompt is required".into());
         }
-        match (&self.when_at, &self.when_cron) {
-            (Some(_), Some(_)) | (None, None) => {
-                return Err("exactly one of whenAt and whenCron is required".into());
-            }
-            (None, Some(cron)) => {
-                CronExpr::parse(cron).map_err(|e| e.0)?;
-            }
-            _ => {}
+        let triggers = usize::from(self.when_at.is_some()) + usize::from(self.when_cron.is_some()) + usize::from(self.when_every_ms.is_some());
+        if triggers != 1 {
+            return Err("exactly one of whenAt, whenCron, or whenEveryMs is required".into());
+        }
+        if let Some(cron) = &self.when_cron {
+            CronExpr::parse(cron).map_err(|e| e.0)?;
+        }
+        if let Some(every_ms) = self.when_every_ms
+            && !(1_000..=366 * 86_400 * 1_000).contains(&every_ms)
+        {
+            return Err("whenEveryMs must be between 1000 ms and 366 days".into());
         }
         if let Some(tz) = self.timezone.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
             super::zone::resolve(tz).ok_or_else(|| format!("invalid schedule timezone \"{tz}\""))?;
         }
         Ok(())
+    }
+
+    /// Computes the next fire timestamp immediately (used on save and resume) for cron,
+    /// fixed-interval (counted from first run), and one-shot schedules.
+    pub fn compute_next_fire_at(&self, now: Ts, local_tz: easyhub_js::time::Tz) -> Option<Ts> {
+        if !self.enabled || self.status == ScheduleStatus::Done {
+            return None;
+        }
+        let base = self.skip_until(now).unwrap_or(now);
+        if let Some(cron) = &self.when_cron {
+            let expr = CronExpr::parse(cron).ok()?;
+            let zone = match self.timezone.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                None => super::zone::ScheduleZone::Named(local_tz),
+                Some(tz) => super::zone::resolve(tz)?,
+            };
+            return expr.next_after(base, zone);
+        }
+        if let Some(interval_ms) = self.when_every_ms.filter(|&ms| ms >= 1_000) {
+            let anchor = self.interval_anchor_at.or(self.last_scheduled_at).or(self.created_at).unwrap_or(now);
+            let anchor_ms = anchor.as_millisecond();
+            let base_ms = base.as_millisecond();
+            let next_ms = if base_ms < anchor_ms {
+                anchor_ms
+            } else {
+                let elapsed = base_ms - anchor_ms;
+                let steps = (elapsed / interval_ms) + 1;
+                anchor_ms.saturating_add(steps.saturating_mul(interval_ms))
+            };
+            return Ts::from_millisecond(next_ms).ok();
+        }
+        self.when_at.map(|at| at.max(base))
+    }
+
+    /// Populates `next_fire_at` immediately while preserving custom `when_cron` text untouched.
+    pub fn refresh_next_fire(&mut self, now: Ts, local_tz: easyhub_js::time::Tz) {
+        if self.when_every_ms.is_some() && self.interval_anchor_at.is_none() {
+            self.interval_anchor_at = self.last_scheduled_at.or(self.created_at).or(Some(now));
+        }
+        self.next_fire_at = self.compute_next_fire_at(now, local_tz);
     }
 
     /// The later of a still-future `deferredUntil` and `skippedUntil`, if any.
@@ -218,6 +267,31 @@ mod tests {
         assert_eq!(e.code_fields(), Some((SCHEDULE_RENAME_RELOAD_FAILED, Some("n"))));
         assert_eq!(ScheduleError::Store("x".into()).code_fields(), None);
         assert_eq!(ScheduleError::RenameUncertain { cause: "c".into() }.code_fields(), Some((SCHEDULE_RENAME_UNCERTAIN, None)));
+    }
+
+    #[test]
+    fn custom_cron_and_fixed_interval_compute_next_fire_immediately() {
+        let now = at("2026-01-01T10:00:00Z");
+        let utc = easyhub_js::time::Tz::UTC;
+
+        // Custom cron expression is preserved verbatim and computes next_fire_at on save/resume.
+        let mut custom = Schedule { name: "custom".into(), prompt: "check".into(), when_cron: Some("*/15 9-17 * * 1-5".into()), ..Default::default() };
+        assert!(custom.validate().is_ok());
+        custom.refresh_next_fire(now, utc);
+        assert_eq!(custom.when_cron.as_deref(), Some("*/15 9-17 * * 1-5"));
+        assert_eq!(custom.next_fire_at, Some(at("2026-01-01T10:15:00Z")));
+
+        // Fixed-interval schedule counts from first run (anchor) and computes next_fire_at immediately.
+        let mut interval = Schedule {
+            name: "every-10m".into(),
+            prompt: "poll".into(),
+            when_every_ms: Some(600_000),
+            interval_anchor_at: Some(at("2026-01-01T09:55:00Z")),
+            ..Default::default()
+        };
+        assert!(interval.validate().is_ok());
+        interval.refresh_next_fire(now, utc);
+        assert_eq!(interval.next_fire_at, Some(at("2026-01-01T10:05:00Z")));
     }
 }
 

@@ -124,7 +124,7 @@ fn base64_binary(value: Option<&str>) -> Option<Vec<u8>> {
     let text: String = value.unwrap_or("").chars().filter(|c| !is_xml_space(*c)).collect();
     let bytes = text.as_bytes();
     let alphabet = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'+' || *byte == b'/';
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return None;
     }
     // A closing quad of "xy==" or "xyz=" whose last character leaves the unused bits zero, after whole quads.

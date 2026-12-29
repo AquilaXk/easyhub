@@ -332,10 +332,10 @@ fn set_whole_block(target: &Com, rows: &[Value], row_count: usize, column_count:
         let mut entries = Vec::with_capacity(column_count);
         for c in 0..column_count {
             let entered = line.get(c).and_then(cell_value);
-            if let Some(Com::Str(text)) = &entered {
-                if text_may_become_value(text)? {
-                    guarded.push(Guarded { row: to_index(r + 1), column: to_index(c + 1), text: text.clone(), format: None });
-                }
+            if let Some(Com::Str(text)) = &entered
+                && text_may_become_value(text)?
+            {
+                guarded.push(Guarded { row: to_index(r + 1), column: to_index(c + 1), text: text.clone(), format: None });
             }
             entries.push(entered.unwrap_or(Com::Empty));
         }

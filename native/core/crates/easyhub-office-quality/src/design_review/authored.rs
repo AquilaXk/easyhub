@@ -75,7 +75,7 @@ pub fn authored_background_ladder(backgrounds: &[String], token_colors: Option<&
         }
     }
     let mut by_count = counts.clone();
-    by_count.sort_by(|left, right| right.1.cmp(&left.1));
+    by_count.sort_by_key(|left| std::cmp::Reverse(left.1));
     let canvas = by_count.first().map(|(color, _)| (*color).clone()).or_else(|| backgrounds.first().cloned())?;
     let distance = |color: &str| math::abs(background_lightness(color) - background_lightness(&canvas));
     let mut others: Vec<&String> = counts.iter().map(|(color, _)| *color).filter(|color| **color != canvas).collect();
@@ -108,7 +108,7 @@ fn is_running_rule(shape: &Value, shapes: &[&Value]) -> bool {
         }
         let above = top - (num(field(other, "top")) + num(field(other, "height")));
         let below = num(field(other, "top")) - (top + height);
-        (above >= -2.0 && above <= CHROME_GAP) || (below >= -2.0 && below <= CHROME_GAP)
+        (-2.0..=CHROME_GAP).contains(&above) || (-2.0..=CHROME_GAP).contains(&below)
     })
 }
 

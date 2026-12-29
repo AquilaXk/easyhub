@@ -254,7 +254,10 @@ fn review_chart_ranges(sheet: &Value, cells: &[&Value], totals: &[f64], issues: 
 fn review_print_fit(sheet: &Value, page_setup: Option<&Value>, issues: &mut Vec<Value>) {
     let rows = num0(field(sheet, "rows"));
     let columns = num0(field(sheet, "columns"));
-    if !(rows >= 40.0 || columns >= 12.0) || num(field_of(page_setup, "fitToPagesWide")) == 1.0 || !(num(field_of(page_setup, "zoom")) > 100.0) {
+    if !(rows >= 40.0 || columns >= 12.0)
+        || num(field_of(page_setup, "fitToPagesWide")) == 1.0
+        || num(field_of(page_setup, "zoom")).partial_cmp(&100.0) != Some(std::cmp::Ordering::Greater)
+    {
         return;
     }
     issues.push(warn(
@@ -439,7 +442,7 @@ fn review_header_alignment(sheet: &Value, cells: &[&Value], issues: &mut Vec<Val
             continue;
         }
         let aligned = |cell: &Value| text_or_general(nested(cell, "style", "horizontalAlignment"));
-        if below.iter().flatten().any(|cell| !matches!(aligned(*cell).as_str(), "general" | "right")) {
+        if below.iter().flatten().any(|cell| !matches!(aligned(cell).as_str(), "general" | "right")) {
             continue;
         }
         let alignment = text_or_general(nested(header, "style", "horizontalAlignment"));
@@ -463,6 +466,59 @@ fn text_or_general(value: Option<&Value>) -> String {
     crate::text_or(value, "general")
 }
 
+/// Computes the effective Excel `AVERAGEIF(criteria_range, criteria, [average_range])` range
+/// dimensions: Excel always sizes `average_range` to match `(criteria_rows, criteria_cols)` starting
+/// from `average_range`'s top-left cell `(avg_top_row, avg_left_col)`.
+pub fn effective_averageif_range(
+    criteria_top_row: u32,
+    criteria_left_col: u32,
+    criteria_bottom_row: u32,
+    criteria_right_col: u32,
+    avg_top_row: u32,
+    avg_left_col: u32,
+) -> (u32, u32, u32, u32) {
+    let row_span = criteria_bottom_row.saturating_sub(criteria_top_row);
+    let col_span = criteria_right_col.saturating_sub(criteria_left_col);
+    (avg_top_row, avg_left_col, avg_top_row.saturating_add(row_span), avg_left_col.saturating_add(col_span))
+}
+
+/// Audits `AVERAGEIF` formulas whose explicit 3rd range argument has a different row/column span
+/// than the 1st criteria range (which Excel silently resizes to match the 1st range's shape).
+fn review_averageif_ranges(sheet: &Value, cells: &[&Value], issues: &mut Vec<Value>) {
+    let pattern = easyhub_js::JsRegex::new_static(
+        r"AVERAGEIF\s*\(\s*(?:[^!,()]+!)?\$?([A-Za-z]+)\$?(\d+)\s*:\s*\$?([A-Za-z]+)\$?(\d+)\s*,[^,]+,\s*(?:[^!,()]+!)?\$?([A-Za-z]+)\$?(\d+)\s*:\s*\$?([A-Za-z]+)\$?(\d+)\s*\)",
+        "i",
+    );
+    for cell in cells {
+        let formula = text_or_empty(field(cell, "formula"));
+        if formula.is_empty() || !formula.to_ascii_uppercase().contains("AVERAGEIF") {
+            continue;
+        }
+        if let Some(caps) = pattern.captures(&formula) {
+            let r1: Option<u32> = caps.get(2).and_then(|s| s.parse().ok());
+            let r2: Option<u32> = caps.get(4).and_then(|s| s.parse().ok());
+            let a1: Option<u32> = caps.get(6).and_then(|s| s.parse().ok());
+            let a2: Option<u32> = caps.get(8).and_then(|s| s.parse().ok());
+            if let (Some(r1), Some(r2), Some(a1), Some(a2)) = (r1, r2, a1, a2)
+                && r2.saturating_sub(r1) != a2.saturating_sub(a1)
+            {
+                let path = cell_location(sheet, field(cell, "ref"));
+                issues.push(record(
+                    "averageif_range_size_mismatch",
+                    Some(path),
+                    format!(
+                        "AVERAGEIF average_range row span ({}) differs from criteria_range row span ({}); resize average_range to match criteria_range.",
+                        a2.saturating_sub(a1) + 1,
+                        r2.saturating_sub(r1) + 1
+                    ),
+                    "format-review",
+                    "warning",
+                ));
+            }
+        }
+    }
+}
+
 /// `reviewXlsxStructure(document, auditProfile)`.
 pub fn review_xlsx_structure(document: &Value, audit_profile: &str) -> Vec<Value> {
     let mut issues = Vec::new();
@@ -473,6 +529,7 @@ pub fn review_xlsx_structure(document: &Value, audit_profile: &str) -> Vec<Value
         let drawings = sheet_drawings(sheet);
         review_hierarchy(sheet, &cells, &mut issues, field(document, "defaultStyle"));
         review_formula_errors(sheet, &cells, &mut issues);
+        review_averageif_ranges(sheet, &cells, &mut issues);
         let totals = total_rows(&cells);
         review_chart_ranges(sheet, &cells, &totals, &mut issues);
         review_total_rows(sheet, &cells, &totals, &mut issues);
@@ -487,4 +544,25 @@ pub fn review_xlsx_structure(document: &Value, audit_profile: &str) -> Vec<Value
         issues.push(record(finding.code, Some(finding.path.clone()), finding.message.clone(), "format-review", finding.severity));
     }
     issues
+}
+
+#[cfg(test)]
+mod averageif_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn effective_averageif_range_matches_criteria_dimensions_and_flags_mismatches() {
+        assert_eq!(effective_averageif_range(2, 1, 10, 1, 2, 2), (2, 2, 10, 2));
+        let doc = json!({
+            "sheets": [{
+                "name": "Data",
+                "cells": [
+                    { "ref": "C1", "formula": "=AVERAGEIF(A2:A10, \">0\", B2:B5)", "value": 42 }
+                ]
+            }]
+        });
+        let issues = review_xlsx_structure(&doc, "standard");
+        assert!(issues.iter().any(|i| i.get("code").and_then(Value::as_str) == Some("averageif_range_size_mismatch")));
+    }
 }

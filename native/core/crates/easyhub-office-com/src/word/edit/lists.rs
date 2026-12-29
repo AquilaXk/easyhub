@@ -161,10 +161,8 @@ pub(super) fn apply_number(document: &Obj, paragraph: &Para, index: i32, continu
         Err(_) => paragraph.clone(),
     };
     let mut scheme = numbered_list_scheme(&super::string(&opening.range()?.member("Text")?), numbering)?;
-    if carry_on {
-        if let Some(continuing) = continued_list_scheme(&opening)? {
-            scheme = continuing;
-        }
+    if carry_on && let Some(continuing) = continued_list_scheme(&opening)? {
+        scheme = continuing;
     }
     let template = if scheme == "korean" { korean_number_template(document)? } else { number_template(document)? };
     let apply = || -> Result<()> {

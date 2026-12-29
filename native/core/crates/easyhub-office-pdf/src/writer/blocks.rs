@@ -173,15 +173,15 @@ fn chart_shape_faults(block: &Value, at: &str) -> Vec<String> {
     }
     if values.is_some_and(|values| !good_chart_values(values)) {
         faults.push(format!("PDF {at} (chart) values must be a non-empty array of numbers, zero or more."));
-    } else if let (Some(Value::Array(categories)), Some(Value::Array(values))) = (categories, values) {
-        if categories.len() != values.len() {
-            faults.push(format!("PDF {at} (chart) has {} categories and {} values; give one value per category.", categories.len(), values.len()));
-        }
+    } else if let (Some(Value::Array(categories)), Some(Value::Array(values))) = (categories, values)
+        && categories.len() != values.len()
+    {
+        faults.push(format!("PDF {at} (chart) has {} categories and {} values; give one value per category.", categories.len(), values.len()));
     }
-    if let Some(kind) = block.get("chartType") {
-        if !matches!(js_to_lowercase(&value_to_string(kind)).as_str(), "bar" | "column") {
-            faults.push(format!("PDF {at} (chart) chartType is bar (bars across) or column (bars upright)."));
-        }
+    if let Some(kind) = block.get("chartType")
+        && !matches!(js_to_lowercase(&value_to_string(kind)).as_str(), "bar" | "column")
+    {
+        faults.push(format!("PDF {at} (chart) chartType is bar (bars across) or column (bars upright)."));
     }
     // A projection named wrong would be drawn as a counted figure without a word: every one must name a bar.
     if let (Some(_), Some(Value::Array(categories))) = (block.get("forecast"), categories) {

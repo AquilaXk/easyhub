@@ -616,3 +616,23 @@ classification and thinking rendering, tool schema normalization and
 tool-argument repair.
 
 Full license text: `LICENSES/oh-my-pi-MIT.txt`
+
+### Silero VAD — MIT
+
+<https://github.com/snakers4/silero-vad>
+
+Optional voice activity detection ONNX model interface in
+`native/core/crates/easyhub-services/src/voice/vad.rs` (licensed under MIT;
+no model weights are bundled in this repository). Full license text:
+`LICENSES/MIT.txt`.
+
+## Public Specifications
+
+### Hancom HWP 5.0 / KS X 6101 (HWPX)
+
+Clean-room pure-Rust readers and `.hwpx` editor in
+`native/core/crates/easyhub-office-pdf/src/hangul/` and
+`native/core/crates/easyhub-office-crypto/src/hwpx_xml.rs` are implemented from
+the public Hancom HWP 5.0 file format specification and KS X 6101 (OWPML/HWPX)
+standard under EasyHub's Apache-2.0 license. No third-party GPL/AGPL code or
+font tables are included.

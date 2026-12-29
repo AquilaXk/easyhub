@@ -14,6 +14,7 @@ use super::assets::{
 use super::catalog::{Catalog, exact_file, file_has_data};
 use super::change::ChangeSignal;
 use super::context::{local_context_settings, save_local_context, validate_local_context};
+use super::gguf::llama_runtime_supports_qwen4_35b_a3b;
 use super::hardware::{HardwareProbe, host_platform_key, select_gpu};
 use super::hugging_face::{HfHttp, HuggingFaceCatalog};
 use super::installations::{Installations, Progress, wait};
@@ -536,6 +537,12 @@ impl LocalProvider {
         if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
             return failed("aborted");
         }
+        if !llama_runtime_supports_qwen4_35b_a3b(self.catalog.runtime_version(), model_id) {
+            return failed(format!(
+                "[local-provider] llama.cpp runtime {} is too old for {model_id}; update the Local Provider runtime first",
+                self.catalog.runtime_version()
+            ));
+        }
         let Some(entry) = self.catalog.model_entry(model_id) else { return failed(format!("[local-provider] unknown model: {model_id}")) };
         let ctx = self.context_settings(&entry).await?;
         let context_window = ctx["contextWindow"].as_i64().unwrap_or(0);
@@ -660,9 +667,12 @@ impl LocalProvider {
         let owner = self.tool_settings.get().cloned();
         let epoch = epoch.or_else(|| owner.as_ref()?.upgrade().map(|owner| owner.runtime_activation_epoch()));
         self.installs.track_with_commit("runtime", None, move |progress, cancel, begin_commit| async move {
-            let status = install_runtime(&this.catalog, this.fetcher.as_ref(), &this.processes, &this.platform_key, progress, cancel)
+            let status = install_runtime(&this.catalog, this.fetcher.as_ref(), &this.processes, &this.platform_key, progress, cancel.clone())
                 .await
                 .map_err(|e| e.to_string())?;
+            // Wait for any active inference request to free the serial lane before activating the runtime;
+            // `wait_until_lane_free` wakes immediately after the lane permit drops, preventing 99% stalls.
+            this.queue.wait_until_lane_free(&cancel).await.map_err(|e| e.to_string())?;
             // Installer success proves verified reuse or a freshly verified install;
             // the catalog's display status is not proof.
             if !begin_commit() {

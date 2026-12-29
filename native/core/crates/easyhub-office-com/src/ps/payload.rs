@@ -81,17 +81,16 @@ pub fn property(value: &Value, name: &str) -> Value {
 /// else the one of its `properties` object, else the fallback.
 pub fn operation_property(op: &Value, name: &str, fallback: Value) -> Value {
     if let Value::Object(object) = op {
-        if let Some(direct) = object.get(name) {
-            if !direct.is_null() {
-                return direct.clone();
-            }
+        if let Some(direct) = object.get(name)
+            && !direct.is_null()
+        {
+            return direct.clone();
         }
-        if let Some(Value::Object(properties)) = object.get("properties") {
-            if let Some(nested) = properties.get(name) {
-                if !nested.is_null() {
-                    return nested.clone();
-                }
-            }
+        if let Some(Value::Object(properties)) = object.get("properties")
+            && let Some(nested) = properties.get(name)
+            && !nested.is_null()
+        {
+            return nested.clone();
         }
     }
     fallback
@@ -295,7 +294,7 @@ impl Parser<'_> {
     fn token(&mut self) -> Vec<u16> {
         let mut token = Vec::new();
         while let Some(unit) = self.move_next() {
-            let plain = [b'.', b'-', b'_', b'+'].iter().any(|c| is(unit, *c));
+            let plain = b".-_+".iter().any(|c| is(unit, *c));
             if is_letter_or_digit(unit) || plain {
                 token.push(unit);
             } else {

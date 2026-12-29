@@ -116,13 +116,19 @@ struct Rendition {
 /// The rendition inside the profile's target box. Trimming the edges separately can leave a box the picture does not
 /// fill (`fit: 'inside'` keeps the aspect ratio), so what came out is reported, not what was asked for: the metadata
 /// line and its coordinate scale are read as the truth about this image.
-fn render_rendition<'a>(bytes: &[u8], decoded: &'a Decoded, profile: Profile) -> Result<(Rendition, Option<std::borrow::Cow<'a, Raster>>), ImagingError> {
+fn render_rendition<'a>(
+    bytes: &[u8],
+    decoded: &'a Decoded,
+    profile: Profile,
+    oriented: bool,
+) -> Result<(Rendition, Option<std::borrow::Cow<'a, Raster>>), ImagingError> {
     let target = target_dimensions(decoded.width, decoded.height, profile);
     let needs_resize = target.width != decoded.width || target.height != decoded.height;
     // A provider takes PNG, JPEG, GIF or WebP: an image in any other format (markup, TIFF, AVIF) is never handed on
     // as it is but as the PNG of its pixels, and the media type names what is written.
+    // Likewise, a photo carrying an EXIF orientation (2..=8) must be re-encoded upright rather than returning raw rotated bytes.
     let carried = decoded.format.carried_as();
-    if needs_resize || carried != decoded.format || bytes.len() as u64 > IMAGE_TARGET_RAW_SIZE {
+    if oriented || needs_resize || carried != decoded.format || bytes.len() as u64 > IMAGE_TARGET_RAW_SIZE {
         let resized = fit_inside_view(&decoded.raster, target.width, target.height, !target.allow_enlargement);
         let data = encode_in_format(&resized, carried)?;
         return Ok((
@@ -169,9 +175,24 @@ fn fit_to_token_budget(decoded: &Decoded, fitted: Option<std::borrow::Cow<'_, Ra
     rendition.branch = Branch::TokenFallback;
 }
 
+/// Applies EXIF orientation (2..=8) to a decoded image so photos stand upright with matching
+/// dimensions. Returns `(oriented_decoded, was_oriented)`.
+pub fn apply_exif_orientation(mut decoded: Decoded) -> (Decoded, bool) {
+    if !(2..=8).contains(&decoded.orientation) {
+        return (decoded, false);
+    }
+    let upright = crate::still::orient(decoded.raster, decoded.orientation);
+    decoded.width = upright.width;
+    decoded.height = upright.height;
+    decoded.raster = upright;
+    decoded.orientation = 1;
+    (decoded, true)
+}
+
 fn resize_uncached(bytes: &[u8], options: ResizeOptions) -> Result<Resized, ImagingError> {
-    let decoded = decode(bytes, DECODE_PIXEL_LIMIT)?;
-    let (mut rendition, fitted) = render_rendition(bytes, &decoded, options.profile)?;
+    let raw_decoded = decode(bytes, DECODE_PIXEL_LIMIT)?;
+    let (decoded, oriented) = apply_exif_orientation(raw_decoded);
+    let (mut rendition, fitted) = render_rendition(bytes, &decoded, options.profile, oriented)?;
     if est_tokens_of_bytes(rendition.data.len()) > options.max_tokens {
         fit_to_token_budget(&decoded, fitted, &mut rendition, options.max_tokens);
     }
@@ -352,5 +373,15 @@ mod tests {
         assert_eq!(validate(&png(40, 30, false), "png"), Ok(()));
         assert!(!validate(b"nope", "png").unwrap_err().is_environment());
         assert!(validate(b"", "png").unwrap_err().is_environment());
+    }
+
+    #[test]
+    fn exif_orientation_rotates_photos_upright() {
+        // 4x2 raster with orientation 6 (90° CW) must become 2x4 upright with orientation reset to 1.
+        let decoded = Decoded { format: Format::Jpeg, width: 4, height: 2, orientation: 6, raster: picture(4, 2, false) };
+        let (upright, changed) = apply_exif_orientation(decoded);
+        assert!(changed);
+        assert_eq!((upright.width, upright.height, upright.orientation), (2, 4, 1));
+        assert_eq!((upright.raster.width, upright.raster.height), (2, 4));
     }
 }

@@ -326,7 +326,7 @@ fn drop_findings_outside_edit(list: &mut Vec<Value>, touched: &[String]) -> u64 
         let key = location_of(issue.get("path")).key;
         key == "/" || touched.contains(&key)
     };
-    let outside = list.iter().filter(|issue| issue.get("severity").and_then(Value::as_str) != Some("info") && !in_scope(*issue)).count() as u64;
+    let outside = list.iter().filter(|issue| issue.get("severity").and_then(Value::as_str) != Some("info") && !in_scope(issue)).count() as u64;
     list.retain(in_scope);
     outside
 }

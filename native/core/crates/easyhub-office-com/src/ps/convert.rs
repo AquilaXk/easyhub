@@ -398,12 +398,11 @@ fn string_to_whole(text: &str, bits: u32, value: &Value) -> Result<i64, String> 
         let fits = if bits == 32 { i32::try_from(signed).map(i64::from).ok() } else { i64::try_from(signed).ok() };
         return fits.ok_or_else(|| fail(whole_overflow_reason(bits)));
     }
-    if unsigned.contains(['.', 'e', 'E']) {
-        if let Ok(Some(number)) = parse_float_text(trimmed) {
-            if let Some(whole) = double_to_whole(number, bits) {
-                return Ok(whole);
-            }
-        }
+    if unsigned.contains(['.', 'e', 'E'])
+        && let Ok(Some(number)) = parse_float_text(trimmed)
+        && let Some(whole) = double_to_whole(number, bits)
+    {
+        return Ok(whole);
     }
     Err(fail(FORMAT_ERROR))
 }
@@ -599,7 +598,7 @@ fn decimal_floor(value: &Decimal) -> Decimal {
         return *value;
     };
     let whole = value.mantissa / power;
-    let exact = value.mantissa % power == 0;
+    let exact = value.mantissa.is_multiple_of(power);
     let mantissa = if value.negative && !exact { whole + 1 } else { whole };
     Decimal { negative: value.negative && mantissa != 0, mantissa, scale: 0 }
 }
@@ -607,7 +606,7 @@ fn decimal_floor(value: &Decimal) -> Decimal {
 /// A `[double]` as a `[decimal]` (`new Decimal(double)`: 15 significant digits, no trailing zeros).
 fn decimal_from_double(value: f64) -> Result<Decimal, String> {
     let overflow = || cannot_convert_value(&Value::Double(value), DECIMAL, "Value was either too large or too small for a Decimal.");
-    if value.is_nan() || value.is_infinite() || value.abs() >= 7.9228162514264338e28 {
+    if value.is_nan() || value.is_infinite() || value.abs() >= 7.922_816_251_426_434e28 {
         return Err(overflow());
     }
     if value == 0.0 || value.abs() < 1e-28 {

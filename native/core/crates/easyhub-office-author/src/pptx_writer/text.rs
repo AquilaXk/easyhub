@@ -247,13 +247,12 @@ impl TextObject {
 fn register_run_links(runs: &[Run], arena: &mut [TextOptions], link: &mut dyn FnMut(&Hyperlink) -> usize) {
     for run in runs {
         let options = &mut arena[run.opt];
-        if options.hyperlink_rid.is_none() {
-            if let Some(hyperlink) =
+        if options.hyperlink_rid.is_none()
+            && let Some(hyperlink) =
                 options.frame.hyperlink.as_ref().filter(|hyperlink| hyperlink.url.as_deref().is_some_and(|url| !url.is_empty()) || is_set(hyperlink.slide))
-            {
-                let rid = link(hyperlink);
-                options.hyperlink_rid = Some(rid);
-            }
+        {
+            let rid = link(hyperlink);
+            options.hyperlink_rid = Some(rid);
         }
     }
 }

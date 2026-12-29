@@ -210,7 +210,7 @@ fn or_zero_or(value: f64, fallback: f64) -> f64 {
 fn table_position(dim: Option<Dim>, axis: Axis, layout: &Layout) -> f64 {
     let chosen = match dim {
         Some(dim) if dim.truthy() => dim,
-        Some(Dim::Number(value)) if value == 0.0 => Dim::Number(0.0),
+        Some(Dim::Number(0.0)) => Dim::Number(0.0),
         _ => Dim::Number(EMU / 2.0),
     };
     smart_parse(chosen, axis, layout)
@@ -271,20 +271,19 @@ impl Cell {
         };
         match &mut self.text {
             TextContent::Plain(_) => {
-                if usable(&self.options) {
-                    if let Some(hyperlink) = self.options.frame.hyperlink.clone() {
-                        self.options.hyperlink_rid = Some(link(&hyperlink));
-                    }
+                if usable(&self.options)
+                    && let Some(hyperlink) = self.options.frame.hyperlink.clone()
+                {
+                    self.options.hyperlink_rid = Some(link(&hyperlink));
                 }
             }
             TextContent::Runs(runs) => {
                 for run in runs.iter_mut() {
-                    if let Some(options) = run.options.as_mut() {
-                        if usable(options) {
-                            if let Some(hyperlink) = options.frame.hyperlink.clone() {
-                                options.hyperlink_rid = Some(link(&hyperlink));
-                            }
-                        }
+                    if let Some(options) = run.options.as_mut()
+                        && usable(options)
+                        && let Some(hyperlink) = options.frame.hyperlink.clone()
+                    {
+                        options.hyperlink_rid = Some(link(&hyperlink));
                     }
                 }
             }
@@ -403,10 +402,10 @@ fn grid_xml(col_w: &Option<ColWidths>, width: Option<Dim>, column_count: usize) 
 
 /// The height of a row: its own `rowH`, the one for all rows, else the table's height shared out.
 fn row_height(row_h: &Option<RowHeights>, index: usize, height: Option<f64>, row_count: usize) -> f64 {
-    if let Some(RowHeights::Each(each)) = row_h {
-        if let Some(own) = each.get(index).filter(|own| is_set(Some(**own))) {
-            return inch_to_emu(*own);
-        }
+    if let Some(RowHeights::Each(each)) = row_h
+        && let Some(own) = each.get(index).filter(|own| is_set(Some(**own)))
+    {
+        return inch_to_emu(*own);
     }
     let scalar = match row_h {
         Some(RowHeights::One(one)) if is_set(Some(*one)) => Some(*one),

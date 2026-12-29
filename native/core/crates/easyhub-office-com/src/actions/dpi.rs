@@ -54,12 +54,18 @@ fn dpi_attribute() -> &'static Regex {
 /// and is dropped, and bytes that are not the encoding become U+FFFD.
 fn decode(bytes: &[u8]) -> String {
     let words16 = |body: &[u8], big: bool| -> String {
-        let units: Vec<u16> =
-            body.chunks_exact(2).map(|pair| if big { u16::from_be_bytes([pair[0], pair[1]]) } else { u16::from_le_bytes([pair[0], pair[1]]) }).collect();
+        let units: Vec<u16> = body
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| if big { u16::from_be_bytes([pair[0], pair[1]]) } else { u16::from_le_bytes([pair[0], pair[1]]) })
+            .collect();
         String::from_utf16_lossy(&units)
     };
     let words32 = |body: &[u8], big: bool| -> String {
-        body.chunks_exact(4)
+        body.as_chunks::<4>()
+            .0
+            .iter()
             .map(|quad| {
                 let word =
                     if big { u32::from_be_bytes([quad[0], quad[1], quad[2], quad[3]]) } else { u32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]) };

@@ -220,7 +220,7 @@ fn fit_columns(book: &Com, op: &Value, sheet: &Com, target: &Com) -> Result<()> 
     let floor = if floored { COLUMN_CEILING.min(double_cast(&prop(op, "minWidth"))?) } else { COLUMN_FLOOR };
     for column in items_of(&target.member("Columns")?)? {
         if !floored {
-            let counted = book.member("Application")?.member("WorksheetFunction")?.call_member("CountA", &[column.clone()])?;
+            let counted = book.member("Application")?.member("WorksheetFunction")?.call_member("CountA", std::slice::from_ref(&column))?;
             if double_of(&counted)? == 0.0 {
                 continue;
             }

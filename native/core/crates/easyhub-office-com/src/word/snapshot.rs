@@ -124,11 +124,11 @@ fn paragraph_window(payload: &Value, paged: bool, paragraph_count: i32) -> Resul
     let mut offset = if paged { payload_int(&payload::property(payload, "offset"))?.max(0) } else { 0 };
     let mut limit = if paged { payload_int(&payload::property(payload, "limit"))?.max(1) } else { paragraph_count };
     let target = payload::property(payload, "target");
-    if convert::to_bool(&target) {
-        if let Some(captures) = PARAGRAPH_TARGET.captures(&convert::to_ps_string(&target)) {
-            offset = payload_int(&string_value(&captures[1]))? - 1;
-            limit = 1;
-        }
+    if convert::to_bool(&target)
+        && let Some(captures) = PARAGRAPH_TARGET.captures(&convert::to_ps_string(&target))
+    {
+        offset = payload_int(&string_value(&captures[1]))? - 1;
+        limit = 1;
     }
     Ok((offset, limit))
 }

@@ -917,7 +917,7 @@ fn deck_specs(slides: &[Value]) -> Map<String, Value> {
 
 /// The deck read as a sequence: air per slide is the density rhythm, title tops the composition variety.
 fn deck_rhythm(observed: &[&Value], brief: Option<&Value>) -> Map<String, Value> {
-    let each = |build: &dyn Fn(&Value) -> Value| Value::Array(observed.iter().map(|slide| build(*slide)).collect());
+    let each = |build: &dyn Fn(&Value) -> Value| Value::Array(observed.iter().map(|slide| build(slide)).collect());
     let mut rhythm = Map::new();
     rhythm.insert("air".into(), each(&|s| observed_or_null(s, "air")));
     rhythm.insert("largestTextTops".into(), each(&|s| observed_or_null(s, "largestTextTop")));
@@ -1257,7 +1257,7 @@ fn deck_delivery(parts: &Map<String, Value>, previous: &str) -> (String, Option<
     if !rendered_rhythm.is_empty() {
         collapsed.insert("rhythm".into(), Value::Object(rendered_rhythm));
     }
-    if let Some(pacing) = pacing.filter(|pacing| truthy(pacing)) {
+    if let Some(pacing) = pacing.filter(truthy) {
         collapsed.insert("pacing".into(), pacing);
     }
     (structure, Some(Value::Object(collapsed)))

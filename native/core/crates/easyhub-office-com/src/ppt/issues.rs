@@ -72,8 +72,8 @@ struct Chains {
 
 fn read_chains(shape: &Com) -> Chains {
     let frame = (|| -> Result<Com> { if truth(&shape.member("HasTextFrame")?) { shape.member("TextFrame") } else { Ok(Com::Null) } })().unwrap_or(Com::Null);
-    let range = (|| -> Result<Com> { if truth(&frame) { frame.member("TextRange") } else { Ok(Com::Null) } })().unwrap_or(Com::Null);
-    let font = (|| -> Result<Com> { if truth(&range) { range.member("Font") } else { Ok(Com::Null) } })().unwrap_or(Com::Null);
+    let range = (if truth(&frame) { frame.member("TextRange") } else { Ok(Com::Null) }).unwrap_or(Com::Null);
+    let font = (if truth(&range) { range.member("Font") } else { Ok(Com::Null) }).unwrap_or(Com::Null);
     let bounds = (|| -> Result<Com> { if truth(&frame) { shape.member("TextFrame2")?.member("TextRange") } else { Ok(Com::Null) } })().unwrap_or(Com::Null);
     let fill = shape.member("Fill").unwrap_or(Com::Null);
     Chains { frame, range, font, bounds, fill }
@@ -149,7 +149,7 @@ fn inspect_text(target: &TextShape<'_>, slide_size: (f32, f32), fonts: &FontSet,
     let (bound_width, bound_height) = upright_bounds(turn, bound_width, bound_height);
     // A word-wrapped box cannot overflow sideways (PowerPoint folds at the box width), yet the width of the bounds of a wrapped
     // line can read a little past the box: the width is a defect only when wrap is off, or the excess is well past the slop.
-    let word_wrap = chains.frame.member("WordWrap").and_then(|wrap| int_of(&wrap)).map_or(true, |wrap| wrap != 0);
+    let word_wrap = chains.frame.member("WordWrap").and_then(|wrap| int_of(&wrap)) != Ok(0);
     let width_slop = if word_wrap { 6.0 } else { 1.0 };
     // The bounds carry an allowance past the last glyph of a line, 0.2 to 0.33 em across faces.
     let run_size = chains.font.member("Size").and_then(|size| single_of(&size)).unwrap_or(0.0);

@@ -1453,10 +1453,10 @@ impl Chart {
             xml.push_str("   <a:bodyPr/><a:lstStyle/>");
             xml.push_str(&format!("   <a:p><a:pPr>{}</a:pPr></a:p>", self.label_run_properties(true)));
             xml.push_str("    </c:txPr>");
-            if kind == ChartKind::Pie {
-                if let Some(position) = set_text(&o.data_label_position) {
-                    xml.push_str(&format!("<c:dLblPos val=\"{position}\"/>"));
-                }
+            if kind == ChartKind::Pie
+                && let Some(position) = set_text(&o.data_label_position)
+            {
+                xml.push_str(&format!("<c:dLblPos val=\"{position}\"/>"));
             }
             xml.push_str("    <c:showLegendKey val=\"0\"/>");
             xml.push_str(&format!("    <c:showVal val=\"{}\"/>", flag(o.show_value)));

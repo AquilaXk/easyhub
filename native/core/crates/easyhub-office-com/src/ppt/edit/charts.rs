@@ -327,7 +327,7 @@ fn retitle(chart: &Com, op: &Value) -> Result<()> {
     if present(&title) {
         if !text_of(&title).is_empty() {
             chart.set_member("HasTitle", boolean(true))?;
-            walk(&chart, &["ChartTitle"])?.set_member("Text", bstr(&text_of(&title)))?;
+            walk(chart, &["ChartTitle"])?.set_member("Text", bstr(&text_of(&title)))?;
         } else {
             chart.set_member("HasTitle", boolean(false))?;
         }
@@ -470,7 +470,7 @@ pub(crate) fn set_chart_error_bars(presentation: &Com, op: &Value) -> Result<Val
     };
     let amount_given = prop(op, "amount");
     let amount = double(&if present(&amount_given) { amount_given } else { Value::Int(0) })?;
-    if !(amount > 0.0) {
+    if amount.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
         return Err(Error::host("set_chart_error_bars requires a positive amount"));
     }
     for index in indexes {

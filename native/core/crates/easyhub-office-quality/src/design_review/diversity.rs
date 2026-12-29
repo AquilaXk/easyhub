@@ -247,7 +247,6 @@ fn inferred_visual_type(slide: &Value) -> String {
 }
 
 /// The device kind the kit names in a shape's description: /^([a-z]+) motif$/i.
-
 fn decoration_kind(slide: &Value) -> String {
     for shape in shapes_of(slide) {
         let alt = trimmed(field(shape, "altText"));

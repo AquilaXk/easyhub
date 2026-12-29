@@ -261,7 +261,7 @@ fn pptx_text_shapes<'a>(slide: &Slide<'a>) -> Vec<Text<'a>> {
         .shapes
         .iter()
         .filter(|shape| has_text(shape) && !is_motif_shape(shape) && has_frame(shape))
-        .map(|shape| Text { shape: *shape, frame: frame_of(shape) })
+        .map(|shape| Text { shape, frame: frame_of(shape) })
         .collect()
 }
 
@@ -449,7 +449,7 @@ fn review_alignment(slide: &Slide<'_>, issues: &mut Vec<Value>, canvas: &Canvas)
         .map(|shape| {
             let frame = frame_of(shape);
             let (spans_height, spans_width) = page_spanning(&frame, canvas);
-            Placed { shape: *shape, frame, spans_height, spans_width }
+            Placed { shape, frame, spans_height, spans_width }
         })
         .collect();
     let axes = established_axes(&placed);
@@ -816,7 +816,7 @@ fn review_frame_cover(slide: &Slide<'_>, at: usize, area: f64, issues: &mut Vec<
         if other == at || !solid_fill_truthy(cover) {
             continue;
         }
-        if !(num(field(cover, "index")) > num(field(frame, "index"))) || !has_frame(cover) {
+        if num(field(cover, "index")).partial_cmp(&num(field(frame, "index"))) != Some(std::cmp::Ordering::Greater) || !has_frame(cover) {
             continue;
         }
         let share = intersection_area(&frame_box, &frame_of(cover)) / area;
@@ -862,7 +862,7 @@ fn review_table_text_cover(slide: &Slide<'_>, frame: &Value, text_shapes: &[Text
             continue;
         }
         let text_area = text_shape.frame.width * text_shape.frame.height;
-        if !(text_area > 0.0) {
+        if text_area.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             continue;
         }
         let share = intersection_area(&frame_box, &text_shape.frame) / text_area;
@@ -891,7 +891,7 @@ fn review_evidence_cover(slide: &Slide<'_>, text_shapes: &[Text<'_>], issues: &m
             continue;
         }
         let area = num(field(frame, "width")) * num(field(frame, "height"));
-        if !(area > 0.0) {
+        if area.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             continue;
         }
         review_frame_cover(slide, at, area, issues);
@@ -907,7 +907,7 @@ fn review_evidence_cover(slide: &Slide<'_>, text_shapes: &[Text<'_>], issues: &m
 fn review_text_occlusion(slide: &Slide<'_>, text_shapes: &[Text<'_>], issues: &mut Vec<Value>) {
     for text_shape in text_shapes {
         let text_area = text_shape.frame.width * text_shape.frame.height;
-        if !(text_area > 0.0) {
+        if text_area.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             continue;
         }
         for cover in &slide.shapes {
@@ -916,7 +916,7 @@ fn review_text_occlusion(slide: &Slide<'_>, text_shapes: &[Text<'_>], issues: &m
             if is_motif_shape(cover) || is_halo_device(cover) || has_text(cover) {
                 continue;
             }
-            if !(num(field(cover, "index")) > num(text_shape.index())) {
+            if num(field(cover, "index")).partial_cmp(&num(text_shape.index())) != Some(std::cmp::Ordering::Greater) {
                 continue;
             }
             if !is_pptx_picture(cover) && !solid_fill_truthy(cover) {

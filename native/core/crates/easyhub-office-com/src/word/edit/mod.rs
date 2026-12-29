@@ -10,7 +10,7 @@
 //! * [`review`]: comments, provenance, tracked changes.
 //! * [`structure`]: headers and footers, the table of contents, page numbers, breaks, links, bookmarks, content controls,
 //!   notes and page setup.
-//! * [`template`]: `fill_template`.
+//! * [`template`][]: `fill_template`.
 //! * [`tables`]: the table operations and their helpers.
 //!
 //! Every COM access is made where the script made it and in its order (a member chain is read from its root each time the

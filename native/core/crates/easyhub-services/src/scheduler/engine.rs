@@ -64,6 +64,8 @@ struct State {
     /// `<DATA_DIR>/prompts`, where a relative prompt reference (or the `<name>.md` default) is read from,
     /// and the lane a prompt file is read on.
     prompts: Option<(std::path::PathBuf, easyhub_rt::DurabilityIo)>,
+    /// Optional cross-client CRUD broadcast bus (PC & phone clients).
+    crud_bus: Option<Arc<crate::live_crud::LiveCrudBus>>,
 }
 
 /// `tryRead`: the file's text, trimmed; none when it cannot be read.
@@ -166,6 +168,35 @@ impl Scheduler {
         self.inner.state.lock().unwrap().prompts = Some((dir, lane));
     }
 
+    /// Attaches a cross-client live CRUD bus so schedule saves, resumes, pauses, and deletes
+    /// broadcast immediately to connected PC and phone clients.
+    pub fn set_crud_bus(&self, bus: Arc<crate::live_crud::LiveCrudBus>) {
+        self.inner.state.lock().unwrap().crud_bus = Some(bus);
+    }
+
+    /// Computes and persists `next_fire_at` immediately when a schedule is saved or resumed,
+    /// preserving any custom cron expression verbatim and broadcasting the live update.
+    pub async fn save_or_resume(&self, mut schedule: Schedule, action: crate::live_crud::CrudAction) -> Result<Schedule, ScheduleError> {
+        schedule.validate().map_err(ScheduleError::Store)?;
+        let now = self.inner.clock.now();
+        schedule.refresh_next_fire(now, self.inner.local_tz);
+        if let Some(next) = schedule.next_fire_at {
+            let _ = self.inner.store.set_next_fire(&schedule.name, Some(next)).await;
+        }
+        let bus = {
+            let mut st = self.inner.state.lock().unwrap();
+            st.schedules.retain(|s| s.name != schedule.name);
+            if schedule.enabled {
+                st.schedules.push(schedule.clone());
+            }
+            st.crud_bus.clone()
+        };
+        if let Some(bus) = bus {
+            bus.broadcast_schedule(action, &schedule.name, serde_json::to_value(&schedule).ok());
+        }
+        Ok(schedule)
+    }
+
     /// Replaces the loaded schedules (enabled ones only) without touching what is armed: the config a
     /// following `start` arms (Node's scheduler holds the config the worker loaded).
     pub(crate) fn load(&self, schedules: Vec<Schedule>) {
@@ -182,9 +213,27 @@ impl Scheduler {
     pub fn reload_config(&self, schedules: Vec<Schedule>, restart: bool) {
         #[cfg(any(test, feature = "test-support"))]
         self.record(serde_json::json!(["scheduler.reload", schedules, {"restart": restart}]));
-        {
+        let now = self.inner.clock.now();
+        let local_tz = self.inner.local_tz;
+        let prepared: Vec<Schedule> = schedules
+            .into_iter()
+            .filter(|s| s.enabled)
+            .map(|mut s| {
+                if s.next_fire_at.is_none() {
+                    s.refresh_next_fire(now, local_tz);
+                }
+                s
+            })
+            .collect();
+        let bus = {
             let mut st = self.inner.state.lock().unwrap();
-            st.schedules = schedules.into_iter().filter(|s| s.enabled).collect();
+            st.schedules = prepared.clone();
+            st.crud_bus.clone()
+        };
+        if let Some(bus) = bus {
+            for s in &prepared {
+                bus.broadcast_schedule(crate::live_crud::CrudAction::Updated, &s.name, serde_json::to_value(s).ok());
+            }
         }
         if restart {
             self.restart();
@@ -409,10 +458,37 @@ impl Inner {
         for s in schedules {
             if let Some(cron) = s.when_cron.clone() {
                 self.arm_cron(&s, &cron);
+            } else if let Some(every_ms) = s.when_every_ms {
+                self.arm_interval(&s, every_ms);
             } else if s.when_at.is_some() {
                 self.arm_one_shot(&s);
             }
         }
+    }
+
+    fn arm_interval(self: &Arc<Self>, schedule: &Schedule, every_ms: i64) {
+        if every_ms < 1_000 {
+            return;
+        }
+        let name = schedule.name.clone();
+        let inner = Arc::clone(self);
+        let mut expected = schedule.compute_next_fire_at(self.clock.now(), self.local_tz);
+        self.update(&name, |s| s.next_fire_at = expected);
+        self.spawn_task(&schedule.name, async move {
+            while let Some(next) = expected {
+                let _ = inner.store.set_next_fire(&name, Some(next)).await;
+                let wait_ms = millis(inner.clock.now(), next);
+                if wait_ms > 0 {
+                    easyhub_rt::time::sleep(std_delay(wait_ms.min(MAX_BEAT_WAIT_MS))).await;
+                    if millis(inner.clock.now(), next) > 0 {
+                        continue;
+                    }
+                }
+                inner.on_cron_fire(&name, next).await;
+                expected = inner.find(&name).and_then(|s| s.compute_next_fire_at(inner.clock.now(), inner.local_tz));
+                inner.update(&name, |s| s.next_fire_at = expected);
+            }
+        });
     }
 
     fn spawn_task(&self, name: &str, task: impl Future<Output = ()> + Send + 'static) {

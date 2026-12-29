@@ -168,14 +168,12 @@ pub fn compare_values(a: &Value, b: &Value) -> Ordering {
             _ => Ordering::Greater,
         });
     }
-    if numeric(a).is_some() {
-        if let Value::String(text) = b {
-            if let Ok(parsed) = convert::to_double(&Value::string(text)) {
-                if let Some(order) = numeric(a).and_then(|x| x.partial_cmp(&parsed)) {
-                    return order;
-                }
-            }
-        }
+    if numeric(a).is_some()
+        && let Value::String(text) = b
+        && let Ok(parsed) = convert::to_double(&Value::string(text))
+        && let Some(order) = numeric(a).and_then(|x| x.partial_cmp(&parsed))
+    {
+        return order;
     }
     if let (Value::Bool(x), Value::Bool(y)) = (a, b) {
         return x.cmp(y);

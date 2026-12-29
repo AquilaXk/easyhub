@@ -189,11 +189,9 @@ impl Decimal {
         if !seen_digit {
             return None;
         }
-        if !signed {
-            if let Some(&sign @ (b'-' | b'+')) = bytes.get(at) {
-                negative = sign == b'-';
-                at += 1;
-            }
+        if !signed && let Some(&sign @ (b'-' | b'+')) = bytes.get(at) {
+            negative = sign == b'-';
+            at += 1;
         }
         if at != bytes.len() {
             return None;
@@ -224,7 +222,7 @@ impl Decimal {
             position += 1;
             if rounding_digit >= b'5' {
                 let mut round = true;
-                let previous_even = position < 2 || (digit(position - 2) - b'0') % 2 == 0;
+                let previous_even = position < 2 || (digit(position - 2) - b'0').is_multiple_of(2);
                 if rounding_digit == b'5' && previous_even {
                     // Half way unless something but zeros follows within the next 20 digits.
                     let mut count = 20;

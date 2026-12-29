@@ -64,6 +64,31 @@ const PYTHON_ENV: [(&str, Option<&str>); 6] = [
     ("PIPENV_VENV_IN_PROJECT", Some("1")),
 ];
 
+/// Outcome of running dependency-install commands in an isolated worktree.
+/// Failures are recorded as non-fatal notes so agent start is never aborted by a flaky package manager.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DependencyInstallReport {
+    pub succeeded_steps: Vec<String>,
+    pub non_fatal_notes: Vec<String>,
+}
+
+/// Formats a dependency installation failure as a non-fatal agent startup note.
+pub fn non_fatal_dependency_note(step_label: &str, error: &str) -> String {
+    format!("Non-fatal dependency setup note ({step_label}): {error}. Continuing agent start in isolated worktree.")
+}
+
+/// Evaluates dependency step outcomes without aborting agent start on failure.
+pub fn summarize_dependency_install_results(results: &[(&str, Result<(), String>)]) -> DependencyInstallReport {
+    let mut report = DependencyInstallReport::default();
+    for (label, outcome) in results {
+        match outcome {
+            Ok(()) => report.succeeded_steps.push((*label).to_owned()),
+            Err(err) => report.non_fatal_notes.push(non_fatal_dependency_note(label, err)),
+        }
+    }
+    report
+}
+
 const VERSION_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn escape_reg_exp(text: &str) -> String {

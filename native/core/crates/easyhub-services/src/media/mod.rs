@@ -6,6 +6,7 @@
 pub mod accounts;
 pub mod acp_image;
 pub mod adapter_http;
+pub mod attachments;
 pub mod catalog;
 pub mod catalog_fetch;
 pub mod catalog_http;

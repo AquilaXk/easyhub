@@ -113,7 +113,7 @@ fn collect_page_images(document: &Document, page: &Page, number: usize, images: 
             images[*at].placements += 1;
             continue;
         }
-        let Some(decoded) = decode_painted_image(document, &resources, &op)? else {
+        let Some(decoded) = decode_painted_image(document, &resources, op)? else {
             continue;
         };
         let Some(png) = png_of(&decoded)? else {

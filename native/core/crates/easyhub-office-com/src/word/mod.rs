@@ -2,10 +2,10 @@
 //! registered as the `docx` [`FormatReader`](crate::format::FormatReader).
 //!
 //! * [`reading`]: `Word-ReadingContext` and what is read through it (`Word-AcceptedText`, `Word-PageAt`, `Word-InTable`).
-//! * [`snapshot`]: `Snapshot-Word`.
-//! * [`styles`]: `Word-CanonicalStyleName`.
+//! * [`snapshot`][]: `Snapshot-Word`.
+//! * [`styles`][]: `Word-CanonicalStyleName`.
 //! * [`selection`]: `Snapshot-Selection` of a document.
-//! * [`issues`]: `Issues-Word`.
+//! * [`issues`][]: `Issues-Word`.
 //! * [`edit`]: the editor, written by its own task.
 //!
 //! Every property is read from the document the way the script read it (one COM access per `$x.Y`, in the script's order,

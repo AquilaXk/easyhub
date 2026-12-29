@@ -245,7 +245,7 @@ fn add_radio_widget(store: &mut ObjectStore, field: Ref, widget: Ref, option: &s
             .enumerate()
             .filter(|(_, item)| matches!(item, Obj::Str(bytes) if easyhub_pdf::write::info::decode_text_string(bytes) == option))
             .map(|(index, _)| index)
-            .last()
+            .next_back()
     } else {
         None
     };

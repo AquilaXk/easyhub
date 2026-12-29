@@ -70,11 +70,13 @@ fn declared_type(item: &Value) -> String {
 /// A radio group with its options is a question: its label above, each option a mark with its own words beside it in one
 /// row. Drawn like a single mark, every option sat on the same spot under the question alone.
 fn is_choice_group(item: &Value) -> bool {
-    declared_type(item) == "radio" && !items_of(item.get("options")).is_empty() && !(num(item.get("width")) > 0.0)
+    declared_type(item) == "radio" && !items_of(item.get("options")).is_empty() && num(item.get("width")).partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
 }
 
 fn is_mark_field(item: &Value) -> bool {
-    matches!(declared_type(item).as_str(), "checkbox" | "radio") && !(num(item.get("width")) > 0.0) && !is_choice_group(item)
+    matches!(declared_type(item).as_str(), "checkbox" | "radio")
+        && num(item.get("width")).partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
+        && !is_choice_group(item)
 }
 
 /// The row's geometry, shared by the reservation and the placement: the caption band above typed boxes and above a
@@ -254,7 +256,7 @@ pub fn draw_form_fields(flow: &mut Flow, fields: &[Value]) -> WriterResult<()> {
         }
         let mut control = field.clone();
         if let Value::Object(map) = &mut control {
-            map.remove("labelBeside");
+            map.shift_remove("labelBeside");
         }
         add_form_field(&mut form, &mut flow.document, &control, Some(&form_font))?;
     }

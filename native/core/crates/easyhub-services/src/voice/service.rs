@@ -253,6 +253,7 @@ mod tests {
             session_title: Some("Whisper 정확도".into()),
             recent_files: vec!["src/voice/whisper_server.rs".into()],
             recent_texts: vec!["`VoicePipeline`에서 beam_size 확인".into()],
+            custom_vocabulary: Vec::new(),
         })));
 
         let reply =

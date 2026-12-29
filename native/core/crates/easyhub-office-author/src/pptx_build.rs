@@ -254,7 +254,6 @@ fn shadow_of(shadow: Option<&Value>, pt: f64) -> Option<Shadow> {
         blur: Some((number(shadow, "blur") * pt).max(0.01)),
         offset: Some(x.hypot(y) * pt),
         angle: Some(js_round(y.atan2(x) * 180.0 / std::f64::consts::PI)),
-        ..Shadow::default()
     })
 }
 

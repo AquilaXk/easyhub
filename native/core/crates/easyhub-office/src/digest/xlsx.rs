@@ -86,10 +86,11 @@ fn cell_digest(cell: &Value, defaults: Option<&Object>) -> Value {
             digest.insert(key.clone(), value.clone());
         }
     }
-    if let Some(formula) = map.get("formula") {
-        if !formula.is_null() && !is_str(Some(formula), "") {
-            digest.insert("formula".to_owned(), formula.clone());
-        }
+    if let Some(formula) = map.get("formula")
+        && !formula.is_null()
+        && !is_str(Some(formula), "")
+    {
+        digest.insert("formula".to_owned(), formula.clone());
     }
     if let Some(Value::Object(style)) = map.get("style") {
         let kept = filtered(style, |key, entry| {
@@ -113,10 +114,10 @@ fn sheet_digest(sheet: &Value, defaults: Option<&Object>) -> Value {
         }
         digest.insert(key.clone(), entry.clone());
     }
-    if let Some(Value::Object(protection)) = digest.get("protection") {
-        if !protection.values().any(truthy) {
-            remove(&mut digest, "protection");
-        }
+    if let Some(Value::Object(protection)) = digest.get("protection")
+        && !protection.values().any(truthy)
+    {
+        remove(&mut digest, "protection");
     }
     if digest.get("freezePanes").is_some_and(|panes| is_bool(panes.get("frozen"), false)) {
         remove(&mut digest, "freezePanes");

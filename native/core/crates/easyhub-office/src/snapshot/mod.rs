@@ -587,7 +587,7 @@ pub async fn trust_for_mutation<P: WriteProof, H: ComHost>(cx: &SnapshotContext<
     if created {
         return Ok(combine_office_trust_reviews(&[analyze_office_prompt_injection(&json!({}), Some(format.as_str()), Some("created-document"))]));
     }
-    if let Some(review) = review.filter(|review| truthy(review)) {
+    if let Some(review) = review.filter(truthy) {
         return Ok(review);
     }
     let current = snapshot(cx, handle, &json!({}), true).await?;

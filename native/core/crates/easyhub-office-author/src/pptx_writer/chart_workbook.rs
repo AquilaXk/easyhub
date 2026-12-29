@@ -192,8 +192,8 @@ fn scatter_rows(data: &[ChartData]) -> String {
         let row = index + 2;
         xml.push_str(&format!("<row r=\"{row}\" spans=\"1:{series}\">"));
         xml.push_str(&format!("<c r=\"A{row}\"><v>{}</v></c>", printed(*x)));
-        for column in 1..series {
-            xml.push_str(&format!("<c r=\"{}{row}\"><v>{}</v></c>", column_name(column + 1), or_empty_keeping_zero(value_at(&data[column], index))));
+        for (column, series_data) in data.iter().enumerate().take(series).skip(1) {
+            xml.push_str(&format!("<c r=\"{}{row}\"><v>{}</v></c>", column_name(column + 1), or_empty_keeping_zero(value_at(series_data, index))));
         }
         xml.push_str("</row>");
     }

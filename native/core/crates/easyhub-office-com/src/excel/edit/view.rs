@@ -99,23 +99,23 @@ fn split_panes(book: &Com, sheet: &Com, window: &Com, split_row: i32, split_colu
     // A workbook opened in the background can come up in a window a few rows high (114 x 58 pt), too short to split even zoomed
     // out. The window is made big enough for the split and given its size back after (it is saved).
     let frame = attempt(|| Ok((double_of(&window.member("Width")?)?, double_of(&window.member("Height")?)?)));
-    if let Some((width, height)) = frame {
-        if width < 400.0 || height < 300.0 {
-            quiet(|| {
-                window.set_member("Width", Com::R8(800.0))?;
-                window.set_member("Height", Com::R8(600.0))
-            });
-        }
+    if let Some((width, height)) = frame
+        && (width < 400.0 || height < 300.0)
+    {
+        quiet(|| {
+            window.set_member("Width", Com::R8(800.0))?;
+            window.set_member("Height", Com::R8(600.0))
+        });
     }
     // A Double, as `set_sheet_view` and the restore below set it: a hidden window refused an Int32 zoom.
     put_quiet(window, "Zoom", Com::R8(10.0));
     window.set_member("SplitRow", Com::I4(split_row))?;
     window.set_member("SplitColumn", Com::I4(split_column))?;
     let restore = |zoom: &Option<Com>| {
-        if let Some(zoom) = zoom.as_ref().filter(|zoom| !matches!(zoom, Com::Empty | Com::Missing)) {
-            if let Ok(number) = convert::to_double(&ps_of(zoom)) {
-                put_quiet(window, "Zoom", Com::R8(number));
-            }
+        if let Some(zoom) = zoom.as_ref().filter(|zoom| !matches!(zoom, Com::Empty | Com::Missing))
+            && let Ok(number) = convert::to_double(&ps_of(zoom))
+        {
+            put_quiet(window, "Zoom", Com::R8(number));
         }
         if let Some((width, height)) = frame {
             quiet(|| {

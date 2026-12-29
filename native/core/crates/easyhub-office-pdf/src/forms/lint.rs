@@ -41,21 +41,24 @@ pub fn adopt_form_field_shape(field: &mut Value) {
         (_, Some(Value::Array(rect))) => Some(rect.clone()),
         _ => None,
     };
-    if let Some(rect) = rect {
-        if rect.len() >= 4 && !map.contains_key("x") && !map.contains_key("y") {
-            let numbers: Vec<f64> = rect.iter().map(|entry| to_number_of(Some(entry))).collect();
-            map.insert("x".into(), json_number(numbers[0]));
-            map.insert("y".into(), json_number(numbers[1]));
-            map.insert("width".into(), json_number(numbers[2]));
-            map.insert("height".into(), json_number(numbers[3]));
-            map.shift_remove("rect");
-            map.shift_remove("box");
-        }
+    if let Some(rect) = rect
+        && rect.len() >= 4
+        && !map.contains_key("x")
+        && !map.contains_key("y")
+    {
+        let numbers: Vec<f64> = rect.iter().map(|entry| to_number_of(Some(entry))).collect();
+        map.insert("x".into(), json_number(numbers[0]));
+        map.insert("y".into(), json_number(numbers[1]));
+        map.insert("width".into(), json_number(numbers[2]));
+        map.insert("height".into(), json_number(numbers[3]));
+        map.shift_remove("rect");
+        map.shift_remove("box");
     }
-    if map.contains_key("kind") && !map.contains_key("type") {
-        if let Some(kind) = map.shift_remove("kind") {
-            map.insert("type".into(), kind);
-        }
+    if map.contains_key("kind")
+        && !map.contains_key("type")
+        && let Some(kind) = map.shift_remove("kind")
+    {
+        map.insert("type".into(), kind);
     }
 }
 

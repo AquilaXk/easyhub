@@ -87,12 +87,17 @@ pub async fn close_session<P: WriteProof, H: Host>(
         save_session(host, handle).await?;
     }
     registry.release(env, handle);
-    let (source, target, ownership, should_remove) = {
+    let (source, target, ownership, should_remove, cleanup_docx_html) = {
         let session = lock(handle);
         let should_remove =
             remove_unmodified && !save && !session.created && session.working_copy_created && session.snapshot_version == 0 && session.has_working_copy();
-        (session.source.clone(), session.target.clone(), session.com.ownership.clone(), should_remove)
+        let cleanup_docx_html = save && session.format == "docx" && session.authored.html_source.is_some();
+        (session.source.clone(), session.target.clone(), session.com.ownership.clone(), should_remove, cleanup_docx_html)
     };
+    if cleanup_docx_html {
+        let artifacts = easyhub_office_author::docx_html_runner::docx_html_artifacts(std::path::Path::new(&target));
+        let _ = artifacts.cleanup_verification_artifacts(proof);
+    }
     let reported_path = if should_remove {
         let _ = easyhub_fsio::remove_file(proof, &target);
         if source.is_empty() { target } else { source }

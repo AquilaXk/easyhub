@@ -15,10 +15,10 @@ use crate::forms::{Field, FieldKind, PdfForm, Widget, button_value, field_name, 
 /// The page a widget is on: the one its `P` names, else the one whose annotations list it.
 fn widget_page(document: &PdfDocument, widget: &Widget) -> Result<Ref, AnalysisError> {
     let pages = document.pages();
-    if let Some(Obj::Ref(page)) = widget.dict.get_raw("P") {
-        if pages.contains(page) {
-            return Ok(*page);
-        }
+    if let Some(Obj::Ref(page)) = widget.dict.get_raw("P")
+        && pages.contains(page)
+    {
+        return Ok(*page);
     }
     let Some(reference) = widget.reference else {
         return Err(plain("Could not find PDFRef for PDFObject"));
@@ -112,10 +112,10 @@ fn remove_from_form(form: &PdfForm, document: &mut PdfDocument, field: Ref) -> R
     if !removed {
         return Err(plain(format!("Tried to remove inexistent field {}", field_name(document.store(), field))));
     }
-    if let Some(parent) = parent {
-        if array_len(document.store(), parent, "Kids") == 0 {
-            remove_from_form(form, document, parent)?;
-        }
+    if let Some(parent) = parent
+        && array_len(document.store(), parent, "Kids") == 0
+    {
+        remove_from_form(form, document, parent)?;
     }
     Ok(())
 }

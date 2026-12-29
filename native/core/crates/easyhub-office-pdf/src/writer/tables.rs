@@ -193,7 +193,7 @@ fn draw_table_cell(flow: &mut Flow, block: &Value, layout: &TableLayout, row_ind
     let top = flow.y;
     let fill: Option<&Value> = if is_header {
         layout.header_fill.as_ref()
-    } else if row_index % 2 == 0 {
+    } else if row_index.is_multiple_of(2) {
         block.get("zebraFill")
     } else {
         None

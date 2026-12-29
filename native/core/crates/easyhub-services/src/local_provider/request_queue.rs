@@ -61,6 +61,8 @@ struct State {
 struct Inner {
     // One permit: the semaphore is never closed, so an acquire only waits its turn.
     serial: tokio::sync::Semaphore,
+    // Woken strictly AFTER the serial permit is dropped so auto-update waiters never stall at 99%.
+    lane_freed: tokio::sync::Notify,
     state: Mutex<State>,
     unloader: Arc<dyn Unload>,
     max_queue: usize,
@@ -93,6 +95,8 @@ impl Drop for StopGuard {
     fn drop(&mut self) {
         let mut state = self.0.0.state.lock().unwrap();
         state.stopping = false;
+        drop(state);
+        self.0.0.lane_freed.notify_waiters();
         self.0.0.signal.notify();
     }
 }
@@ -248,6 +252,35 @@ mod tests {
         easyhub_rt::time::sleep(Duration::from_secs(40)).await;
         assert_eq!(counter.0.load(Ordering::SeqCst), 1);
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn runtime_update_waiter_wakes_immediately_after_lane_frees() {
+        let (q, _) = queue(0, None);
+        let release = CancellationToken::new();
+        let active = {
+            let (q, release) = (q.clone(), release.clone());
+            tokio::spawn(async move {
+                q.run(None, |_| async move {
+                    release.cancelled().await;
+                })
+                .await
+            })
+        };
+        tokio::task::yield_now().await;
+        assert_eq!(q.status()["activeRequests"], 1);
+
+        let waiter_cancel = CancellationToken::new();
+        let waiter = {
+            let (q, c) = (q.clone(), waiter_cancel.clone());
+            tokio::spawn(async move { q.wait_until_lane_free(&c).await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "waiter must stay parked while lane is busy");
+
+        release.cancel();
+        active.await.unwrap().unwrap();
+        assert_eq!(waiter.await.unwrap(), Ok(()), "waiter must wake immediately after lane frees");
+    }
 }
 
 impl RequestQueue {
@@ -260,10 +293,31 @@ impl RequestQueue {
         Self(Arc::new(Inner {
             signal,
             serial: tokio::sync::Semaphore::new(1),
+            lane_freed: tokio::sync::Notify::new(),
             state: Mutex::new(State { ttl: idle_ttl_seconds, ..State::default() }),
             unloader,
             max_queue: max_queue.unwrap_or(DEFAULT_MAX_QUEUE),
         }))
+    }
+
+    /// Waits until the serial inference lane is completely free (zero active requests and not stopping).
+    /// Wakes immediately after a running request drops its lane permit so automatic runtime updates
+    /// never get stuck at 99% waiting for an unnotified waiter.
+    pub async fn wait_until_lane_free(&self, cancel: &CancellationToken) -> Result<(), QueueError> {
+        loop {
+            let notified = self.0.lane_freed.notified();
+            {
+                let state = self.0.state.lock().unwrap();
+                if state.active == 0 && !state.stopping && self.0.serial.available_permits() > 0 {
+                    return Ok(());
+                }
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(QueueError::Aborted),
+                () = notified => {}
+            }
+        }
     }
 
     fn clear_idle(state: &mut State) {
@@ -345,8 +399,10 @@ impl RequestQueue {
         self.0.signal.notify();
         let out = operation(token).await;
         leaving.disarm();
-        drop(request);
+        // Release the serial lane permit BEFORE waking waiters so auto-update waiters immediately see the free lane.
         drop(lane);
+        drop(request);
+        self.0.lane_freed.notify_waiters();
         Ok(out)
     }
 

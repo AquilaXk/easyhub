@@ -14,6 +14,7 @@ pub mod service;
 pub mod setup;
 pub mod setup_action;
 pub mod single_flight;
+pub mod vad;
 pub mod wav;
 #[cfg(test)]
 mod whisper_children_tests;

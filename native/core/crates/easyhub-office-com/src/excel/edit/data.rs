@@ -115,8 +115,8 @@ fn refuse_unsortable(target: &Com, op: &Value, has_header: bool) -> Result<()> {
     let mut withheld: Vec<i32> = Vec::new();
     let mut index = first_data_row;
     while index <= int_of_com(&target.member("Rows")?.member("Count")?)? {
-        if bool_of(&get_with(&target, "Rows", &[Com::I4(index)])?.member("Hidden")?) {
-            withheld.push(int_of_com(&get_with(&target, "Rows", &[Com::I4(index)])?.member("Row")?)?);
+        if bool_of(&get_with(target, "Rows", &[Com::I4(index)])?.member("Hidden")?) {
+            withheld.push(int_of_com(&get_with(target, "Rows", &[Com::I4(index)])?.member("Row")?)?);
         }
         index += 1;
     }

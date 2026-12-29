@@ -37,6 +37,8 @@ pub struct WorktreeRecord {
     pub base_commit: Option<String>,
     pub created_at: i64,
     #[serde(default)]
+    pub last_used_at: Option<i64>,
+    #[serde(default)]
     pub owner_session_id: Option<String>,
     /// `creating`, `ready`, `deleting` or `recovery`.
     pub state: String,
@@ -46,6 +48,13 @@ pub struct WorktreeRecord {
     pub shared_session_ids: Vec<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl WorktreeRecord {
+    /// Timestamp used to determine idleness: `last_used_at` when recorded, else `created_at`.
+    pub fn effective_last_used_at(&self) -> i64 {
+        self.last_used_at.unwrap_or(self.created_at)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -71,6 +80,7 @@ mod tests {
             branch: Some(id.into()),
             base_commit: None,
             created_at: 1,
+            last_used_at: None,
             owner_session_id: None,
             state: "ready".into(),
             merge_target: None,

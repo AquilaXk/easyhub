@@ -74,6 +74,38 @@ impl DocxHtmlArtifacts {
     pub fn compare(&self, page: usize) -> PathBuf {
         self.beside(&format!(".easyhub-compare-page-{page}.png"))
     }
+
+    /// Removes the verification PDF (`<document>.easyhub-html.pdf`) and temporary compare/working
+    /// copies beside the saved Word document once it has been saved cleanly. Returns the paths removed.
+    pub fn cleanup_verification_artifacts<P: easyhub_fsio::WriteProof>(&self, proof: &P) -> Vec<PathBuf> {
+        let mut removed = Vec::new();
+        let pdf = self.print();
+        if easyhub_fsio::remove_file(proof, &pdf).is_ok() {
+            removed.push(pdf);
+        }
+        let preview_pdf = self.beside(".easyhub-preview.pdf");
+        if easyhub_fsio::remove_file(proof, &preview_pdf).is_ok() {
+            removed.push(preview_pdf);
+        }
+        if let Some(parent) = self.target.parent().filter(|p| !p.as_os_str().is_empty())
+            && let Some(base_name) = self.target.file_name().and_then(|n| n.to_str())
+            && let Ok(entries) = easyhub_fsio::read_dir(proof, parent)
+        {
+            let compare_prefix = format!("{base_name}.easyhub-compare-page-");
+            let temp_prefix = format!("{base_name}.easyhub-staging-");
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(text) = name.to_str() else { continue };
+                if (text.starts_with(&compare_prefix) && text.ends_with(".png")) || text.starts_with(&temp_prefix) {
+                    let path = entry.path();
+                    if easyhub_fsio::remove_file(proof, &path).is_ok() {
+                        removed.push(path);
+                    }
+                }
+            }
+        }
+        removed
+    }
 }
 
 /// How a Word document is authored from HTML.
@@ -289,5 +321,23 @@ mod tests {
         let options = DocxRunOptions::new(Path::new("a.docx"));
         assert_eq!(options.timeout, LAYOUT_TIMEOUT);
         assert!(!options.cancel.is_cancelled());
+    }
+
+    #[test]
+    fn cleanup_removes_verification_pdf_and_temp_compare_copies_leaving_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let doc = dir.path().join("report.docx");
+        let proof = &easyhub_fsio::Unlaned;
+        easyhub_fsio::write(proof, &doc, b"docx").unwrap();
+        let artifacts = docx_html_artifacts(&doc);
+        easyhub_fsio::write(proof, artifacts.print(), b"%PDF").unwrap();
+        easyhub_fsio::write(proof, artifacts.compare(1), b"png").unwrap();
+        easyhub_fsio::write(proof, artifacts.source(), b"<html></html>").unwrap();
+
+        let removed = artifacts.cleanup_verification_artifacts(proof);
+        assert_eq!(removed.len(), 2);
+        assert!(!easyhub_fsio::exists(proof, artifacts.print()).unwrap());
+        assert!(!easyhub_fsio::exists(proof, artifacts.compare(1)).unwrap());
+        assert!(easyhub_fsio::exists(proof, &doc).unwrap());
     }
 }

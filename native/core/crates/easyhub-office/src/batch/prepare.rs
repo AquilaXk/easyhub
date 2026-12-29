@@ -190,7 +190,7 @@ fn with_title_leading(format: &str, operations: Vec<Value>) -> Vec<Value> {
             let properties = operation.get("properties");
             let size = properties.and_then(|properties| properties.get("size")).map_or(f64::NAN, to_number);
             let spaced = properties.and_then(|properties| properties.get("lineSpacing")).is_some_and(|spacing| !spacing.is_null());
-            if !(size > 0.0) || spaced {
+            if size.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) || spaced {
                 return operation;
             }
             with_properties(&operation, |properties| {

@@ -52,7 +52,7 @@ fn page_numbers(before: &[(f64, &Value)], after: &[(f64, &Value)]) -> Vec<f64> {
 fn diff_page(before: &[u8], after: &[u8], width: u32, height: u32) -> Result<(ImageData, u64), String> {
     let mut diff = ImageData::new(width, height).map_err(|error| error.to_string())?;
     let mut changed = 0u64;
-    for (index, (a, b)) in before.chunks_exact(4).zip(after.chunks_exact(4)).enumerate() {
+    for (index, (a, b)) in before.as_chunks::<4>().0.iter().zip(after.as_chunks::<4>().0.iter()).enumerate() {
         let delta = (0..3).map(|channel| a[channel].abs_diff(b[channel])).max().unwrap_or(0);
         let out = &mut diff.data_mut()[index * 4..index * 4 + 4];
         if delta >= CHANGED_CHANNEL_DELTA {

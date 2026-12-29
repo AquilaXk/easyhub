@@ -33,9 +33,8 @@ fn rounded(number: f64) -> Result<String> {
 
 /// The field results that say they failed.
 fn field_issues(document: &Obj, issues: &mut Vec<Value>) -> Result<()> {
-    let mut field_index = 0;
-    for field in super::items_of(&document.get("Fields")?)? {
-        field_index += 1;
+    for (idx, field) in super::items_of(&document.get("Fields")?)?.into_iter().enumerate() {
+        let field_index = idx + 1;
         let mut read = || -> Result<()> {
             let text = super::string(&field.member("Result")?.member("Text")?).trim().to_owned();
             if is_match(&text, "Error!|Reference source not found", false).map_err(Error::host)? {

@@ -4,6 +4,7 @@ pub mod connectors;
 pub mod effort_judge;
 pub mod import;
 pub(crate) mod lane;
+pub mod live_crud;
 pub mod local_provider;
 pub mod media;
 pub mod memory;
@@ -14,6 +15,7 @@ pub(crate) mod params;
 #[cfg(test)]
 pub(crate) mod paused_loopback;
 pub mod scheduler;
+pub mod storage;
 pub mod task_reports;
 pub mod tidy;
 pub mod tool_state;

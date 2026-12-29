@@ -405,7 +405,7 @@ fn record_design_state(handle: &SessionHandle, format: &str, prepared: &Prepared
     for semantic in &prepared.semantic {
         let Some(plan) = semantic.get("plan").filter(|plan| truthy(plan)) else { continue };
         let slide = to_number(semantic.get("slide").unwrap_or(&Value::Null));
-        if !(slide > 0.0) {
+        if slide.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
             continue;
         }
         let mut fields = plan.as_object().cloned().unwrap_or_default();

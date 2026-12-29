@@ -212,7 +212,7 @@ pub(super) fn docx_table_alignment_faults(site: &Site, operation: &mut Map<Strin
 /// given.
 pub(super) fn required_input_fault(site: &Site, operation: &Map<String, Value>, signature: &Signature, stable_targets: bool) -> Option<String> {
     let supplied = |field: &String| supplied_field(operation, field, stable_targets);
-    let missing: Vec<&String> = signature.required.iter().filter(|field| !supplied(*field)).collect();
+    let missing: Vec<&String> = signature.required.iter().filter(|field| !supplied(field)).collect();
     let matches_alternative = signature.one_of.is_empty() || signature.one_of.iter().any(|alternative| alternative.iter().all(supplied));
     if missing.is_empty() && matches_alternative {
         return None;

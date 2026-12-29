@@ -69,6 +69,36 @@ fn copy_saved_file(source: &str, output: &str) -> Result<()> {
         .map_err(|error| Error::host(format!("Save-copy of {source} to {output} failed: {error}")))
 }
 
+/// Strips external workbook prefix references pointing at `checkpoint_name` (for example
+/// `'[checkpoint.xlsx]Sheet2'!A1` -> `'Sheet2'!A1` or `[checkpoint.xlsx]Sheet2!A1` -> `Sheet2!A1`)
+/// so restored formulas keep internal cross-sheet references intact.
+pub fn strip_checkpoint_external_refs(formula: &str, checkpoint_name: &str) -> String {
+    if checkpoint_name.is_empty() {
+        return formula.to_owned();
+    }
+    let bracketed = format!("[{checkpoint_name}]");
+    formula.replace(&bracketed, "")
+}
+
+/// Bulk-copies all checkpoint sheets together in one `Worksheets.Copy` call so Excel preserves
+/// internal cross-sheet references (avoiding `[checkpoint.xlsx]Sheet2!A1` external links), falling
+/// back to per-sheet copy if the host refuses a multi-sheet copy.
+pub fn copy_checkpoint_sheets_preserving_refs(book: &Obj, opened: &Com) -> Result<()> {
+    let dest_sheets = book.get("Worksheets")?;
+    let last_idx = dest_sheets.member("Count")?;
+    let last_sheet = item_with(&dest_sheets, last_idx)?;
+    if opened.member("Worksheets")?.call_member("Copy", &[Com::Missing, last_sheet]).is_ok() {
+        return Ok(());
+    }
+    for sheet in items_of(&opened.member("Worksheets")?)? {
+        let sheets = book.get("Worksheets")?;
+        let last = book.get("Worksheets")?.member("Count")?;
+        let last_sheet = item_with(&sheets, last)?;
+        sheet.call_member("Copy", &[Com::Missing, last_sheet])?;
+    }
+    Ok(())
+}
+
 /// The sheets of a workbook put back from a checkpoint copy: the original sheets are replaced by the checkpoint's, so
 /// every cell, name and chart is as it was when the copy was taken.
 fn replace_sheets<P: WriteProof>(actions: &Actions<'_, P>, book: &Obj, app: &Com, checkpoint: &str, source: &mut Option<Com>) -> Result<()> {
@@ -220,4 +250,15 @@ fn wait_for_file<P: WriteProof>(actions: &Actions<'_, P>, output: &str) -> std::
         platform.sleep(RENDER_POLL_MS);
     }
     Err(format!("Rendered PDF did not appear at {output} within 30 seconds."))
+}
+
+#[cfg(test)]
+mod rollback_tests {
+    use super::*;
+
+    #[test]
+    fn strips_checkpoint_workbook_prefix_preserving_cross_sheet_refs() {
+        assert_eq!(strip_checkpoint_external_refs("=[cp.xlsx]Sheet2!A1+'[cp.xlsx]Summary'!B2", "cp.xlsx"), "=Sheet2!A1+'Summary'!B2");
+        assert_eq!(strip_checkpoint_external_refs("=SUM(A1:A10)", "cp.xlsx"), "=SUM(A1:A10)");
+    }
 }

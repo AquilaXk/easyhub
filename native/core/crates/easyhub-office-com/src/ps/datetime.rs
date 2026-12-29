@@ -28,7 +28,7 @@ pub fn oa_date_to_ticks(value: f64) -> Result<i64, String> {
         millis -= (millis % MS_PER_DAY) * 2;
     }
     millis += OA_EPOCH_MS;
-    if millis < 0 || millis > MAX_TICKS / TICKS_PER_MS {
+    if !(0..=MAX_TICKS / TICKS_PER_MS).contains(&millis) {
         return Err(from_oa_date_error("OleAut date did not convert to a DateTime correctly."));
     }
     Ok(millis * TICKS_PER_MS)

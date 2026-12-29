@@ -407,8 +407,8 @@ enum Alignment {
 
 fn alignment_from(quadding: Option<f64>) -> Alignment {
     match quadding {
-        Some(q) if q == 1.0 => Alignment::Center,
-        Some(q) if q == 2.0 => Alignment::Right,
+        Some(1.0) => Alignment::Center,
+        Some(2.0) => Alignment::Right,
         _ => Alignment::Left,
     }
 }
@@ -475,12 +475,11 @@ fn char_at_index(units: &[u16], index: usize) -> (String, usize) {
         return (String::new(), 1);
     };
     let mut length = 1;
-    if (0xd800..=0xdbff).contains(&first) {
-        if let Some(&second) = units.get(index + 1) {
-            if (0xdc00..=0xdfff).contains(&second) {
-                length = 2;
-            }
-        }
+    if (0xd800..=0xdbff).contains(&first)
+        && let Some(&second) = units.get(index + 1)
+        && (0xdc00..=0xdfff).contains(&second)
+    {
+        length = 2;
     }
     (String::from_utf16_lossy(&units[index..index + length]), length)
 }
@@ -668,10 +667,10 @@ fn update_default_appearance(store: &mut ObjectStore, target: Option<Ref>, color
 fn reduce_rotation(degrees: Option<f64>) -> u32 {
     let quadrants = (degrees.unwrap_or(0.0) / 90.0) % 4.0;
     match quadrants {
-        q if q == 0.0 => 0,
-        q if q == 1.0 => 90,
-        q if q == 2.0 => 180,
-        q if q == 3.0 => 270,
+        0.0 => 0,
+        1.0 => 90,
+        2.0 => 180,
+        3.0 => 270,
         _ => 0,
     }
 }

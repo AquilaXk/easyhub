@@ -1245,6 +1245,116 @@ impl Worktrees {
     }
 }
 
+/// Normalizes a path string for cross-spelling comparison (strips Windows `\\?\` verbatim prefix,
+/// normalizes separators to `/`, trims trailing slashes, and folds case on Windows/macOS).
+pub fn normalize_path_spelling(raw: &str) -> String {
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    let mut normalized = stripped.replace('\\', "/");
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    if cfg!(windows) { normalized.to_ascii_lowercase() } else { normalized }
+}
+
+/// Collects all known spellings of `path` (raw normalized spelling plus canonical symlink-resolved
+/// spelling when the path currently exists on disk) so in-use checks never miss an aliased path.
+pub fn path_spellings<P: easyhub_fsio::ReadProof>(proof: &P, path: &Path) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let raw = normalize_path_spelling(&path.to_string_lossy());
+    if !raw.is_empty() {
+        out.insert(raw);
+    }
+    if let Ok(canon) = easyhub_fsio::canonicalize(proof, path) {
+        let canonical = normalize_path_spelling(&canon.to_string_lossy());
+        if !canonical.is_empty() {
+            out.insert(canonical);
+        }
+    }
+    out
+}
+
+/// Returns true if any candidate path spelling equals `root` or lies strictly inside `root`.
+pub fn spellings_contain_or_equal(root_spellings: &HashSet<String>, candidate_spellings: &HashSet<String>) -> bool {
+    for root in root_spellings {
+        for cand in candidate_spellings {
+            if cand == root {
+                return true;
+            }
+            if let Some(rest) = cand.strip_prefix(root.as_str())
+                && rest.starts_with('/')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Summary of bulk idle worktree removal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BulkIdleRemovalReport {
+    pub removed_ids: Vec<String>,
+    pub skipped_in_use_ids: Vec<String>,
+    pub skipped_not_idle_ids: Vec<String>,
+    pub failed: Vec<(String, String)>,
+}
+
+impl Worktrees {
+    /// Bulk-removes idle managed worktrees whose `last_used_at` (falling back to `created_at`) is
+    /// older than `idle_before_ms`, skipping any worktree that is still in use (checking live owner
+    /// leases, shared leases, and all path spellings of `active_cwds`), and invoking `cleanup` hooks
+    /// (such as closing open terminals) before removal.
+    pub async fn remove_idle_worktrees(
+        &self,
+        idle_before_ms: i64,
+        active_cwds: &[PathBuf],
+        cleanup: Option<&dyn RootCleanup>,
+        cancel: &CancellationToken,
+    ) -> Result<BulkIdleRemovalReport, ScmFailure> {
+        let records = self.all_records(cancel).await?;
+        let cwds_owned = active_cwds.to_vec();
+        let active_spellings: HashSet<String> = in_lane(self.scm().lane, cancel, move |lane| {
+            let mut all = HashSet::new();
+            for cwd in &cwds_owned {
+                all.extend(path_spellings(lane, cwd));
+            }
+            all
+        })
+        .await?;
+
+        let mut report = BulkIdleRemovalReport::default();
+        for record in records.into_iter().filter(|r| r.state == "ready") {
+            if record.effective_last_used_at() >= idle_before_ms {
+                report.skipped_not_idle_ids.push(record.id);
+                continue;
+            }
+            if self.owner_live(&record, cancel).await? || !record.shared_session_ids.is_empty() {
+                report.skipped_in_use_ids.push(record.id);
+                continue;
+            }
+            let wt_path = PathBuf::from(&record.path);
+            let wt_path_for_lane = wt_path.clone();
+            let wt_spellings = in_lane(self.scm().lane, cancel, move |lane| path_spellings(lane, &wt_path_for_lane)).await?;
+            if spellings_contain_or_equal(&wt_spellings, &active_spellings) {
+                report.skipped_in_use_ids.push(record.id);
+                continue;
+            }
+            if let Some(hook) = cleanup
+                && let Err(err) = hook.run(&wt_path, &record.id).await
+            {
+                report.failed.push((record.id, format!("cleanup '{}' failed: {err}", hook.name())));
+                continue;
+            }
+            match self.remove(&record.id, false, None, cancel).await {
+                Ok(deletion) if deletion.get("removed").and_then(Value::as_bool) == Some(true) => report.removed_ids.push(record.id),
+                Ok(_) => report.skipped_in_use_ids.push(record.id),
+                Err(err) => report.failed.push((record.id, err.to_string())),
+            }
+        }
+        Ok(report)
+    }
+}
+
 #[derive(Default)]
 struct BranchFate {
     deleted: bool,
@@ -1289,5 +1399,30 @@ mod tests {
 
         tokio::time::advance(Duration::from_millis(10)).await;
         assert!(delay_elapsed(delay.as_mut(), real_deadline).await, "deadline reached after advance must report elapsed");
+    }
+
+    #[test]
+    fn path_spellings_and_non_fatal_dependency_and_symlink_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let proof = &easyhub_fsio::Unlaned;
+        let wt = dir.path().join("wt-1");
+        let sub = wt.join("packages/app");
+        easyhub_fsio::create_dir_all(proof, &sub).unwrap();
+        let wt_spellings = path_spellings(proof, &wt);
+        let sub_spellings = path_spellings(proof, &sub);
+        assert!(spellings_contain_or_equal(&wt_spellings, &sub_spellings));
+        assert_eq!(normalize_path_spelling(r"\\?\C:\repo\wt\"), if cfg!(windows) { "c:/repo/wt" } else { "C:/repo/wt" });
+
+        // Tracked symlink integration succeeds cleanly on host.
+        let target = wt.join("src.txt");
+        easyhub_fsio::write(proof, &target, b"hello").unwrap();
+        let integrated = include::integrate_tracked_file_symlink(proof, &wt, "linked.txt", "src.txt").unwrap();
+        assert_eq!(integrated, include::TrackedSymlinkIntegration::NativeSymlink);
+
+        // Dependency-install failure produces a non-fatal note rather than aborting.
+        let dep = crate::worktree::dependencies::summarize_dependency_install_results(&[("npm ci", Err("registry timeout".into())), ("uv sync", Ok(()))]);
+        assert_eq!(dep.succeeded_steps, vec!["uv sync"]);
+        assert_eq!(dep.non_fatal_notes.len(), 1);
+        assert!(dep.non_fatal_notes[0].contains("Non-fatal dependency setup note"));
     }
 }

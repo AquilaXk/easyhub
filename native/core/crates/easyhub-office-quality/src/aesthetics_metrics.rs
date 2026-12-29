@@ -72,11 +72,11 @@ pub(crate) struct PageMetric {
 fn page_number(image: &Value, index: usize) -> f64 {
     let fallback = (index + 1) as f64;
     let truthy = |number: f64| !number.is_nan() && number != 0.0;
-    if let Some(Value::Array(pages)) = field(image, "pages") {
-        if pages.len() == 1 {
-            let number = easyhub_js::to_number(&pages[0]);
-            return if truthy(number) { number } else { fallback };
-        }
+    if let Some(Value::Array(pages)) = field(image, "pages")
+        && pages.len() == 1
+    {
+        let number = easyhub_js::to_number(&pages[0]);
+        return if truthy(number) { number } else { fallback };
     }
     let number = to_number_of(field(image, "page"));
     if truthy(number) { number } else { fallback }
@@ -102,8 +102,8 @@ fn dominant_color(pixels: &[[f64; 3]]) -> [f64; 3] {
         });
         let bin = &mut order[slot];
         bin.count += 1.0;
-        for channel in 0..3 {
-            bin.sum[channel] += pixel[channel];
+        for (channel, sum) in bin.sum.iter_mut().enumerate() {
+            *sum += pixel[channel];
         }
     }
     // The sort is stable and descending by count, so the first bin of the highest count wins a tie.
@@ -226,7 +226,7 @@ pub(crate) fn metric_distance(left: &PageMetric, right: &PageMetric) -> f64 {
 fn measure_ink_contrast(flattened: &easyhub_raster::Image, background_luminance: f64) -> f64 {
     let grey = greyscale(&resize_exact(flattened, INK_WIDTH, INK_HEIGHT, Kernel::Lanczos3));
     let mut deltas: Vec<f64> = Vec::new();
-    for pixel in grey.rgba().chunks_exact(4) {
+    for pixel in grey.rgba().as_chunks::<4>().0 {
         let delta = (f64::from(pixel[0]) / 255.0 - background_luminance).abs();
         if delta >= INK_FOREGROUND {
             deltas.push(delta);

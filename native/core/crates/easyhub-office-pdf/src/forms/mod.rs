@@ -589,10 +589,10 @@ pub(crate) fn radio_selected(store: &ObjectStore, field: Ref) -> FormResult<Opti
     }
     if let Some(exports) = export_values(store, field) {
         for (index, on) in radio_on_values(store, field)?.iter().enumerate() {
-            if *on == value {
-                if let Some(export) = exports.get(index) {
-                    return Ok(Some(export.clone()));
-                }
+            if *on == value
+                && let Some(export) = exports.get(index)
+            {
+                return Ok(Some(export.clone()));
             }
         }
     }
@@ -833,9 +833,9 @@ impl PdfForm {
         let on_values = radio_on_values(store, field.reference)?;
         let wanted = match export_values(store, field.reference) {
             Some(exports) => {
-                exports.iter().enumerate().filter(|(_, export)| export.as_str() == option).filter_map(|(index, _)| on_values.get(index).cloned()).last()
+                exports.iter().enumerate().filter(|(_, export)| export.as_str() == option).filter_map(|(index, _)| on_values.get(index).cloned()).next_back()
             }
-            None => on_values.iter().filter(|value| value.as_str() == option).last().cloned(),
+            None => on_values.iter().rfind(|value| value.as_str() == option).cloned(),
         };
         match wanted {
             Some(value) => set_button_state(store, field.reference, &value),
@@ -885,10 +885,8 @@ impl PdfForm {
             set_flag_to(store, reference, FLAG_MULTI_SELECT, true);
         }
         let flags = field_flags(store, reference);
-        if flags & FLAG_COMBO != 0 && flags & FLAG_EDIT == 0 {
-            if options.iter().any(|option| !valid.contains(option)) {
-                return Err(FormError::new("Attempted to set invalid field value"));
-            }
+        if flags & FLAG_COMBO != 0 && flags & FLAG_EDIT == 0 && options.iter().any(|option| !valid.contains(option)) {
+            return Err(FormError::new("Attempted to set invalid field value"));
         }
         match options {
             [] => delete_key(store, reference, "V"),
@@ -1005,12 +1003,11 @@ pub fn describe_form_field(doc: &PdfDocument, field: &Field, index: usize) -> Va
     }
     map.insert("readOnly".into(), Value::Bool(has_flag(store, reference, FLAG_READ_ONLY)));
     map.insert("required".into(), Value::Bool(has_flag(store, reference, FLAG_REQUIRED)));
-    if field.kind == FieldKind::Checkbox {
-        if let Ok(Some(on)) = checkbox_on_value(store, reference) {
-            if !on.is_empty() {
-                map.insert("onValue".into(), Value::String(on));
-            }
-        }
+    if field.kind == FieldKind::Checkbox
+        && let Ok(Some(on)) = checkbox_on_value(store, reference)
+        && !on.is_empty()
+    {
+        map.insert("onValue".into(), Value::String(on));
     }
     if field.kind == FieldKind::Text {
         map.insert("multiline".into(), Value::Bool(has_flag(store, reference, FLAG_MULTILINE)));

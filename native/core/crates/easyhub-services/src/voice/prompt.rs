@@ -56,6 +56,8 @@ pub struct PromptContext {
     pub recent_files: Vec<String>,
     /// Recent user/assistant message texts, newest first.
     pub recent_texts: Vec<String>,
+    /// User-configured custom dictation vocabulary terms (highest priority).
+    pub custom_vocabulary: Vec<String>,
 }
 
 struct TermCollector {
@@ -109,6 +111,12 @@ impl TermCollector {
 pub fn build_prompt_hint(context: &PromptContext) -> Option<String> {
     let mut collector = TermCollector::new();
 
+    for custom in &context.custom_vocabulary {
+        if collector.is_full() {
+            break;
+        }
+        collector.push(custom);
+    }
     if let Some(path) = context.project_path.as_deref() {
         collect_project_terms(path, &mut collector);
     }
@@ -368,6 +376,7 @@ mod tests {
             session_title: Some("whisper-server 정확도 개선".into()),
             recent_files: vec!["native/core/crates/easyhub-services/src/voice/whisper_server.rs".into()],
             recent_texts: vec!["TypeScript랑 Rust에서 nextest로 `VoicePipeline` 확인하고 ffmpeg도 봐줘".into()],
+            custom_vocabulary: Vec::new(),
         })
         .expect("prompt");
         for expected in ["easyhub-core", "whisper-server", "VoicePipeline", "nextest", "ffmpeg", "TypeScript", "Rust"] {
@@ -385,6 +394,7 @@ mod tests {
             session_title: Some("DictationFix".into()),
             recent_files: many_files,
             recent_texts: vec!["SomeVeryLongConversationTerm ".repeat(100)],
+            custom_vocabulary: Vec::new(),
         })
         .expect("prompt");
         assert!(prompt.len() <= MAX_PROMPT_BYTES, "prompt exceeded UTF-8 byte bound: {}", prompt.len());
@@ -407,6 +417,7 @@ mod tests {
             session_title: None,
             recent_files: vec!["src/index.ts".into(), "src/mod.rs".into(), "src/VoicePipeline.rs".into()],
             recent_texts: vec!["see https://example.com/foo/bar commit 9518ed619a and `VoicePipeline`".into()],
+            custom_vocabulary: Vec::new(),
         })
         .expect("prompt");
         assert!(prompt.contains("VoicePipeline"), "{prompt}");

@@ -256,8 +256,8 @@ impl Worktrees {
         Ok(())
     }
 
-    /// Releases the live lease when, and only when, exactly `owner` holds it. Durable ownership
-    /// (the session retaining the worktree) is unchanged.
+    /// Releases the live lease when `owner` holds it, and when `forget_reference` is set also
+    /// releases stale shared worktree references left behind by earlier daemon runs for the same session.
     pub async fn release_owner(&self, entry_id: &str, owner: Owner, forget_reference: bool, cancel: &CancellationToken) -> Result<Value, ScmFailure> {
         owner.validate()?;
         let Some(found) = self.record(cancel, entry_id).await? else {
@@ -271,7 +271,13 @@ impl Worktrees {
         };
         let mut leases = shared_leases(&current);
         let shared = leases.get(&owner.session_id).and_then(|v| serde_json::from_value::<Lease>(v.clone()).ok()).map(|l| l.owner);
-        if same_owner(&shared, &owner) {
+        let stale_earlier_run = forget_reference
+            && current.shared_session_ids.iter().any(|id| id == &owner.session_id)
+            && match &shared {
+                None => true,
+                Some(prev) => prev.runtime_token != owner.runtime_token && !pid_alive_or_unknown(prev.pid),
+            };
+        if same_owner(&shared, &owner) || stale_earlier_run {
             leases.shift_remove(&owner.session_id);
             current.extra.insert("sharedLeases".into(), Value::Object(leases));
             if forget_reference {
@@ -290,6 +296,46 @@ impl Worktrees {
         })
         .await??;
         Ok(json!({ "released": true }))
+    }
+
+    /// Updates a worktree's `last_used_at` timestamp in the durable registry.
+    pub async fn touch_last_used(&self, entry_id: &str, timestamp_ms: i64, cancel: &CancellationToken) -> Result<bool, ScmFailure> {
+        let Some(mut record) = self.record(cancel, entry_id).await? else {
+            return Ok(false);
+        };
+        record.last_used_at = Some(timestamp_ms);
+        self.put_record(cancel, record).await?;
+        Ok(true)
+    }
+
+    /// Checks whether `cwd` lies inside a managed worktree owned by another session before an agent
+    /// starts, returning an explicit conflict error instead of silently reusing another session's tree.
+    pub async fn check_cwd_worktree_conflict(&self, cwd: &Path, session_id: &str, cancel: &CancellationToken) -> Result<(), ScmFailure> {
+        let records = self.all_records(cancel).await?;
+        let cwd_owned = cwd.to_path_buf();
+        let cwd_spellings = in_lane(self.scm().lane, cancel, move |lane| crate::worktree::removal::path_spellings(lane, &cwd_owned)).await?;
+        for record in records.into_iter().filter(|r| r.state == "ready") {
+            let owned_by_other = record.owner_session_id.as_deref().is_some_and(|owner| owner != session_id);
+            let shared_with_caller = record.shared_session_ids.iter().any(|id| id == session_id);
+            if !owned_by_other || shared_with_caller {
+                continue;
+            }
+            let wt_path = PathBuf::from(&record.path);
+            let wt_spellings = in_lane(self.scm().lane, cancel, move |lane| crate::worktree::removal::path_spellings(lane, &wt_path)).await?;
+            if crate::worktree::removal::spellings_contain_or_equal(&wt_spellings, &cwd_spellings) {
+                return Err(errors::session_attempt_conflict(
+                    &format!(
+                        "Working directory '{}' conflicts with managed worktree '{}' ({}) owned by another session.",
+                        cwd.display(),
+                        record.id,
+                        record.path
+                    ),
+                    record.id,
+                    None,
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Whether a runtime still holds the worktree: the owner's or a sharer's lease whose

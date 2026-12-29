@@ -207,6 +207,7 @@ fn snapshot_record(facts: &RepoFacts, slug: &str, path: &Path, commit: &str, hol
         branch: None,
         base_commit: Some(commit.to_owned()),
         created_at: now_ms(),
+        last_used_at: Some(now_ms()),
         owner_session_id: None,
         state: "creating".into(),
         merge_target: None,
@@ -242,6 +243,7 @@ fn creating_record(
         branch: Some(branch.to_owned()),
         base_commit: Some(base_commit.to_owned()),
         created_at: now_ms(),
+        last_used_at: Some(now_ms()),
         owner_session_id: Some(request.session_id.clone()),
         state: "creating".into(),
         // An existing branch has no base it branched from: it merges where a merge first

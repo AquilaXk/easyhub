@@ -198,19 +198,19 @@ impl CallLog {
             };
             if let Some(Json::Object(allow)) = object.get("allow") {
                 log.allowances.push(Allowance {
-                    member: text(allow, "member").map_err(&at)?,
-                    kind: kind_of(&text(allow, "kind").map_err(&at)?).map_err(&at)?,
+                    member: text(allow, "member").map_err(at)?,
+                    kind: kind_of(&text(allow, "kind").map_err(at)?).map_err(at)?,
                     repeats: allow.get("repeats").and_then(Json::as_u64).unwrap_or(1) as u32,
                 });
             } else if object.contains_key("boundary") {
                 log.entries.push(Entry::Boundary(Boundary {
-                    seq: int(&object, "seq").map_err(&at)? as u64,
-                    kind: text(&object, "boundary").map_err(&at)?,
+                    seq: int(&object, "seq").map_err(at)? as u64,
+                    kind: text(&object, "boundary").map_err(at)?,
                     name: object.get("name").and_then(Json::as_str).unwrap_or_default().to_owned(),
                     payload: object.get("payload").cloned(),
                 }));
             } else {
-                log.entries.push(Entry::Call(call_entry(&object).map_err(&at)?));
+                log.entries.push(Entry::Call(call_entry(&object).map_err(at)?));
             }
         }
         Ok(log)

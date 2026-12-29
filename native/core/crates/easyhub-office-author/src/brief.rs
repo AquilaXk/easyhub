@@ -125,10 +125,10 @@ fn parse_slide_plan(text: &str) -> Vec<Value> {
         if let Some(started) = PLAN_START.captures(token) {
             let number = started.get(1).unwrap_or_default().parse::<f64>().unwrap_or(f64::NAN);
             entries.push((number, vec![js_trim(started.get(2).unwrap_or_default()).to_owned()]));
-        } else if let Some(last) = entries.last_mut() {
-            if !token.is_empty() {
-                last.1.push(token.to_owned());
-            }
+        } else if let Some(last) = entries.last_mut()
+            && !token.is_empty()
+        {
+            last.1.push(token.to_owned());
         }
     }
     entries
@@ -175,13 +175,13 @@ fn parse_directions(text: &str) -> Value {
             selected = pick.get(1).unwrap_or_default().to_ascii_uppercase();
             continue;
         }
-        if let Some(candidate) = DIRECTION_CANDIDATE.captures(token) {
-            if !DIRECTION_WHY.is_match(token) {
-                candidates.push(json!({
-                    "id": candidate.get(1).unwrap_or_default().to_ascii_uppercase(),
-                    "text": js_trim(candidate.get(2).unwrap_or_default()),
-                }));
-            }
+        if let Some(candidate) = DIRECTION_CANDIDATE.captures(token)
+            && !DIRECTION_WHY.is_match(token)
+        {
+            candidates.push(json!({
+                "id": candidate.get(1).unwrap_or_default().to_ascii_uppercase(),
+                "text": js_trim(candidate.get(2).unwrap_or_default()),
+            }));
         }
     }
     json!({ "candidates": candidates, "selected": selected })

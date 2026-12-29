@@ -371,6 +371,47 @@ fn copy_tree<P: WriteProof>(proof: &P, source: &Path, dest: &Path) -> std::io::R
     }
 }
 
+/// Result of integrating a git-tracked file symlink (`120000`) into a managed worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrackedSymlinkIntegration {
+    NativeSymlink,
+    WindowsCopiedFallback { reason: String },
+    SkippedMissingTarget,
+}
+
+/// Integrates a git-tracked file symlink cleanly on Windows and Unix.
+/// On Unix, creates the symlink directly; on Windows without Developer Mode / `SeCreateSymbolicLinkPrivilege`
+/// (OS error 1314 / `PermissionDenied`), falls back cleanly to materializing the regular target file
+/// inside the worktree instead of aborting checkout setup.
+pub fn integrate_tracked_file_symlink<P: WriteProof>(
+    proof: &P,
+    worktree_root: &Path,
+    rel_path: &str,
+    link_target: &str,
+) -> Result<TrackedSymlinkIntegration, std::io::Error> {
+    let dest = worktree_root.join(rel_path);
+    if let Some(parent) = dest.parent() {
+        easyhub_fsio::create_dir_all(proof, parent)?;
+    }
+    let _ = easyhub_fsio::remove_file(proof, &dest);
+    let target_path = Path::new(link_target);
+    match easyhub_fsio::symlink_file(proof, target_path, &dest) {
+        Ok(()) => Ok(TrackedSymlinkIntegration::NativeSymlink),
+        Err(err) => {
+            let is_win_priv = err.raw_os_error() == Some(1314) || err.kind() == std::io::ErrorKind::PermissionDenied;
+            if !is_win_priv {
+                return Err(err);
+            }
+            let resolved = dest.parent().map(|p| p.join(target_path)).unwrap_or_else(|| target_path.to_path_buf());
+            if !easyhub_fsio::exists(proof, &resolved).unwrap_or(false) {
+                return Ok(TrackedSymlinkIntegration::SkippedMissingTarget);
+            }
+            easyhub_fsio::copy(proof, &resolved, &dest)?;
+            Ok(TrackedSymlinkIntegration::WindowsCopiedFallback { reason: err.to_string() })
+        }
+    }
+}
+
 /// Removes the links this worktree made, never traversing their targets. Copies stay (they
 /// live inside the checkout and go with it). Returns the links that could not be removed.
 pub fn remove_include_links<P: WriteProof>(proof: &P, items: &[IncludeItem]) -> Vec<String> {

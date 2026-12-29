@@ -26,8 +26,21 @@ use super::variants;
 /// Finished jobs stay readable so a slow poller still sees the terminal state.
 const TERMINAL_TTL_MS: i64 = 10 * 60_000;
 const MAX_PROMPT_CHARS: usize = 8_000;
-/// Generations one lane runs at once; a start beyond it waits in line for a slot of that lane.
+/// Generations one lane runs at once by default when no provider-specific limit applies.
 const DEFAULT_MAX_ACTIVE_JOBS: usize = 4;
+// WHY: Dreamina supports higher parallel generation throughput than standard API lanes.
+const DREAMINA_MAX_ACTIVE_JOBS: usize = 10;
+// WHY: Tier-1 multimodal providers (OpenAI, Gemini, xAI, NanoGPT) support 8 concurrent jobs per lane.
+const TIER1_PROVIDER_MAX_ACTIVE_JOBS: usize = 8;
+
+/// Per-provider job concurrency limit: Dreamina 10, OpenAI/Gemini/xAI/NanoGPT 8, others 4.
+pub fn lane_concurrency_limit(lane: &str) -> usize {
+    match lane.trim().to_ascii_lowercase().as_str() {
+        "dreamina" => DREAMINA_MAX_ACTIVE_JOBS,
+        "openai" | "openai-oauth" | "gemini" | "xai" | "grok-oauth" | "nanogpt" => TIER1_PROVIDER_MAX_ACTIVE_JOBS,
+        _ => DEFAULT_MAX_ACTIVE_JOBS,
+    }
+}
 const JOBS_FILE: &str = "jobs.json";
 const PENDING_DIR: &str = "pending";
 pub(super) const MAX_REFERENCE_BYTES: usize = 12 * 1024 * 1024;
@@ -531,6 +544,17 @@ struct Job {
     launch: Option<Launch>,
 }
 
+/// Asynchronous completion notice emitted when a background media job settles.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackgroundJobCompletion {
+    pub id: String,
+    pub kind: String,
+    pub lane: String,
+    pub status: String,
+    pub asset_id: Option<String>,
+    pub error: Option<String>,
+}
+
 /// What the `mediaJobs` section follows: a job's snapshot changed, or the job left the table (its
 /// terminal TTL passed and a start or a list swept it, as in Node), after which `getMediaJob`
 /// answers null for it.
@@ -546,8 +570,12 @@ pub struct MediaJobs {
     /// In the order the jobs were started, which is the order a lane's queue is served in.
     jobs: Mutex<IndexMap<String, Job>>,
     updates: broadcast::Sender<JobEvent>,
-    /// Per lane: each provider limits its own requests, so one lane's line never holds up another.
-    max_active: usize,
+    /// Asynchronous completion feed for detached/background media jobs that outlive a chat turn.
+    completions: broadcast::Sender<BackgroundJobCompletion>,
+    /// Optional uniform override (primarily for tests); when `None`, enforces [`lane_concurrency_limit`].
+    max_active_override: Option<usize>,
+    /// Optional disk-space guard that pauses new generations when free space drops below threshold.
+    disk_guard: Option<Arc<crate::storage::DiskGuard>>,
     /// When set, each saved asset's tile rendition is built in the background.
     renditions: Option<StillRenditions>,
     /// One ledger row per generation; none: nothing is recorded.
@@ -555,13 +583,22 @@ pub struct MediaJobs {
 }
 
 impl MediaJobs {
+    pub fn with_disk_guard(
+        store: Arc<MediaStore>,
+        generator: Arc<dyn MediaGenerator>,
+        max_active: Option<usize>,
+        disk_guard: Arc<crate::storage::DiskGuard>,
+    ) -> Arc<Self> {
+        Self::build(store, generator, max_active, Some(disk_guard), None, None)
+    }
+
     pub fn new(store: Arc<MediaStore>, generator: Arc<dyn MediaGenerator>, max_active: Option<usize>) -> Arc<Self> {
-        Self::build(store, generator, max_active, None, None)
+        Self::build(store, generator, max_active, None, None, None)
     }
 
     /// [`new`](Self::new) that also warms the tile rendition of every asset it saves.
     pub fn with_renditions(store: Arc<MediaStore>, generator: Arc<dyn MediaGenerator>, max_active: Option<usize>, renditions: StillRenditions) -> Arc<Self> {
-        Self::build(store, generator, max_active, Some(renditions), None)
+        Self::build(store, generator, max_active, None, Some(renditions), None)
     }
 
     /// [with_renditions](Self::with_renditions) that also bills every generation to ledger.
@@ -572,13 +609,14 @@ impl MediaJobs {
         renditions: Option<StillRenditions>,
         ledger: Arc<dyn MediaUsageLedger>,
     ) -> Arc<Self> {
-        Self::build(store, generator, max_active, renditions, Some(ledger))
+        Self::build(store, generator, max_active, None, renditions, Some(ledger))
     }
 
     fn build(
         store: Arc<MediaStore>,
         generator: Arc<dyn MediaGenerator>,
         max_active: Option<usize>,
+        disk_guard: Option<Arc<crate::storage::DiskGuard>>,
         renditions: Option<StillRenditions>,
         ledger: Option<Arc<dyn MediaUsageLedger>>,
     ) -> Arc<Self> {
@@ -599,7 +637,7 @@ impl MediaJobs {
                 saved_submissions.push(record.id);
                 continue;
             }
-            let Some(submission) = submissions.get(&record.id).cloned() else {
+            let Some(submission) = submissions.get(&record.id).filter(|sub| dreamina::should_recover_without_resubmit(sub)).cloned() else {
                 // Crashed before submission reached Dreamina: nothing was charged.
                 stale_jobs.push(record.id);
                 continue;
@@ -622,7 +660,9 @@ impl MediaJobs {
             generator,
             jobs: Mutex::new(initial_jobs),
             updates: broadcast::channel(256).0,
-            max_active: max_active.filter(|n| *n > 0).unwrap_or(DEFAULT_MAX_ACTIVE_JOBS),
+            completions: broadcast::channel(256).0,
+            max_active_override: max_active.filter(|n| *n > 0),
+            disk_guard,
             renditions,
             ledger,
         });
@@ -748,6 +788,11 @@ impl MediaJobs {
         };
         let clips = clips_of(&self.store, input.get("mediaReferences")).await?;
         check_clips(&clips, &resolved, &work.options)?;
+        if let Some(guard) = &self.disk_guard
+            && let crate::storage::DiskSpaceDecision::Pause { reason, .. } = guard.check_space(&easyhub_fsio::Unlaned, 0)
+        {
+            return Err(MediaFailure::new(reason, "MEDIA_DISK_LOW"));
+        }
         let board_id = easyhub_js::slice_utf16(text("boardId"), 64);
         let id = (self.store.marks().id)();
         let cancel = CancellationToken::new();
@@ -783,7 +828,8 @@ impl MediaJobs {
             let mut jobs = self.jobs.lock().unwrap();
             self.sweep(&mut jobs);
             let running = jobs.values().filter(|j| j.snapshot["lane"] == lane && j.snapshot["status"] == "running").count();
-            let queued = running >= self.max_active;
+            let lane_limit = self.limit_for_lane(&lane);
+            let queued = running >= lane_limit;
             if queued {
                 snapshot["status"] = json!("queued");
                 snapshot["startedAt"] = Value::Null;
@@ -801,6 +847,15 @@ impl MediaJobs {
         Ok(snapshot)
     }
 
+    pub fn limit_for_lane(&self, lane: &str) -> usize {
+        self.max_active_override.unwrap_or_else(|| lane_concurrency_limit(lane))
+    }
+
+    /// Subscribes to asynchronous completion notices for background image/video/speech/music jobs.
+    pub fn subscribe_completions(&self) -> broadcast::Receiver<BackgroundJobCompletion> {
+        self.completions.subscribe()
+    }
+
     /// Settles a job and gives its lane's freed slot to the job queued there first.
     fn finish(&self, id: &str, change: impl FnOnce(&mut Map<String, Value>)) {
         let next = {
@@ -809,6 +864,14 @@ impl MediaJobs {
             change(job.snapshot.as_object_mut().expect("snapshot is an object"));
             let settled = job.snapshot.clone();
             let _ = self.updates.send(JobEvent::Changed(settled.clone()));
+            let _ = self.completions.send(BackgroundJobCompletion {
+                id: settled["id"].as_str().unwrap_or(id).to_owned(),
+                kind: settled["kind"].as_str().unwrap_or_default().to_owned(),
+                lane: settled["lane"].as_str().unwrap_or_default().to_owned(),
+                status: settled["status"].as_str().unwrap_or_default().to_owned(),
+                asset_id: settled["assetId"].as_str().map(str::to_owned),
+                error: settled["error"].as_str().map(str::to_owned),
+            });
             jobs.values_mut().filter(|j| j.snapshot["lane"] == settled["lane"]).find_map(|j| {
                 let launch = j.launch.take()?;
                 j.snapshot["status"] = json!("running");
@@ -2426,5 +2489,52 @@ mod tests {
         fake.gate.add_permits(1);
         assert_eq!(settled(&jobs, with_session["id"].as_str().unwrap()).await["status"], "done");
         assert!(store_io.get_default(Some(&json!("video"))).is_null(), "an agent session run must not seed defaults.json");
+    }
+
+    #[tokio::test]
+    async fn enforces_per_provider_concurrency_disk_pause_auto_selection_and_dreamina_helpers() {
+        assert_eq!(lane_concurrency_limit("dreamina"), 10);
+        assert_eq!(lane_concurrency_limit("openai"), 8);
+        assert_eq!(lane_concurrency_limit("gemini"), 8);
+        assert_eq!(lane_concurrency_limit("xai"), 8);
+        assert_eq!(lane_concurrency_limit("nanogpt"), 8);
+        assert_eq!(lane_concurrency_limit("custom-lane"), 4);
+
+        // Low disk pauses new Studio media generation with MEDIA_DISK_LOW.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(MediaStore::new(dir.path(), easyhub_rt::testing::tokens().durability_io));
+        let guard = Arc::new(crate::storage::DiskGuard::with_simulated_free_bytes(dir.path().to_path_buf(), 1_000_000, 1024, 512));
+        let jobs = MediaJobs::with_disk_guard(store.clone(), Arc::new(Fake { gate: tokio::sync::Semaphore::new(0), fail: false }), None, guard);
+        let err = jobs.start(&json!({ "lane": "gemini", "kind": "image", "model": "m", "prompt": "draw" })).await.unwrap_err();
+        assert_eq!(err.code.as_deref(), Some("MEDIA_DISK_LOW"));
+
+        // Auto media selection remembers last-used per media type unless pinned in Settings.
+        let store_io = store.with_proof(&easyhub_fsio::Unlaned);
+        store_io.set_default(&json!({ "kind": "image", "lane": "gemini", "model": "imagen-4" })).unwrap();
+        assert_eq!(store_io.resolve_auto_selection("image")["source"], "lastUsed");
+        assert_eq!(store_io.resolve_auto_selection("image")["lane"], "gemini");
+        store_io.set_pin(&json!({ "kind": "image", "lane": "openai", "model": "gpt-image-2" })).unwrap();
+        assert_eq!(store_io.resolve_auto_selection("image")["source"], "pinned");
+        assert_eq!(store_io.resolve_auto_selection("image")["lane"], "openai");
+
+        // Dreamina bounded credit-price check & recovery-without-resubmit.
+        assert!(dreamina::check_bounded_credit_price(50, 100).is_ok());
+        assert_eq!(dreamina::check_bounded_credit_price(150, 100).unwrap_err().code.as_deref(), Some("MEDIA_CREDIT_LIMIT_EXCEEDED"));
+        assert_eq!(
+            dreamina::check_bounded_credit_price(dreamina::MAX_BOUNDED_CREDIT_QUOTE + 1, 100).unwrap_err().code.as_deref(),
+            Some("MEDIA_PRICE_OUT_OF_BOUNDS")
+        );
+        let sub = dreamina::DreaminaSubmission {
+            kind: "generate".into(),
+            submit_id: "sub-1".into(),
+            project_id: "proj-1".into(),
+            node_id: "node-1".into(),
+            output_node_id: None,
+            credits: Some(25),
+            duration_seconds: None,
+            canvas_url: String::new(),
+            cutouts: Vec::new(),
+        };
+        assert!(dreamina::should_recover_without_resubmit(&sub));
     }
 }

@@ -785,8 +785,10 @@ const LINE_SERIES_ORDER: &[&str] = &["idx", "order", "tx", "spPr", "marker", "dP
 const AREA_SERIES_ORDER: &[&str] = &["idx", "order", "tx", "spPr", "pictureOptions", "dPt", "dLbls", "trendline", "errBars", "cat", "val", "extLst"];
 const PIE_SERIES_ORDER: &[&str] = &["idx", "order", "tx", "spPr", "explosion", "dPt", "dLbls", "cat", "val", "extLst"];
 
+type ChartOrderEntry = (&'static str, &'static [&'static str], Option<&'static [&'static str]>);
+
 /// The elements `orderChartChildren` puts in order: the element, its children's order and its series' children's order.
-const CHART_ORDERS: [(&str, &[&str], Option<&[&str]>); 8] = [
+const CHART_ORDERS: [ChartOrderEntry; 8] = [
     ("c:catAx", CAT_AX_ORDER, None),
     ("c:dateAx", DATE_AX_ORDER, None),
     ("c:valAx", VAL_AX_ORDER, None),
@@ -820,10 +822,10 @@ fn direct_children(inner: &str) -> Vec<(String, String)> {
         } else if !self_closing {
             depth += 1;
         }
-        if depth == 0 {
-            if let Some(from) = start.take() {
-                out.push((replace_first(&PREFIX, &name, |_| String::new()), inner[from..range.end].to_owned()));
-            }
+        if depth == 0
+            && let Some(from) = start.take()
+        {
+            out.push((replace_first(&PREFIX, &name, |_| String::new()), inner[from..range.end].to_owned()));
         }
     }
     out

@@ -55,10 +55,46 @@ pub(crate) fn stem(path: &str) -> String {
 }
 
 /// `defaultOutput(source)`: `<name>.easyhub-edit.<ext>` beside the source.
+/// Strips an existing `.easyhub-edit` / `.easyhub-edit-<n>` suffix so repeated edits never
+/// produce chained `report.easyhub-edit.easyhub-edit.docx` names.
 pub fn default_output(source: &str) -> String {
     let (folder, name) = split(source);
     let extension = extension_of(&name);
-    join(&folder, &format!("{}.easyhub-edit{extension}", &name[..name.len() - extension.len()]))
+    let raw_stem = &name[..name.len() - extension.len()];
+    let base_stem = strip_edit_suffix(raw_stem);
+    join(&folder, &format!("{base_stem}.easyhub-edit{extension}"))
+}
+
+fn strip_edit_suffix(stem: &str) -> &str {
+    if let Some(base) = stem.strip_suffix(".easyhub-edit") {
+        return base;
+    }
+    if let Some((base, num)) = stem.rsplit_once(".easyhub-edit-")
+        && !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit())
+    {
+        return base;
+    }
+    stem
+}
+
+/// Picks a non-colliding working copy path beside `source` (`<name>.easyhub-edit.<ext>`, then
+/// `<name>.easyhub-edit-2.<ext>`, ...) so repeated edits never overwrite existing user copies.
+pub fn next_available_working_copy<P: ReadProof>(proof: &P, source: &str) -> String {
+    let first = default_output(source);
+    if !exists(proof, &first) && js_to_lowercase(&first) != js_to_lowercase(source) {
+        return first;
+    }
+    let (folder, name) = split(source);
+    let extension = extension_of(&name);
+    let base_stem = strip_edit_suffix(&name[..name.len() - extension.len()]);
+    for index in 2..=1_000usize {
+        let candidate = join(&folder, &format!("{base_stem}.easyhub-edit-{index}{extension}"));
+        if !exists(proof, &candidate) && js_to_lowercase(&candidate) != js_to_lowercase(source) {
+            return candidate;
+        }
+    }
+    first
 }
 
 /// `defaultRenderOutput(source)`: the preview keeps the source's extension (`stores.docx`, `stores.pdf` and `stores.xlsx` side by
@@ -105,7 +141,7 @@ pub fn materialize_working_copy<P: WriteProof>(
     if !reads_source {
         return Ok(current);
     }
-    let target = default_output(&source);
+    let target = next_available_working_copy(proof, &source);
     if js_to_lowercase(&target) == js_to_lowercase(&source) {
         return Err("portable editing requires an output path different from the source".to_owned());
     }
@@ -137,6 +173,22 @@ mod tests {
         assert_eq!(full_path("", "x"), Err("path is required".to_owned()));
         let base = std::env::temp_dir().to_string_lossy().into_owned();
         assert_eq!(full_path("a/b.docx", &base).expect("path"), nodepath::resolve_host(&[&base, "a/b.docx"]));
+    }
+
+    #[test]
+    fn repeated_edits_allocate_distinct_copies_without_overwriting_user_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let proof = &easyhub_fsio::Unlaned;
+        let src = dir.path().join("report.docx");
+        let existing_copy = dir.path().join("report.easyhub-edit.docx");
+        easyhub_fsio::write(proof, &src, b"orig").unwrap();
+        easyhub_fsio::write(proof, &existing_copy, b"user-edited").unwrap();
+
+        let next = next_available_working_copy(proof, &src.to_string_lossy());
+        assert_eq!(next, dir.path().join("report.easyhub-edit-2.docx").to_string_lossy());
+        // Repeated edit starting from report.easyhub-edit.docx does not chain .easyhub-edit.easyhub-edit.
+        let chained = next_available_working_copy(proof, &existing_copy.to_string_lossy());
+        assert_eq!(chained, dir.path().join("report.easyhub-edit-2.docx").to_string_lossy());
     }
 }
 

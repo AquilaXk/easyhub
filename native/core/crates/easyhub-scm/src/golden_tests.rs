@@ -1942,6 +1942,7 @@ fn a_final_check_whose_post_status_checks_run_out_of_time_is_kept_busy() {
         branch: None,
         base_commit: None,
         created_at: 0,
+        last_used_at: None,
         owner_session_id: None,
         state: "ready".into(),
         merge_target: None,

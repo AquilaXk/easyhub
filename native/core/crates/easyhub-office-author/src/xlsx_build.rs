@@ -430,7 +430,7 @@ fn write_item(out: &mut Operations, name: &str, grid: &Grid, item: &Value, figur
     if let Some(indent) = item.get("indent").filter(|indent| truthy(indent)) {
         properties.insert("indent".into(), indent.clone());
     }
-    if let Some(format) = content.format.filter(|format| truthy(format)) {
+    if let Some(format) = content.format.filter(truthy) {
         properties.insert("numberFormat".into(), format);
     }
     let range = if merge { span.range.clone() } else { span.cell.clone() };

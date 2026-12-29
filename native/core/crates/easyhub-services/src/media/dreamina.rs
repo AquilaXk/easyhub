@@ -71,6 +71,46 @@ fn update_command(version: &CliReply) -> Option<(&'static str, &'static str)> {
 /// The CLI's exits for a missing sign-in, for an operation whose outcome is not known yet, and for
 /// the refusals that ran nothing (an invalid request, a missing approval, a policy block).
 const EXIT_LOGIN_REQUIRED: i32 = 11;
+// WHY: bounds Dreamina credit-price quote queries against runaway or malformed CLI credit responses.
+pub const MAX_BOUNDED_CREDIT_QUOTE: i64 = 100_000;
+// WHY: caps retry attempts when recovering downloads for an already-paid Dreamina submission.
+pub const MAX_RECOVERY_DOWNLOAD_ATTEMPTS: usize = 3;
+
+/// Detects whether a Dreamina CLI reply indicates an expired auth session that requires reconnect re-auth.
+pub fn is_expired_session_reply(reply: &CliReply) -> bool {
+    if reply.exit == EXIT_LOGIN_REQUIRED {
+        return true;
+    }
+    let text = reply.error_text().to_ascii_lowercase();
+    text.contains("expired")
+        || text.contains("session invalid")
+        || text.contains("sign in again")
+        || text.contains("not logged in")
+        || text.contains("unauthorized")
+}
+
+/// Validates a credit-price check against configured ceiling and upper safety bound before spending.
+pub fn check_bounded_credit_price(quoted: i64, credit_limit: i64) -> Result<(), MediaFailure> {
+    if !(0..=MAX_BOUNDED_CREDIT_QUOTE).contains(&quoted) {
+        return Err(MediaFailure::new(
+            format!("Dreamina returned an out-of-bounds credit price ({quoted}); aborting before charge."),
+            "MEDIA_PRICE_OUT_OF_BOUNDS",
+        ));
+    }
+    if quoted > credit_limit {
+        return Err(MediaFailure::new(
+            format!("Dreamina quoted {quoted} credits, exceeding your configured limit of {credit_limit} credits."),
+            "MEDIA_CREDIT_LIMIT_EXCEEDED",
+        ));
+    }
+    Ok(())
+}
+
+/// Returns whether a persisted submission already paid upstream and must only recover/retry download
+/// (never re-submit a new billable job).
+pub(super) fn should_recover_without_resubmit(submission: &DreaminaSubmission) -> bool {
+    !submission.submit_id.trim().is_empty() && !submission.project_id.trim().is_empty() && !submission.node_id.trim().is_empty()
+}
 const EXIT_INCOMPLETE: i32 = 20;
 const EXITS_NOT_RUN: [i32; 3] = [2, 10, 13];
 /// The service's code for a canvas deleted on the Dreamina site.
@@ -1785,12 +1825,14 @@ impl Dreamina {
             return Err(NOT_INSTALLED.to_owned());
         }
         let auth = self.call(&["auth", "status"]).await;
-        if !auth.ok() {
-            return Err(auth.error_text());
-        }
-        if auth.data()["loggedIn"] == true {
+        if auth.ok() && auth.data()["loggedIn"] == true {
             return self.mark_connected().await;
         }
+        if !auth.ok() && auth.exit != EXIT_LOGIN_REQUIRED && !is_expired_session_reply(&auth) {
+            return Err(auth.error_text());
+        }
+        // Expired or missing session: clear stale connected flag and start fresh re-auth login.
+        let _ = self.update(|saved| saved.connected = false).await;
         if held(&self.sign_in).as_ref().is_some_and(|sign_in| sign_in.failure.is_none()) {
             return Ok(());
         }
@@ -2210,9 +2252,19 @@ impl Dreamina {
                 .map(value_text)
                 .filter(|value| values.contains(&value.as_str()))
                 .ok_or_else(|| MediaFailure::new(format!("This rework takes {} {}.", option, values.join(", ")), "MEDIA_OPTION_UNSUPPORTED"))?;
-            // The image upscale of a chosen size is the service's pro upscale.
+            // CLI 1.5.2 upscaling controls: honor explicit upscale mode/scale if given, defaulting image upscale to pro mode.
             if edit.kind == "image" && edit.step == "upscale" {
-                flags.push(arg("--mode=pro"));
+                let mode = options
+                    .get("upscaleMode")
+                    .or_else(|| options.get("mode"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|m| matches!(*m, "pro" | "standard" | "smart"))
+                    .unwrap_or("pro");
+                flags.push(format!("--mode={mode}"));
+                if let Some(factor) = options.get("scale").and_then(Value::as_str).map(str::trim).filter(|s| matches!(*s, "2x" | "4x")) {
+                    flags.push(format!("--scale={factor}"));
+                }
             }
             flags.push(format!("{name}={value}"));
         }

@@ -27,6 +27,8 @@ pub mod inspect;
 pub mod render;
 pub mod session;
 pub mod snapshot;
+/// Clean-room pure-Rust Apache-2.0 Hangul (`.hwpx` / `.hwp`) support.
+pub use easyhub_office_pdf::hangul;
 /// The CSV/TSV backend: parsing, edits, snapshots and validation.
 pub mod tabular;
 pub mod transactions;

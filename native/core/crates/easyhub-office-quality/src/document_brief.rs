@@ -43,7 +43,7 @@ fn shape(text: Option<&Value>) -> Value {
     Value::Object(map)
 }
 
-fn items<'a>(value: Option<&'a Value>) -> &'a [Value] {
+fn items(value: Option<&Value>) -> &[Value] {
     match value {
         Some(Value::Array(list)) => list,
         _ => &[],

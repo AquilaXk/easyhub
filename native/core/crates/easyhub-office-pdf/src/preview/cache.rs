@@ -223,10 +223,12 @@ pub(super) fn reclaim_staging<P: WriteProof>(proof: &P, cache_root: &Path) {
     }
 }
 
+type ConversionCell = Arc<OnceCell<Result<PdfPreview, PreviewError>>>;
+
 /// The conversions running, by the PDF they write: a second open of the same document waits for the first instead of starting a
 /// second LibreOffice run writing the same output file.
 #[derive(Default)]
-pub(super) struct Conversions(Mutex<HashMap<PathBuf, Arc<OnceCell<Result<PdfPreview, PreviewError>>>>>);
+pub(super) struct Conversions(Mutex<HashMap<PathBuf, ConversionCell>>);
 
 impl Conversions {
     /// The cell of the conversion writing `output`: the one running, or a new one.

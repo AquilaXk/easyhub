@@ -16,6 +16,7 @@ pub mod cfb;
 pub mod decrypt;
 pub mod descriptor;
 pub mod hashes;
+pub mod hwpx_xml;
 pub mod keys;
 pub mod protection;
 

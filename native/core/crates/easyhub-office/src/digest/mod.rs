@@ -98,14 +98,14 @@ fn office_design_digest(design: &Value) -> Value {
         }
         // A direction whose tokens were not applied names its style and motif; its own palette and faces contradict the
         // `tokens` in force beside it, and its `deck` block repeats `creativeSystem` field for field.
-        if is_bool(rest.get("applyTokens"), false) {
-            if let Some(Value::Object(selected)) = rest.get("selected") {
-                let mut selected = selected.clone();
-                for key in ["palette", "typography", "deck"] {
-                    remove(&mut selected, key);
-                }
-                rest.insert("selected".to_owned(), Value::Object(selected));
+        if is_bool(rest.get("applyTokens"), false)
+            && let Some(Value::Object(selected)) = rest.get("selected")
+        {
+            let mut selected = selected.clone();
+            for key in ["palette", "typography", "deck"] {
+                remove(&mut selected, key);
             }
+            rest.insert("selected".to_owned(), Value::Object(selected));
         }
         digest.insert("artDirection".to_owned(), Value::Object(rest));
     }
@@ -181,10 +181,10 @@ fn trust_digest(trust: &Value) -> Value {
     if let Some(risk) = map.get("risk") {
         digest.insert("risk".to_owned(), risk.clone());
     }
-    if let Some(policy) = map.get("policy").filter(|policy| truthy(policy)) {
-        if !is_str(map.get("source"), "created-document") {
-            digest.insert("policy".to_owned(), policy.clone());
-        }
+    if let Some(policy) = map.get("policy").filter(|policy| truthy(policy))
+        && !is_str(map.get("source"), "created-document")
+    {
+        digest.insert("policy".to_owned(), policy.clone());
     }
     if is_bool(map.get("complete"), false) {
         digest.insert("complete".to_owned(), Value::Bool(false));
@@ -226,18 +226,18 @@ fn model_facing_qa_result(result: &Value, top_visual_review: Option<&Value>, fin
     // The advisory list is a subset of issuesAfter; naming the codes says which ones do not hold the file back without
     // sending each finding twice.
     let advisory = compact.get("advisoryIssues").cloned();
-    if let Some(Value::Array(issues)) = &advisory {
-        if all_reported(advisory.as_ref()) {
-            let mut codes: Vec<Value> = Vec::new();
-            for code in issues.iter().filter_map(|issue| issue.get("code")).filter(|code| truthy(code)) {
-                if !codes.iter().any(|seen| json_stringify(seen) == json_stringify(code)) {
-                    codes.push(code.clone());
-                }
+    if let Some(Value::Array(issues)) = &advisory
+        && all_reported(advisory.as_ref())
+    {
+        let mut codes: Vec<Value> = Vec::new();
+        for code in issues.iter().filter_map(|issue| issue.get("code")).filter(|code| truthy(code)) {
+            if !codes.iter().any(|seen| json_stringify(seen) == json_stringify(code)) {
+                codes.push(code.clone());
             }
-            remove(&mut compact, "advisoryIssues");
-            if !codes.is_empty() {
-                compact.insert("advisoryCodes".to_owned(), Value::Array(codes));
-            }
+        }
+        remove(&mut compact, "advisoryIssues");
+        if !codes.is_empty() {
+            compact.insert("advisoryCodes".to_owned(), Value::Array(codes));
         }
     }
     let mut review = source_review.clone();
@@ -257,16 +257,15 @@ fn model_facing_qa_result(result: &Value, top_visual_review: Option<&Value>, fin
     }
     // The critique entries are the ones the caller just submitted; once accepted and closed, the verdict stands on its
     // status without echoing them back.
-    if finalized {
-        if let Some(Value::Object(critique)) = compact.get("visualCritique") {
-            if let Some(Value::Array(entries_list)) = critique.get("entries") {
-                let count = entries_list.len();
-                let mut verdict = critique.clone();
-                remove(&mut verdict, "entries");
-                verdict.insert("entryCount".to_owned(), Value::from(count));
-                compact.insert("visualCritique".to_owned(), Value::Object(verdict));
-            }
-        }
+    if finalized
+        && let Some(Value::Object(critique)) = compact.get("visualCritique")
+        && let Some(Value::Array(entries_list)) = critique.get("entries")
+    {
+        let count = entries_list.len();
+        let mut verdict = critique.clone();
+        remove(&mut verdict, "entries");
+        verdict.insert("entryCount".to_owned(), Value::from(count));
+        compact.insert("visualCritique".to_owned(), Value::Object(verdict));
     }
     if let Some(trust) = review.get("trust").filter(|trust| truthy(trust)) {
         let digest = trust_digest(trust);
@@ -298,14 +297,13 @@ fn model_facing_qa_result(result: &Value, top_visual_review: Option<&Value>, fin
         remove(&mut review, "quality");
     }
     compact_checklist(&mut review, measure_only);
-    if measure_only {
-        if let Some(Value::Object(preview)) = compact.get("preview") {
-            if matches!(preview.get("images"), Some(Value::Array(images)) if images.is_empty()) {
-                let mut preview = preview.clone();
-                remove(&mut preview, "images");
-                compact.insert("preview".to_owned(), Value::Object(preview));
-            }
-        }
+    if measure_only
+        && let Some(Value::Object(preview)) = compact.get("preview")
+        && matches!(preview.get("images"), Some(Value::Array(images)) if images.is_empty())
+    {
+        let mut preview = preview.clone();
+        remove(&mut preview, "images");
+        compact.insert("preview".to_owned(), Value::Object(preview));
     }
     let quality_review = review.get("quality").and_then(|quality| quality.get("visualReview"));
     let repeated =
@@ -390,10 +388,10 @@ fn finalize_validation_digest(validation: &Object, result: &Object, session: Opt
             remove(&mut digest, key);
         }
     }
-    if let Some(session) = session.filter(|session| !session.target.is_empty()) {
-        if is_str(digest.get("path"), &session.target) {
-            remove(&mut digest, "path");
-        }
+    if let Some(session) = session.filter(|session| !session.target.is_empty())
+        && is_str(digest.get("path"), &session.target)
+    {
+        remove(&mut digest, "path");
     }
     // The session's mode and backend ride the review beside this check.
     let review = result.get("review");
@@ -727,7 +725,7 @@ fn attach_office_artifacts(value: &mut Object, action: &str, session: Option<&Re
     } else {
         None
     };
-    let Some(path) = path.filter(|path| truthy(path)) else { return };
+    let Some(path) = path.filter(truthy) else { return };
     if operation.is_empty() {
         return;
     }

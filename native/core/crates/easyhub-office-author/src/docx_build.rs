@@ -226,7 +226,7 @@ fn paragraph_properties(block: &Value, style_id: &str, numbering: Option<&Number
     parts.push(format!("<w:spacing w:before=\"{}\" w:after=\"{}\"{line}/>", tw(field(block, "before")), tw(field(block, "after"))));
     let first_line = field(block, "firstLine");
     let first = if numbering.is_some() {
-        let hanging = field(block, "indentLeft").max(0.0).min(18.0);
+        let hanging = field(block, "indentLeft").clamp(0.0, 18.0);
         if hanging != 0.0 { format!(" w:hanging=\"{}\"", tw(hanging)) } else { String::new() }
     } else if first_line > 0.0 {
         format!(" w:firstLine=\"{}\"", tw(first_line))
@@ -341,10 +341,10 @@ pub fn inline_pictures(flow: &Value) -> Vec<InlinePicture> {
             match text(block, "kind") {
                 "image" if !is_true(block, "capture") => {
                     let src = text(block, "src");
-                    if let Some((extension, payload)) = inline_parts(src) {
-                        if !found.iter().any(|known| known.src == src) {
-                            found.push(InlinePicture { src: src.to_owned(), extension, bytes: lenient_base64(&payload) });
-                        }
+                    if let Some((extension, payload)) = inline_parts(src)
+                        && !found.iter().any(|known| known.src == src)
+                    {
+                        found.push(InlinePicture { src: src.to_owned(), extension, bytes: lenient_base64(&payload) });
                     }
                 }
                 "table" => {

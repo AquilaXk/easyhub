@@ -91,7 +91,7 @@ pub(crate) fn set_paragraphs(shape: &Com, paragraphs: &Value) -> Result<usize> {
                 let format2 = shape.member("TextFrame2")?.member("TextRange")?.call_member("Paragraphs", &[i4(index), i4(1)])?.member("ParagraphFormat")?;
                 let steps = f64::from((int(&level)?).clamp(0, 8) + 1);
                 format2.set_member("LeftIndent", Com::R8(f64::from(BULLET_STEP) * steps))?;
-                format2.set_member("FirstLineIndent", Com::R8(-1.0 * f64::from(BULLET_STEP)))
+                format2.set_member("FirstLineIndent", Com::R8(-f64::from(BULLET_STEP)))
             });
         }
         let font_name = prop(spec, "fontName");
@@ -126,7 +126,7 @@ fn utf16_offset(text: &str, byte: usize) -> i32 {
 /// The pattern `replace_text` matches `find` with: a space matches a space or a soft line break (char 11, the authored wrap),
 /// never a paragraph end, so the text matches as the portable writer reads it.
 fn replace_pattern(find: &str) -> Result<String> {
-    let words: Vec<&str> = find.trim().split_whitespace().collect();
+    let words: Vec<&str> = find.split_whitespace().collect();
     if words.is_empty() {
         return Err(Error::host("replace_text requires non-empty find"));
     }
@@ -178,11 +178,11 @@ pub(crate) fn replace_text(presentation: &Com, op: &Value) -> Result<Value> {
                 }
                 Ok(Some(found.len()))
             })();
-            if let Ok(Some(matches)) = outcome {
-                if matches > 0 {
-                    total += matches as i32;
-                    shape_total += 1;
-                }
+            if let Ok(Some(matches)) = outcome
+                && matches > 0
+            {
+                total += matches as i32;
+                shape_total += 1;
             }
         }
     }
@@ -230,7 +230,7 @@ pub(crate) fn fit_text(presentation: &Com, op: &Value) -> Result<Value> {
     let font = walk(&shape, &["TextFrame", "TextRange", "Font"])?;
     let start_size = single_value(&font.member("Size")?)?;
     loop {
-        if !(single_value(&font.member("Size")?)? > minimum) {
+        if single_value(&font.member("Size")?)?.partial_cmp(&minimum) != Some(std::cmp::Ordering::Greater) {
             break;
         }
         let bound_width = single_value(&walk(&shape, &["TextFrame2", "TextRange", "BoundWidth"])?)?;

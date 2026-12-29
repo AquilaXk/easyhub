@@ -79,10 +79,10 @@ pub fn run(handler: &mut dyn SessionHandler, out: &mut Emitter, inbox: &Inbox) -
             Ok(value) => value,
             Err(message) => failure(handler, &message),
         };
-        if !request_id.is_empty() {
-            if let Value::Object(object) = &mut result {
-                object.set("requestId", Value::String(request_id));
-            }
+        if !request_id.is_empty()
+            && let Value::Object(object) = &mut result
+        {
+            object.set("requestId", Value::String(request_id));
         }
         out.line(&result);
         if handled.close_after_response {

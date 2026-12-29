@@ -265,10 +265,10 @@ impl<P: WriteProof> Opening<'_, P> {
         }
         if work.document.is_none() {
             self.start_application_and_document(work)?;
-        } else if mode == Mode::Visible {
-            if let Some(document) = &work.document {
-                set_office_visible(work.app.as_ref(), document, format);
-            }
+        } else if mode == Mode::Visible
+            && let Some(document) = &work.document
+        {
+            set_office_visible(work.app.as_ref(), document, format);
         }
 
         let mut hwnd = application_hwnd(env, work.app.as_ref(), work.document.as_ref(), format);

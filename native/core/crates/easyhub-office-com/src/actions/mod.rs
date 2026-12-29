@@ -4,13 +4,13 @@
 //! `post_save_validate`), and the pieces they are built from.
 //!
 //! * [`oneshot_entry`]: the one-shot host's body (`office-com-host.ps1`'s `try` and `finally`).
-//! * [`session_actions`]: `Invoke-SessionAction`.
+//! * [`session_actions`][]: `Invoke-SessionAction`.
 //! * [`apply`]: `Apply-Operations`, the transaction around a batch.
 //! * [`document`]: `Save-DocumentCopy`, `Restore-ExcelCheckpoint`, `Rollback-LiveDocument`, `Render-Document`.
 //! * [`preview`]: the read-only open of the file preview and `Validate-NativeDocument`.
 //! * [`reopen`]: closing and reopening a background session's document, and `Reload-SessionDocument`.
-//! * [`import`]: `replace_presentation_from_source`.
-//! * [`dpi`]: `Repair-ExcelPageSetupDpi`.
+//! * [`import`][]: `replace_presentation_from_source`.
+//! * [`dpi`][]: `Repair-ExcelPageSetupDpi`.
 //!
 //! [`one_shot_handler`] and [`session_handler`] are the two handlers `host::handlers::registered` hands the host.
 

@@ -92,7 +92,25 @@ impl Reader<'_> {
             if let Some(w) = width(element) {
                 let bytes = count * w;
                 self.need(bytes)?;
+                let mut max_val: Option<f64> = None;
+                if retain {
+                    for idx in 0..count {
+                        let start = self.at + idx * w;
+                        let slice = &self.buf[start..start + w];
+                        let val = match element {
+                            4 => Some(u32::from_le_bytes(slice.try_into().unwrap()) as f64),
+                            5 => Some(i32::from_le_bytes(slice.try_into().unwrap()) as f64),
+                            10 => Some(u64::from_le_bytes(slice.try_into().unwrap()) as f64),
+                            6 => Some(f64::from(f32::from_le_bytes(slice.try_into().unwrap()))),
+                            _ => None,
+                        };
+                        if let Some(v) = val.filter(|v| v.is_finite() && *v > 0.0) {
+                            max_val = Some(max_val.map_or(v, |prev| prev.max(v)));
+                        }
+                    }
+                }
                 self.at += bytes;
+                return Ok(max_val.map_or(Item::None, Item::Number));
             } else {
                 for _ in 0..count {
                     self.value(element, false, depth + 1)?;
@@ -127,9 +145,37 @@ enum Item {
 
 fn retained(key: &str) -> bool {
     key == "general.architecture"
-        || ["context_length", "block_count", "embedding_length", "head_count", "head_count_kv", "key_length", "value_length"]
-            .iter()
-            .any(|s| key.strip_suffix(s).is_some_and(|rest| rest.ends_with('.')))
+        || [
+            "context_length",
+            "block_count",
+            "embedding_length",
+            "head_count",
+            "head_count_kv",
+            "key_length",
+            "value_length",
+            "expert_count",
+            "expert_used_count",
+        ]
+        .iter()
+        .any(|s| key.strip_suffix(s).is_some_and(|rest| rest.ends_with('.')))
+}
+
+// WHY: minimum llama.cpp build revision known to support Qwen4-35B-A3B MoE/hybrid attention tensors.
+pub const MIN_QWEN4_35B_A3B_RUNTIME_BUILD: u32 = 10621;
+
+/// Parses a llama.cpp release tag (e.g. `"b10621"`) into its numeric build revision.
+pub fn parse_llama_runtime_build(version: &str) -> Option<u32> {
+    version.trim().strip_prefix('b').and_then(|digits| digits.parse::<u32>().ok())
+}
+
+/// Returns whether a llama.cpp runtime version supports Qwen4-35B-A3B / Qwen4 MoE models.
+pub fn llama_runtime_supports_qwen4_35b_a3b(runtime_version: &str, model_id_or_arch: &str) -> bool {
+    let lower = model_id_or_arch.to_ascii_lowercase();
+    let is_qwen4_moe = lower.contains("qwen4") || lower.contains("qwen35moe") || lower.contains("35b-a3b") || lower.contains("35b_a3b");
+    if !is_qwen4_moe {
+        return true;
+    }
+    parse_llama_runtime_build(runtime_version).is_some_and(|build| build >= MIN_QWEN4_35B_A3B_RUNTIME_BUILD)
 }
 
 pub fn parse_gguf_header(buffer: &[u8]) -> Result<GgufHeader, GgufError> {
@@ -290,6 +336,37 @@ pub(crate) mod tests {
         assert_eq!(header.metadata["llama.attention.head_count_kv"], 8.0);
         assert_eq!(parse_gguf_header(&bytes[..bytes.len() - 5]), Err(GgufError::NeedMore));
         assert!(matches!(parse_gguf_header(b"NOPE...."), Err(GgufError::Invalid(_))));
+    }
+
+    #[test]
+    fn qwen4_35b_a3b_runtime_compatibility_and_per_layer_kv_array() {
+        assert!(llama_runtime_supports_qwen4_35b_a3b("b10621", "qwen4-35b-a3b-q4-k-m"));
+        assert!(!llama_runtime_supports_qwen4_35b_a3b("b9000", "qwen4-35b-a3b-q4-k-m"));
+        assert!(llama_runtime_supports_qwen4_35b_a3b("b9000", "llama-3.2-8b"));
+
+        // Hybrid attention GGUF where attention.head_count_kv is a per-layer u32 array [0, 4, 0, 4].
+        let mut out = b"GGUF".to_vec();
+        out.extend(3u32.to_le_bytes());
+        out.extend(1u64.to_le_bytes());
+        out.extend(6u64.to_le_bytes());
+        kv_str(&mut out, "general.architecture", "qwen4moe");
+        kv_u32(&mut out, "qwen4moe.context_length", 131_072);
+        kv_u32(&mut out, "qwen4moe.block_count", 40);
+        kv_u32(&mut out, "qwen4moe.embedding_length", 2048);
+        kv_u32(&mut out, "qwen4moe.attention.head_count", 16);
+        // Array of 4 u32s: [0, 4, 0, 4]
+        let key = "qwen4moe.attention.head_count_kv";
+        out.extend((key.len() as u64).to_le_bytes());
+        out.extend(key.as_bytes());
+        out.extend(9u32.to_le_bytes());
+        out.extend(4u32.to_le_bytes());
+        out.extend(4u64.to_le_bytes());
+        for v in [0u32, 4, 0, 4] {
+            out.extend(v.to_le_bytes());
+        }
+        let parsed = parse_gguf_header(&out).unwrap();
+        assert_eq!(parsed.architecture, "qwen4moe");
+        assert_eq!(parsed.metadata["qwen4moe.attention.head_count_kv"], 4.0);
     }
 
     #[test]

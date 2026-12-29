@@ -152,6 +152,7 @@ pub struct CompoundFile<R> {
     fat_sectors: HashMap<u64, Vec<u8>>,
     root: Entry,
     streams: HashMap<String, Entry>,
+    nested_streams: HashMap<String, Entry>,
     mini_stream_chain: Option<Chain>,
     mini_fat_chain: Option<Chain>,
 }
@@ -205,6 +206,7 @@ impl<R: Read + Seek> CompoundFile<R> {
             fat_sectors: HashMap::new(),
             root: placeholder,
             streams: HashMap::new(),
+            nested_streams: HashMap::new(),
             mini_stream_chain: None,
             mini_fat_chain: None,
             header,
@@ -226,11 +228,15 @@ impl<R: Read + Seek> CompoundFile<R> {
         if root.kind != ENTRY_ROOT_STORAGE {
             return refuse("missing root storage");
         }
-        // Only the siblings directly under the root: a storage's own children are never followed.
+        // Root-level streams go into `self.streams`; nested storage streams (up to depth 8, e.g. HWP BodyText/Section0)
+        // are indexed in `self.nested_streams` under `"storage/stream"` keys while keeping `self.streams` root-only.
+        const ENTRY_STORAGE: u8 = 1;
+        const MAX_STORAGE_DEPTH: usize = 8;
         let mut streams = HashMap::new();
+        let mut nested_streams = HashMap::new();
         let mut visited = HashSet::new();
-        let mut pending = vec![root.child];
-        while let Some(id) = pending.pop() {
+        let mut pending: Vec<(u32, String, usize)> = vec![(root.child, String::new(), 0)];
+        while let Some((id, prefix, depth)) = pending.pop() {
             if id == NO_STREAM {
                 continue;
             }
@@ -238,14 +244,21 @@ impl<R: Read + Seek> CompoundFile<R> {
                 return refuse("cyclic directory tree");
             }
             let entry = self.entry_at(&directory, id)?;
-            pending.push(entry.left);
-            pending.push(entry.right);
+            pending.push((entry.left, prefix.clone(), depth));
+            pending.push((entry.right, prefix.clone(), depth));
+            let full_key = if prefix.is_empty() { entry.name.clone() } else { format!("{prefix}/{}", entry.name) };
             if entry.kind == ENTRY_STREAM {
-                streams.insert(entry.name.clone(), entry);
+                if depth == 0 {
+                    streams.insert(entry.name.clone(), entry.clone());
+                }
+                nested_streams.insert(full_key, entry);
+            } else if entry.kind == ENTRY_STORAGE && entry.child != NO_STREAM && depth < MAX_STORAGE_DEPTH {
+                pending.push((entry.child, full_key, depth + 1));
             }
         }
         self.root = root;
         self.streams = streams;
+        self.nested_streams = nested_streams;
         Ok(())
     }
 
@@ -259,7 +272,8 @@ impl<R: Read + Seek> CompoundFile<R> {
         if name_bytes > 64 {
             return refuse("directory entry name too long");
         }
-        let units: Vec<u16> = directory[at..at + name_bytes.saturating_sub(2)].chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+        let units: Vec<u16> =
+            directory[at..at + name_bytes.saturating_sub(2)].as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
         Ok(Entry {
             name: stream_key(&String::from_utf16_lossy(&units)),
             kind: directory[at + 66],
@@ -390,6 +404,26 @@ impl<R: Read + Seek> CompoundFile<R> {
             Some(entry) if entry.size <= max_bytes => entry.clone(),
             _ => return refuse("stream missing or too large"),
         };
+        self.read_entry(&entry)
+    }
+
+    /// Reads a stream at a storage path (e.g. `&["FileHeader"]` or `&["BodyText", "Section0"]`)
+    /// up to `max_bytes`. Returns `Ok(None)` if no stream exists at that path.
+    pub fn read_stream_by_path(&mut self, path: &[&str], max_bytes: u64) -> Result<Option<Vec<u8>>> {
+        if path.is_empty() {
+            return Ok(None);
+        }
+        let key = path.iter().map(|seg| stream_key(seg)).collect::<Vec<_>>().join("/");
+        let Some(entry) = self.nested_streams.get(&key).cloned() else {
+            return Ok(None);
+        };
+        if entry.size > max_bytes {
+            return refuse("stream exceeds maximum byte limit");
+        }
+        self.read_entry(&entry).map(Some)
+    }
+
+    fn read_entry(&mut self, entry: &Entry) -> Result<Vec<u8>> {
         if entry.size >= MINI_STREAM_CUTOFF {
             let sector_count = entry.size.div_ceil(self.sector_size);
             let mut chain = Chain::new(entry.start, sector_count);
