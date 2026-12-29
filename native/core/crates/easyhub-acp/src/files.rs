@@ -46,6 +46,10 @@ pub trait TextFiles: Send + Sync {
     async fn make_folder(&self, _path: AbsPath) -> Result<(), String> {
         Err("no folder is made here".to_owned())
     }
+    /// Makes the folder `path` with owner-only permissions (`0o700` on Unix) for credential/account storage.
+    async fn make_private_folder(&self, path: AbsPath) -> Result<(), String> {
+        self.make_folder(path).await
+    }
     /// Removes the folder `path` with all it holds; one that is not there is removed already.
     async fn remove_folder(&self, _path: AbsPath) -> Result<(), String> {
         Err("no folder is removed here".to_owned())
@@ -58,6 +62,11 @@ pub trait TextFiles: Send + Sync {
     /// whole or the new text whole. What the agents keep of their builds and of what they told.
     async fn replace(&self, _path: AbsPath, _text: String) -> Result<(), String> {
         Err("no file is written here".to_owned())
+    }
+    /// Like [`Self::replace`], enforcing owner-only permissions (`0o700` parent dir and `0o600` file on Unix)
+    /// before renaming into place for credential and per-account state files.
+    async fn replace_private(&self, path: AbsPath, text: String) -> Result<(), String> {
+        self.replace(path, text).await
     }
     /// Moves the file or folder `from` to `to`, the folders of `to` made; a file at `to` is replaced at once.
     async fn rename(&self, _from: AbsPath, _to: AbsPath) -> Result<(), String> {
@@ -153,6 +162,19 @@ impl TextFiles for ServiceFiles {
         }
     }
 
+    async fn make_private_folder(&self, path: AbsPath) -> Result<(), String> {
+        Self::run_on(self.write_lane, "making private folder", move |lane| {
+            easyhub_fsio::create_dir_all(lane, path.as_path())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                easyhub_fsio::set_permissions(lane, path.as_path(), std::fs::Permissions::from_mode(0o700))?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
     async fn remove_folder(&self, path: AbsPath) -> Result<(), String> {
         let job = self.write_lane.submit(&tokio_util::sync::CancellationToken::new(), move |lane| match easyhub_fsio::remove_dir_all(lane, path.as_path()) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -192,6 +214,35 @@ impl TextFiles for ServiceFiles {
             easyhub_fsio::create_dir_all(lane, folder)?;
             let staged = folder.join(format!(".{}.staged", uuid::Uuid::new_v4().simple()));
             easyhub_fsio::write(lane, &staged, text)?;
+            let renamed = easyhub_fsio::rename(lane, &staged, path.as_path());
+            if renamed.is_err() {
+                let _ = easyhub_fsio::remove_file(lane, &staged);
+            }
+            renamed
+        })
+        .await
+    }
+
+    async fn replace_private(&self, path: AbsPath, text: String) -> Result<(), String> {
+        // Written whole to a staged sibling with 0o600 under a 0o700 folder before atomic rename.
+        Self::run_on(self.write_lane, "writing the private file", move |lane| {
+            let folder = path.as_path().parent().ok_or_else(|| std::io::Error::other("the file has no folder"))?;
+            easyhub_fsio::create_dir_all(lane, folder)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                easyhub_fsio::set_permissions(lane, folder, std::fs::Permissions::from_mode(0o700))?;
+            }
+            let staged = folder.join(format!(".{}.staged", uuid::Uuid::new_v4().simple()));
+            easyhub_fsio::write(lane, &staged, text)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Err(err) = easyhub_fsio::set_permissions(lane, &staged, std::fs::Permissions::from_mode(0o600)) {
+                    let _ = easyhub_fsio::remove_file(lane, &staged);
+                    return Err(err);
+                }
+            }
             let renamed = easyhub_fsio::rename(lane, &staged, path.as_path());
             if renamed.is_err() {
                 let _ = easyhub_fsio::remove_file(lane, &staged);

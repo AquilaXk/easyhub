@@ -1329,7 +1329,7 @@ async fn run_image_turn(
             }
             let final_text = state.answer.trim().to_owned();
             let tool_calls = state.order.len() as u64;
-            if tool_calls == 0 && !final_text.is_empty() && crate::fallback::is_quota_exhaustion_text(&final_text) {
+            if tool_calls == 0 && usage.is_none() && !final_text.is_empty() && crate::fallback::is_quota_exhaustion_text(&final_text) {
                 let end = classify_reported_failure(quirks, final_text, None, Some(429));
                 return state.into_outcome(end, usage, cancelled_prompt);
             }

@@ -1606,7 +1606,20 @@ pub async fn drive(agents: &Arc<Agents>, preset: &AgentPreset, now_ms: Arc<dyn F
                 let target_preset = agents.parts.presets.iter().find(|p| p.provider == route.provider).cloned().unwrap_or_else(|| preset.clone());
                 (target_preset, route.model, route.effort.or(requested_effort), true)
             }
-            crate::fallback::RouteDecision::UsePrimary => (preset.clone(), requested_model, requested_effort, false),
+            crate::fallback::RouteDecision::UsePrimary => {
+                // Clear stale `acpFallback` from the session header on return to primary so future
+                // unloads/restarts do not re-hydrate it and snap back to the fallback model.
+                if header.contains_key(crate::fallback::FALLBACK_SESSION_KEY) {
+                    let _ = surface
+                        .save_header(HeaderChange {
+                            set: Default::default(),
+                            unset: vec![crate::fallback::FALLBACK_SESSION_KEY.to_owned()],
+                            patch: Default::default(),
+                        })
+                        .await;
+                }
+                (preset.clone(), requested_model, requested_effort, false)
+            }
         };
     let pictures = Pictures { keep: attachments.clone(), files: agents.parts.files.clone(), homes: agent_homes(agents, &active_preset) };
     let request = TurnRequest {

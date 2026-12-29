@@ -94,6 +94,29 @@ impl AccountStoragePaths {
         Some(Self { home_dir, config_dir, config_file, token_file })
     }
 
+    /// Pre-creates `home_dir` and `config_dir` with owner-only (`0o700` on Unix) permissions so
+    /// per-account token/config files are never stored in world-readable directories.
+    pub async fn ensure_private_dirs(&self, files: &dyn TextFiles) -> Result<(), String> {
+        let Some(home) = AbsPath::new(self.home_dir.clone()) else {
+            return Err("invalid ACP account home path".to_owned());
+        };
+        let Some(config) = AbsPath::new(self.config_dir.clone()) else {
+            return Err("invalid ACP account config path".to_owned());
+        };
+        files.make_private_folder(home).await?;
+        files.make_private_folder(config).await?;
+        Ok(())
+    }
+
+    /// Writes `token_json` to the isolated per-account token file with owner-only (`0o600`) permissions.
+    pub async fn write_token_file(&self, files: &dyn TextFiles, token_json: String) -> Result<(), String> {
+        self.ensure_private_dirs(files).await?;
+        let Some(token) = AbsPath::new(self.token_file.clone()) else {
+            return Err("invalid ACP token file path".to_owned());
+        };
+        files.replace_private(token, token_json).await
+    }
+
     /// Environment overrides forcing isolated file-based token storage (never macOS login Keychain).
     pub fn env_vars(&self) -> Vec<(String, String)> {
         vec![
@@ -646,19 +669,18 @@ impl AccountPool {
         if eligible.len() == 1 {
             return Some(eligible[0]);
         }
-        let measured: Option<Vec<f64>> = eligible.iter().map(|a| a.headroom_pct_for(model, now_ms)).collect();
-        let Some(headrooms) = measured else {
-            return Some(eligible[0]);
-        };
-        let mut best_idx = 0;
-        let mut best_val = headrooms[0];
-        for (idx, &val) in headrooms.iter().enumerate().skip(1) {
-            if val > best_val {
-                best_val = val;
-                best_idx = idx;
+        let mut best_measured: Option<(usize, f64)> = None;
+        for (idx, account) in eligible.iter().enumerate() {
+            if let Some(headroom) = account.headroom_pct_for(model, now_ms)
+                && best_measured.is_none_or(|(_, best)| headroom > best)
+            {
+                best_measured = Some((idx, headroom));
             }
         }
-        Some(eligible[best_idx])
+        match best_measured {
+            Some((idx, _)) => Some(eligible[idx]),
+            None => Some(eligible[0]),
+        }
     }
 
     pub fn to_json(&self) -> Value {
@@ -736,6 +758,9 @@ impl AccountPool {
     }
 
     pub async fn load_from_files(files: &dyn TextFiles, data_dir: &Path, preset_id: &str) -> Result<Self, String> {
+        if !is_valid_account_id(preset_id) {
+            return Err(format!("invalid ACP preset id {preset_id:?}"));
+        }
         let Some(path) = AbsPath::new(data_dir.join("accounts").join(format!("{preset_id}.json"))) else {
             return Err("invalid accounts path".to_owned());
         };
@@ -744,6 +769,9 @@ impl AccountPool {
     }
 
     pub async fn save_to_files(&self, files: &dyn TextFiles, data_dir: &Path, preset_id: &str) -> Result<(), String> {
+        if !is_valid_account_id(preset_id) {
+            return Err(format!("invalid ACP preset id {preset_id:?}"));
+        }
         let Some(path) = AbsPath::new(data_dir.join("accounts").join(format!("{preset_id}.json"))) else {
             return Err("invalid accounts path".to_owned());
         };
@@ -751,7 +779,7 @@ impl AccountPool {
         if encoded.len() > MAX_ACCOUNT_JSON_BYTES {
             return Err(format!("ACP account pool exceeds {MAX_ACCOUNT_JSON_BYTES} byte limit"));
         }
-        files.replace(path, encoded).await
+        files.replace_private(path, encoded).await
     }
 }
 

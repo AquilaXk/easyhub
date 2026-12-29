@@ -380,12 +380,20 @@ pub enum ChunkScan {
     CapturedNotice { emit_before: String, notice: String, is_quota: bool },
 }
 
+#[derive(Clone, Debug)]
+struct CapturedNoticeState {
+    raw: String,
+    is_quota: bool,
+    prefixed_by_mark: bool,
+}
+
 /// Incrementally buffers potential failure/quota notices across split stream chunks BEFORE emitting
 /// broken output to the user surface.
 #[derive(Clone, Debug, Default)]
 pub struct QuotaNoticeBuffer {
     pending: String,
-    captured: Option<(String, bool)>,
+    captured: Option<CapturedNoticeState>,
+    emitted_any_text: bool,
 }
 
 impl QuotaNoticeBuffer {
@@ -395,15 +403,17 @@ impl QuotaNoticeBuffer {
             return ChunkScan::Emit(String::new());
         }
         let mut emit_before = String::new();
-        // If we already captured a notice earlier and new non-empty text arrives after it,
-        // the earlier captured notice was part of normal text unless it is itself a quota notice.
-        if let Some((prev, is_quota)) = self.captured.take() {
-            if is_quota {
-                // Keep quota notice captured and absorb trailing text of the broken notice tail.
-                self.captured = Some((prev, true));
+        // If we already captured a notice earlier and new non-empty text arrives after it:
+        // - A marked quota notice stays captured (absorbing trailing notice tail).
+        // - An unprefixed candidate or non-quota notice followed by further prose is normal reply text
+        //   (e.g., an assistant discussing gRPC `RESOURCE_EXHAUSTED` or HTTP 429) and MUST be flushed!
+        if let Some(prev) = self.captured.take() {
+            if prev.is_quota && prev.prefixed_by_mark {
+                self.captured = Some(prev);
                 return ChunkScan::Emit(String::new());
             }
-            emit_before.push_str(&prev);
+            emit_before.push_str(&prev.raw);
+            self.emitted_any_text = true;
         }
 
         self.pending.push_str(chunk);
@@ -415,12 +425,15 @@ impl QuotaNoticeBuffer {
                 if notice_start > 0 {
                     emit_before.push_str(&self.pending[..notice_start]);
                     self.pending.drain(..notice_start);
+                    if !emit_before.trim().is_empty() {
+                        self.emitted_any_text = true;
+                    }
                 }
                 // Check if `self.pending` now holds a complete `\n<mark> <msg>\n`.
                 if let Some(said) = quirks.failure_notice(&self.pending) {
                     let is_quota = is_quota_exhaustion_text(&said);
                     let raw = std::mem::take(&mut self.pending);
-                    self.captured = Some((raw, is_quota));
+                    self.captured = Some(CapturedNoticeState { raw, is_quota, prefixed_by_mark: true });
                     return ChunkScan::CapturedNotice { emit_before, notice: said, is_quota };
                 }
                 // Check if a complete line ended with `\n` and is a notice (even if followed by nothing or trailing bytes).
@@ -433,7 +446,7 @@ impl QuotaNoticeBuffer {
                         let is_quota = is_quota_exhaustion_text(&said);
                         let raw = self.pending[..line_end].to_owned();
                         self.pending.drain(..line_end);
-                        self.captured = Some((raw, is_quota));
+                        self.captured = Some(CapturedNoticeState { raw, is_quota, prefixed_by_mark: true });
                         return ChunkScan::CapturedNotice { emit_before, notice: said, is_quota };
                     }
                 }
@@ -444,16 +457,14 @@ impl QuotaNoticeBuffer {
             }
         }
 
-        // Also catch raw unprefixed quota notices emitted across chunks when the entire buffered line is a quota error.
-        if let Some(line_start) = find_quota_line_prefix(&self.pending) {
-            if line_start > 0 {
-                emit_before.push_str(&self.pending[..line_start]);
-                self.pending.drain(..line_start);
-            }
+        // Only catch raw unprefixed quota notices when NO normal reply text has been emitted yet
+        // (anchored at the very start of the reply) so normal prose mentioning `RESOURCE_EXHAUSTED`
+        // or `quota exceeded` is never swallowed or misclassified.
+        if !self.emitted_any_text && emit_before.trim().is_empty() && is_anchored_raw_quota_prefix(&self.pending) {
             if is_quota_exhaustion_text(&self.pending) && self.pending.ends_with('\n') {
                 let notice = self.pending.trim().to_owned();
                 let raw = std::mem::take(&mut self.pending);
-                self.captured = Some((raw, true));
+                self.captured = Some(CapturedNoticeState { raw, is_quota: true, prefixed_by_mark: false });
                 return ChunkScan::CapturedNotice { emit_before, notice, is_quota: true };
             }
             if self.pending.len() <= MAX_QUOTA_NOTICE_BUFFER_BYTES && !self.pending.contains('\n') {
@@ -462,43 +473,53 @@ impl QuotaNoticeBuffer {
         }
 
         emit_before.push_str(&std::mem::take(&mut self.pending));
+        if !emit_before.trim().is_empty() {
+            self.emitted_any_text = true;
+        }
         ChunkScan::Emit(emit_before)
     }
 
     /// Flushes any buffered non-quota text when non-text events (tool calls, reasoning, plan) arrive.
     pub fn flush_non_quota(&mut self) -> String {
         let mut out = String::new();
-        if let Some((raw, is_quota)) = self.captured.take() {
-            if is_quota {
-                self.captured = Some((raw, true));
+        if let Some(prev) = self.captured.take() {
+            if prev.is_quota && prev.prefixed_by_mark {
+                self.captured = Some(prev);
             } else {
-                out.push_str(&raw);
+                out.push_str(&prev.raw);
             }
         }
         if !self.pending.is_empty() {
             out.push_str(&std::mem::take(&mut self.pending));
         }
+        if !out.trim().is_empty() {
+            self.emitted_any_text = true;
+        }
         out
     }
 
     /// Finishes the turn: returns `(captured_notice, is_quota, trailing_text_to_emit)`.
-    /// A failure notice without quota wording is only treated as a failure when `has_usage` is false;
-    /// an explicit quota-exhaustion notice is ALWAYS treated as a quota failure even when trailing chunks lacked `\n`.
+    /// Marked failure notices (`quirks.failure_mark`) with explicit quota wording are reported as quota
+    /// failures; unprefixed raw quota notices and non-quota failure notices are only treated as failures
+    /// when `has_usage` is false (unbilled error) so normal billed prose is never misclassified.
     pub fn finish(&mut self, quirks: &Quirks, has_usage: bool) -> (Option<String>, bool, String) {
-        if let Some((raw, is_quota)) = self.captured.take() {
+        if let Some(prev) = self.captured.take() {
             let mut trailing = std::mem::take(&mut self.pending);
-            if is_quota {
-                let msg = quirks.failure_notice(&raw).unwrap_or_else(|| raw.trim().to_owned());
+            if prev.is_quota && prev.prefixed_by_mark {
+                let msg = quirks.failure_notice(&prev.raw).unwrap_or_else(|| prev.raw.trim().to_owned());
                 return (Some(msg), true, String::new());
+            }
+            if prev.is_quota && !prev.prefixed_by_mark && !has_usage && !self.emitted_any_text && trailing.trim().is_empty() {
+                return (Some(prev.raw.trim().to_owned()), true, String::new());
             }
             if !has_usage
                 && trailing.is_empty()
-                && let Some(msg) = quirks.failure_notice(&raw)
+                && let Some(msg) = quirks.failure_notice(&prev.raw)
             {
                 let is_quota = is_quota_exhaustion_text(&msg);
                 return (Some(msg), is_quota, String::new());
             }
-            let mut combined = raw;
+            let mut combined = prev.raw;
             combined.push_str(&trailing);
             trailing.clear();
             return (None, false, combined);
@@ -514,16 +535,16 @@ impl QuotaNoticeBuffer {
             {
                 return (Some(rest.trim().to_owned()), is_quota_exhaustion_text(rest), String::new());
             }
-            if is_quota_exhaustion_text(trimmed) && !has_usage {
+            if !self.emitted_any_text && !has_usage && is_anchored_raw_quota_prefix(trimmed) && is_quota_exhaustion_text(trimmed) {
                 return (Some(trimmed.to_owned()), true, String::new());
             }
         }
         (None, false, pending)
     }
 
-    /// Returns whether a quota-exhaustion notice has already been detected.
+    /// Returns whether a confirmed quota-exhaustion notice has been detected.
     pub fn detected_quota_notice(&self) -> Option<&str> {
-        self.captured.as_ref().filter(|(_, is_quota)| *is_quota).map(|(raw, _)| raw.as_str())
+        self.captured.as_ref().filter(|c| c.is_quota && (c.prefixed_by_mark || !self.emitted_any_text)).map(|c| c.raw.as_str())
     }
 }
 
@@ -554,19 +575,16 @@ fn could_become_failure_notice(buf: &str, mark: &str) -> bool {
     false
 }
 
-fn find_quota_line_prefix(buf: &str) -> Option<usize> {
-    let lower = buf.to_ascii_lowercase();
-    const PREFIXES: [&str; 4] = ["error: resource_exhausted", "resource_exhausted", "quota exceeded", "quota exhausted"];
-    for prefix in PREFIXES {
-        if let Some(pos) = lower.find(prefix) {
-            return Some(pos);
-        }
-        // Hold only when the entire tail is a strict prefix of an explicit quota error header.
-        if prefix.starts_with(lower.trim_start()) && lower.trim_start().len() >= 6 {
-            return Some(0);
-        }
+/// Anchored check: true only when the start of the unbilled reply begins with (or is a strict
+/// partial prefix of) a raw standalone quota error line.
+fn is_anchored_raw_quota_prefix(buf: &str) -> bool {
+    let trimmed = buf.trim_start();
+    if trimmed.is_empty() {
+        return false;
     }
-    None
+    let lower = trimmed.to_ascii_lowercase();
+    const PREFIXES: [&str; 4] = ["error: resource_exhausted", "resource_exhausted", "quota exceeded", "quota exhausted"];
+    PREFIXES.iter().any(|prefix| lower.starts_with(prefix) || (prefix.starts_with(&lower) && lower.len() >= 6))
 }
 
 #[cfg(test)]

@@ -512,6 +512,15 @@ impl Agents {
         crate::accounts::AccountStoragePaths::for_account(&self.parts.data_dir, preset_id, account_id).map(|paths| paths.env_vars())
     }
 
+    /// Pre-creates owner-only (`0o700` on Unix) isolated directories for `(preset_id, account_id)`
+    /// and returns its file-backed token storage environment variables.
+    pub async fn prepare_account_env(&self, preset_id: &str, account_id: &str) -> Result<Vec<(String, String)>, String> {
+        let paths = crate::accounts::AccountStoragePaths::for_account(&self.parts.data_dir, preset_id, account_id)
+            .ok_or_else(|| format!("invalid ACP preset/account identifier ({preset_id:?}, {account_id:?})"))?;
+        paths.ensure_private_dirs(self.parts.files.as_ref()).await?;
+        Ok(paths.env_vars())
+    }
+
     /// Records a refusal/quota block on `account_id` in `preset_id`'s pool.
     pub fn record_account_block(&self, preset_id: &str, account_id: &str, block: crate::accounts::ModelBlock) -> bool {
         lock(&self.account_pools).get_mut(preset_id).is_some_and(|pool| pool.record_block(account_id, block))

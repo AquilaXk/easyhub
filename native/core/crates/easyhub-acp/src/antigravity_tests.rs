@@ -1361,3 +1361,294 @@ async fn leaked_probe_session_file_sweep_cleans_probes_and_protects_signin_files
     assert!(files.has_file(&settings), "settings.json must be protected");
     assert!(files.has_file(&token), "acp_token.json must be protected");
 }
+
+#[tokio::test]
+async fn prose_discussing_quota_or_429_is_never_truncated_or_misclassified_as_fallback() {
+    let _ = easyhub_rt::testing::tokens();
+    let quirks = cli_preset().quirks;
+
+    // 1. Mid-reply prose mentioning RESOURCE_EXHAUSTED / quota exceeded / HTTP 429 must emit in full
+    //    and finish cleanly even when `has_usage` is true or false.
+    for has_usage in [false, true] {
+        let mut buf = QuotaNoticeBuffer::default();
+        let mut emitted = String::new();
+        for chunk in ["When gRPC returns ", "RESOURCE_EXHAUSTED\n", "or a client sees quota exceeded (HTTP 429), ", "retry with exponential backoff."] {
+            match buf.push(&quirks, chunk) {
+                ChunkScan::Emit(text) => emitted.push_str(&text),
+                ChunkScan::CapturedNotice { emit_before, .. } => {
+                    emitted.push_str(&emit_before);
+                    panic!("normal prose mentioning RESOURCE_EXHAUSTED must not capture as quota notice");
+                }
+            }
+        }
+        let (notice, is_quota, trailing) = buf.finish(&quirks, has_usage);
+        emitted.push_str(&trailing);
+        assert!(notice.is_none() && !is_quota, "has_usage={has_usage}: {notice:?}");
+        assert_eq!(emitted, "When gRPC returns RESOURCE_EXHAUSTED\nor a client sees quota exceeded (HTTP 429), retry with exponential backoff.");
+    }
+
+    // 2. An unprefixed line starting with `RESOURCE_EXHAUSTED` that is followed by further explanation
+    //    must flush as normal text instead of swallowing the rest of the reply.
+    let mut buf = QuotaNoticeBuffer::default();
+    let mut emitted = String::new();
+    for chunk in ["RESOURCE_EXHAUSTED: explanation\n", "This status code indicates rate limiting."] {
+        match buf.push(&quirks, chunk) {
+            ChunkScan::Emit(text) => emitted.push_str(&text),
+            ChunkScan::CapturedNotice { emit_before, .. } => emitted.push_str(&emit_before),
+        }
+    }
+    let (notice, is_quota, trailing) = buf.finish(&quirks, false);
+    emitted.push_str(&trailing);
+    assert!(notice.is_none() && !is_quota);
+    assert_eq!(emitted, "RESOURCE_EXHAUSTED: explanation\nThis status code indicates rate limiting.");
+
+    // 3. An unprefixed single-line quota error with `has_usage == true` (billed reply) must NOT fail
+    //    on either marked (`antigravity-cli`) or unmarked (`antigravity`) presets, while an unbilled
+    //    whole-reply raw error (`has_usage == false`, unmarked) IS caught cleanly.
+    let unmarked_quirks = builtin().into_iter().find(|p| p.id == "antigravity").expect("antigravity preset").quirks;
+    for q in [&quirks, &unmarked_quirks] {
+        let mut billed = QuotaNoticeBuffer::default();
+        let mut emitted = String::new();
+        match billed.push(q, "RESOURCE_EXHAUSTED: quota exceeded\n") {
+            ChunkScan::Emit(t) => emitted.push_str(&t),
+            ChunkScan::CapturedNotice { emit_before, .. } => emitted.push_str(&emit_before),
+        }
+        let (notice, is_quota, trailing) = billed.finish(q, true);
+        emitted.push_str(&trailing);
+        assert!(notice.is_none() && !is_quota && emitted.contains("RESOURCE_EXHAUSTED"), "{emitted:?}");
+    }
+    let mut unbilled = QuotaNoticeBuffer::default();
+    let scan = unbilled.push(&unmarked_quirks, "RESOURCE_EXHAUSTED: quota exceeded\n");
+    assert!(matches!(scan, ChunkScan::CapturedNotice { ref emit_before, is_quota: true, .. } if emit_before.is_empty()));
+    let (notice, is_quota, trailing) = unbilled.finish(&unmarked_quirks, false);
+    assert!(is_quota && notice.as_deref().is_some_and(|n| n.contains("RESOURCE_EXHAUSTED")) && trailing.is_empty());
+
+    // 4. End-to-end `drive`: normal answer discussing `RESOURCE_EXHAUSTED` must NOT trigger fallback or block primary.
+    let preset = cli_preset();
+    let data_dir = temp_data_dir("prose-429-safe");
+    let processes = Arc::new(FakeAgyProcesses::default());
+    let agents = make_agents(vec![preset.clone()], processes.clone(), Arc::new(MemFiles::default()), data_dir.clone());
+    let fb = FallbackRoute { provider: preset.provider.clone(), model: "claude-opus-5-5".into(), effort: Some("high".into()) };
+    agents.configure_fallback_route(&preset.provider, "claude-sonnet-5-5", fb);
+    processes.queue_behavior(
+        "claude-sonnet-5-5-high",
+        PromptBehavior::Chunks {
+            chunks: vec!["Here is how fallback.rs handles ".into(), "RESOURCE_EXHAUSTED\n".into(), "and HTTP 429 too many requests safely.".into()],
+            stop_reason: "end_turn".into(),
+        },
+    );
+    let surface = Arc::new(CaptureSurface::default());
+    let mut header = Header::new();
+    header.insert("cwd".into(), json!(data_dir.to_string_lossy()));
+    header.insert("model".into(), json!("claude-sonnet-5-5"));
+    header.insert("effort".into(), json!("high"));
+    let now = 1_700_000_000_000_i64;
+    let outcome = drive(
+        &agents,
+        &preset,
+        Arc::new(move || now),
+        AgentTurn {
+            thread: ThreadId::from("thread-prose-429"),
+            turn: TurnId::from("turn-prose-429"),
+            header,
+            input: json!({ "role": "user", "content": "Explain RESOURCE_EXHAUSTED handling" }),
+            rules: None,
+            surface: surface.clone(),
+            cancel: CancellationToken::new(),
+            progress: None,
+            transcript: None,
+            calls: None,
+            conversation: Arc::new(StubConversation { summary: None }),
+            attachments: Arc::new(NoAttachments),
+            on_tool_result: None,
+            output_produced: None,
+            defer_final: None,
+        },
+    )
+    .await;
+    match outcome {
+        RunOutcome::Completed(result) => {
+            assert!(result.content.contains("RESOURCE_EXHAUSTED") && result.content.contains("safely."), "{result:?}");
+        }
+        other => panic!("normal prose discussing RESOURCE_EXHAUSTED must complete cleanly, got {other:?}"),
+    }
+    assert_eq!(agents.effective_route_for_session(None, &preset.provider, "claude-sonnet-5-5", None, now + 1_000), RouteDecision::UsePrimary);
+}
+
+#[tokio::test]
+async fn synthetic_tool_call_guard_allows_fenced_code_examples_and_inline_code_prose() {
+    let _ = easyhub_rt::testing::tokens();
+    let fenced_xml = "Here is an example:\n```xml\n<tool_call>{\"name\":\"read\"}</tool_call>\n<tool_result>ok</tool_result>\n```\nUse `<tool_call>` with `<tool_result>` in protocol docs.";
+    assert!(crate::guards::detect_synthetic_tool_call(fenced_xml, 0).is_none(), "fenced xml + inline backticks must not false-positive");
+    assert!(
+        crate::guards::detect_synthetic_tool_call("Avoid bare <tool_call> and <tool_result> mentions in docs.", 0).is_none(),
+        "bare unclosed prose tags must not false-positive"
+    );
+    // Synthetic tool_call/tool_output fences MUST still be detected!
+    let fake_fenced = "```tool_call\nread(a.rs)\n```\n```tool_output\nfn main(){}\n```";
+    assert!(crate::guards::detect_synthetic_tool_call(fake_fenced, 0).is_some());
+
+    // End-to-end `serve`: reply containing a Markdown ```xml example with 0 real tool calls completes cleanly.
+    let preset = cli_preset();
+    let data_dir = temp_data_dir("synth-fenced-ok");
+    let processes = Arc::new(FakeAgyProcesses::default());
+    let agents = make_agents(vec![preset.clone()], processes.clone(), Arc::new(MemFiles::default()), data_dir.clone());
+    processes.queue_behavior("claude-sonnet-5-5-high", PromptBehavior::Chunks { chunks: vec![fenced_xml.to_owned()], stop_reason: "end_turn".into() });
+    let end = serve(
+        &agents,
+        &preset,
+        TurnRequest {
+            thread: ThreadId::from("thread-fenced-ok"),
+            cwd: AbsPath::new(data_dir).unwrap(),
+            stored: None,
+            rules: None,
+            input: json!({ "role": "user", "content": "Show XML tool call format" }),
+            conversation: Arc::new(StubConversation { summary: None }),
+            attachments: Arc::new(NoAttachments),
+            last_context_tokens: None,
+            context_window: None,
+        },
+        Arc::new(CaptureSurface::default()),
+        base_turn_context("claude-sonnet-5-5", Some("high"), 1_000),
+    )
+    .await;
+    assert!(matches!(end, TurnEnd::Completed { .. }), "Markdown code example must complete cleanly: {end:?}");
+}
+
+#[tokio::test]
+async fn account_pool_file_io_rejects_preset_traversal_and_most_headroom_handles_unmeasured_accounts() {
+    let _ = easyhub_rt::testing::tokens();
+    let files = MemFiles::default();
+    let data_dir = temp_data_dir("acct-traversal");
+    let pool = AccountPool::default();
+
+    for bad_preset in ["../easyhub-config", "a/b", "UPPER", "", ".."] {
+        assert!(pool.save_to_files(&files, &data_dir, bad_preset).await.is_err(), "save must reject {bad_preset:?}");
+        assert!(AccountPool::load_from_files(&files, &data_dir, bad_preset).await.is_err(), "load must reject {bad_preset:?}");
+    }
+
+    // MostHeadroomFirst must still prefer the highest measured headroom when a sibling account is unmeasured.
+    let now = 1_700_000_000_000_i64;
+    let mut headroom_pool = AccountPool { policy: SwitchingPolicy::MostHeadroomFirst, ..AccountPool::default() };
+    let unmeasured = AccountProfile::new("acct-unmeasured", "Unmeasured");
+    let mut measured = AccountProfile::new("acct-measured", "Measured");
+    measured.usage = Some(AccountUsage {
+        checked_at_ms: now,
+        windows: vec![QuotaBucketWindow {
+            label: "5H".into(),
+            used_pct: 10.0,
+            reset_at_ms: Some(now + 3_600_000),
+            models: Some(vec!["gemini".into()]),
+            except: None,
+            bucket_id: Some("gemini-5h".into()),
+        }],
+    });
+    headroom_pool.upsert_account(unmeasured).unwrap();
+    headroom_pool.upsert_account(measured).unwrap();
+    assert!(matches!(
+        headroom_pool.select("gemini-4-neon", None, now),
+        AccountSelection::Selected { ref account_id, .. } if account_id == "acct-measured"
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn per_account_token_dirs_and_files_enforce_0700_and_0600_permissions_on_unix() {
+    use easyhub_rt::LaneToken;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tokens = easyhub_rt::testing::tokens();
+    let files = crate::files::ServiceFiles {
+        files: Arc::new(easyhub_workspace::localfs::LocalFileService::new()),
+        lane: tokens.interactive_io,
+        write_lane: tokens.durability_io,
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+    let paths = AccountStoragePaths::for_account(&root, "antigravity-cli", "work").expect("valid paths");
+    paths.write_token_file(&files, "{\"token\":\"secret\"}".to_owned()).await.expect("write private token");
+
+    let mut pool = AccountPool::default();
+    pool.upsert_account(AccountProfile::new("work", "Work")).unwrap();
+    pool.save_to_files(&files, &root, "antigravity-cli").await.expect("save private pool");
+
+    let check_paths =
+        (paths.home_dir.clone(), paths.config_dir.clone(), paths.token_file.clone(), root.join("accounts"), root.join("accounts").join("antigravity-cli.json"));
+    let (home_mode, cfg_mode, tok_mode, acct_dir_mode, pool_file_mode) = tokens
+        .interactive_io
+        .submit(&CancellationToken::new(), move |lane| {
+            let mode = |p: &std::path::Path| easyhub_fsio::metadata(lane, p).map(|m| m.permissions().mode() & 0o777);
+            Ok::<_, std::io::Error>((mode(&check_paths.0)?, mode(&check_paths.1)?, mode(&check_paths.2)?, mode(&check_paths.3)?, mode(&check_paths.4)?))
+        })
+        .expect("submit")
+        .await
+        .expect("join")
+        .expect("stat");
+
+    assert_eq!(home_mode, 0o700, "account home dir must be 0700");
+    assert_eq!(cfg_mode, 0o700, "account config dir must be 0700");
+    assert_eq!(tok_mode, 0o600, "account token file must be 0600");
+    assert_eq!(acct_dir_mode, 0o700, "accounts dir must be 0700");
+    assert_eq!(pool_file_mode, 0o600, "account pool file must be 0600");
+}
+
+#[tokio::test]
+async fn returning_to_primary_clears_stale_acp_fallback_header_so_future_unload_stays_on_primary() {
+    let _ = easyhub_rt::testing::tokens();
+    let preset = cli_preset();
+    let data_dir = temp_data_dir("clear-stale-fb");
+    let processes = Arc::new(FakeAgyProcesses::default());
+    let agents = make_agents(vec![preset.clone()], processes.clone(), Arc::new(MemFiles::default()), data_dir.clone());
+
+    let now = 1_700_000_000_000_i64;
+    let fb = FallbackRoute { provider: preset.provider.clone(), model: "claude-opus-5-5".into(), effort: Some("high".into()) };
+    let thread = ThreadId::from("thread-clear-fb");
+    // Activate fallback with a short reset + cache TTL (both already expired by `after_cool`).
+    let persisted = agents.activate_quota_fallback(FallbackActivation {
+        thread: Some(&thread),
+        primary_provider: &preset.provider,
+        primary_model: "claude-sonnet-5-5",
+        fallback: fb,
+        reset_at_ms: Some(now + 10_000),
+        now_ms: now,
+        cache_ttl_ms: Some(10_000),
+    });
+
+    // After both primary reset and cache TTL expire, drive() returns to primary AND unsets `acpFallback`.
+    let after_cool = now + 60_000;
+    let surface = Arc::new(CaptureSurface::default());
+    let mut header = Header::new();
+    header.insert("cwd".into(), json!(data_dir.to_string_lossy()));
+    header.insert("model".into(), json!("claude-sonnet-5-5"));
+    header.insert("effort".into(), json!("high"));
+    header.insert(FALLBACK_SESSION_KEY.into(), persisted.to_json());
+
+    let outcome = drive(
+        &agents,
+        &preset,
+        Arc::new(move || after_cool),
+        AgentTurn {
+            thread: thread.clone(),
+            turn: TurnId::from("turn-return-primary"),
+            header,
+            input: json!({ "role": "user", "content": "back on primary" }),
+            rules: None,
+            surface: surface.clone(),
+            cancel: CancellationToken::new(),
+            progress: None,
+            transcript: None,
+            calls: None,
+            conversation: Arc::new(StubConversation { summary: None }),
+            attachments: Arc::new(NoAttachments),
+            on_tool_result: None,
+            output_produced: None,
+            defer_final: None,
+        },
+    )
+    .await;
+    assert!(matches!(outcome, RunOutcome::Completed(_)), "{outcome:?}");
+    let unset_fb = surface.saved_headers().iter().any(|change| change.unset.iter().any(|k| k == FALLBACK_SESSION_KEY));
+    assert!(unset_fb, "drive() must unset stale acpFallback header on return to primary: {:?}", surface.saved_headers());
+    let prompts = processes.received_prompts.lock().unwrap().clone();
+    assert_eq!(prompts.last().map(|(m, _)| m.as_str()), Some("claude-sonnet-5-5-high"));
+}

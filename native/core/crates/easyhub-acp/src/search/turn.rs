@@ -276,7 +276,7 @@ pub(super) async fn run_search_turn(session: &Arc<AgentSession>, quirks: &Quirks
                 return SearchTurnOutcome { end, calls, citations, usage, cancelled_prompt };
             }
             let final_text = state.answer.trim().to_owned();
-            if calls.is_empty() && !final_text.is_empty() && crate::fallback::is_quota_exhaustion_text(&final_text) {
+            if calls.is_empty() && usage.is_none() && !final_text.is_empty() && crate::fallback::is_quota_exhaustion_text(&final_text) {
                 let end = classify_reported_failure(quirks, final_text, None, Some(429));
                 return SearchTurnOutcome { end, calls, citations, usage, cancelled_prompt };
             }

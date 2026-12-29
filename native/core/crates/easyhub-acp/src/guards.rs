@@ -33,19 +33,137 @@ pub struct SyntheticToolCallMatch {
     pub snippet: String,
 }
 
+/// Masks standard Markdown fenced code blocks (preserving only synthetic tool-execution fence labels)
+/// and inline backtick code spans so legitimate code examples or documentation prose mentioning
+/// `<tool_call>` / `<tool_result>` are never misclassified as synthetic tool hallucination.
+fn mask_non_synthetic_markdown_code(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_fence: Option<(char, usize, bool)> = None;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if let Some((fence_ch, fence_len, keep_synthetic)) = in_fence {
+            let run = trimmed.chars().take_while(|&c| c == fence_ch).count();
+            let rest = trimmed[run..].trim();
+            if run >= fence_len && rest.is_empty() {
+                in_fence = None;
+                if keep_synthetic {
+                    out.push_str(line);
+                } else {
+                    out.push('\n');
+                }
+            } else if keep_synthetic {
+                out.push_str(line);
+            } else {
+                out.push('\n');
+            }
+            continue;
+        }
+        let first = trimmed.chars().next();
+        if matches!(first, Some('`' | '~')) {
+            let fence_ch = first.unwrap_or('`');
+            let run = trimmed.chars().take_while(|&c| c == fence_ch).count();
+            if run >= 3 {
+                let info = trimmed[run..].trim().to_ascii_lowercase();
+                let label = info.split_whitespace().next().unwrap_or("");
+                let keep_synthetic = matches!(label, "tool_call" | "tool_code" | "function_call" | "tool_output" | "tool_response" | "tool_result");
+                in_fence = Some((fence_ch, run, keep_synthetic));
+                if keep_synthetic {
+                    out.push_str(line);
+                } else {
+                    out.push('\n');
+                }
+                continue;
+            }
+        }
+        out.push_str(&mask_inline_backticks(line));
+    }
+    out
+}
+
+/// Replaces inline Markdown backtick code spans (`` `...` ``, `` ``...`` ``) with spaces.
+fn mask_inline_backticks(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let mut ticks = 0;
+            while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
+                ticks += 1;
+            }
+            let mut j = i + ticks;
+            let mut matched_end = None;
+            while j < bytes.len() {
+                if bytes[j] == b'`' {
+                    let mut close = 0;
+                    while j + close < bytes.len() && bytes[j + close] == b'`' {
+                        close += 1;
+                    }
+                    if close == ticks {
+                        matched_end = Some(j + close);
+                        break;
+                    }
+                    j += close;
+                } else {
+                    j += 1;
+                }
+            }
+            if let Some(end) = matched_end {
+                out.push(' ');
+                i = end;
+                continue;
+            }
+            out.push_str(&line[i..i + ticks]);
+            i += ticks;
+            continue;
+        }
+        let ch = line[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Returns true if `lower` contains a complete XML element (`<tag...>...body...</tag>` or `<call:...>...</call:...>`).
+fn has_closed_xml_element(lower: &str, open_prefix: &str, close_tag: &str) -> bool {
+    let mut rest = lower;
+    while let Some(start) = rest.find(open_prefix) {
+        let after_open = &rest[start + open_prefix.len()..];
+        let Some(gt) = after_open.find('>') else {
+            return false;
+        };
+        let after_gt = &after_open[gt + 1..];
+        if let Some(close_pos) = after_gt.find(close_tag) {
+            let body = after_gt[..close_pos].trim();
+            if !body.is_empty() {
+                return true;
+            }
+        }
+        rest = &after_open[gt + 1..];
+    }
+    false
+}
+
 /// Detects turns where the model printed synthetic tool calls/results as plain text without actually
-/// invoking any real tool (`real_tool_calls == 0`).
+/// invoking any real tool (`real_tool_calls == 0`). Standard Markdown code blocks and inline code
+/// spans are masked so normal examples or explanations of tool-call XML do not false-positive.
 pub fn detect_synthetic_tool_call(text: &str, real_tool_calls: u64) -> Option<SyntheticToolCallMatch> {
     if real_tool_calls > 0 || text.trim().is_empty() {
         return None;
     }
-    let lower = text.to_ascii_lowercase();
+    let masked = mask_non_synthetic_markdown_code(text);
+    let lower = masked.to_ascii_lowercase();
 
-    // 1. Paired XML/markup tool-call + tool-result transcript fabricated in plain text.
-    let xml_call_markers = ["<tool_call", "<function_call", "<invoke ", "<call:"];
-    let xml_result_markers = ["<tool_result", "<tool_response", "<function_response", "<function_result"];
-    if let Some(call_tag) = xml_call_markers.iter().find(|m| lower.contains(**m))
-        && xml_result_markers.iter().any(|m| lower.contains(*m))
+    // 1. Paired structured XML tool-call + tool-result elements fabricated outside code blocks.
+    let xml_calls = [("<tool_call", "</tool_call>"), ("<function_call", "</function_call>"), ("<invoke ", "</invoke>"), ("<call:", "</call:")];
+    let xml_results = [
+        ("<tool_result", "</tool_result>"),
+        ("<tool_response", "</tool_response>"),
+        ("<function_response", "</function_response>"),
+        ("<function_result", "</function_result>"),
+    ];
+    if let Some((call_tag, _)) = xml_calls.iter().find(|(open, close)| has_closed_xml_element(&lower, open, close))
+        && xml_results.iter().any(|(open, close)| has_closed_xml_element(&lower, open, close))
     {
         return Some(SyntheticToolCallMatch { kind: "xml_call_and_result", snippet: (*call_tag).to_owned() });
     }
@@ -62,8 +180,7 @@ pub fn detect_synthetic_tool_call(text: &str, real_tool_calls: u64) -> Option<Sy
         return Some(SyntheticToolCallMatch { kind: "fenced_tool_transcript", snippet: "```tool_call / ```tool_output".to_owned() });
     }
 
-    // 4. Standalone raw protocol tool invocation emitted directly as assistant text (e.g. `<tool_call>{"name":...}</tool_call>`
-    //    or `<call:mcp_easyhub_...>`). Guarded so casual prose mentioning `<tool_call>` without structured payload does not trigger.
+    // 4. Standalone raw protocol tool invocation emitted directly as assistant text (outside code blocks).
     for (open, close, kind) in [
         ("<tool_call>", "</tool_call>", "standalone_tool_call_xml"),
         ("<function_call>", "</function_call>", "standalone_function_call_xml"),
@@ -72,7 +189,7 @@ pub fn detect_synthetic_tool_call(text: &str, real_tool_calls: u64) -> Option<Sy
         if let Some(start) = lower.find(open)
             && let Some(end_rel) = lower[start + open.len()..].find(close)
         {
-            let inner = text[start + open.len()..start + open.len() + end_rel].trim();
+            let inner = masked[start + open.len()..start + open.len() + end_rel].trim();
             let looks_structured = inner.starts_with('{') || inner.contains("\"name\"") || inner.contains("\"arguments\"") || inner.contains("<parameter");
             if looks_structured {
                 let snippet: String = inner.chars().take(80).collect();
@@ -82,7 +199,7 @@ pub fn detect_synthetic_tool_call(text: &str, real_tool_calls: u64) -> Option<Sy
     }
 
     if let Some(start) = lower.find("<call:mcp_") {
-        let rest = &text[start..];
+        let rest = &masked[start..];
         if rest.contains('{') && rest.contains("</call:") {
             let snippet: String = rest.chars().take(80).collect();
             return Some(SyntheticToolCallMatch { kind: "standalone_call_mcp_tag", snippet });
