@@ -78,8 +78,9 @@ impl Redial {
         if base.is_zero() {
             return base;
         }
-        // Apply +/-25% jitter bounded by RETRY_MAX.
-        let factor = 0.75 + unit * 0.5;
+        // Apply +0..+25% positive jitter bounded by RETRY_MAX so redials spread out
+        // without ever firing sooner than the doubling backoff floor.
+        let factor = 1.0 + unit * 0.25;
         let ms = ((base.as_millis() as f64) * factor).round() as u64;
         Duration::from_millis(ms).min(RETRY_MAX)
     }
@@ -109,8 +110,10 @@ mod tests {
         assert_eq!(low, Duration::from_millis(RESTART_JITTER_MIN_MS));
         assert!(mid > low && mid < high);
         assert!(high <= Duration::from_millis(RESTART_JITTER_MAX_MS));
-        // Ordinary backoff stays jittered around the base schedule and capped at RETRY_MAX.
-        let ordinary = redial.after_close_jittered(None, 0.0);
-        assert_eq!(ordinary, Duration::from_millis(750));
+        // Ordinary backoff adds positive +0..+25% jitter above the base schedule, capped at RETRY_MAX.
+        let ordinary_min = redial.after_close_jittered(None, 0.0);
+        assert_eq!(ordinary_min, RETRY_MIN);
+        let ordinary_high = redial.after_close_jittered(None, 0.999);
+        assert!(ordinary_high > RETRY_MIN * 2 && ordinary_high <= Duration::from_millis(2_500));
     }
 }

@@ -190,8 +190,11 @@ deb:
     - libsecret-tools
     - libasound2t64 | libasound2
 # Static AppImage runtime: starts without libfuse2 (absent on stock Ubuntu 24.04).
+# Pin legacy NSIS (3.0.4.1 + nsis-resources 3.4.1) to avoid the upstream nsis@2.0.4
+# duplicate System.dll plugin directory conflict on Windows runners.
 toolsets:
   appimage: 1.0.3
+  nsis: 0.0.0
 publish:
   provider: github
   owner: AquilaXk
