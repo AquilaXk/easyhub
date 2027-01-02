@@ -148,6 +148,10 @@ impl LedgerRoute {
             cached_tokens: usage.cached_read_tokens as f64,
             cache_write_tokens: usage.cached_write_tokens as f64,
             cache_write_1h_tokens: 0.0,
+            input_audio_tokens: 0.0,
+            web_searches: 0.0,
+            output_image_tokens: 0.0,
+            images: 0.0,
             cost_usd: usage.cost.map(|ticks| ticks.0 as f64 / UsdTicks::PER_USD as f64),
             raw_service_tier: None,
         };

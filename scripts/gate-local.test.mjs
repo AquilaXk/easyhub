@@ -62,7 +62,7 @@ async function stubbedCheckout(t) {
   return root;
 }
 
-function runGate(root, tempRoot) {
+function runGate(root, tempRoot, extraArgs = []) {
   // The stub checkout is no git work tree, and no enclosing one may stand in
   // for it: the gate then keeps no timing history anywhere.
   const env = {
@@ -75,7 +75,7 @@ function runGate(root, tempRoot) {
   delete env.EASYHUB_TEST_CONCURRENCY;
   delete env.NODE_TEST_CONTEXT;
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [join(root, 'scripts', 'gate-local.mjs')], {
+    const child = spawn(process.execPath, [join(root, 'scripts', 'gate-local.mjs'), ...extraArgs], {
       cwd: root,
       env,
       windowsHide: true,
@@ -329,4 +329,42 @@ test('skip parity runs check-skips.mjs on lane receipts and fails gate:local on 
 
   const remainingReceiptDirs = (await readdir(tempRoot)).filter((name) => name.startsWith('easyhub-gate-receipts-'));
   assert.deepEqual(remainingReceiptDirs, []);
+});
+
+test('--with-rust runs check:rustfmt and lint:rust as a gate unit and surfaces compile errors', async (t) => {
+  const root = await stubbedCheckout(t);
+  const tempRoot = await mkdtemp(join(tmpdir(), 'easyhub-gate-local-rust-'));
+  t.after(() => rm(tempRoot, { recursive: true, force: true }));
+  const marker = join(root, 'rust-lint-ran.txt');
+  await writeFile(
+    join(root, 'scripts', 'stub-lint-rust.mjs'),
+    `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, 'ok');\n`
+  );
+  await writeFile(
+    join(root, 'package.json'),
+    JSON.stringify({
+      scripts: {
+        'typecheck:packages': 'node -e 0',
+        'check:rustfmt': 'node -e 0',
+        'lint:rust': 'node scripts/stub-lint-rust.mjs',
+        test: 'node scripts/test.mjs',
+        'test:slow': 'node scripts/test.mjs --lane slow',
+      },
+    })
+  );
+
+  const okRun = await runGate(root, tempRoot, ['--with-rust']);
+  assert.equal(okRun.code, 0, `${okRun.stdout}\n${okRun.stderr}`);
+  assert.equal(await readFile(marker, 'utf8'), 'ok');
+  assert.match(okRun.stdout, /^PASS {2}rust-lint\b/m);
+
+  await writeFile(
+    join(root, 'scripts', 'stub-lint-rust.mjs'),
+    "console.error('error[E0063]: missing field custom_vocabulary in initializer'); process.exit(1);\n"
+  );
+
+  const failRun = await runGate(root, tempRoot, ['--with-rust']);
+  assert.equal(failRun.code, 1);
+  assert.match(failRun.stdout, /^FAIL {2}rust-lint\b/m);
+  assert.match(failRun.stdout, /error\[E0063\]: missing field custom_vocabulary/);
 });

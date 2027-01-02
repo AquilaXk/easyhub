@@ -301,6 +301,7 @@ impl easyhub_services::voice::SessionPromptSource for DirectoryVoicePromptSource
             session_title: header.as_ref().and_then(|h| h.get("title")).and_then(serde_json::Value::as_str).map(str::to_owned),
             recent_files: Vec::new(),
             recent_texts: Vec::new(),
+            custom_vocabulary: Vec::new(),
         };
         if let Ok(items) = directory.transcript_tail_items(thread, 32).await {
             for item in items.iter().rev() {

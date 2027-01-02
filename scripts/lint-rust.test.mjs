@@ -4,21 +4,35 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 
-import { buildCargoCheckArgs, parseLintRustArgs, requiredTestFeatures, runLintRust } from './lint-rust.mjs';
+import {
+  buildCargoCheckArgs,
+  parseLintRustArgs,
+  requiredTestFeatures,
+  runLintRust,
+  selectedPackagesFromCargoArgs,
+} from './lint-rust.mjs';
 
 test('parseLintRustArgs and buildCargoCheckArgs forward extra cargo flags and preserve default workspace scope', () => {
   assert.deepEqual(parseLintRustArgs(['--dry-run', '-j', '4']), {
     daemonPackage: 'easyhub-app-server-daemon',
     manifestPath: 'native/core/Cargo.toml',
     dryRun: true,
+    skipFeatureDrift: false,
     cargoArgs: ['-j', '4'],
   });
-  assert.deepEqual(parseLintRustArgs(['--daemon-package=custom', '--', '-p', 'foo']), {
+  assert.deepEqual(parseLintRustArgs(['--daemon-package=custom', '--skip-feature-drift', '--', '-p', 'foo']), {
     daemonPackage: 'custom',
     manifestPath: 'native/core/Cargo.toml',
     dryRun: false,
+    skipFeatureDrift: true,
     cargoArgs: ['-p', 'foo'],
   });
+  assert.deepEqual(selectedPackagesFromCargoArgs(['-j', '4']), null);
+  assert.deepEqual(selectedPackagesFromCargoArgs(['-p', 'easyhub-core', '--package=easyhub-ai']), [
+    'easyhub-core',
+    'easyhub-ai',
+  ]);
+  assert.deepEqual(selectedPackagesFromCargoArgs(['--workspace', '-p', 'easyhub-core']), null);
 
   assert.deepEqual(buildCargoCheckArgs({ cargoArgs: ['-j', '4'], features: ['easyhub-relay/test-support'] }), [
     'check',
@@ -150,4 +164,97 @@ test('runLintRust wires clippy-dispatch env, fails on recorded warnings, and cle
   assert.equal(warnStatus, 1);
   assert.match(warnErr, /clippy reported warnings in 1 crate/);
   assert.match(warnErr, /easyhub-dep \(easyhub_dep\)/);
+});
+
+test('runLintRust scopes required features for -p runs and enforces check-test-feature-drift parity', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'easyhub-lint-rust-parity-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  for (const rel of [
+    'native/core/Cargo.toml',
+    'scripts/ci/clippy-dispatch.rs',
+    'scripts/rust-core/check-test-feature-drift.mjs',
+  ]) {
+    const full = join(dir, rel);
+    mkdirSync(dirname(full), { recursive: true });
+    writeFileSync(full, '');
+  }
+
+  const fakeMeta = JSON.stringify({
+    workspace_members: ['daemon', 'other'],
+    packages: [
+      {
+        id: 'daemon',
+        name: 'easyhub-app-server-daemon',
+        dependencies: [{ name: 'easyhub-other', kind: null }],
+        targets: [{ kind: ['bin'], 'required-features': ['dev-bin'] }],
+      },
+      {
+        id: 'other',
+        name: 'easyhub-other',
+        dependencies: [],
+        targets: [{ kind: ['lib'] }, { kind: ['test'], 'required-features': ['test-support'] }],
+      },
+    ],
+  });
+
+  // Scoped `-p easyhub-app-server-daemon` only passes features belonging to that crate.
+  let scopedArgs = null;
+  let driftChecked = false;
+  const okStatus = runLintRust(['--', '-p', 'easyhub-app-server-daemon'], {
+    repoRoot: dir,
+    nodeBin: '/fake/node',
+    writeOut: () => {},
+    spawnSync: (cmd, args) => {
+      if (cmd === 'rustup') return { status: 0, stdout: '/fake/clippy-driver\n', stderr: '' };
+      if (cmd === 'cargo' && args[0] === 'metadata') return { status: 0, stdout: fakeMeta, stderr: '' };
+      if (cmd === '/fake/node') {
+        driftChecked = args[0].endsWith('check-test-feature-drift.mjs');
+        return { status: 0, signal: null };
+      }
+      if (cmd === 'rustc') return { status: 0, signal: null };
+      if (cmd === 'cargo' && args[0] === 'check') {
+        scopedArgs = args;
+        return { status: 0, signal: null };
+      }
+      throw new Error(`unexpected command: ${cmd} ${args.join(' ')}`);
+    },
+  });
+  assert.equal(okStatus, 0);
+  assert.equal(driftChecked, true);
+  assert.deepEqual(scopedArgs, [
+    'check',
+    '--manifest-path',
+    'Cargo.toml',
+    '--locked',
+    '--all-targets',
+    '--features',
+    'easyhub-app-server-daemon/dev-bin',
+    '-p',
+    'easyhub-app-server-daemon',
+  ]);
+
+  // Failing feature-drift check stops before running cargo check.
+  let cargoCheckCalled = false;
+  let driftErr = '';
+  const driftFailStatus = runLintRust([], {
+    repoRoot: dir,
+    nodeBin: '/fake/node',
+    writeErr: (s) => {
+      driftErr += s;
+    },
+    spawnSync: (cmd, args) => {
+      if (cmd === 'rustup') return { status: 0, stdout: '/fake/clippy-driver\n', stderr: '' };
+      if (cmd === 'cargo' && args[0] === 'metadata') return { status: 0, stdout: fakeMeta, stderr: '' };
+      if (cmd === '/fake/node') return { status: 1, signal: null };
+      if (cmd === 'cargo' && args[0] === 'check') {
+        cargoCheckCalled = true;
+        return { status: 0, signal: null };
+      }
+      throw new Error(`unexpected command: ${cmd} ${args.join(' ')}`);
+    },
+  });
+  assert.equal(driftFailStatus, 1);
+  assert.equal(cargoCheckCalled, false);
+  assert.match(driftErr, /test-feature drift check failed/);
 });

@@ -19,8 +19,9 @@
 // mobile-scripts (Python unittest), and Rust core-* jobs. The gate's path
 // filtering is not applied: every check and leg always runs. Run `npm run setup`
 // (or `npm ci` in root, apps/desktop, and packages/protocol-client) first.
-// Usage: npm run gate:local [-- --test-concurrency=<workers>]
-// (EASYHUB_TEST_CONCURRENCY also sets the pool size; default: half the cores, at most 8).
+// Usage: npm run gate:local [-- --test-concurrency=<workers>] [--with-rust]
+// (EASYHUB_TEST_CONCURRENCY also sets the pool size; default: half the cores, at most 8;
+// --with-rust also runs Rust rustfmt + CI-parity core-lint across the full workspace).
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -41,7 +42,9 @@ import { SUMMARY_TAG } from './lib/test-failure-summary.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const started = Date.now();
-const budget = gateTestBudget(process.argv.slice(2));
+const cliArgs = process.argv.slice(2);
+const withRust = cliArgs.includes('--with-rust');
+const budget = gateTestBudget(cliArgs);
 // Inherited by every process the gate starts (Windows and POSIX alike).
 os.setPriority(os.constants.priority.PRIORITY_BELOW_NORMAL);
 
@@ -170,6 +173,7 @@ const commandUnits = [
   // No test lane reads the build (apps/desktop/out), so it shares the pool with them.
   { lane: 'desktop', cmds: ['npm run build --prefix apps/desktop'] },
   { lane: 'packages', cmds: ['npm run typecheck:packages'] },
+  ...(withRust ? [{ lane: 'rust-lint', cmds: ['npm run check:rustfmt', 'npm run lint:rust'] }] : []),
 ].map((unit) => {
   const key = `cmd:${unit.cmds.join(' && ')}`;
   return { ...unit, key, estimate: history[key] ?? DEFAULT_ESTIMATE_MS.command };
@@ -375,7 +379,9 @@ if (process.platform === 'win32') {
   );
 }
 console.log(
-  'Not covered locally: runtime-macos, computer-backend, desktop-tests computer lane (Windows-only), relay, mobile, docs-site, graph, patch, spawn, window, secure-desktop, mobile-scripts, Rust core-*'
+  withRust
+    ? 'Not covered locally: runtime-macos, computer-backend, desktop-tests computer lane (Windows-only), relay, mobile, docs-site, graph, patch, spawn, window, secure-desktop, mobile-scripts, Rust core-tests/core-real'
+    : 'Not covered locally: runtime-macos, computer-backend, desktop-tests computer lane (Windows-only), relay, mobile, docs-site, graph, patch, spawn, window, secure-desktop, mobile-scripts, Rust core-* (pass --with-rust or run npm run check:rustfmt && npm run lint:rust)'
 );
 console.log(`Total: ${((Date.now() - started) / 1000).toFixed(1)}s`);
 process.exit(units.every((unit) => unit.ok) && skipFailures.size === 0 ? 0 : 1);

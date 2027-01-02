@@ -8,7 +8,7 @@
 // while compiling all other workspace targets through plain `rustc`.
 //
 // Usage:
-//   node scripts/lint-rust.mjs [--package <daemon-pkg>] [--manifest-path <Cargo.toml>] [--dry-run] [-- <cargo args...>]
+//   node scripts/lint-rust.mjs [--daemon-package <pkg>] [--manifest-path <Cargo.toml>] [--skip-feature-drift] [--dry-run] [-- <cargo args...>]
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -26,6 +26,7 @@ export function parseLintRustArgs(argv) {
     daemonPackage: DEFAULT_DAEMON_PACKAGE,
     manifestPath: DEFAULT_MANIFEST,
     dryRun: false,
+    skipFeatureDrift: false,
     cargoArgs: [],
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -36,6 +37,8 @@ export function parseLintRustArgs(argv) {
     }
     if (arg === '--dry-run') {
       out.dryRun = true;
+    } else if (arg === '--skip-feature-drift') {
+      out.skipFeatureDrift = true;
     } else if (arg === '--daemon-package') {
       const value = argv[++i];
       if (!value) throw new Error('Missing value for --daemon-package');
@@ -53,6 +56,26 @@ export function parseLintRustArgs(argv) {
     }
   }
   return out;
+}
+
+/** Extracts explicit `-p` / `--package` names from forwarded cargo args; returns null when workspace-scoped. */
+export function selectedPackagesFromCargoArgs(cargoArgs = []) {
+  if (cargoArgs.includes('--workspace')) return null;
+  const selected = [];
+  for (let i = 0; i < cargoArgs.length; i += 1) {
+    const arg = cargoArgs[i];
+    if (arg === '-p' || arg === '--package') {
+      const value = cargoArgs[i + 1];
+      if (value) {
+        selected.push(value);
+        i += 1;
+      }
+    } else if (arg.startsWith('--package=')) {
+      const value = arg.slice('--package='.length);
+      if (value) selected.push(value);
+    }
+  }
+  return selected.length > 0 ? selected : null;
 }
 
 /** Collects test-target `required-features` (same rule as scripts/ci/core-select.mjs). */
@@ -162,8 +185,13 @@ export function runLintRust(argv, options = {}) {
     throw new Error(`clippy-graph returned an empty lib-target list for ${args.daemonPackage}`);
   }
 
-  const features = requiredTestFeatures(meta);
+  const selectedPackages = selectedPackagesFromCargoArgs(args.cargoArgs);
+  const features = requiredTestFeatures(meta, selectedPackages);
   const cargoCheckArgs = buildCargoCheckArgs({ cargoArgs: args.cargoArgs, features });
+
+  const featureDriftScript = join(repoRoot, 'scripts', 'rust-core', 'check-test-feature-drift.mjs');
+  const checkFeatureDrift =
+    !args.skipFeatureDrift && args.manifestPath === DEFAULT_MANIFEST && existsSync(featureDriftScript);
 
   if (args.dryRun) {
     writeOut(
@@ -175,12 +203,28 @@ export function runLintRust(argv, options = {}) {
           allTargets: args.daemonPackage,
           libTargetsCount: libTargets.length,
           features,
+          checkFeatureDrift,
         },
         null,
         2
       )}\n`
     );
     return 0;
+  }
+
+  if (checkFeatureDrift) {
+    const driftRes = spawnFn(options.nodeBin ?? process.execPath, [featureDriftScript], {
+      cwd: repoRoot,
+      stdio: 'inherit',
+      windowsHide: true,
+    });
+    if (driftRes.error) {
+      throw new Error(`Failed to launch check-test-feature-drift.mjs: ${driftRes.error.message}`);
+    }
+    if ((driftRes.status ?? 1) !== 0) {
+      writeErr('[lint:rust] native/core test-feature drift check failed.\n');
+      return driftRes.status ?? 1;
+    }
   }
 
   const workDir = mkdtempSync(join(tmpdir(), 'easyhub-lint-rust-'));
