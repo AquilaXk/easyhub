@@ -1517,6 +1517,9 @@ impl MediaToolService {
         let mut running_since = (job.get("status").and_then(Value::as_str) == Some("running")).then(|| self.now());
         let job_id = text(&job, "id");
         let waiting = WaitingJob { graph: self.graph.as_ref(), id: &job_id, cancel };
+        let max_poll = (self.poll.saturating_mul(8)).min(Duration::from_secs(5)).max(self.poll);
+        let mut poll_delay = self.poll;
+        let mut last_state = (job.get("status").and_then(Value::as_str).unwrap_or("").to_owned(), job.get("progress").and_then(Value::as_i64).unwrap_or(0));
         while let Some(status) = job.get("status").and_then(Value::as_str).filter(|s| matches!(*s, "running" | "queued")) {
             if cancel.is_cancelled() {
                 return Err(ToolFailure::new("generation canceled"));
@@ -1528,8 +1531,18 @@ impl MediaToolService {
                     return Ok(WaitOutcome::TimedOut { job, timeout_s: timeout_ms / 1000 });
                 }
             }
-            easyhub_rt::time::sleep(self.poll).await;
+            tokio::select! {
+                () = cancel.cancelled() => return Err(ToolFailure::new("generation canceled")),
+                () = easyhub_rt::time::sleep(poll_delay) => {}
+            }
             job = self.graph.get(&job_id).unwrap_or(job);
+            let next_state = (job.get("status").and_then(Value::as_str).unwrap_or("").to_owned(), job.get("progress").and_then(Value::as_i64).unwrap_or(0));
+            if next_state != last_state {
+                poll_delay = self.poll;
+                last_state = next_state;
+            } else {
+                poll_delay = (poll_delay.saturating_mul(3) / 2).min(max_poll);
+            }
         }
         drop(waiting);
         Ok(WaitOutcome::Finished(job))

@@ -226,16 +226,41 @@ pub struct Replaced {
     pub count: usize,
 }
 
-/// `replaceAcrossRuns(xml, tag, find, replacement)`: every occurrence of `find` in the joined text of the runs, where a
-/// match may start in one run and end in another; the replacement lands in the first run it touches.
-pub fn replace_across_runs(xml: &str, tag: &str, find: &str, replacement: &str) -> Result<Replaced, String> {
-    if find.is_empty() {
-        return Err("replace_text requires non-empty find".to_owned());
+/// Returns whether `gap` contains an opening or closing XML tag matching `name`
+/// (with an exact tag-name delimiter so `<w:pPr>` never matches `w:p`).
+fn has_xml_tag_boundary(gap: &str, name: &str) -> bool {
+    let bytes = gap.as_bytes();
+    let name_bytes = name.as_bytes();
+    let mut at = 0;
+    while let Some(rel) = gap[at..].find('<') {
+        let start = at + rel + 1;
+        let rest_start = if bytes.get(start) == Some(&b'/') { start + 1 } else { start };
+        if bytes.get(rest_start..rest_start + name_bytes.len()) == Some(name_bytes) {
+            let next = bytes.get(rest_start + name_bytes.len()).copied();
+            if matches!(next, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
+                return true;
+            }
+        }
+        at = start;
     }
-    let mut nodes = text_nodes(xml, tag);
-    if nodes.is_empty() {
-        return Ok(Replaced { xml: xml.to_owned(), count: 0 });
+    false
+}
+
+/// Container tags that text replacement must never cross when joining adjacent runs.
+fn replacement_boundary_tags(tag: &str) -> &'static [&'static str] {
+    match tag {
+        "w:t" => &["w:p", "w:tc"],
+        "a:t" => &["a:p", "a:tc"],
+        "t" => &["si", "c"],
+        _ => &[],
     }
+}
+
+fn gap_crosses_container(gap: &str, boundaries: &[&str]) -> bool {
+    boundaries.iter().any(|name| has_xml_tag_boundary(gap, name))
+}
+
+fn replace_segment(nodes: &mut [TextNode], find: &str, replacement: &str) -> usize {
     let joined: String = nodes.iter().map(|node| node.text.as_str()).collect();
     let mut occurrences = Vec::new();
     let mut cursor = 0;
@@ -247,7 +272,7 @@ pub fn replace_across_runs(xml: &str, tag: &str, find: &str, replacement: &str) 
     }
     for occurrence in occurrences.iter().rev() {
         let (Some((start_index, start_offset)), Some((end_index, end_offset))) =
-            (node_at_offset(&nodes, *occurrence, false), node_at_offset(&nodes, occurrence + find.len(), true))
+            (node_at_offset(nodes, *occurrence, false), node_at_offset(nodes, occurrence + find.len(), true))
         else {
             continue;
         };
@@ -258,13 +283,37 @@ pub fn replace_across_runs(xml: &str, tag: &str, find: &str, replacement: &str) 
         }
         let first = nodes[start_index].text.clone();
         nodes[start_index].text = format!("{}{replacement}", cut(&first, 0, start_offset));
-        for index in start_index + 1..end_index {
-            nodes[index].text = String::new();
+        for node in &mut nodes[start_index + 1..end_index] {
+            node.text = String::new();
         }
         let last = nodes[end_index].text.clone();
         nodes[end_index].text = cut(&last, end_offset, last.len()).to_owned();
     }
-    Ok(Replaced { xml: rebuild_text_nodes(xml, tag, &nodes), count: occurrences.len() })
+    occurrences.len()
+}
+
+/// `replaceAcrossRuns(xml, tag, find, replacement)`: every occurrence of `find` in the joined text of runs
+/// within the same paragraph or table cell, where a match may start in one run and end in another; the
+/// replacement lands in the first run it touches and never crosses paragraph or table-cell boundaries.
+pub fn replace_across_runs(xml: &str, tag: &str, find: &str, replacement: &str) -> Result<Replaced, String> {
+    if find.is_empty() {
+        return Err("replace_text requires non-empty find".to_owned());
+    }
+    let mut nodes = text_nodes(xml, tag);
+    if nodes.is_empty() {
+        return Ok(Replaced { xml: xml.to_owned(), count: 0 });
+    }
+    let boundaries = replacement_boundary_tags(tag);
+    let mut total_count = 0_usize;
+    let mut seg_start = 0_usize;
+    for index in 1..nodes.len() {
+        if !boundaries.is_empty() && gap_crosses_container(cut(xml, nodes[index - 1].end, nodes[index].start), boundaries) {
+            total_count += replace_segment(&mut nodes[seg_start..index], find, replacement);
+            seg_start = index;
+        }
+    }
+    total_count += replace_segment(&mut nodes[seg_start..], find, replacement);
+    Ok(Replaced { xml: rebuild_text_nodes(xml, tag, &nodes), count: total_count })
 }
 
 /// The tags [`replace_in_paragraphs`] walks: the paragraph, its text run and its soft break.
@@ -693,6 +742,37 @@ mod tests {
         let spaced = replace_across_runs("<w:t>a</w:t>", "w:t", "a", " b ").unwrap();
         assert_eq!(spaced.xml, "<w:t xml:space=\"preserve\"> b </w:t>");
         assert_eq!(replace_across_runs("<w:t>a</w:t>", "w:t", "", "x").unwrap_err(), "replace_text requires non-empty find");
+    }
+
+    #[test]
+    fn replace_across_runs_never_crosses_paragraph_or_table_cell_boundaries() {
+        // Adjacent Word paragraphs must never merge across </w:p><w:p>.
+        let two_paragraphs = "<w:p><w:r><w:t>foo</w:t></w:r></w:p><w:p><w:r><w:t>bar</w:t></w:r></w:p>";
+        let none = replace_across_runs(two_paragraphs, "w:t", "foobar", "baz").unwrap();
+        assert_eq!((none.count, none.xml.as_str()), (0, two_paragraphs));
+
+        // Adjacent Word table cells must never merge across </w:tc><w:tc>.
+        let two_cells = "<w:tr><w:tc><w:p><w:r><w:t>100</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>USD</w:t></w:r></w:p></w:tc></w:tr>";
+        let cell_none = replace_across_runs(two_cells, "w:t", "100USD", "EUR").unwrap();
+        assert_eq!((cell_none.count, cell_none.xml.as_str()), (0, two_cells));
+
+        // Adjacent PowerPoint table cells and paragraphs must never merge across </a:p><a:p> or </a:tc><a:tc>.
+        let slide_cells =
+            "<a:tc><a:txBody><a:p><a:r><a:t>{{</a:t></a:r></a:p></a:txBody></a:tc><a:tc><a:txBody><a:p><a:r><a:t>k}}</a:t></a:r></a:p></a:txBody></a:tc>";
+        let slide_none = replace_across_runs(slide_cells, "a:t", "{{k}}", "val").unwrap();
+        assert_eq!((slide_none.count, slide_none.xml.as_str()), (0, slide_cells));
+
+        // Adjacent Excel shared strings / cells must never merge across </si><si> or </c><c>,
+        // while rich-text runs inside one <si> still match.
+        let shared = "<sst><si><t>ab</t></si><si><t>cd</t></si><si><r><t>ab</t></r><r><t>cd</t></r></si></sst>";
+        let xl = replace_across_runs(shared, "t", "abcd", "XY").unwrap();
+        assert_eq!(xl.count, 1);
+        assert_eq!(xl.xml, "<sst><si><t>ab</t></si><si><t>cd</t></si><si><r><t>XY</t></r><r><t></t></r></si></sst>");
+
+        // <w:pPr> / <w:rPr> must NOT falsely split runs inside the same paragraph.
+        let styled = "<w:p><w:pPr><w:jc w:val=\"left\"/></w:pPr><w:r><w:t>Hel</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>lo</w:t></w:r></w:p>";
+        let ok = replace_across_runs(styled, "w:t", "Hello", "Hi").unwrap();
+        assert_eq!(ok.count, 1);
     }
 
     #[test]

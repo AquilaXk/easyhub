@@ -134,13 +134,16 @@ fn select_slides(slide_paths: &[String], options: &Value) -> Selected {
     };
     let pages = options.get("pages").and_then(Value::as_array).filter(|list| !list.is_empty());
     let requested = match pages {
-        Some(pages) if paged => pages
-            .iter()
-            .filter_map(|page| {
-                let at = easyhub_js::to_number(page) - 1.0;
-                if at.fract() == 0.0 && at >= 0.0 { slide_paths.get(at as usize).cloned() } else { None }
-            })
-            .collect(),
+        Some(pages) if paged => {
+            let mut seen = std::collections::HashSet::new();
+            pages
+                .iter()
+                .filter_map(|page| {
+                    let at = easyhub_js::to_number(page) - 1.0;
+                    if at.fract() == 0.0 && at >= 0.0 && seen.insert(at as usize) { slide_paths.get(at as usize).cloned() } else { None }
+                })
+                .collect()
+        }
         None if paged => {
             let length = slide_paths.len() as f64;
             let start = offset.trunc().min(length) as usize;

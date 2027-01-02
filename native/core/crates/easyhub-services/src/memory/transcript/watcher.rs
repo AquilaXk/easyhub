@@ -32,11 +32,19 @@ fn log(message: &str) {
     easyhub_rt::memory_stderr!("{}", message.trim_end_matches('\n'));
 }
 
-struct Sink(UnboundedSender<Vec<String>>);
+struct Sink {
+    tx: UnboundedSender<Vec<String>>,
+    /// True only once the memory transcript watcher has opened and taken the receiver.
+    /// Prevents queuing folder change events while the memory service is still unopened.
+    opened: Arc<AtomicBool>,
+}
 
 impl ChangeSink for Sink {
-    fn changed(&self, _watch_id: &str, paths: Vec<String>, _kind: ChangeKind) {
-        let _ = self.0.send(paths);
+    fn changed(&self, watch_id: &str, paths: Vec<String>, _kind: ChangeKind) {
+        if watch_id != WATCH_ID || !self.opened.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = self.tx.send(paths);
     }
 }
 
@@ -237,23 +245,26 @@ impl TranscriptWatcher {
 pub struct TranscriptSink {
     tx: UnboundedSender<Vec<String>>,
     rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Vec<String>>>>,
+    opened: Arc<AtomicBool>,
 }
 
 impl Default for TranscriptSink {
     fn default() -> Self {
         let (tx, rx) = unbounded_channel();
-        Self { tx, rx: Mutex::new(Some(rx)) }
+        Self { tx, rx: Mutex::new(Some(rx)), opened: Arc::new(AtomicBool::new(false)) }
     }
 }
 
 impl TranscriptSink {
     /// The sink the shared `FolderWatcher` routes this watcher's batches to.
     pub fn change_sink(&self) -> Arc<dyn ChangeSink> {
-        Arc::new(Sink(self.tx.clone()))
+        Arc::new(Sink { tx: self.tx.clone(), opened: Arc::clone(&self.opened) })
     }
 
     fn receiver(&self) -> tokio::sync::mpsc::UnboundedReceiver<Vec<String>> {
-        self.rx.lock().expect("sink receiver").take().expect("a transcript sink serves one watcher")
+        let rx = self.rx.lock().expect("sink receiver").take().expect("a transcript sink serves one watcher");
+        self.opened.store(true, Ordering::Release);
+        rx
     }
 }
 
@@ -298,5 +309,30 @@ impl TranscriptWatcher {
     /// Debounce timers armed and not yet fired.
     pub(crate) fn timers_waiting(&self) -> usize {
         self.shared.pending.lock().expect("pending").len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unopened_sink_and_non_transcript_watches_do_not_queue_events() {
+        let sink = TranscriptSink::default();
+        let change_sink = sink.change_sink();
+
+        // Events arriving before the memory service opens must not queue.
+        change_sink.changed(WATCH_ID, vec!["/projects/p/a.jsonl".into()], ChangeKind::Modified);
+        change_sink.changed("config-file", vec!["/config/settings.json".into()], ChangeKind::Modified);
+
+        let mut rx = sink.receiver();
+        assert!(rx.try_recv().is_err(), "events before opening must not be queued");
+
+        // After opening, non-transcript watch ids are still ignored while transcript watch events pass through.
+        change_sink.changed("mcp.bridge", vec!["/workspace/foo.rs".into()], ChangeKind::Modified);
+        assert!(rx.try_recv().is_err(), "non-transcript watch events must not be queued");
+
+        change_sink.changed(WATCH_ID, vec!["/projects/p/b.jsonl".into()], ChangeKind::Modified);
+        assert_eq!(rx.try_recv().unwrap(), vec!["/projects/p/b.jsonl".to_owned()]);
     }
 }

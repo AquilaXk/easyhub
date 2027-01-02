@@ -122,6 +122,14 @@ pub fn selected_edit_pages(document: &PdfDocument, operation: &Value) -> Result<
         .collect()
 }
 
+/// Deduplicated [`selected_edit_pages`] preserving first-seen order so in-place page edits
+/// (rotate, crop, delete, stamp, mark) never mutate or delete the same page twice.
+pub fn selected_unique_edit_pages(document: &PdfDocument, operation: &Value) -> Result<Vec<SelectedPage>, AnalysisError> {
+    let mut seen = std::collections::HashSet::new();
+    let pages = selected_edit_pages(document, operation)?;
+    Ok(pages.into_iter().filter(|page| seen.insert(page.index)).collect())
+}
+
 /// `pdfAttachments(document)`: `{ path, index, name, description }` of each embedded file.
 pub fn pdf_attachments(document: &PdfDocument) -> Vec<Value> {
     document
@@ -176,6 +184,9 @@ mod tests {
         assert_eq!(indexes(json!({ "pages": [2, 1, 2], "page": 1 })), [1, 0, 1]);
         assert_eq!(indexes(json!({ "pages": [], "page": 2 })), [1]);
         assert_eq!(indexes(json!({ "pages": ["1"] })), [0]);
+        let unique: Vec<usize> =
+            selected_unique_edit_pages(&document, &json!({ "pages": [2, 1, 2, 1] })).expect("unique").iter().map(|page| page.index).collect();
+        assert_eq!(unique, [1, 0]);
     }
 
     #[test]

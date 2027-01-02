@@ -17,7 +17,9 @@ use serde_json::{Map, Value, json};
 use crate::adapter::{BatchState, OperationSet};
 use crate::analysis::round2;
 use crate::document::AnalysisError;
-use crate::edit_document::{edit_error, js_string, load_pdf, present, read_file, resolve_beside, selected_edit_pages, write_sibling};
+use crate::edit_document::{
+    edit_error, js_string, load_pdf, present, read_file, resolve_beside, selected_edit_pages, selected_unique_edit_pages, write_sibling,
+};
 
 /// The operations this module runs.
 const OPERATIONS: [&str; 12] = [
@@ -82,7 +84,7 @@ fn rotate_pages<P: WriteProof>(state: &mut BatchState<'_, P>, operation: &Value)
     }
     let absolute = operation.get("absolute").is_some_and(truthy);
     let mut pages = Vec::new();
-    for selected in selected_edit_pages(&state.document, operation)? {
+    for selected in selected_unique_edit_pages(&state.document, operation)? {
         let current = state.document.rotation(selected.page).map_err(edit_error)?;
         let next = (((if absolute { delta } else { current + delta }) % 360.0) + 360.0) % 360.0;
         state.document.set_rotation(selected.page, next).map_err(edit_error)?;
@@ -129,7 +131,7 @@ fn crop_pages<P: WriteProof>(state: &mut BatchState<'_, P>, operation: &Value) -
         return Err(AnalysisError::plain("crop_pages needs left, right, top, bottom, or margin in points"));
     }
     let mut pages = Vec::new();
-    for selected in selected_edit_pages(&state.document, operation)? {
+    for selected in selected_unique_edit_pages(&state.document, operation)? {
         let angle = state.document.rotation(selected.page).map_err(edit_error)?;
         let rotation = ((angle % 360.0) + 360.0) % 360.0;
         let sides = displayed_sides(rotation);
@@ -161,7 +163,7 @@ fn crop_pages<P: WriteProof>(state: &mut BatchState<'_, P>, operation: &Value) -
 }
 
 fn delete_pages<P: WriteProof>(state: &mut BatchState<'_, P>, operation: &Value) -> Result<Value, AnalysisError> {
-    let mut indexes: Vec<usize> = selected_edit_pages(&state.document, operation)?.iter().map(|page| page.index).collect();
+    let mut indexes: Vec<usize> = selected_unique_edit_pages(&state.document, operation)?.iter().map(|page| page.index).collect();
     indexes.sort_by(|a, b| b.cmp(a));
     if indexes.len() >= state.document.page_count() {
         return Err(AnalysisError::plain("delete_pages cannot remove every page; use extract_pages or delete fewer pages"));
@@ -495,4 +497,44 @@ fn compress<P: WriteProof>(state: &BatchState<'_, P>, operation: &Value) -> Valu
         "method": "object-streams",
         "bytesBefore": state.source.len(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn three_page_pdf() -> Vec<u8> {
+        let mut doc = PdfDocument::create_at(0);
+        for _ in 0..3 {
+            doc.add_page(200.0, 300.0).expect("page");
+        }
+        doc.save(SaveOptions::default())
+    }
+
+    #[test]
+    fn repeated_page_edits_are_deduplicated_for_rotate_crop_and_delete() {
+        let path = std::env::temp_dir().join(format!("easyhub-office-pdf-dedup-{}.pdf", std::process::id()));
+        let proof = &easyhub_fsio::Unlaned;
+        easyhub_fsio::write(proof, &path, three_page_pdf()).unwrap();
+        let sets: [&dyn OperationSet<easyhub_fsio::Unlaned>; 1] = [&StructureOperations];
+        let results = crate::adapter::apply_pdf_batch(
+            proof,
+            &easyhub_office_base::write_note::NoWriteNote,
+            &path,
+            &[
+                json!({ "op": "rotate_pages", "pages": [1, 1], "rotation": 90 }),
+                json!({ "op": "crop_pages", "pages": [1, 1], "left": 10 }),
+                json!({ "op": "delete_pages", "pages": [2, 2] }),
+            ],
+            &sets,
+        )
+        .expect("batch succeeds");
+        let _ = easyhub_fsio::remove_file(proof, &path);
+
+        assert_eq!(results[0]["pages"].as_array().unwrap().len(), 1);
+        assert_eq!(results[0]["pages"][0]["rotation"], 90);
+        assert_eq!(results[1]["pages"].as_array().unwrap().len(), 1);
+        assert_eq!(results[2]["count"], 1);
+        assert_eq!(results[2]["pageCount"], 2);
+    }
 }

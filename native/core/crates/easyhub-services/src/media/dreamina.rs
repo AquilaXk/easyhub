@@ -125,6 +125,14 @@ const SIGN_IN_WAIT_PROCESS_TIMEOUT: Duration = Duration::from_secs(11 * 60);
 /// still running when the window closes is waited for again so provider progress updates surface.
 const OBSERVE_WAIT_WINDOW: &str = "15s";
 const OBSERVE_WAIT_PROCESS_TIMEOUT: Duration = Duration::from_secs(90);
+// WHY: smooth initial and ceiling backoff for fast-returning incomplete operation polls.
+const OBSERVE_POLL_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
+const OBSERVE_POLL_MAX_BACKOFF: Duration = Duration::from_secs(5);
+
+/// Computes the next smooth backoff interval for repeated incomplete Dreamina lane polls.
+pub(super) fn observe_poll_backoff_step(current: Duration) -> Duration {
+    if current.is_zero() { OBSERVE_POLL_INITIAL_BACKOFF } else { (current.saturating_mul(3) / 2).min(OBSERVE_POLL_MAX_BACKOFF) }
+}
 
 const NOT_INSTALLED: &str = "The Dreamina CLI (dreamina-canvas) is not installed.";
 const NOT_CONNECTED: &str = "Dreamina is not connected. Connect it in Extensions → Connectors.";
@@ -658,12 +666,11 @@ fn register_pending_cleanup(job_id: &str, dreamina: Arc<Dreamina>, nodes: Vec<(S
 
 /// Discards remote canvas nodes and clears the persisted submission record after all local outputs are durably saved.
 pub(super) async fn finalize_saved(job_id: &str) {
+    // Release the global map lock before awaiting any network or disk operations.
     let pending = held(&PENDING_CLEANUPS).remove(job_id);
     if let Some(PendingCleanup { dreamina, nodes }) = pending {
-        for (project, node) in nodes {
-            if !project.is_empty() && !node.is_empty() {
-                dreamina.discard(&project, &node).await;
-            }
+        if !nodes.is_empty() {
+            dreamina.discard_nodes(&nodes).await;
         }
         dreamina.forget_submission(job_id).await;
     }
@@ -1020,7 +1027,12 @@ fn succeeded(operation: &Value) -> Result<Vec<String>, MediaFailure> {
     if !made.is_empty() {
         return Ok(made);
     }
-    let reasons: Vec<&str> = resources.iter().filter_map(|resource| resource["message"].as_str()).collect();
+    let mut reasons: Vec<&str> = resources.iter().filter_map(|resource| resource["message"].as_str().map(str::trim).filter(|m| !m.is_empty())).collect();
+    if reasons.is_empty()
+        && let Some(op_reason) = refusal_text(operation)
+    {
+        reasons.push(op_reason);
+    }
     let state = operation["state"].as_str().unwrap_or("unknown");
     let message = if reasons.is_empty() {
         format!("Dreamina finished without a result ({state}).")
@@ -1028,6 +1040,23 @@ fn succeeded(operation: &Value) -> Result<Vec<String>, MediaFailure> {
         bound_message(format!("Dreamina: {}", redact_cli_text(&reasons.join(" "))))
     };
     Err(MediaFailure::new(message, "MEDIA_UPSTREAM_FAILED"))
+}
+
+fn refusal_text(value: &Value) -> Option<&str> {
+    [value.pointer("/error/message"), value.pointer("/error/detail"), value.get("error").filter(|v| v.is_string()), value.get("message"), value.get("reason")]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|text| !text.is_empty())
+}
+
+fn is_terminal_refused_state(value: &Value) -> Option<&str> {
+    value
+        .get("state")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|state| matches!(state.to_ascii_lowercase().as_str(), "failed" | "rejected" | "refused" | "canceled" | "cancelled"))
 }
 
 /// A node id chosen before the node exists, so a lost reply still leaves its id to delete.
@@ -1515,18 +1544,28 @@ fn reported_credit_cost(run: &CliReply, item: &Value, limit: i64) -> Option<i64>
     None
 }
 
-/// Why a submission that answered at once ran nothing: the item's own error, or a CLI exit that stops
-/// before anything runs. Any other end leaves the outcome open: it is followed by its submission id.
+/// Why a submission that answered at once ran nothing: the item's own error, a terminal refused state,
+/// or a CLI exit that stops before anything runs. Any other end leaves the outcome open: it is followed
+/// by its submission id.
 fn refusal(run: &CliReply, item: &Value, what: &str, limit: i64) -> Option<MediaFailure> {
     if run.ok() {
-        let message = item["error"]["message"].as_str().filter(|_| item["state"] != "unknown")?;
+        let terminal_state = is_terminal_refused_state(item).or_else(|| is_terminal_refused_state(run.data()));
+        let message = refusal_text(item).or_else(|| refusal_text(run.data()));
+        if item["state"] == "unknown" && terminal_state.is_none() {
+            return None;
+        }
+        let reason = match (message, terminal_state) {
+            (Some(msg), _) => msg,
+            (None, Some(state)) => state,
+            (None, None) => return None,
+        };
         if is_credit_ceiling_refusal(run, item) {
             return Some(credit_limit_failure(what, reported_credit_cost(run, item, limit), limit));
         }
-        Some(MediaFailure::new(bound_message(format!("Dreamina refused {what}: {}", redact_cli_text(message))), "MEDIA_UPSTREAM_FAILED"))
+        Some(MediaFailure::new(bound_message(format!("Dreamina refused {what}: {}", redact_cli_text(reason))), "MEDIA_UPSTREAM_FAILED"))
     } else if run.exit == EXIT_LOGIN_REQUIRED {
         Some(step_failure(&format!("start {what}"), run))
-    } else if EXITS_NOT_RUN.contains(&run.exit) {
+    } else if EXITS_NOT_RUN.contains(&run.exit) || (!run.timed_out && run.exit != EXIT_INCOMPLETE && is_credit_ceiling_refusal(run, item)) {
         if is_credit_ceiling_refusal(run, item) {
             return Some(credit_limit_failure(what, reported_credit_cost(run, item, limit), limit));
         }
@@ -2095,6 +2134,9 @@ impl Dreamina {
 
     async fn forget_canvas(&self, project: &str) {
         self.forget_uploads(project);
+        if self.saved().await.project_id != project {
+            return;
+        }
         let _ = self
             .update(|saved| {
                 if saved.project_id == project {
@@ -3042,6 +3084,9 @@ impl Dreamina {
     /// Marks each downloaded result with the credits Dreamina recorded for it on `node`; one with no record
     /// keeps its share of the generation's price.
     async fn record_charges(&self, project: &str, node: &str, resources: &[String], outputs: &mut [MediaOutput]) {
+        if project.is_empty() || node.is_empty() || resources.is_empty() || outputs.is_empty() {
+            return;
+        }
         let args = vec![arg("node"), arg("show"), format!("--project-id={project}"), format!("--node-id={node}")];
         let reply = self.cli.run(args, DEFAULT_PROCESS_TIMEOUT, None).await;
         let recorded: HashMap<&str, i64> = reply.data()["nodes"]
@@ -3134,15 +3179,23 @@ impl Dreamina {
     }
 
     /// Waits for a paid submission to end, window after window, forwarding any progress reported by the
-    /// provider. Canceling here stops waiting without claiming the paid run itself was canceled.
+    /// provider and backing off smoothly if incomplete polls return quickly. Canceling here stops waiting
+    /// without claiming the paid run itself was canceled.
     async fn observe(&self, submit: &str, project: &str, cancel: &CancellationToken, progress: &(dyn Fn(f64) + Send + Sync)) -> Result<Value, MediaFailure> {
+        let mut backoff = Duration::ZERO;
+        let mut last_progress: Option<f64> = None;
         loop {
+            let started = Instant::now();
             let args = vec![arg("operation"), arg("wait"), arg(submit), format!("--project-id={project}"), format!("--timeout={OBSERVE_WAIT_WINDOW}")];
             let reply = self.cli.run(args, OBSERVE_WAIT_PROCESS_TIMEOUT, Some(cancel.clone())).await;
             if cancel.is_cancelled() {
                 return Err(already_submitted());
             }
             if let Some(reported) = operation_progress(&reply) {
+                if last_progress.is_none_or(|prev| reported > prev) {
+                    backoff = Duration::ZERO;
+                    last_progress = Some(reported);
+                }
                 progress(reported);
             }
             if reply.ok() {
@@ -3150,6 +3203,25 @@ impl Dreamina {
             }
             if reply.exit != EXIT_INCOMPLETE && !reply.timed_out {
                 return Err(step_failure("follow the generation", &reply));
+            }
+            backoff = observe_poll_backoff_step(backoff);
+            let wait_for = backoff.saturating_sub(started.elapsed());
+            if !wait_for.is_zero() {
+                tokio::select! {
+                    () = cancel.cancelled() => return Err(already_submitted()),
+                    () = easyhub_rt::time::sleep(wait_for) => {}
+                }
+            }
+        }
+    }
+
+    async fn discard_nodes(&self, nodes: &[(String, String)]) {
+        if nodes.is_empty() {
+            return;
+        }
+        for (project, node) in nodes {
+            if !project.is_empty() && !node.is_empty() {
+                self.discard(project, node).await;
             }
         }
     }

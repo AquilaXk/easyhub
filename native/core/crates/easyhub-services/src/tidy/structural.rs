@@ -321,11 +321,14 @@ pub(crate) async fn graph_supports_scan_within(
     deadline: Option<Duration>,
     cancel: Option<&CancellationToken>,
 ) -> bool {
-    if let Some(cached) = probe_cache().lock().unwrap().get(bin) {
-        return *cached;
+    if probe_cache().lock().unwrap().get(bin).copied() == Some(true) {
+        return true;
     }
     let supported = probe_graph_langs_within(processes, bin, cwd, deadline, cancel).await.is_some();
-    probe_cache().lock().unwrap().insert(bin.to_owned(), supported);
+    // Only cache confirmed positive probes so transient failures or timeouts are retried on the next call.
+    if supported {
+        probe_cache().lock().unwrap().insert(bin.to_owned(), true);
+    }
     supported
 }
 
@@ -684,6 +687,34 @@ mod tests {
             resolve_structural_adapter(&Processes::for_tests(), dir.path(), Some(&missing), Some(true), None).await.is_ok(),
             "a caller-probed table is trusted"
         );
+        reset_structural_probe_cache();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_graph_probe_is_retried_and_succeeds_once_binary_recovers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        reset_structural_probe_cache();
+        let dir = tempfile::tempdir().unwrap();
+        let proof = &easyhub_fsio::Unlaned;
+        let marker = dir.path().join("allow-probe");
+        let bin = dir.path().join("flaky-graph.sh");
+        let script = format!(
+            "#!/bin/sh\nif [ ! -f \"{}\" ]; then exit 1; fi\nprintf '{{\"languages\":[{{\"id\":\"rust\",\"extensions\":[\".rs\"]}}]}}\\n'\n",
+            marker.display()
+        );
+        easyhub_fsio::write(proof, &bin, script).unwrap();
+        let mut perms = easyhub_fsio::metadata(proof, &bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        easyhub_fsio::set_permissions(proof, &bin, perms).unwrap();
+
+        let processes = Processes::for_tests();
+        assert!(!graph_supports_scan(&processes, &bin, dir.path(), None).await, "initial failed probe returns false");
+
+        // Binary recovers: because failed probes are not cached, the next probe succeeds.
+        easyhub_fsio::write(proof, &marker, b"ok").unwrap();
+        assert!(graph_supports_scan(&processes, &bin, dir.path(), None).await, "retried probe succeeds after recovery");
         reset_structural_probe_cache();
     }
 }

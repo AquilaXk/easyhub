@@ -3187,3 +3187,50 @@ fn append_submission_location_preserves_canvas_location_even_on_500_char_diagnos
     std::fs::create_dir_all(super::dreamina::submissions_path(&media_dir)).unwrap();
     assert!(super::dreamina::read_submissions_checked(&easyhub_fsio::Unlaned, &media_dir).is_err(), "journal I/O error must surface Err instead of empty");
 }
+
+#[tokio::test]
+async fn refused_run_ends_promptly_with_reason_and_smooth_backoff_ramps_cleanly() {
+    struct RefusedCli {
+        inner: Arc<FakeCli>,
+    }
+    #[async_trait]
+    impl DreaminaCli for RefusedCli {
+        async fn installed(&self) -> bool {
+            self.inner.installed().await
+        }
+        async fn run(&self, args: Vec<String>, timeout: Duration, cancel: Option<CancellationToken>) -> CliReply {
+            if args.first().map(String::as_str) == Some("node") && args.get(1).map(String::as_str) == Some("run") {
+                return ok(json!({
+                    "items": [{
+                        "state": "rejected",
+                        "reason": "content policy violation",
+                    }]
+                }));
+            }
+            self.inner.run(args, timeout, cancel).await
+        }
+        async fn install(&self, terminal: &str, command: &str) -> Result<(), String> {
+            self.inner.install(terminal, command).await
+        }
+    }
+
+    let (_dir, inner, _) = connected(100).await;
+    let dir2 = tempfile::tempdir().unwrap();
+    let cli = Arc::new(RefusedCli { inner: inner.clone() });
+    let dreamina = Dreamina::new(cli, dir2.path(), easyhub_rt::testing::tokens().durability_io);
+    dreamina.set(&json!({ "connected": true, "creditLimit": 100 })).await.unwrap();
+    let err = generate(&dreamina, ("image", "seedream_4.5"), json!({ "aspectRatio": "1:1", "resolution": "2K" }), Vec::new(), &[]).await.unwrap_err();
+    assert!(err.message.contains("content policy violation"), "refused run must preserve reason: {}", err.message);
+    assert!(!inner.steps().iter().any(|s| s == "operation wait"), "refused run must end promptly without polling operation wait: {:?}", inner.steps());
+
+    // Smooth polling backoff progression caps cleanly.
+    let s1 = super::dreamina::observe_poll_backoff_step(Duration::ZERO);
+    let s2 = super::dreamina::observe_poll_backoff_step(s1);
+    let s3 = super::dreamina::observe_poll_backoff_step(s2);
+    assert!(s1 > Duration::ZERO && s2 > s1 && s3 > s2);
+    let mut cur = s3;
+    for _ in 0..30 {
+        cur = super::dreamina::observe_poll_backoff_step(cur);
+    }
+    assert_eq!(cur, Duration::from_secs(5));
+}

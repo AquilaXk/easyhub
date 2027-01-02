@@ -56,9 +56,9 @@ enum BacktrackInsn<Input: InputIndexer> {
     },
 
     NonGreedyLoop1Char {
-        continuation: IP,
-        min: Input::Position,
-        max: Input::Position,
+        loop_ip: IP,
+        pos: Input::Position,
+        remaining: usize,
     },
 }
 
@@ -211,23 +211,19 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
         Some((min_pos, max_pos))
     }
 
-    // Compute the maximum position from a starting position, up to a limit.
-    // This is used for lazy computation in non-greedy loops.
-    fn compute_max_pos<Dir: Direction, Scm: SingleCharMatcher<Input, Dir>>(
+    // Match a single character for incremental lazy-loop advancement.
+    #[inline(always)]
+    fn run_scm_match_one<Dir: Direction, Scm: SingleCharMatcher<Input, Dir>>(
         input: &Input,
         mut pos: Input::Position,
-        limit: usize,
         dir: Dir,
         matcher: Scm,
-    ) -> Input::Position {
-        for _ in 0..limit {
-            let saved = pos;
-            if !matcher.matches(input, dir, &mut pos) {
-                pos = saved;
-                break;
-            }
+    ) -> Option<Input::Position> {
+        if matcher.matches(input, dir, &mut pos) {
+            Some(pos)
+        } else {
+            None
         }
-        pos
     }
 
     // Helper function to extract the duplicated match blocks that handle different instruction types
@@ -309,80 +305,77 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
         }
     }
 
-    // Helper function for compute_max_pos to avoid duplication
-    fn with_scm_compute_max<Dir: Direction>(
+    // Advance a single character for lazy 1-char loops without scanning ahead to end of input.
+    fn with_scm_match_one<Dir: Direction>(
         re: &CompiledRegex,
         input: &Input,
         pos: Input::Position,
-        limit: usize,
         dir: Dir,
         ip: IP,
     ) -> Option<Input::Position> {
-        let result = match re.insns.iat(ip + 1) {
+        match re.insns.iat(ip + 1) {
             &Insn::Char(c) => {
                 let c = <<Input as InputIndexer>::Element as ElementType>::try_from(c)?;
-                Self::compute_max_pos(input, pos, limit, dir, scm::Char { c })
+                Self::run_scm_match_one(input, pos, dir, scm::Char { c })
             }
             &Insn::CharICase(c) => {
                 let c = <<Input as InputIndexer>::Element as ElementType>::try_from(c)?;
-                Self::compute_max_pos(input, pos, limit, dir, scm::CharICase { c })
+                Self::run_scm_match_one(input, pos, dir, scm::CharICase { c })
             }
             &Insn::Bracket(idx) => {
                 let bc = &re.brackets[idx];
-                Self::compute_max_pos(input, pos, limit, dir, scm::Bracket { bc })
+                Self::run_scm_match_one(input, pos, dir, scm::Bracket { bc })
             }
             Insn::AsciiBracket(bitmap) => {
-                Self::compute_max_pos(input, pos, limit, dir, scm::MatchByteSet { bytes: bitmap })
+                Self::run_scm_match_one(input, pos, dir, scm::MatchByteSet { bytes: bitmap })
             }
-            Insn::MatchAny => Self::compute_max_pos(input, pos, limit, dir, scm::MatchAny::new()),
-            Insn::MatchAnyExceptLineTerminator => Self::compute_max_pos(
+            Insn::MatchAny => Self::run_scm_match_one(input, pos, dir, scm::MatchAny::new()),
+            Insn::MatchAnyExceptLineTerminator => Self::run_scm_match_one(
                 input,
                 pos,
-                limit,
                 dir,
                 scm::MatchAnyExceptLineTerminator::new(),
             ),
             Insn::CharSet(chars) => {
-                Self::compute_max_pos(input, pos, limit, dir, scm::CharSet { chars })
+                Self::run_scm_match_one(input, pos, dir, scm::CharSet { chars })
             }
             &Insn::ByteSet2(bytes) => {
-                Self::compute_max_pos(input, pos, limit, dir, scm::MatchByteArraySet(bytes))
+                Self::run_scm_match_one(input, pos, dir, scm::MatchByteArraySet(bytes))
             }
             &Insn::ByteSet3(bytes) => {
-                Self::compute_max_pos(input, pos, limit, dir, scm::MatchByteArraySet(bytes))
+                Self::run_scm_match_one(input, pos, dir, scm::MatchByteArraySet(bytes))
             }
             &Insn::ByteSet4(bytes) => {
-                Self::compute_max_pos(input, pos, limit, dir, scm::MatchByteArraySet(bytes))
+                Self::run_scm_match_one(input, pos, dir, scm::MatchByteArraySet(bytes))
             }
             Insn::ByteSeq1(bytes) => {
-                Self::compute_max_pos(input, pos, limit, dir, scm::MatchByteSeq(bytes))
+                Self::run_scm_match_one(input, pos, dir, scm::MatchByteSeq(bytes))
             }
             Insn::ByteSeq2(bytes) => {
-                Self::compute_max_pos(input, pos, limit, dir, scm::MatchByteSeq(bytes))
+                Self::run_scm_match_one(input, pos, dir, scm::MatchByteSeq(bytes))
             }
             Insn::ByteSeq3(bytes) => {
-                Self::compute_max_pos(input, pos, limit, dir, scm::MatchByteSeq(bytes))
+                Self::run_scm_match_one(input, pos, dir, scm::MatchByteSeq(bytes))
             }
             Insn::ByteSeq4(bytes) => {
-                Self::compute_max_pos(input, pos, limit, dir, scm::MatchByteSeq(bytes))
+                Self::run_scm_match_one(input, pos, dir, scm::MatchByteSeq(bytes))
             }
             Insn::ByteSeq5(bytes) => {
-                Self::compute_max_pos(input, pos, limit, dir, scm::MatchByteSeq(bytes))
+                Self::run_scm_match_one(input, pos, dir, scm::MatchByteSeq(bytes))
             }
             Insn::ByteSeq6(bytes) => {
-                Self::compute_max_pos(input, pos, limit, dir, scm::MatchByteSeq(bytes))
+                Self::run_scm_match_one(input, pos, dir, scm::MatchByteSeq(bytes))
             }
             _ => {
                 unreachable!("Missing SCM: {:?}", re.insns.iat(ip + 1));
             }
-        };
-        Some(result)
+        }
     }
 
     // Given that ip points at a loop whose body matches exactly one character, run
-    // a "single character loop". The big idea here is that we don't need to save
-    // our position every iteration: we know that our loop body matches a single
-    // character so we can backtrack by matching a character backwards.
+    // a "single character loop". Greedy loops scan to max and backtrack backwards;
+    // non-greedy loops only consume min iterations up front and advance one
+    // character at a time on backtrack to avoid O(n) scans per match.
     // \return the next IP, or None if the loop failed.
     #[allow(clippy::too_many_arguments)]
     fn run_scm_loop<Dir: Direction>(
@@ -395,57 +388,44 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
         ip: IP,
         greedy: bool,
     ) -> Option<IP> {
-        // For non-greedy loops, we can avoid computing the maximum match eagerly.
-        // We'll only compute it when we need to set up backtracking.
-        let (min_pos, max_pos) = if greedy {
-            // For greedy loops, compute both min and max positions
-            Self::with_scm_loop_impl(self.re, input, *pos, min, max, dir, ip)?
-        } else {
-            // For non-greedy loops, initially only compute the minimum position
-            let (min_pos, _) = Self::with_scm_loop_impl(self.re, input, *pos, min, min, dir, ip)?;
-
-            // For non-greedy loops, we only compute the max position if we need to set up backtracking
-            let max_pos = if min < max {
-                // We need to compute the max for backtracking purposes
-                Self::with_scm_compute_max(self.re, input, min_pos, max - min, dir, ip)?
-            } else {
-                min_pos
-            };
-            (min_pos, max_pos)
-        };
-
-        debug_assert!(
-            if Dir::FORWARD {
-                min_pos <= max_pos
-            } else {
-                min_pos >= max_pos
-            },
-            "min should be <= (>=) max if cursor is tracking forwards (backwards)"
-        );
-
-        // Oh no where is the continuation? It's one past the loop body, which is one
-        // past the loop. Strap in!
         let continuation = ip + 2;
-        if min_pos != max_pos {
-            // Backtracking is possible.
-            let bti = if greedy {
-                BacktrackInsn::GreedyLoop1Char {
+        if greedy {
+            let (min_pos, max_pos) =
+                Self::with_scm_loop_impl(self.re, input, *pos, min, max, dir, ip)?;
+            debug_assert!(
+                if Dir::FORWARD {
+                    min_pos <= max_pos
+                } else {
+                    min_pos >= max_pos
+                },
+                "min should be <= (>=) max if cursor is tracking forwards (backwards)"
+            );
+            if min_pos != max_pos {
+                self.bts.push(BacktrackInsn::GreedyLoop1Char {
                     continuation,
                     min: min_pos,
                     max: max_pos,
-                }
-            } else {
-                BacktrackInsn::NonGreedyLoop1Char {
-                    continuation,
-                    min: min_pos,
-                    max: max_pos,
-                }
-            };
-            self.bts.push(bti);
+                });
+            }
+            *pos = max_pos;
+            return Some(continuation);
         }
 
-        // Start at the max (min) if greedy (nongreedy).
-        *pos = if greedy { max_pos } else { min_pos };
+        let min_pos = if min == 0 {
+            *pos
+        } else {
+            let (min_pos, _) = Self::with_scm_loop_impl(self.re, input, *pos, min, min, dir, ip)?;
+            min_pos
+        };
+        let remaining = max.saturating_sub(min);
+        if remaining > 0 {
+            self.bts.push(BacktrackInsn::NonGreedyLoop1Char {
+                loop_ip: ip,
+                pos: min_pos,
+                remaining,
+            });
+        }
+        *pos = min_pos;
         Some(continuation)
     }
 
@@ -505,7 +485,7 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
         input: &Input,
         ip: &mut IP,
         pos: &mut Input::Position,
-        _dir: Dir,
+        dir: Dir,
     ) -> bool {
         loop {
             // We always have a single Exhausted instruction backstopping our stack,
@@ -599,34 +579,24 @@ impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
                 }
 
                 BacktrackInsn::NonGreedyLoop1Char {
-                    continuation,
-                    min,
-                    max,
+                    loop_ip,
+                    pos: cur_pos,
+                    remaining,
                 } => {
-                    // The match failed at the min location.
-                    debug_assert!(
-                        if Dir::FORWARD { max >= min } else { max <= min },
-                        "max should be >= min (or <= if tracking backwards)"
-                    );
-                    if *max == *min {
-                        // We have backtracked this loop as far as possible.
+                    if *remaining == 0 {
                         self.bts.pop();
                         continue;
                     }
-                    // Move in the direction of the cursor.
-                    let newmin = if Dir::FORWARD {
-                        input.next_right_pos(*min)
-                    } else {
-                        input.next_left_pos(*min)
-                    };
-                    if let Some(newmin) = newmin {
-                        *pos = newmin;
-                        *min = newmin;
-                    } else {
-                        rs_unreachable!("Should always be able to advance since min != max")
+                    let next = Self::with_scm_match_one(self.re, input, *cur_pos, dir, *loop_ip);
+                    if let Some(next_pos) = next {
+                        *cur_pos = next_pos;
+                        *remaining -= 1;
+                        *pos = next_pos;
+                        *ip = *loop_ip + 2;
+                        return true;
                     }
-                    *ip = *continuation;
-                    return true;
+                    self.bts.pop();
+                    continue;
                 }
             }
         }

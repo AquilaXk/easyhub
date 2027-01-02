@@ -537,6 +537,20 @@ async fn finished(store: &Arc<MediaStore>, media: GeneratedMedia, finish: edits:
 /// A job's whole generation, held while the job waits for a slot.
 type Launch = Pin<Box<dyn Future<Output = ()> + Send>>;
 
+/// Ensures waiting lanes are woken whenever a running job future finishes or is dropped,
+/// even if its row already left the table.
+struct WakeLanesOnDrop {
+    jobs: Arc<MediaJobs>,
+}
+
+impl Drop for WakeLanesOnDrop {
+    fn drop(&mut self) {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.jobs.wake_waiting_lanes();
+        }
+    }
+}
+
 struct Job {
     snapshot: Value,
     cancel: CancellationToken,
@@ -815,6 +829,7 @@ impl MediaJobs {
             // so neither overwrites the default Studio opens with (`defaults.json`).
             let remember = remember_default && edit.is_none() && easyhub_js::js_trim(&who.session_id).is_empty();
             Box::pin(async move {
+                let _wake_guard = WakeLanesOnDrop { jobs: this.clone() };
                 if remember {
                     let selection = json!({"kind": resolved.kind, "lane": resolved.lane, "model": resolved.model});
                     let _ = this.store.run(move |store| store.set_default(&selection)).await;
@@ -856,31 +871,71 @@ impl MediaJobs {
         self.completions.subscribe()
     }
 
-    /// Settles a job and gives its lane's freed slot to the job queued there first.
-    fn finish(&self, id: &str, change: impl FnOnce(&mut Map<String, Value>)) {
-        let next = {
+    /// Promotes queued jobs on any lane that currently has free concurrency slots.
+    fn promote_waiting_lanes(&self, jobs: &mut IndexMap<String, Job>) -> Vec<Launch> {
+        let mut waiting_lanes: Vec<String> = Vec::new();
+        for job in jobs.values() {
+            if job.launch.is_some()
+                && let Some(lane) = job.snapshot["lane"].as_str()
+                && !waiting_lanes.iter().any(|seen| seen == lane)
+            {
+                waiting_lanes.push(lane.to_owned());
+            }
+        }
+        let mut ready = Vec::new();
+        for lane in waiting_lanes {
+            let limit = self.limit_for_lane(&lane);
+            let mut running = jobs.values().filter(|j| j.snapshot["lane"] == lane && j.snapshot["status"] == "running").count();
+            if running >= limit {
+                continue;
+            }
+            for job in jobs.values_mut().filter(|j| j.snapshot["lane"] == lane) {
+                if running >= limit {
+                    break;
+                }
+                if let Some(launch) = job.launch.take() {
+                    job.snapshot["status"] = json!("running");
+                    job.snapshot["startedAt"] = json!((self.store.marks().now)());
+                    let _ = self.updates.send(JobEvent::Changed(job.snapshot.clone()));
+                    ready.push(launch);
+                    running += 1;
+                }
+            }
+        }
+        ready
+    }
+
+    fn wake_waiting_lanes(&self) {
+        let ready = {
             let mut jobs = self.jobs.lock().unwrap();
-            let Some(job) = jobs.get_mut(id) else { return };
-            change(job.snapshot.as_object_mut().expect("snapshot is an object"));
-            let settled = job.snapshot.clone();
-            let _ = self.updates.send(JobEvent::Changed(settled.clone()));
-            let _ = self.completions.send(BackgroundJobCompletion {
-                id: settled["id"].as_str().unwrap_or(id).to_owned(),
-                kind: settled["kind"].as_str().unwrap_or_default().to_owned(),
-                lane: settled["lane"].as_str().unwrap_or_default().to_owned(),
-                status: settled["status"].as_str().unwrap_or_default().to_owned(),
-                asset_id: settled["assetId"].as_str().map(str::to_owned),
-                error: settled["error"].as_str().map(str::to_owned),
-            });
-            jobs.values_mut().filter(|j| j.snapshot["lane"] == settled["lane"]).find_map(|j| {
-                let launch = j.launch.take()?;
-                j.snapshot["status"] = json!("running");
-                j.snapshot["startedAt"] = json!((self.store.marks().now)());
-                let _ = self.updates.send(JobEvent::Changed(j.snapshot.clone()));
-                Some(launch)
-            })
+            self.promote_waiting_lanes(&mut jobs)
         };
-        if let Some(launch) = next {
+        for launch in ready {
+            tokio::spawn(launch);
+        }
+    }
+
+    /// Settles a job and wakes any waiting lanes with free slots — even if this job's row
+    /// has already left the in-memory table.
+    fn finish(&self, id: &str, change: impl FnOnce(&mut Map<String, Value>)) {
+        let ready = {
+            let mut jobs = self.jobs.lock().unwrap();
+            if let Some(job) = jobs.get_mut(id) {
+                change(job.snapshot.as_object_mut().expect("snapshot is an object"));
+                let settled = job.snapshot.clone();
+                let _ = self.updates.send(JobEvent::Changed(settled.clone()));
+                let _ = self.completions.send(BackgroundJobCompletion {
+                    id: settled["id"].as_str().unwrap_or(id).to_owned(),
+                    kind: settled["kind"].as_str().unwrap_or_default().to_owned(),
+                    lane: settled["lane"].as_str().unwrap_or_default().to_owned(),
+                    status: settled["status"].as_str().unwrap_or_default().to_owned(),
+                    asset_id: settled["assetId"].as_str().map(str::to_owned),
+                    error: settled["error"].as_str().map(str::to_owned),
+                });
+            }
+            self.promote_waiting_lanes(&mut jobs)
+        };
+        for launch in ready {
             tokio::spawn(launch);
         }
     }
@@ -2536,5 +2591,24 @@ mod tests {
             cutouts: Vec::new(),
         };
         assert!(dreamina::should_recover_without_resubmit(&sub));
+    }
+
+    #[tokio::test]
+    async fn waiting_lane_wakes_even_after_running_jobs_row_leaves_list() {
+        let (_dir, _store, jobs, fake) = jobs(false, 1);
+        let first = jobs.start(&json!({ "lane": "gemini", "kind": "image", "model": "m", "prompt": "first" })).await.unwrap();
+        let second = jobs.start(&json!({ "lane": "gemini", "kind": "image", "model": "m", "prompt": "second" })).await.unwrap();
+        assert_eq!(first["status"], "running");
+        assert_eq!(second["status"], "queued");
+
+        let first_id = first["id"].as_str().unwrap().to_owned();
+        let second_id = second["id"].as_str().unwrap().to_owned();
+
+        // Remove the running job's row before it settles to simulate eviction/sweeping.
+        jobs.jobs.lock().unwrap().shift_remove(&first_id);
+        fake.gate.add_permits(2);
+
+        let second_done = settled(&jobs, &second_id).await;
+        assert_eq!(second_done["status"], "done", "queued job on waiting lane must wake even after first job left the list: {second_done}");
     }
 }

@@ -818,6 +818,40 @@ mod tests {
     fn a_bad_pattern_reports_v8s_message() {
         assert_eq!(JsRegex::new("(", "").err().as_deref(), Some("Invalid regular expression: /(/: Unterminated group"));
     }
+
+    #[test]
+    fn lazy_single_char_quantifiers_match_linearly_on_large_documents() {
+        // Large sheet/XML-like input: 10,000 cells (~260 KiB) where eager lazy-loop
+        // end-of-input scanning would execute ~10^9 character steps.
+        let mut sheet = String::with_capacity(280_000);
+        for i in 0..10_000 {
+            sheet.push_str("<c><v>val");
+            sheet.push_str(&i.to_string());
+            sheet.push_str("</v></c>");
+        }
+        let started = std::time::Instant::now();
+        let star_re = JsRegex::new_static(r"<v>.*?</v>", "g");
+        let star_count = star_re.find_iter(&sheet).count();
+        let plus_re = JsRegex::new_static(r"<v>.+?</v>", "g");
+        let plus_count = plus_re.find_iter(&sheet).count();
+        let elapsed = started.elapsed();
+        assert_eq!(star_count, 10_000);
+        assert_eq!(plus_count, 10_000);
+        assert!(elapsed < std::time::Duration::from_secs(5), "lazy quantifier matching on 10k cells took {elapsed:?}");
+
+        // Bounded lazy quantifier, UTF-8 multi-byte characters, and lookbehind correctness.
+        let bounded = JsRegex::new_static(r"a[a-z]{1,3}?x", "g");
+        let matches: Vec<&str> = bounded.find_iter("abx abcdx a1x").map(|r| &("abx abcdx a1x")[r]).collect();
+        assert_eq!(matches, vec!["abx", "abcdx"]);
+
+        let utf8_text = "«가나다» «라마바»";
+        let utf8_re = JsRegex::new_static(r"«.+?»", "g");
+        let utf8_matches: Vec<&str> = utf8_re.find_iter(utf8_text).map(|r| &utf8_text[r]).collect();
+        assert_eq!(utf8_matches, vec!["«가나다»", "«라마바»"]);
+
+        let lookbehind = JsRegex::new_static(r"(?<=<t>.*?)end", "");
+        assert_eq!(lookbehind.find("<t>hello end"), Some(9..12));
+    }
 }
 
 #[cfg(test)]

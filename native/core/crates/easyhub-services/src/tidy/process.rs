@@ -341,6 +341,68 @@ mod tests {
         .await;
         assert_eq!(out, vec![6, 2, 4]);
     }
+
+    struct HungSpawnManager;
+
+    #[async_trait::async_trait]
+    impl ProcessManager for HungSpawnManager {
+        async fn spawn(&self, _request: SpawnRequest) -> Result<easyhub_core_api::domain::process::SpawnedProcess, ProcessError> {
+            std::future::pending().await
+        }
+        fn subscribe(
+            &self,
+            _handle: &ProcessHandle,
+            _from_seq: Option<u64>,
+        ) -> Result<Box<dyn easyhub_core_api::domain::common::EventSource<ProcessEvent>>, ProcessError> {
+            unreachable!()
+        }
+        fn subscribe_holding(
+            &self,
+            _handle: &ProcessHandle,
+            _from_seq: Option<u64>,
+        ) -> Result<Box<dyn easyhub_core_api::domain::common::EventSource<ProcessEvent>>, ProcessError> {
+            unreachable!()
+        }
+        async fn write_stdin(&self, _handle: &ProcessHandle, _bytes: Vec<u8>) -> Result<(), ProcessError> {
+            unreachable!()
+        }
+        fn close_stdin(&self, _handle: &ProcessHandle) -> Result<(), ProcessError> {
+            unreachable!()
+        }
+        fn resize_pty(&self, _handle: &ProcessHandle, _size: easyhub_core_api::domain::process::PtySize) -> Result<(), ProcessError> {
+            unreachable!()
+        }
+        fn kill(&self, _handle: &ProcessHandle) -> Result<(), ProcessError> {
+            Ok(())
+        }
+        fn list(&self) -> Vec<easyhub_core_api::domain::process::ProcessInfo> {
+            Vec::new()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hung_spawn_is_bounded_by_ninety_second_default_timeout_and_immediate_cancel() {
+        let dir = temp();
+        let processes = Processes::new(Arc::new(HungSpawnManager), easyhub_rt::testing::tokens().durability_io);
+
+        // Default timeout (90s) bounds a hung tool that never starts.
+        let started = tokio::time::Instant::now();
+        let timed = processes.run("hung-tool", &[], RunOptions::new(dir.path())).await;
+        assert!(timed.timed_out, "{timed:?}");
+        assert_eq!(timed.code, -1);
+        assert!(started.elapsed() >= DEFAULT_PROCESS_TIMEOUT);
+
+        // Cancellation returns immediately without waiting for the 90s timeout.
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut opts = RunOptions::new(dir.path());
+        opts.cancel = Some(&cancel);
+        let cancel_started = tokio::time::Instant::now();
+        let cancelled = processes.run("hung-tool", &[], opts).await;
+        assert!(!cancelled.timed_out);
+        assert_eq!(cancelled.error_code, "Cancelled");
+        assert!(cancel_started.elapsed() < Duration::from_secs(1));
+    }
 }
 
 impl Processes {
@@ -453,7 +515,33 @@ async fn run_process(processes: &Arc<dyn ProcessManager>, lane: DurabilityIo, bi
         no_child_processes: false,
         sandbox: None,
     };
-    if let Err(error) = processes.spawn(request).await {
+    let never = CancellationToken::new();
+    let cancel = options.cancel.unwrap_or(&never);
+    let spawn_timeout = if options.timeout.is_zero() { DEFAULT_PROCESS_TIMEOUT } else { options.timeout };
+    let has_runtime = tokio::runtime::Handle::try_current().is_ok();
+    let spawn_outcome = tokio::select! {
+        biased;
+        spawned = processes.spawn(request) => spawned,
+        () = cancel.cancelled() => {
+            return ProcessResult { code: -1, error: format!("{program}: cancelled before start"), error_code: "Cancelled".into(), ..Default::default() };
+        }
+        () = async {
+            if has_runtime {
+                easyhub_rt::time::sleep(spawn_timeout).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {
+            return ProcessResult {
+                code: -1,
+                timed_out: true,
+                error: format!("timed out after {}ms before starting", spawn_timeout.as_millis()),
+                error_code: "TimedOut".into(),
+                ..Default::default()
+            };
+        }
+    };
+    if let Err(error) = spawn_outcome {
         return spawn_failure(error, &program);
     }
     let mut owner = KillOnDrop { processes: processes.clone(), handle: handle.clone(), settled: false };
@@ -471,8 +559,6 @@ async fn run_process(processes: &Arc<dyn ProcessManager>, lane: DurabilityIo, bi
     // ends first leaves the job to answer AlreadyExited (the handle is never reused). Only a runtime
     // shutdown cancels the task, which is why owner, not this task, guarantees the kill.
     let mut kill: Option<tokio::task::JoinHandle<std::io::Result<Result<(), ProcessError>>>> = None;
-    let never = CancellationToken::new();
-    let cancel = options.cancel.unwrap_or(&never);
     loop {
         tokio::select! {
             biased;

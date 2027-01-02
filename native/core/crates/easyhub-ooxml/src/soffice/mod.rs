@@ -730,38 +730,47 @@ impl Soffice {
     }
 
     /// `renderPortableOoxml(path, output, { signal })`: renders the document to a PDF (or its first page to a PNG) at `output`.
+    /// Converts inside a private temporary directory and writes only the explicitly requested `output` file so sibling
+    /// files in `output`'s parent directory are never overwritten or left behind.
     pub fn render<P: WriteProof>(&self, proof: &P, path: &Path, output: &Path, format: RenderFormat, cancel: Option<&AtomicBool>) -> Result<PathBuf, String> {
         let program = match self.program(proof, cancel) {
             Ok(Some(program)) => program,
             Ok(None) => return Err("Portable Office rendering requires LibreOffice; install LibreOffice or open the document in background mode to render through Microsoft Office".to_owned()),
             Err(Cancelled) => return Err("Office rendering was cancelled".to_owned()),
         };
-        let output_dir = output.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let scratch_dir =
+            make_temp_dir(proof, &self.host.temp_dir, "easyhub-office-render-").map_err(|error| os_message(&error, "mkdtemp", &self.host.temp_dir))?;
         let extension = format.extension();
-        let job = Conversion {
-            to: extension,
-            out_dir: output_dir,
-            cancel,
-            timeout: RENDER_TIMEOUT,
-            timeout_message: format!("LibreOffice rendering timed out after {} seconds", seconds(RENDER_TIMEOUT)),
-            cancelled_message: "Office rendering was cancelled",
-        };
-        if let RunResult::Failed(error) = self.convert(proof, &program, path, &job)? {
-            return Err(error);
-        }
-        let generated = converted_output_path(output_dir, path, extension);
-        // LibreOffice can exit 0 without writing anything (a missing or unreadable source).
-        if produced_file_size(proof, &generated) == 0 {
-            return Err(format!(
-                "LibreOffice produced no {} from {}; the file may be missing, damaged or password-protected.",
-                extension.to_uppercase(),
-                path.display()
-            ));
-        }
-        if generated != output {
-            easyhub_fsio::rename(proof, &generated, output).map_err(|error| os_message(&error, "rename", &generated))?;
-        }
-        Ok(output.to_path_buf())
+        let outcome = (|| {
+            let job = Conversion {
+                to: extension,
+                out_dir: &scratch_dir,
+                cancel,
+                timeout: RENDER_TIMEOUT,
+                timeout_message: format!("LibreOffice rendering timed out after {} seconds", seconds(RENDER_TIMEOUT)),
+                cancelled_message: "Office rendering was cancelled",
+            };
+            if let RunResult::Failed(error) = self.convert(proof, &program, path, &job)? {
+                return Err(error);
+            }
+            let generated = converted_output_path(&scratch_dir, path, extension);
+            // LibreOffice can exit 0 without writing anything (a missing or unreadable source).
+            if produced_file_size(proof, &generated) == 0 {
+                return Err(format!(
+                    "LibreOffice produced no {} from {}; the file may be missing, damaged or password-protected.",
+                    extension.to_uppercase(),
+                    path.display()
+                ));
+            }
+            let bytes = easyhub_fsio::read(proof, &generated).map_err(|error| read_error(&error, &generated))?;
+            if let Some(parent) = output.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+                easyhub_fsio::create_dir_all(proof, parent).map_err(|error| os_message(&error, "mkdir", parent))?;
+            }
+            easyhub_fsio::write(proof, output, &bytes).map_err(|error| os_message(&error, "write", output))?;
+            Ok(output.to_path_buf())
+        })();
+        remove_quietly(proof, &scratch_dir);
+        outcome
     }
 }
 
@@ -941,6 +950,41 @@ mod tests {
         let driver = Soffice::new(Host::new(Os::Linux, &home, temp.path(), &[]));
         let (_, path) = driver.open_machine_turn(&easyhub_fsio::Unlaned).expect("the turn's file");
         assert_eq!(path, temp.path().join(MACHINE_TURN));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn render_writes_only_the_explicitly_requested_output_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let proof = &easyhub_fsio::Unlaned;
+        let bin = temp.path().join("fake-soffice.sh");
+        let script = "#!/bin/sh\noutdir=\"\"\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    --outdir) shift; outdir=\"$1\" ;;\n  esac\n  shift\ndone\nprintf '%%PDF-1.4 rendered' > \"$outdir/report.pdf\"\nprintf 'stray' > \"$outdir/stray-extra.png\"\n";
+        easyhub_fsio::write(proof, &bin, script).expect("write script");
+        let mut perms = easyhub_fsio::metadata(proof, &bin).expect("meta").permissions();
+        perms.set_mode(0o755);
+        easyhub_fsio::set_permissions(proof, &bin, perms).expect("chmod");
+
+        let source = temp.path().join("report.docx");
+        easyhub_fsio::write(proof, &source, b"fake docx").expect("write source");
+        let out_dir = temp.path().join("out");
+        easyhub_fsio::create_dir_all(proof, &out_dir).expect("mkdir out");
+        let existing_sibling = out_dir.join("report.pdf");
+        easyhub_fsio::write(proof, &existing_sibling, b"pre-existing sibling").expect("write sibling");
+        let requested = out_dir.join("custom-preview.pdf");
+
+        let host = Host::new(Os::Linux, temp.path(), temp.path(), &[]);
+        let driver = Soffice::new(host);
+        *lock(&driver.program) = bin.to_string_lossy().into_owned();
+        let written = driver.render(proof, &source, &requested, RenderFormat::Pdf, None).expect("render succeeds");
+        assert_eq!(written, requested);
+        assert_eq!(easyhub_fsio::read(proof, &requested).expect("read output"), b"%PDF-1.4 rendered");
+        assert_eq!(easyhub_fsio::read(proof, &existing_sibling).expect("sibling untouched"), b"pre-existing sibling");
+        let mut entries: Vec<String> =
+            easyhub_fsio::read_dir(proof, &out_dir).expect("read out_dir").map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        entries.sort();
+        assert_eq!(entries, vec!["custom-preview.pdf", "report.pdf"]);
     }
 }
 
