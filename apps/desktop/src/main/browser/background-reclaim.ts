@@ -17,6 +17,8 @@ export interface BackgroundReclaimHost {
    *  file chooser, a secret typed for a sign-in, the agent's edits while the
    *  session's turn is live (see host-state). */
   holdsUnfinishedWork(sessionId: string, guest: WebContents): boolean;
+  /** Active audio playback, active WebRTC/media call, or Picture-in-Picture. */
+  hasActiveMedia?(sessionId: string, guest: WebContents): boolean;
   close(sessionId: string, name: string, entry: BackgroundPage): void;
   now?: () => number;
 }
@@ -25,6 +27,16 @@ export function createBackgroundReclaimer(host: BackgroundReclaimHost) {
   const { sessions } = host;
   const clock = host.now ?? Date.now;
 
+  function mediaPinned(sessionId: string, guest: WebContents): boolean {
+    try {
+      if (guest.isDestroyed()) return false;
+      if (typeof guest.isCurrentlyAudible === 'function' && guest.isCurrentlyAudible()) return true;
+    } catch {
+      return false;
+    }
+    return Boolean(host.hasActiveMedia?.(sessionId, guest));
+  }
+
   /** Why a page may not be taken for any automatic reclaim; '' when it may. */
   function pinned(sessionId: string, name: string, entry: BackgroundPage): string {
     if (entry.kind !== 'agent') return 'opened by the user';
@@ -32,6 +44,7 @@ export function createBackgroundReclaimer(host: BackgroundReclaimHost) {
     if (sessions.currentGuest(sessionId) === entry.guest) return 'shown to the user';
     if (host.isBackgroundBusy(sessionId, name)) return 'command running';
     if (host.holdsUnfinishedWork(sessionId, entry.guest)) return 'sign-in or input in progress';
+    if (mediaPinned(sessionId, entry.guest)) return 'active audio, media call, or PiP';
     return '';
   }
 

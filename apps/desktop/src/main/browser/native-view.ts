@@ -1,6 +1,8 @@
 import type { BrowserWindow, WebContents } from 'electron';
 import { browserEditingKey } from '../../shared/browser-input-policy';
 import { agentInputInFlight } from './agent-input';
+import { createFocusSpamGuard, type FocusSpamGuard } from './focus-guard';
+import type { ScrollPosition } from './page-power';
 import { browserPageView, browserPageWindow } from './page-window';
 
 /** Parked page windows sit here, outside every display. */
@@ -38,6 +40,17 @@ interface BrowserNativeViewHost {
   onAppShortcut?(input: Electron.Input): boolean;
   /** Optional diagnostic sink when native view permanently falls back to screenshot mode. */
   onFallback?(reason: string): void;
+  /** True when active audio, WebRTC/media calls, or PiP must keep a parked view awake. */
+  hasPreservedMedia?(guest: WebContents): boolean;
+  /** Snapshot scroll coordinates before resting a parked view. */
+  captureScrollPosition?(guest: WebContents): ScrollPosition | null | Promise<ScrollPosition | null>;
+  /** Restore scroll coordinates after waking a rested view. */
+  restoreScrollPosition?(guest: WebContents, position: ScrollPosition): void | Promise<void>;
+  /** Optional hooks invoked when a parked native view rests or wakes. */
+  onRest?(guest: WebContents): void;
+  onWake?(guest: WebContents): void;
+  /** Optional focus-spam guard protecting repeated shell focus transitions. */
+  focusGuard?: FocusSpamGuard<string>;
 }
 
 /** App-level shortcuts that belong to the EasyHub shell (command palette, sidebar,
@@ -57,17 +70,101 @@ export function isAppReservedShortcut(
 
 export function createBrowserNativeViews(host: BrowserNativeViewHost) {
   const { shell } = host;
+  const focusGuard = host.focusGuard ?? createFocusSpamGuard<string>();
   /** Each session's shown page and where, in shell content DIPs. */
   const presented = new Map<string, { guest: WebContents; bounds: BrowserNativeRect }>();
   /** Named suspension reasons (fullscreen, approvals, dialogs, drags): while
    *  non-empty, native views stay parked so shell overlays paint unobstructed. */
   const suspensions = new Set<string>();
+  /** Hidden native views currently rested (throttled) and their saved scroll coordinates. */
+  const rested = new WeakSet<WebContents>();
+  const savedScroll = new WeakMap<WebContents, ScrollPosition>();
   /** Permanent fallback to screenshot mode if native view initialization fails. */
   let permanentlyDisabled = false;
   const adopted = (guest: WebContents) => {
     const view = browserPageView(guest);
     return view && !shell.isDestroyed() && shell.contentView.children.includes(view) ? view : null;
   };
+
+  function isMediaPreserved(guest: WebContents): boolean {
+    try {
+      if (guest.isDestroyed()) return false;
+      if (typeof guest.isCurrentlyAudible === 'function' && guest.isCurrentlyAudible()) return true;
+      return Boolean(host.hasPreservedMedia?.(guest));
+    } catch {
+      return false;
+    }
+  }
+
+  function applyRestState(guest: WebContents): void {
+    if (guest.isDestroyed()) return;
+    if (isMediaPreserved(guest)) {
+      rested.delete(guest);
+      try {
+        guest.setBackgroundThrottling?.(false);
+      } catch {
+        /* teardown race */
+      }
+      return;
+    }
+    if (!rested.has(guest)) {
+      rested.add(guest);
+      if (host.captureScrollPosition) {
+        try {
+          const captured = host.captureScrollPosition(guest);
+          if (captured && typeof (captured as Promise<ScrollPosition | null>).then === 'function') {
+            void (captured as Promise<ScrollPosition | null>)
+              .then((pos) => {
+                if (pos && !guest.isDestroyed() && rested.has(guest)) {
+                  savedScroll.set(guest, { x: pos.x, y: pos.y });
+                }
+              })
+              .catch(() => undefined);
+          } else if (captured) {
+            savedScroll.set(guest, { x: (captured as ScrollPosition).x, y: (captured as ScrollPosition).y });
+          }
+        } catch {
+          /* teardown race */
+        }
+      }
+      try {
+        guest.setBackgroundThrottling?.(true);
+      } catch {
+        /* teardown race */
+      }
+      host.onRest?.(guest);
+    }
+  }
+
+  function wakeFromRest(guest: WebContents): void {
+    if (guest.isDestroyed()) return;
+    const wasRested = rested.delete(guest);
+    try {
+      guest.setBackgroundThrottling?.(false);
+    } catch {
+      /* teardown race */
+    }
+    if (!wasRested) return;
+    const pos = savedScroll.get(guest);
+    if (pos) {
+      savedScroll.delete(guest);
+      if (host.restoreScrollPosition) {
+        try {
+          void Promise.resolve(host.restoreScrollPosition(guest, pos)).catch(() => undefined);
+        } catch {
+          /* teardown race */
+        }
+      }
+    }
+    host.onWake?.(guest);
+  }
+
+  function focusShellSafely(reason: string): void {
+    if (shell.isDestroyed() || shell.webContents.isDestroyed()) return;
+    focusGuard.requestFocus(reason, () => {
+      if (!shell.isDestroyed() && !shell.webContents.isDestroyed()) shell.webContents.focus();
+    });
+  }
 
   function disablePermanently(reason: string): void {
     if (permanentlyDisabled) return;
@@ -89,11 +186,11 @@ export function createBrowserNativeViews(host: BrowserNativeViewHost) {
   function park(guest: WebContents): void {
     const owner = guest.isDestroyed() ? null : browserPageWindow(guest);
     const view = owner && browserPageView(guest);
-    if (!owner || !view) return;
+    if (!owner || !view || owner.isDestroyed()) return;
     try {
       if (adopted(guest)) {
         // Keyboard focus must not stay with a page nobody can see.
-        if (guest.isFocused()) shell.webContents.focus();
+        if (guest.isFocused()) focusShellSafely('park-return-focus');
         const { width, height } = view.getBounds();
         shell.contentView.removeChildView(view);
         owner.contentView.addChildView(view);
@@ -103,6 +200,7 @@ export function createBrowserNativeViews(host: BrowserNativeViewHost) {
       const [width, height] = owner.getContentSize();
       owner.setBounds({ x: PARK_POSITION, y: PARK_POSITION, width, height });
       if (!owner.isVisible()) owner.showInactive();
+      applyRestState(guest);
     } catch {
       /* owner or view destroyed mid-park */
     }
@@ -116,7 +214,7 @@ export function createBrowserNativeViews(host: BrowserNativeViewHost) {
     if (permanentlyDisabled) return false;
     const owner = guest.isDestroyed() ? null : browserPageWindow(guest);
     const view = owner && browserPageView(guest);
-    if (!owner || !view || shell.isDestroyed()) return false;
+    if (!owner || !view || shell.isDestroyed() || owner.isDestroyed()) return false;
     if (!shell.isVisible() || shell.isMinimized() || suspensions.size > 0) {
       park(guest);
       return suspensions.size === 0;
@@ -130,6 +228,7 @@ export function createBrowserNativeViews(host: BrowserNativeViewHost) {
       // The page's window keeps its page size for display reads and restores.
       const [width, height] = owner.getContentSize();
       if (width !== bounds.width || height !== bounds.height) owner.setContentSize(bounds.width, bounds.height);
+      wakeFromRest(guest);
       return true;
     } catch (error) {
       disablePermanently(error instanceof Error ? error.message : String(error));
@@ -208,17 +307,25 @@ export function createBrowserNativeViews(host: BrowserNativeViewHost) {
     /** Park a new page at once (see park), attribute native input on it to the
      *  person using it, and hand off app-level shortcuts cleanly to the shell. */
     watch(guest: WebContents): void {
+      const trackedView = browserPageView(guest);
       park(guest);
       guest.once('destroyed', () => {
+        rested.delete(guest);
+        savedScroll.delete(guest);
         for (const [sessionId, entry] of presented) if (entry.guest === guest) presented.delete(sessionId);
-        const view = adopted(guest);
-        if (view) shell.contentView.removeChildView(view);
+        try {
+          if (trackedView && !shell.isDestroyed() && shell.contentView.children.includes(trackedView)) {
+            shell.contentView.removeChildView(trackedView);
+          }
+        } catch {
+          /* shell or view already torn down */
+        }
       });
       guest.on('before-input-event', (event, input) => {
-        if (!adopted(guest) || !isAppReservedShortcut(input)) return;
+        if (guest.isDestroyed() || !adopted(guest) || !isAppReservedShortcut(input)) return;
         event.preventDefault();
-        if (!host.onAppShortcut?.(input) && !shell.isDestroyed()) {
-          shell.webContents.focus();
+        if (!host.onAppShortcut?.(input) && !shell.isDestroyed() && !shell.webContents.isDestroyed()) {
+          focusShellSafely('app-shortcut');
           shell.webContents.sendInputEvent({
             type: 'keyDown',
             keyCode: input.key,
@@ -232,7 +339,7 @@ export function createBrowserNativeViews(host: BrowserNativeViewHost) {
         }
       });
       guest.on('input-event', (_event, input) => {
-        if (agentInputInFlight(guest)) return;
+        if (guest.isDestroyed() || agentInputInFlight(guest)) return;
         const pressed = input.modifiers?.some((modifier) => modifier.endsWith('buttondown'));
         if (TAKEOVER_INPUT.has(input.type) || (input.type === 'mouseMove' && pressed)) {
           const key = (input as { keyCode?: string }).keyCode;
@@ -242,6 +349,12 @@ export function createBrowserNativeViews(host: BrowserNativeViewHost) {
           host.humanInput(guest, TYPING_INPUT.has(input.type) && browserEditingKey(`${chord}${key ?? ''}`));
         }
       });
+    },
+    isResting(guest: WebContents): boolean {
+      return rested.has(guest);
+    },
+    savedScrollPosition(guest: WebContents): ScrollPosition | undefined {
+      return savedScroll.get(guest);
     },
     parkAll,
   };

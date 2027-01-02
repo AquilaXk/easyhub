@@ -99,7 +99,7 @@ export interface BrowserGuestCdp {
 
 export function createBrowserGuestCdp(host: BrowserGuestCdpHost): BrowserGuestCdp {
   const { state } = host;
-  const { sendCdp, waitForIdle, endSession, dispatch } = createBrowserCdpExecution({
+  const { sendCdp, waitForIdle, endSession, endGuest, dispatch } = createBrowserCdpExecution({
     bounded,
     diagnostic: (guest, message) => state.for(guest).console.recordInternal(message),
     awaitingDialog: (guest) => Boolean(state.peek(guest)?.pendingDialog),
@@ -117,6 +117,7 @@ export function createBrowserGuestCdp(host: BrowserGuestCdpHost): BrowserGuestCd
     state,
     onCdpEvent: (guest, cdp, name, params, sessionId) => onCdpEvent(guest, cdp, name, params, sessionId),
     initializeTargetSession: sessions.initializeTargetSession,
+    onGuestDetached: (guest, reason) => endGuest(guest, reason),
   });
   const onCdpEvent = createBrowserCdpEventRouter({
     state,
@@ -135,6 +136,7 @@ export function createBrowserGuestCdp(host: BrowserGuestCdpHost): BrowserGuestCd
   }
 
   function releaseObject(guest: WebContents, objectId: string, sessionId?: string): void {
+    if (typeof guest.isDestroyed === 'function' && guest.isDestroyed()) return;
     void attachment
       .guestDebugger(guest)
       .then((cdp) => dispatch(guest, cdp, 'Runtime.releaseObject', { objectId }, sessionId))

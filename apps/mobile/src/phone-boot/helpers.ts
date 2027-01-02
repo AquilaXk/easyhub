@@ -17,6 +17,7 @@ import type { VersionRefusal } from '../phone-status.ts';
 import type { ViewManager } from '../phone-view.ts';
 import type { CloseInfo, RelaySocket } from '../relay-connector.ts';
 import { closeCategory } from '../relay-session.ts';
+import type { MediaRouteConfig } from '../phone-media-stream.ts';
 
 /** A plain browser tab keeps its socket across a quick tab switch; installed apps and native background events suspend at
  *  once, or, while a send is pending, when that send ends: within this bound either way. */
@@ -159,6 +160,23 @@ export function applyReadyHello(
     setRemoteHostName(hello.hostName);
     savePcName(currentDeviceId(), hello.hostName);
   }
+}
+
+/** Build the current session's media-stream route config for paced video/image
+ *  Range streaming and first-frame preview loading. */
+export function mediaStreamRoute(
+  ctx: Pick<RemoteShimContext, 'serverBase' | 'mediaSid' | 'currentToken'>,
+  supported: boolean,
+  enc = 'e2ee1'
+): MediaRouteConfig {
+  const origin = typeof location !== 'undefined' ? location.origin : '';
+  return {
+    base: ctx.serverBase || origin,
+    token: ctx.currentToken() || null,
+    sid: ctx.mediaSid || null,
+    supported,
+    enc,
+  };
 }
 
 /** A socket end as the connection timeline names it: the category of a reason this page gave, else the code (a reason can

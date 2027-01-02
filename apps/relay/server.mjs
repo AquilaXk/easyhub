@@ -26,6 +26,7 @@ import { DeviceStore } from './lib/device-store.mjs';
 import { createFeedbackService } from './lib/feedback.mjs';
 import { createIceService } from './lib/ice-legs.mjs';
 import { createNativePush } from './lib/native-push.mjs';
+import { createPageHostProxy } from './lib/page-host-proxy.mjs';
 import { createPresenceLimiter, PairCodes } from './lib/pair-codes.mjs';
 import { RateLimiter } from './lib/rate-limit.mjs';
 import { MAX_HOOK_PENDING_PER_DEVICE } from './lib/relay-hook.mjs';
@@ -51,8 +52,14 @@ import { createWebPushRegistry, createWebPushSender, loadOrCreateVapidKeys } fro
 import { webPushSubscriptionsFrame } from './lib/web-push-legs.mjs';
 
 export { DeviceStore, readDeviceCredentials, registrableDeviceId } from './lib/device-store.mjs';
+export {
+  collectBlockedPageHostPorts,
+  createPageHostProxy,
+  PageHostConfigError,
+  parsePageHost,
+} from './lib/page-host-proxy.mjs';
 export { MAX_RATE_KEYS, RateLimiter } from './lib/rate-limit.mjs';
-export { decodeHookResponseBody, MAX_HOOK_RESPONSE_BODY_BYTES } from './lib/relay-hook.mjs';
+export { decodeHookResponseBody, HOOK_SECURITY_HEADERS, MAX_HOOK_RESPONSE_BODY_BYTES } from './lib/relay-hook.mjs';
 export {
   browserSocketOriginAllowed,
   MAX_PHONE_CLIENTS_PER_DEVICE,
@@ -177,6 +184,8 @@ function createRelayState({
     nativePush: null,
     webPush: null,
     ice: null,
+    pageHost: null,
+    boundPort: 0,
     // Per-device renderer releases (see lib/renderer-releases.mjs). With no
     // registry in rendererReleasesDir this is the single rendererDir.
     renderer: createRendererCatalog({ rendererDir, releasesDir: rendererReleasesDir }),
@@ -245,7 +254,18 @@ export async function startRelay({
   // TURN_AUTH_SECRET / TURN_HOST / TURN_PORT / TURN_TLS_PORT. Explicit like the
   // other environments: only the CLI entry hands over the real one.
   turnEnv = {},
+  // Optional loopback dev/preview page proxy (PAGE_HOST). Empty/unset = disabled
+  // with zero behavioral change.
+  pageHost = '',
+  pageHostOptions = {},
 } = {}) {
+  // Validate PAGE_HOST fail-closed before binding any sockets or starting services.
+  let boundPort = port;
+  const pageHostProxy = createPageHostProxy(pageHost, {
+    relayPort: port,
+    ...pageHostOptions,
+    getBoundRelayPort: () => boundPort,
+  });
   const feedback = await createFeedbackService({
     dataDir: resolve(dataDir),
     env: feedbackEnv,
@@ -272,6 +292,7 @@ export async function startRelay({
   relay.nativePush = nativePush ?? createNativePush({ env: nativePushEnv });
   relay.webPush = createRelayWebPush(relay, dataDir, webPushFetch);
   relay.ice = createRelayIce(turnEnv);
+  relay.pageHost = pageHostProxy;
   const server = createListener(guardedHttpHandler(relay), tlsCert, tlsKey);
   relay.wss = new WebSocketServer({
     noServer: true,
@@ -288,6 +309,10 @@ export async function startRelay({
     liveHooks: relay.liveHooks,
     feedback,
     port,
+    onBound: (actualPort) => {
+      boundPort = actualPort;
+      relay.boundPort = actualPort;
+    },
   });
 }
 
@@ -301,6 +326,7 @@ if (invokedDirectly) {
     process.env.RENDERER_RELEASES_DIR || (rendererDir ? join(dirname(resolve(rendererDir)), 'renderer-releases') : '');
   const tlsCert = process.env.TLS_CERT || '';
   const tlsKey = process.env.TLS_KEY || '';
+  const pageHost = process.env.PAGE_HOST || '';
   startRelay({
     port,
     dataDir,
@@ -311,6 +337,8 @@ if (invokedDirectly) {
     feedbackEnv: process.env,
     nativePushEnv: process.env,
     turnEnv: process.env,
+    pageHost,
+    pageHostOptions: { env: process.env, relayPort: port },
   })
     .then((relay) => {
       const scheme = tlsCert && tlsKey ? 'https' : 'http';

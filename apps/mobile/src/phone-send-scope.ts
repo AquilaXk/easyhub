@@ -23,6 +23,8 @@ const OPTIONS_AT: Readonly<Record<string, number>> = {
   unsubscribeThread: 1,
   subscribeApp: 0,
   readBlob: 1,
+  readBlobProgressive: 1,
+  readBlobRange: 2,
   putBlob: 2,
 };
 

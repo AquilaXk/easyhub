@@ -2,6 +2,7 @@ import type { BrowserWindow, WebContents } from 'electron';
 
 import { DESKTOP_IPC, type DesktopBrowserOpenRequest } from '../../shared/contract';
 import type { BrowserSurfaceChange } from '../host/browser-surface-report';
+import { createFocusSpamGuard, type FocusSpamGuard } from './focus-guard';
 import type { BrowserGuestStateStore } from './host-state';
 import { type BrowserOpenDetail, browserOpenRequest, revealBrowserPage } from './page-reveal';
 import type { BrowserSessionRegistry } from './session-registry';
@@ -17,10 +18,13 @@ interface BrowserSurfaceRequestsHost {
   /** True once a panel (or native view) on this PC shows the page; false
    *  when none does within `timeoutMs` (display-tracking). */
   waitUntilShown?(guest: WebContents, timeoutMs: number, signal?: AbortSignal): Promise<boolean>;
+  /** Optional shared focus-spam guard; defaults to an internal per-session guard. */
+  focusGuard?: FocusSpamGuard<string>;
 }
 
 export function createBrowserSurfaceRequests(host: BrowserSurfaceRequestsHost) {
   const { window, sessions, state } = host;
+  const focusGuard = host.focusGuard ?? createFocusSpamGuard<string>();
   const surfaceListeners = new Set<(change: BrowserSurfaceChange) => void>();
 
   /** `handoff`: a takeover needs the user on the page, so the panel opens even
@@ -53,14 +57,19 @@ export function createBrowserSurfaceRequests(host: BrowserSurfaceRequestsHost) {
    *  see use-agent-browser-surface-requests) or the user keeps its panel
    *  closed. Throws when no panel can be asked or the page closes meanwhile. */
   function revealPage(sessionId: string, guest: WebContents, signal?: AbortSignal): Promise<'shown' | 'pending'> {
+    const decision = focusGuard.evaluate(sessionId);
+    const shouldSkipWait = decision.status !== 'allowed';
     return revealBrowserPage(
       {
         sessionIdForGuest: (page) => sessions.sessionIdForGuest(page),
         selectGuest: (id, page) => sessions.selectGuest(id, page),
         resumeAgentFollow: (id) => sessions.resumeAgentFollow(id),
-        requestSurface: (id, detail) => requestBrowserSurface(id, true, detail),
+        requestSurface: (id, detail) => {
+          if (decision.status === 'allowed') requestBrowserSurface(id, true, detail);
+        },
         pageId: (page) => state.pageId(page),
         waitUntilShown: host.waitUntilShown,
+        shouldSkipFocusWait: () => shouldSkipWait || focusGuard.isSuppressed(sessionId),
       },
       sessionId,
       guest,

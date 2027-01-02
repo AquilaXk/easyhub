@@ -137,7 +137,7 @@ async function closeRelay({ heartbeat, socketDiagnostics, wss, server, store, li
   await new Promise((resolveClose) => server.close(() => resolveClose()));
 }
 
-export async function finishRelayStart({ server, wss, store, liveDesktops, liveHooks, feedback, port }) {
+export async function finishRelayStart({ server, wss, store, liveDesktops, liveHooks, feedback, port, onBound }) {
   try {
     await new Promise((resolveListen, rejectListen) => {
       server.once('error', rejectListen);
@@ -155,6 +155,7 @@ export async function finishRelayStart({ server, wss, store, liveDesktops, liveH
   const socketDiagnostics = startSocketDiagnostics({ liveDesktops });
   const address = server.address();
   const boundPort = typeof address === 'object' && address ? address.port : port;
+  onBound?.(boundPort);
   let closed = false;
   const close = async () => {
     if (closed) return;

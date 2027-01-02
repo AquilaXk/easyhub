@@ -117,12 +117,18 @@ export function createBrowserCdpEventRouter(host: BrowserCdpEventRouterHost) {
     endChildSession(guest, sessionId);
   };
   const muteFloodedConsole = (cdp: Electron.Debugger, sessionId?: string): void => {
+    if (typeof cdp.isAttached === 'function' && !cdp.isAttached()) return;
     // Silence Chromium's console/log domains until the next committed navigation so
     // an infinite console-log flood cannot freeze Electron main with IPC spam.
-    const send = (method: string) =>
-      Promise.resolve(sessionId ? cdp.sendCommand(method, {}, sessionId) : cdp.sendCommand(method, {})).catch(
-        () => undefined
-      );
+    const send = (method: string) => {
+      try {
+        return Promise.resolve(sessionId ? cdp.sendCommand(method, {}, sessionId) : cdp.sendCommand(method, {})).catch(
+          () => undefined
+        );
+      } catch {
+        return Promise.resolve(undefined);
+      }
+    };
     void send('Log.disable');
     void send('Runtime.disable');
   };
@@ -261,6 +267,7 @@ export function createBrowserCdpEventRouter(host: BrowserCdpEventRouterHost) {
     params: CdpParams,
     sessionId: string | undefined
   ): void {
+    if ((typeof guest.isDestroyed === 'function' && guest.isDestroyed()) || state.isTearingDown(guest)) return;
     const diagnostics = state.for(guest);
     const engine = host.engine?.active() ? host.engine : undefined;
     if (engine && routeToEngine(engine, guest, cdp, name, params, sessionId, diagnostics)) return;

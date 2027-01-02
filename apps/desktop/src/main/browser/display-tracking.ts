@@ -7,9 +7,16 @@ type DisplaySessions = Pick<
   'sessionIdForGuest' | 'currentGuest' | 'visibleGuests' | 'backgroundPages'
 >;
 
+export interface DisplayPowerMediaChecks {
+  hasActiveAudio?(guest: WebContents): boolean;
+  hasActiveMediaCall?(guest: WebContents): boolean;
+  isInPictureInPicture?(guest: WebContents): boolean;
+}
+
 export function createBrowserDisplayTracking(
   sessions: DisplaySessions,
-  isTearingDown?: (guest: WebContents) => boolean
+  isTearingDown?: (guest: WebContents) => boolean,
+  mediaChecks?: DisplayPowerMediaChecks
 ) {
   const panelActiveGuests = new Set<WebContents>();
   const nativeShownGuests = new Map<string, WebContents>();
@@ -25,6 +32,9 @@ export function createBrowserDisplayTracking(
   const power = createBrowserPagePower<WebContents>({
     isDisplayed: (guest) => shownBy(guest) !== null,
     isTearingDown,
+    hasActiveAudio: mediaChecks?.hasActiveAudio,
+    hasActiveMediaCall: mediaChecks?.hasActiveMediaCall,
+    isInPictureInPicture: mediaChecks?.isInPictureInPicture,
   });
   const refreshSession = (sessionId: string) => {
     for (const guest of sessions.visibleGuests(sessionId)) power.refresh(guest);

@@ -1,13 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { parseMediaRequest } from './media-http.mjs';
+import {
+  DEFAULT_MEDIA_RANGE_CHUNK_BYTES,
+  mediaResponsePlan,
+  parseMediaRequest,
+  planChunkedMediaRange,
+} from './media-http.mjs';
 import { failMediaPending, forwardMediaFrame, handleMediaRequest } from './relay-media-proxy.mjs';
 import { recordingResponse } from './test-recording-response.mjs';
 
-test('the media route accepts the download variant and still refuses unknown ones', () => {
+test('the media route accepts download and poster variants and still refuses unknown ones', () => {
   const route = (query) => parseMediaRequest('/media/0123456789abcdef', new URLSearchParams(query));
   assert.deepEqual(route('variant=download'), { assetId: '0123456789abcdef', variant: 'download' });
+  assert.deepEqual(route('variant=poster'), { assetId: '0123456789abcdef', variant: 'poster' });
   assert.deepEqual(route(''), { assetId: '0123456789abcdef', variant: 'original' });
   assert.equal(route('variant=bogus'), null);
 });
@@ -137,4 +143,91 @@ test('a vanished desktop closes half-written media responses', () => {
   failMediaPending(entry);
   assert.equal(entry.media.size, 0);
   assert.deepEqual(recorded, [503, 'end']);
+});
+
+test('chunked Range planning clamps open-ended video ranges into 206 Partial Content windows', () => {
+  const size = 10 * 1024 * 1024;
+  assert.ok(DEFAULT_MEDIA_RANGE_CHUNK_BYTES > 0);
+  assert.deepEqual(planChunkedMediaRange('bytes=0-', size, 262_144), { start: 0, end: 262_143 });
+  assert.deepEqual(planChunkedMediaRange('bytes=262144-', size, 262_144), { start: 262_144, end: 524_287 });
+  assert.deepEqual(planChunkedMediaRange('bytes=10485700-', size, 262_144), { start: 10_485_700, end: size - 1 });
+
+  const plan = mediaResponsePlan({
+    size,
+    mime: 'video/mp4',
+    assetId: '0123456789abcdef',
+    variant: 'original',
+    rangeHeader: 'bytes=0-',
+    maxChunkBytes: 262_144,
+  });
+  assert.equal(plan.status, 206);
+  assert.equal(plan.start, 0);
+  assert.equal(plan.end, 262_143);
+  assert.equal(plan.headers['Content-Range'], `bytes 0-262143/${size}`);
+  assert.equal(plan.headers['Content-Length'], 262_144);
+  assert.equal(plan.headers['Accept-Ranges'], 'bytes');
+});
+
+test('relay media proxy applies immediate backpressure on write()===false and resumes on drain', () => {
+  const { entry, sent, store, desktops } = liveDesktop({ mediaLane: true });
+  const listeners = new Map();
+  let writeBackpressure = true;
+  const response = {
+    chunks: [],
+    head: null,
+    ended: false,
+    writableLength: 65_536,
+    writeHead(status, outHeaders) {
+      this.head = { status, headers: outHeaders };
+      return this;
+    },
+    write(chunk) {
+      this.chunks.push(Buffer.from(chunk));
+      return !writeBackpressure;
+    },
+    end() {
+      this.ended = true;
+    },
+    on: (event, listener) => listeners.set(event, listener),
+    once: (event, listener) => listeners.set(event, listener),
+  };
+  const request = {
+    method: 'GET',
+    url: `/media/0123456789abcdef?variant=original&sid=${SID}&enc=e2ee1&token=tok`,
+    headers: { range: 'bytes=0-262143', 'if-range': '"etag-1"' },
+  };
+  handleMediaRequest(store, desktops, { allow: () => true }, request, response);
+  assert.equal(sent[0].ifRange, '"etag-1"');
+  const [id] = [...entry.media.keys()];
+
+  forwardMediaFrame(entry, {
+    type: 'media-head',
+    id,
+    status: 206,
+    headers: {
+      'Content-Type': 'video/mp4',
+      'Content-Range': 'bytes 0-262143/1048576',
+      'Content-Length': '262144',
+      'Accept-Ranges': 'bytes',
+    },
+  });
+  assert.equal(response.head.status, 206);
+  assert.equal(response.head.headers['Content-Range'], 'bytes 0-262143/1048576');
+
+  // Chunk write returns false -> relay immediately sends media-pause to pace producer.
+  forwardMediaFrame(entry, { type: 'media-chunk', id, data: Buffer.alloc(1024, 7).toString('base64') });
+  assert.deepEqual(
+    sent.slice(1).map((m) => m.type),
+    ['media-pause']
+  );
+
+  // When socket drains, relay sends media-resume.
+  writeBackpressure = false;
+  listeners.get('drain')?.();
+  assert.deepEqual(
+    sent.slice(1).map((m) => m.type),
+    ['media-pause', 'media-resume']
+  );
+  forwardMediaFrame(entry, { type: 'media-end', id });
+  assert.equal(response.ended, true);
 });

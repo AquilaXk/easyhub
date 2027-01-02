@@ -382,6 +382,12 @@ export interface BrowserGuestState extends BrowserDiagnostics {
   crashed: boolean;
   /** True while the guest is closing, crashed, or tearing down (skips capture/throttling). */
   tearingDown?: boolean;
+  /** True while the guest holds an active WebRTC or media capture call. */
+  activeMediaCall?: boolean;
+  /** True while the guest is presenting a Picture-in-Picture video window. */
+  pictureInPicture?: boolean;
+  /** Last scroll coordinates captured before resting a hidden view. */
+  savedScrollPosition?: { x: number; y: number };
   /** A person clicked or typed into this document. */
   userInput: boolean;
   /** This document holds edits a person made that live nowhere else: text

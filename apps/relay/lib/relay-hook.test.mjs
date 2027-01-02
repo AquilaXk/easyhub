@@ -6,9 +6,19 @@ import {
   decodeHookResponseBody,
   failHookPending,
   handleHookRequest,
+  HOOK_SECURITY_HEADERS,
   MAX_HOOK_RESPONSE_BODY_BYTES,
+  runHookLeg,
 } from './relay-hook.mjs';
 import { recordingResponse } from './test-recording-response.mjs';
+
+function assertHookSecurityHeaders(headers) {
+  assert.equal(headers['X-Content-Type-Options'], 'nosniff');
+  assert.equal(headers['X-Frame-Options'], 'DENY');
+  assert.equal(headers['Referrer-Policy'], 'no-referrer');
+  assert.equal(headers['Cache-Control'], 'no-store');
+  assert.equal(headers['Content-Security-Policy'], "default-src 'none'; frame-ancestors 'none'");
+}
 
 test('webhook relay responses enforce strict base64 and byte limits', () => {
   assert.equal(decodeHookResponseBody(Buffer.from('ok').toString('base64')).toString(), 'ok');
@@ -65,5 +75,60 @@ test('hook rate limits destroy the request before a body is read', () => {
   handleHookRequest(new Map(), { allow: () => false }, 64, request, response);
   assert.equal(recorded[0].status, 429);
   assert.equal(recorded[0].headers['Retry-After'], '60');
+  assertHookSecurityHeaders(recorded[0].headers);
   assert.equal(request.destroyed, true);
+});
+
+test('all webhook HTTP responses (errors and forwarded agent replies) include standard security headers', () => {
+  assertHookSecurityHeaders(HOOK_SECURITY_HEADERS);
+  // Error responses carry all security headers.
+  const errRes = recordingResponse();
+  handleHookRequest(new Map(), { allow: () => true }, 64, { url: '/nope', headers: {}, socket: {} }, errRes);
+  assertHookSecurityHeaders(errRes.recorded[0].headers);
+
+  // Forwarded upstream response carries all security headers even if agent sends custom headers.
+  const liveHooks = new Map();
+  const deviceId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  const sentToAgent = [];
+  const agentSocket = new EventEmitter();
+  agentSocket.OPEN = 1;
+  agentSocket.readyState = 1;
+  agentSocket.bufferedAmount = 0;
+  agentSocket.send = (text) => sentToAgent.push(JSON.parse(text));
+  agentSocket.close = () => {};
+  runHookLeg(liveHooks, deviceId, agentSocket, {
+    ingress: { ceiling: 10_000_000, reservation: 1024, window: 65536, transport: 1024 * 1024 },
+  });
+
+  const req = new EventEmitter();
+  req.method = 'POST';
+  req.url = `/hook/${deviceId}/stripe`;
+  req.headers = { 'content-type': 'application/json' };
+  req.socket = { remoteAddress: '198.51.100.1' };
+  const okRes = recordingResponse();
+  handleHookRequest(liveHooks, { allow: () => true }, 64, req, okRes);
+  req.emit('data', Buffer.from('{"ok":true}'));
+  req.emit('end');
+  assert.equal(sentToAgent.length, 1);
+
+  agentSocket.emit(
+    'message',
+    Buffer.from(
+      JSON.stringify({
+        type: 'http-response',
+        id: sentToAgent[0].id,
+        status: 200,
+        headers: {
+          'content-type': 'application/json',
+          'x-frame-options': 'ALLOWALL',
+          'cache-control': 'public, max-age=3600',
+        },
+        body: Buffer.from('{"received":true}').toString('base64'),
+      })
+    )
+  );
+  assert.equal(okRes.recorded.length, 1);
+  assert.equal(okRes.recorded[0].status, 200);
+  assert.equal(okRes.recorded[0].body.toString(), '{"received":true}');
+  assertHookSecurityHeaders(okRes.recorded[0].headers);
 });

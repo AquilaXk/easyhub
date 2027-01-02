@@ -330,11 +330,44 @@ export interface ProgressiveChunkInfo {
   readonly done: boolean;
 }
 
-export interface ProgressiveReadOptions extends Pick<CallOptions, 'sent'> {
+export interface BlobRange {
+  readonly offset: number;
+  readonly length?: number;
+}
+
+export interface BlobTransferPacing {
+  /** Maximum concurrent chunk requests in flight (bounded window). */
+  readonly maxInFlightChunks?: number;
+  /** Maximum cumulative encoded bytes in flight (clamped by server limits on upload). */
+  readonly maxInFlightBytes?: number;
+  /** Maximum raw bytes per chunk/page (clamped by server limits). */
+  readonly maxChunkBytes?: number;
+  /** Optional pacing delay (ms) between chunk dispatches to avoid flooding the relay leg. */
+  readonly paceDelayMs?: number;
+}
+
+export interface ProgressiveReadOptions extends Pick<CallOptions, 'sent'>, BlobTransferPacing {
+  /** Optional byte sub-range to read instead of the entire blob. */
+  readonly range?: BlobRange;
   /** Invoked immediately as soon as the first chunk arrives so UI can render progressively. */
   readonly onFirstChunk?: (chunk: Uint8Array, info: ProgressiveChunkInfo) => void;
   /** Invoked for every chunk in order, including the first. */
   readonly onChunk?: (chunk: Uint8Array, info: ProgressiveChunkInfo) => void;
+  readonly signal?: AbortSignal;
+}
+
+export interface PutBlobProgress {
+  readonly uploadedBytes: number;
+  readonly totalBytes: number;
+  readonly inFlightBytes: number;
+  readonly done: boolean;
+}
+
+export interface PutBlobOptions extends Pick<CallOptions, 'sent'>, BlobTransferPacing {
+  /** Runs after each acknowledged chunk; throwing stops the remaining upload. */
+  readonly onChunkAccepted?: () => void;
+  /** Invoked after each chunk acknowledgement with current upload progress. */
+  readonly onProgress?: (progress: PutBlobProgress) => void;
   readonly signal?: AbortSignal;
 }
 
@@ -447,16 +480,11 @@ export interface ProtocolClient<S = Json> {
   readBlob(ref: BlobRef, options?: Pick<CallOptions, 'sent'>): Promise<Uint8Array>;
   /** Streams a large blob progressively: delivers the first chunk immediately via callbacks while remaining pages arrive. */
   readBlobProgressive(ref: BlobRef, options?: ProgressiveReadOptions): Promise<Uint8Array>;
+  /** Reads a specific byte range of a blob in paced/bounded chunks (`blob/read`). */
+  readBlobRange(ref: BlobRef, range: BlobRange, options?: ProgressiveReadOptions): Promise<Uint8Array>;
   /** Uploads in raw chunks ≤ `server.limits.maxBlobPutChunkBytes` (`blob/put`, SPEC R1) and returns the ref to put into a request.
    *  `options.sent` is the claim of the upload's LAST chunk: the upload is one message, which has left once its last chunk has. */
-  putBlob(
-    bytes: Uint8Array,
-    mediaType: string,
-    options?: Pick<CallOptions, 'sent'> & {
-      /** Runs after each acknowledged chunk; throwing stops the remaining upload. */
-      onChunkAccepted?(): void;
-    }
-  ): Promise<BlobRef>;
+  putBlob(bytes: Uint8Array, mediaType: string, options?: PutBlobOptions): Promise<BlobRef>;
 
   on(listener: (event: ClientEvent) => void): () => void;
   /** Whether the core sends any frame within `timeoutMs` of the check (it is asked a question it answers at once). None drops the link and the ladder opens a new one (a link that

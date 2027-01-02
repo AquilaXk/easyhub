@@ -43,6 +43,8 @@ const OBSERVATION_ACTIONS = new Set([
 export function createBrowserCommandQueue(host: BrowserCommandQueueHost) {
   /** Agent command controllers per queue key; a local takeover aborts them. */
   const agents = new Map<string, Set<AbortController>>();
+  /** Every queued/in-flight controller (agent or local) per queue key; page close aborts all of them. */
+  const allControllers = new Map<string, Set<AbortController>>();
   const {
     chains: commandChains,
     pendingReads,
@@ -54,10 +56,39 @@ export function createBrowserCommandQueue(host: BrowserCommandQueueHost) {
   const keyFor = (command: BrowserCommand): string => commandQueueKey(host, command);
   const local = createLocalInputQueue({ agents, keyFor, executeSerialized });
 
-  function releaseAgent(key: string, controller: AbortController): void {
-    const group = agents.get(key);
+  function trackController(map: Map<string, Set<AbortController>>, key: string, controller: AbortController): void {
+    const group = map.get(key) ?? new Set<AbortController>();
+    group.add(controller);
+    map.set(key, group);
+  }
+
+  function untrackController(map: Map<string, Set<AbortController>>, key: string, controller: AbortController): void {
+    const group = map.get(key);
     group?.delete(controller);
-    if (!group?.size) agents.delete(key);
+    if (!group?.size) map.delete(key);
+  }
+
+  function releaseAgent(key: string, controller: AbortController): void {
+    untrackController(agents, key, controller);
+    untrackController(allControllers, key, controller);
+  }
+
+  /** Abort all queued and in-flight commands for `key` (e.g. when its page closes). */
+  function cancelKey(key: string, reason = 'browser page closed'): number {
+    const group = allControllers.get(key);
+    if (!group || group.size === 0) return 0;
+    const error = new Error(reason);
+    const controllers = [...group];
+    allControllers.delete(key);
+    agents.delete(key);
+    for (const controller of controllers) {
+      if (!controller.signal.aborted) controller.abort(error);
+    }
+    return controllers.length;
+  }
+
+  function cancelPage(command: BrowserCommand, reason = 'browser page closed'): number {
+    return cancelKey(keyFor(command), reason);
   }
 
   function executeSerialized<T = BrowserCommandResult>(
@@ -80,11 +111,10 @@ export function createBrowserCommandQueue(host: BrowserCommandQueueHost) {
     const reads = pendingReads.get(key);
     const barrier = queueBarrier(commandChains.get(key), reads, readOnly);
     const controller = new AbortController();
+    trackController(allControllers, key, controller);
     const registerAgent = () => {
       if (operation) return;
-      const group = agents.get(key) ?? new Set<AbortController>();
-      group.add(controller);
-      agents.set(key, group);
+      trackController(agents, key, controller);
     };
     // Mutations register immediately so a takeover aborts them in queue;
     // observations wait out any active local input first, then register once ready.
@@ -153,5 +183,7 @@ export function createBrowserCommandQueue(host: BrowserCommandQueueHost) {
     releaseLocal: local.releaseLocal,
     interruptForLocal: local.interruptForLocal,
     holdLocal: local.holdLocal,
+    cancelKey,
+    cancelPage,
   };
 }

@@ -12,6 +12,8 @@ interface BrowserBackgroundPagesHost {
   state: BrowserGuestStateStore;
   /** A background page mid-command must not be reclaimed as idle. */
   isBackgroundBusy(sessionId: string, name: string): boolean;
+  /** Optional explicit check for active audio, WebRTC/media call, or PiP. */
+  hasActiveMedia?(sessionId: string, guest: WebContents): boolean;
   /** `selected`: a person's gesture opened it, and it is now their selected tab. */
   onPopup?(opener: WebContents, popup: WebContents, selected: boolean): void;
 }
@@ -39,6 +41,7 @@ function closeBackgroundPage(
   name: string,
   entry: BackgroundPage
 ): void {
+  state.markTearingDown(entry.guest, true);
   if (!entry.window.isDestroyed()) {
     try {
       entry.window.destroy();
@@ -83,6 +86,8 @@ export function createBrowserBackgroundPages(
     sessions,
     isBackgroundBusy: host.isBackgroundBusy,
     holdsUnfinishedWork: (sessionId, guest) => state.holdsUnfinishedWork(guest, sessions.turnLive(sessionId)),
+    hasActiveMedia: (sessionId, guest) =>
+      state.hasPreservedMedia(guest) || Boolean(host.hasActiveMedia?.(sessionId, guest)),
     close: (sessionId, name, entry) => closeBackgroundPage(sessions, state, sessionId, name, entry),
   });
 

@@ -272,6 +272,10 @@ function handleUpgrade(relay, request, rawSocket, head) {
     upgradeHookLeg(relay, request, rawSocket, head);
     return;
   }
+  if (relay.pageHost) {
+    relay.pageHost.handleUpgrade(relay.store, relay.unauthorizedLimiter, request, url, rawSocket, head);
+    return;
+  }
   rawSocket.destroy();
 }
 

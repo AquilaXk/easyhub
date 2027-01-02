@@ -134,6 +134,7 @@ export function createBrowserHostPages(options: {
     ? createBrowserNativeViews({
         shell: window,
         currentGuest: (sessionId) => sessions.currentGuest(sessionId),
+        hasPreservedMedia: (guest) => state.hasPreservedMedia(guest),
         // Native input bypasses browserPageControl, so it takes over from the
         // agent here, exactly as a relayed local gesture would.
         humanInput: (guest, typing) => {

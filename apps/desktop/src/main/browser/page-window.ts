@@ -36,30 +36,69 @@ export function createBrowserPageWindow(
   view.setBackgroundColor('#ffffff');
   window.contentView.addChildView(view);
   const fit = () => {
-    if (window.isDestroyed() || !window.contentView.children.includes(view)) return;
-    const [width, height] = window.getContentSize();
-    view.setBounds({ x: 0, y: 0, width, height });
+    try {
+      if (window.isDestroyed() || guest.isDestroyed() || !window.contentView.children.includes(view)) return;
+      const [width, height] = window.getContentSize();
+      view.setBounds({ x: 0, y: 0, width, height });
+    } catch {
+      /* window or view destroyed mid-resize */
+    }
   };
   fit();
   window.on('resize', fit);
   hosts.set(guest, { window, view });
+  const detachViewFromOwner = () => {
+    try {
+      if (!window.isDestroyed() && window.contentView.children.includes(view)) {
+        window.contentView.removeChildView(view);
+      }
+    } catch {
+      /* view or window already torn down */
+    }
+  };
   // Neither outlives the other: a page that closes itself takes its window,
   // and a destroyed window its page.
   guest.once('destroyed', () => {
-    if (!window.isDestroyed()) window.destroy();
+    hosts.delete(guest);
+    try {
+      window.removeListener('resize', fit);
+    } catch {
+      /* window already destroyed */
+    }
+    detachViewFromOwner();
+    try {
+      if (!window.isDestroyed()) window.destroy();
+    } catch {
+      /* window already closed */
+    }
   });
   window.once('closed', () => {
-    if (!guest.isDestroyed()) guest.close();
+    hosts.delete(guest);
+    try {
+      if (!guest.isDestroyed()) guest.close();
+    } catch {
+      /* guest already destroyed */
+    }
   });
   return { window, guest };
 }
 
 export function browserPageWindow(guest: WebContents): BaseWindow | null {
+  try {
+    if (typeof guest.isDestroyed === 'function' && guest.isDestroyed()) return null;
+  } catch {
+    return null;
+  }
   const window = hosts.get(guest)?.window;
   return window && !window.isDestroyed() ? window : null;
 }
 
-/** The view a hosted page draws in; null for a page that is its window. */
+/** The view a hosted page draws in; null for a page that is its window or destroyed. */
 export function browserPageView(guest: WebContents): WebContentsView | null {
+  try {
+    if (typeof guest.isDestroyed === 'function' && guest.isDestroyed()) return null;
+  } catch {
+    return null;
+  }
   return hosts.get(guest)?.view ?? null;
 }

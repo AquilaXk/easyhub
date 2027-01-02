@@ -158,12 +158,29 @@ export class BrowserGuestStateStore {
   }
 
   markTearingDown(guest: WebContents, tearingDown = true): void {
+    if (tearingDown) {
+      this.for(guest).tearingDown = true;
+      return;
+    }
     const state = this.states.get(guest);
-    if (state) state.tearingDown = tearingDown;
+    if (state) state.tearingDown = false;
   }
 
   isTearingDown(guest: WebContents): boolean {
     return this.states.get(guest)?.tearingDown === true;
+  }
+
+  /** True when the page has active audio playback, an active WebRTC/media call,
+   *  or Picture-in-Picture and must not be rested or reclaimed. */
+  hasPreservedMedia(guest: WebContents): boolean {
+    try {
+      if (typeof guest.isDestroyed === 'function' && guest.isDestroyed()) return false;
+      if (typeof guest.isCurrentlyAudible === 'function' && guest.isCurrentlyAudible()) return true;
+    } catch {
+      return false;
+    }
+    const state = this.states.get(guest);
+    return Boolean(state?.activeMediaCall || state?.pictureInPicture);
   }
 
   markCrashed(guest: WebContents, fault: string): void {

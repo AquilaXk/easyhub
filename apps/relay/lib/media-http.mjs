@@ -1,9 +1,12 @@
 const MEDIA_ROUTE = /^\/media\/([0-9a-fA-F-]{8,64})$/;
 // `download` streams a per-lease file download (one lease id, never cached).
-const ALLOWED_VARIANTS = new Set(['original', 'thumb', 'display', 'download']);
+// `poster` serves a lightweight first-frame preview for video/image streaming.
+const ALLOWED_VARIANTS = new Set(['original', 'thumb', 'display', 'download', 'poster']);
 // Renditions are content-addressed by asset id: an asset never changes bytes
 // under a stable id, so the client may keep them for a year.
 const CACHE_CONTROL = 'private, max-age=31536000, immutable';
+/** Default cap for a single chunked 206 Partial Content video/image range window. */
+export const DEFAULT_MEDIA_RANGE_CHUNK_BYTES = 512 * 1024;
 
 /** `{ assetId, variant }` for a media route, or null for anything else. */
 export function parseMediaRequest(pathname, searchParams) {
@@ -51,6 +54,20 @@ export function parseRange(header, size) {
 }
 
 /**
+ * Resolve a Range header against a known size, clamping the returned window
+ * to `maxChunkBytes` when provided so open-ended `bytes=0-` video/image seeks
+ * stream in bounded 206 chunks instead of flooding the relay leg.
+ */
+export function planChunkedMediaRange(header, size, maxChunkBytes = DEFAULT_MEDIA_RANGE_CHUNK_BYTES) {
+  const parsed = parseRange(header, size);
+  if (!parsed || parsed.unsatisfiable) return parsed;
+  const cap = Number.isInteger(maxChunkBytes) && maxChunkBytes > 0 ? maxChunkBytes : 0;
+  if (!cap) return parsed;
+  const clampedEnd = Math.min(parsed.end, parsed.start + cap - 1, size - 1);
+  return { start: parsed.start, end: clampedEnd };
+}
+
+/**
  * Status + headers + byte window for one media answer.
  * @param {{
  *   size: number,
@@ -61,10 +78,21 @@ export function parseRange(header, size) {
  *   ifNoneMatch?: string | string[] | null,
  *   ifRange?: string | null,
  *   cacheControl?: string,
+ *   maxChunkBytes?: number,
  * }} input
  */
 export function mediaResponsePlan(input) {
-  const { size, mime, assetId, variant, rangeHeader, ifNoneMatch, ifRange, cacheControl = CACHE_CONTROL } = input;
+  const {
+    size,
+    mime,
+    assetId,
+    variant,
+    rangeHeader,
+    ifNoneMatch,
+    ifRange,
+    cacheControl = CACHE_CONTROL,
+    maxChunkBytes,
+  } = input;
   const etag = mediaEtag(assetId, variant, size);
   const headers = {
     'Content-Type': mime || 'application/octet-stream',
@@ -75,7 +103,11 @@ export function mediaResponsePlan(input) {
   if (String(ifNoneMatch || '') === etag) return { status: 304, headers, start: 0, end: -1 };
   // A range of an entity the client no longer holds (If-Range names another validator) is answered with the whole current one.
   const stale = ifRange !== undefined && ifRange !== null && String(ifRange) !== '' && String(ifRange) !== etag;
-  const range = stale ? null : parseRange(rangeHeader, size);
+  const range = stale
+    ? null
+    : maxChunkBytes && maxChunkBytes > 0
+      ? planChunkedMediaRange(rangeHeader, size, maxChunkBytes)
+      : parseRange(rangeHeader, size);
   if (range?.unsatisfiable) {
     return {
       status: 416,

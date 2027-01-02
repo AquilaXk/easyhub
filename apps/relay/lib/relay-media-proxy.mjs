@@ -8,8 +8,10 @@ import { requestCookieToken } from './static-http.mjs';
 // the phone retries the range instead of watching a socket that never ends.
 const MEDIA_HEAD_TIMEOUT_MS = 30_000;
 const MEDIA_STALL_TIMEOUT_MS = 30_000;
-const MEDIA_PAUSE_BUFFER_BYTES = 1024 * 1024;
-const MEDIA_KILL_BUFFER_BYTES = 8 * 1024 * 1024;
+export const MEDIA_PAUSE_BUFFER_BYTES = 1024 * 1024;
+export const MEDIA_KILL_BUFFER_BYTES = 8 * 1024 * 1024;
+/** Soft per-stream burst window before signaling backpressure to the desktop. */
+export const MEDIA_PACE_WINDOW_BYTES = 512 * 1024;
 // One tab opening a screenful of tiles is normal; unbounded proxied streams
 // per desktop are not (each one holds an open response and a file read).
 const MAX_MEDIA_STREAMS = 32;
@@ -99,7 +101,7 @@ function mediaRefusal(entry, online) {
 // Registers the pending stream and asks the desktop for the bytes.
 function openMediaStream(entry, target, request, response) {
   const id = randomUUID();
-  const pending = { response, timer: null, head: false, paused: false };
+  const pending = { response, timer: null, head: false, paused: false, unackedBytes: 0, totalBytes: 0 };
   entry.media.set(id, pending);
   // First frame, then per-frame idle: a stalled stream expires either way.
   armMediaTimer(entry, id, pending, MEDIA_HEAD_TIMEOUT_MS);
@@ -122,6 +124,7 @@ function openMediaStream(entry, target, request, response) {
         method: request.method,
         range: String(request.headers.range || ''),
         ifNoneMatch: String(request.headers['if-none-match'] || ''),
+        ifRange: String(request.headers['if-range'] || ''),
       })
     );
   } catch {
@@ -232,20 +235,29 @@ function applyMediaHead(entry, id, pending, message) {
 }
 
 // Writes the chunk, then applies byte-lane flow control: pause the producer
-// once the response buffer fills, cut the stream once it stops draining.
+// as soon as Node reports socket backpressure (`write() === false`) or the
+// response buffer crosses the pause watermark, and cut if it stops draining.
 function applyMediaChunk(entry, id, pending, data) {
   armMediaTimer(entry, id, pending, MEDIA_STALL_TIMEOUT_MS);
+  const chunk = Buffer.from(data, 'base64');
+  let canContinue = true;
   try {
-    pending.response.write(Buffer.from(data, 'base64'));
+    canContinue = pending.response.write(chunk) !== false;
   } catch {
     /* client vanished */
   }
+  pending.totalBytes = (pending.totalBytes || 0) + chunk.length;
+  pending.unackedBytes = (pending.unackedBytes || 0) + chunk.length;
   const buffered = pending.response.writableLength || 0;
   if (buffered > MEDIA_KILL_BUFFER_BYTES) {
     cutMediaStream(entry, id, pending);
     return;
   }
-  if (!pending.paused && buffered > MEDIA_PAUSE_BUFFER_BYTES) pauseMediaProducer(entry, id, pending);
+  if (!pending.paused && (!canContinue || buffered > MEDIA_PAUSE_BUFFER_BYTES)) {
+    pauseMediaProducer(entry, id, pending);
+  } else if (canContinue) {
+    pending.unackedBytes = 0;
+  }
 }
 
 function cutMediaStream(entry, id, pending) {
@@ -268,6 +280,7 @@ function pauseMediaProducer(entry, id, pending) {
   }
   pending.response.once('drain', () => {
     pending.paused = false;
+    pending.unackedBytes = 0;
     if (entry.media.get(id) !== pending) return;
     try {
       entry.socket.send(JSON.stringify({ type: 'media-resume', id }));

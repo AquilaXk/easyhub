@@ -1,5 +1,6 @@
 // The protocol client's engine base: connection ladder, wire frames and call dispatch (feeds extend it in engine.ts).
 import type {
+  BlobRange,
   BlobRef,
   CallOptions,
   ClientErrorDetail,
@@ -13,6 +14,7 @@ import type {
   JsonRpcNotification,
   MethodInfo,
   ProgressiveReadOptions,
+  PutBlobOptions,
   RequestBook,
   RequestClass,
   RequestId,
@@ -1208,15 +1210,15 @@ abstract class EngineBase {
     return this.blobs.readBlobProgressive(ref, options);
   }
 
+  readBlobRange(ref: BlobRef, range: BlobRange, options?: ProgressiveReadOptions): Promise<Uint8Array> {
+    return this.blobs.readBlobRange(ref, range, options);
+  }
+
   protected clearReplaySections(): void {
     // Overridden by Engine to clear coalesced replay section updates.
   }
 
-  putBlob(
-    bytes: Uint8Array,
-    mediaType: string,
-    options?: Pick<CallOptions, 'sent'> & { onChunkAccepted?(): void }
-  ): Promise<BlobRef> {
+  putBlob(bytes: Uint8Array, mediaType: string, options?: PutBlobOptions): Promise<BlobRef> {
     return this.blobs.putBlob(bytes, mediaType, options);
   }
 }

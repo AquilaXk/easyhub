@@ -36,6 +36,9 @@ export async function revealBrowserPage(
     requestSurface(sessionId: string, detail: BrowserOpenDetail): void;
     pageId(guest: WebContents): string;
     waitUntilShown?(guest: WebContents, timeoutMs: number, signal?: AbortSignal): Promise<boolean>;
+    /** True when repeated focus/reveal requests are suppressed or OS window focus
+     *  is unavailable, so reveal must not block waiting for focus/display settle. */
+    shouldSkipFocusWait?(guest: WebContents, sessionId: string): boolean;
   },
   sessionId: string,
   guest: WebContents,
@@ -50,7 +53,9 @@ export async function revealBrowserPage(
   assertOpen();
   host.selectGuest(sessionId, guest);
   host.resumeAgentFollow(sessionId);
+  const skipWait = host.shouldSkipFocusWait?.(guest, sessionId) === true;
   host.requestSurface(sessionId, { tabId: host.pageId(guest), title: guest.getTitle() });
+  if (skipWait) return 'pending';
   const shown = (await host.waitUntilShown?.(guest, settleMs, signal)) ?? false;
   signal?.throwIfAborted();
   assertOpen();

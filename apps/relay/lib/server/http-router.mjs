@@ -125,6 +125,15 @@ function routeRequest(relay, request, response) {
     handleMediaRequest(store, liveDesktops, unauthorizedLimiter, request, response);
     return;
   }
+  // Optional loopback dev/preview proxy: completely inactive unless PAGE_HOST is set.
+  if (relay.pageHost) {
+    if (target === '/healthz') {
+      response.writeHead(200, { 'Content-Type': 'application/json' }).end('{"status":"ok"}');
+      return;
+    }
+    relay.pageHost.handleHttp(store, unauthorizedLimiter, request, response);
+    return;
+  }
   serveStatic(renderer, store, unauthorizedLimiter, request, response);
 }
 

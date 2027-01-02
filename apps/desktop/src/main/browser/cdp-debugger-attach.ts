@@ -18,14 +18,31 @@ interface DebuggerAttachmentHost {
     sessionId: string | undefined
   ): void;
   initializeTargetSession(guest: WebContents, cdp: Electron.Debugger, signal: AbortSignal): Promise<void>;
+  /** Settle all in-flight root and child CDP commands when a guest closes or detaches. */
+  onGuestDetached?(guest: WebContents, reason: string): void;
 }
 
-function detachDebugger(guest: WebContents): void {
-  if (guest.isDestroyed() || !guest.debugger.isAttached()) return;
+function safeRemoveListener<Args extends unknown[]>(
+  emitter: { removeListener?(event: string, listener: (...args: Args) => void): unknown } | null | undefined,
+  event: string,
+  listener: (...args: Args) => void
+): void {
+  if (!emitter || typeof emitter.removeListener !== 'function') return;
   try {
-    guest.debugger.detach();
+    emitter.removeListener(event, listener);
   } catch {
-    /* already detached */
+    /* emitter already destroyed */
+  }
+}
+
+function detachDebugger(guest: WebContents, knownCdp?: Electron.Debugger): void {
+  try {
+    if (typeof guest.isDestroyed === 'function' && guest.isDestroyed()) return;
+    const cdp = knownCdp ?? guest.debugger;
+    if (!cdp || (typeof cdp.isAttached === 'function' && !cdp.isAttached())) return;
+    cdp.detach();
+  } catch {
+    /* already detached or destroyed */
   }
 }
 
@@ -34,6 +51,7 @@ export function createGuestDebuggerAttachment(host: DebuggerAttachmentHost) {
   const debuggerReady = new WeakMap<WebContents, Promise<Electron.Debugger>>();
   const debuggerAttached = new WeakMap<WebContents, Promise<Electron.Debugger>>();
   const debuggerListeners = new WeakMap<WebContents, (...args: unknown[]) => void>();
+  const debuggerInstances = new WeakMap<WebContents, Electron.Debugger>();
   const debuggerLifetime = new WeakMap<WebContents, AbortController>();
   /** Pages window.open created: their first navigation is the opener's. */
   const openedPages = new WeakSet<WebContents>();
@@ -57,17 +75,29 @@ export function createGuestDebuggerAttachment(host: DebuggerAttachmentHost) {
   /** The debugger detached (page gone or Chromium dropped it): forget every
    *  per-guest record, settle the prompts it held, and leave the reason on
    *  the guest as its fault. */
-  function onDetached(guest: WebContents, cdp: Electron.Debugger, lifetime: AbortController, reason: string): void {
+  function onDetached(
+    guest: WebContents,
+    cdp: Electron.Debugger | undefined,
+    lifetime: AbortController,
+    reason: string
+  ): void {
     if (debuggerLifetime.get(guest) !== lifetime) return;
     debuggerLifetime.delete(guest);
+    const resolvedCdp = cdp ?? debuggerInstances.get(guest);
+    debuggerInstances.delete(guest);
     const listener = debuggerListeners.get(guest);
-    if (listener) cdp.removeListener('message', listener);
+    if (listener) safeRemoveListener(resolvedCdp, 'message', listener);
     debuggerListeners.delete(guest);
     debuggerReady.delete(guest);
     debuggerAttached.delete(guest);
     state.endTargetSession(guest);
+    host.onGuestDetached?.(guest, reason);
     const record = state.for(guest);
-    record.performanceTrace?.resolveComplete();
+    try {
+      record.performanceTrace?.resolveComplete();
+    } catch {
+      /* trace already settled */
+    }
     record.performanceTrace = undefined;
     record.fault = reason;
   }
@@ -82,9 +112,12 @@ export function createGuestDebuggerAttachment(host: DebuggerAttachmentHost) {
   ): Promise<Electron.Debugger> {
     await waitForInitialDocument(guest);
     lifetime.signal.throwIfAborted();
+    if (guest.isDestroyed()) throw new Error('browser page is unavailable');
     const cdp = guest.debugger;
+    debuggerInstances.set(guest, cdp);
     if (!cdp.isAttached()) cdp.attach('1.3');
     const onMessage = (_event: unknown, method: unknown, rawParams: unknown, rawSessionId?: unknown): void => {
+      if (guest.isDestroyed() || lifetime.signal.aborted) return;
       const params = (rawParams && typeof rawParams === 'object' ? rawParams : {}) as CdpParams;
       host.onCdpEvent(guest, cdp, String(method || ''), params, String(rawSessionId || '') || undefined);
     };
@@ -93,8 +126,8 @@ export function createGuestDebuggerAttachment(host: DebuggerAttachmentHost) {
     cdp.once('detach', (_event, reason) => {
       const detachedReason = `CDP detached: ${String(reason || 'unknown reason')}`;
       lifetime.abort(new Error(detachedReason));
-      guest.removeListener('destroyed', onDestroyed);
-      guest.removeListener('render-process-gone', onRendererGone);
+      safeRemoveListener(guest, 'destroyed', onDestroyed);
+      safeRemoveListener(guest, 'render-process-gone', onRendererGone);
       onDetached(guest, cdp, lifetime, detachedReason);
     });
     // Answering an existing dialog must not wait for the scripts that the
@@ -116,12 +149,13 @@ export function createGuestDebuggerAttachment(host: DebuggerAttachmentHost) {
       debuggerReady.delete(guest);
       debuggerAttached.delete(guest);
     }
-    guest.removeListener('destroyed', onDestroyed);
-    guest.removeListener('render-process-gone', onRendererGone);
+    safeRemoveListener(guest, 'destroyed', onDestroyed);
+    safeRemoveListener(guest, 'render-process-gone', onRendererGone);
     if (debuggerLifetime.get(guest) !== lifetime) return;
     lifetime.abort(new Error('CDP initialization failed'));
-    detachDebugger(guest);
-    if (debuggerLifetime.get(guest) === lifetime) debuggerLifetime.delete(guest);
+    const cdp = debuggerInstances.get(guest);
+    onDetached(guest, cdp, lifetime, 'CDP initialization failed');
+    detachDebugger(guest, cdp);
   }
 
   /** The attached debugger for a guest, initialised once per document; an
@@ -143,17 +177,31 @@ export function createGuestDebuggerAttachment(host: DebuggerAttachmentHost) {
   function startAttachment(guest: WebContents): void {
     const lifetime = new AbortController();
     debuggerLifetime.set(guest, lifetime);
-    const onDestroyed = () => lifetime.abort(new Error('browser page is unavailable'));
+    const onDestroyed = () => {
+      const reason = 'browser page is unavailable';
+      state.markTearingDown(guest, true);
+      lifetime.abort(new Error(reason));
+      safeRemoveListener(guest, 'render-process-gone', onRendererGone);
+      onDetached(guest, debuggerInstances.get(guest), lifetime, reason);
+    };
     // Detach the debugger cleanly on renderer crash so Chromium does not leave
     // a stale attached session or hang in-flight CDP commands.
     const onRendererGone = (_event: unknown, details?: { reason?: string }) => {
       const reason = `CDP detached: renderer ${String(details?.reason || 'crashed')}`;
+      state.markTearingDown(guest, true);
       lifetime.abort(new Error(reason));
-      guest.removeListener('destroyed', onDestroyed);
-      guest.removeListener('render-process-gone', onRendererGone);
-      const cdp = guest.debugger;
+      safeRemoveListener(guest, 'destroyed', onDestroyed);
+      safeRemoveListener(guest, 'render-process-gone', onRendererGone);
+      let cdp = debuggerInstances.get(guest);
+      if (!cdp && !guest.isDestroyed()) {
+        try {
+          cdp = guest.debugger;
+        } catch {
+          /* already gone */
+        }
+      }
       onDetached(guest, cdp, lifetime, reason);
-      detachDebugger(guest);
+      detachDebugger(guest, cdp);
     };
     guest.once('destroyed', onDestroyed);
     guest.once('render-process-gone', onRendererGone);
@@ -175,10 +223,17 @@ export function createGuestDebuggerAttachment(host: DebuggerAttachmentHost) {
 
   /** Drop the debugger for a guest whose bridge is going away. */
   async function detach(guest: WebContents): Promise<void> {
-    debuggerLifetime.get(guest)?.abort(new Error('CDP detaching'));
-    debuggerReady.delete(guest);
-    debuggerAttached.delete(guest);
-    detachDebugger(guest);
+    state.markTearingDown(guest, true);
+    const lifetime = debuggerLifetime.get(guest);
+    const cdp = debuggerInstances.get(guest);
+    lifetime?.abort(new Error('CDP detaching'));
+    if (lifetime) onDetached(guest, cdp, lifetime, 'CDP detaching');
+    else {
+      debuggerReady.delete(guest);
+      debuggerAttached.delete(guest);
+      host.onGuestDetached?.(guest, 'CDP detaching');
+    }
+    detachDebugger(guest, cdp);
   }
 
   return {

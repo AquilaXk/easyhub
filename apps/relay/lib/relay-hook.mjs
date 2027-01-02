@@ -13,6 +13,19 @@ const HOOK_TIMEOUT_MS = 30_000;
 export const MAX_HOOK_PENDING_PER_DEVICE = 64;
 const HOOK_SOCKET_BUFFER_LIMIT_BYTES = 4 * 1024 * 1024;
 
+/** Standard defense-in-depth headers applied to every webhook HTTP response. */
+export const HOOK_SECURITY_HEADERS = Object.freeze({
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Cache-Control': 'no-store',
+  'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
+});
+
+function hookResponseHeaders(extra = {}) {
+  return { ...extra, ...HOOK_SECURITY_HEADERS };
+}
+
 // Hop-by-hop / transport headers stay on this hop; signature headers and the
 // rest forward verbatim so local HMAC verification sees the sender's bytes.
 const HOOK_DROP_HEADERS = new Set([
@@ -39,33 +52,37 @@ function destroyRequest(request) {
 function admitHookRequest(liveHooks, hookLimiter, maxPending, request, response) {
   const url = requestUrl(request);
   if (!url) {
-    response.writeHead(400).end();
+    response.writeHead(400, hookResponseHeaders()).end();
     return null;
   }
   const match = url.pathname.match(/^\/hook\/([^/]+)(\/.*)?$/);
   if (!match || !isRoutingId(match[1])) {
-    response.writeHead(404, { 'Content-Type': 'application/json' }).end('{"error":"not found"}');
+    response.writeHead(404, hookResponseHeaders({ 'Content-Type': 'application/json' })).end('{"error":"not found"}');
     return null;
   }
   // Device-keyed alone lets one source spread a burst across ids; the caller
   // bucket is what bounds the total an unauthenticated peer can push in.
   if (!hookLimiter.allow(`device:${match[1]}`) || !hookLimiter.allow(`ip:${clientIp(request)}`)) {
     response
-      .writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '60' })
+      .writeHead(429, hookResponseHeaders({ 'Content-Type': 'application/json', 'Retry-After': '60' }))
       .end('{"error":"rate limited"}');
     destroyRequest(request);
     return null;
   }
   const entry = liveHooks.get(match[1]);
   if (!desktopLegOpen(entry)) {
-    response.writeHead(503, { 'Content-Type': 'application/json' }).end('{"error":"agent offline"}');
+    response
+      .writeHead(503, hookResponseHeaders({ 'Content-Type': 'application/json' }))
+      .end('{"error":"agent offline"}');
     return null;
   }
   if (
     entry.pending.size + (entry.inflight || 0) >= maxPending ||
     entry.socket.bufferedAmount > HOOK_SOCKET_BUFFER_LIMIT_BYTES
   ) {
-    response.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '1' }).end('{"error":"agent busy"}');
+    response
+      .writeHead(503, hookResponseHeaders({ 'Content-Type': 'application/json', 'Retry-After': '1' }))
+      .end('{"error":"agent busy"}');
     destroyRequest(request);
     return null;
   }
@@ -85,7 +102,9 @@ function readHookBody(request, response, releaseSlot, onBody) {
       aborted = true;
       releaseSlot();
       try {
-        response.writeHead(413, { 'Content-Type': 'application/json' }).end('{"error":"payload too large"}');
+        response
+          .writeHead(413, hookResponseHeaders({ 'Content-Type': 'application/json' }))
+          .end('{"error":"payload too large"}');
       } catch {
         /* client vanished */
       }
@@ -120,7 +139,9 @@ function forwardHookRequest(entry, request, response, url, match, chunks) {
   const timer = setTimeout(() => {
     if (entry.pending.delete(id)) {
       try {
-        response.writeHead(504, { 'Content-Type': 'application/json' }).end('{"error":"agent timeout"}');
+        response
+          .writeHead(504, hookResponseHeaders({ 'Content-Type': 'application/json' }))
+          .end('{"error":"agent timeout"}');
       } catch {
         /* client vanished */
       }
@@ -143,7 +164,9 @@ function forwardHookRequest(entry, request, response, url, match, chunks) {
     clearTimeout(timer);
     if (entry.pending.delete(id)) {
       try {
-        response.writeHead(502, { 'Content-Type': 'application/json' }).end('{"error":"agent unreachable"}');
+        response
+          .writeHead(502, hookResponseHeaders({ 'Content-Type': 'application/json' }))
+          .end('{"error":"agent unreachable"}');
       } catch {
         /* client vanished */
       }
@@ -171,7 +194,9 @@ export function failHookPending(entry) {
   for (const { response, timer } of entry.pending.values()) {
     clearTimeout(timer);
     try {
-      response.writeHead(502, { 'Content-Type': 'application/json' }).end('{"error":"agent disconnected"}');
+      response
+        .writeHead(502, hookResponseHeaders({ 'Content-Type': 'application/json' }))
+        .end('{"error":"agent disconnected"}');
     } catch {
       /* client vanished */
     }
@@ -235,17 +260,22 @@ function answerHookFrame(entry, raw) {
     body = decodeHookResponseBody(frame.body);
   } catch {
     try {
-      pending.response.writeHead(502, { 'Content-Type': 'application/json' }).end('{"error":"invalid agent response"}');
+      pending.response
+        .writeHead(502, hookResponseHeaders({ 'Content-Type': 'application/json' }))
+        .end('{"error":"invalid agent response"}');
     } catch {
       /* client vanished */
     }
     return;
   }
   try {
-    pending.response.writeHead(upstreamStatus(frame.status), {
-      'Content-Type': hookContentType(frame.headers),
-      'Content-Length': body.length,
-    });
+    pending.response.writeHead(
+      upstreamStatus(frame.status),
+      hookResponseHeaders({
+        'Content-Type': hookContentType(frame.headers),
+        'Content-Length': body.length,
+      })
+    );
     pending.response.end(body);
   } catch {
     /* client vanished */
