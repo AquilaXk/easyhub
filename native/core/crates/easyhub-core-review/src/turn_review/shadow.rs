@@ -112,6 +112,13 @@ pub(super) fn shadow_key(value: &str) -> String {
     fold_path_key(value, cfg!(windows))
 }
 
+/// Computes the deterministic shadow repository directory path for `root` under `data_dir`.
+pub(super) fn shadow_dir_for_root(data_dir: &Path, root: &str) -> PathBuf {
+    let digest = Sha256::digest(shadow_key(&canonical_path(root)).as_bytes());
+    let hex: String = digest.iter().take(12).map(|b| format!("{b:02x}")).collect();
+    data_dir.join("turn-worktree-snapshots-v1").join(hex)
+}
+
 fn flip_ascii_case(name: &str) -> Option<String> {
     let mut changed = false;
     let mut out = String::with_capacity(name.len());
@@ -1563,12 +1570,22 @@ impl Root {
 
         let mut candidate_paths: Vec<String> = Vec::new();
         for key in &all_keys {
-            let t_oid = target_entries.get(key).map(|(_, o)| o.as_str());
-            let c_oid = current_entries.get(key).map(|(_, o)| o.as_str());
+            let t_entry = target_entries.get(key);
+            let c_entry = current_entries.get(key);
+            if self.ignores_case
+                && let (Some((t_path, _)), Some((c_path, _))) = (t_entry, c_entry)
+                && t_path != c_path
+            {
+                return Err(SnapshotRestoreError::Review(ReviewError::new(format!(
+                    "restore refused: cannot delete or overwrite case-only rename ({c_path} -> {t_path}) on a case-insensitive filesystem"
+                ))));
+            }
+            let t_oid = t_entry.map(|(_, o)| o.as_str());
+            let c_oid = c_entry.map(|(_, o)| o.as_str());
             if t_oid == c_oid {
                 continue;
             }
-            if let Some((path, _)) = target_entries.get(key).or_else(|| current_entries.get(key)) {
+            if let Some((path, _)) = t_entry.or(c_entry) {
                 candidate_paths.push(path.clone());
             }
         }

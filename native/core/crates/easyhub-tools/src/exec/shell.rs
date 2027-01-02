@@ -149,6 +149,8 @@ pub(super) struct Args {
     timeout_ms: Option<u64>,
     wait_ms: Option<u64>,
     background: Option<bool>,
+    #[serde(default)]
+    include_in_report: Option<bool>,
 }
 
 /// `validateBuiltinArgs('shell', args)` (`arg-guard.mjs`): the null drops and list normalisation that come first, then
@@ -164,8 +166,13 @@ pub(super) fn guard_shell_args(args: JsonValue) -> Result<JsonValue, String> {
     };
     a.retain(|_, v| !v.is_null());
     normalize_string_list_args(&mut a);
-    if let Some(key) = a.keys().find(|k| !matches!(k.as_str(), "command" | "cwd" | "timeout_ms" | "wait_ms" | "background")) {
+    if let Some(key) = a.keys().find(|k| !matches!(k.as_str(), "command" | "cwd" | "timeout_ms" | "wait_ms" | "background" | "include_in_report")) {
         return Err(format!("Error: shell arg \"{key}\" is unsupported; use only command, cwd, timeout_ms, wait_ms, and background"));
+    }
+    if let Some(val) = a.get("include_in_report")
+        && !val.is_boolean()
+    {
+        return Err(format!("Error: shell arg \"include_in_report\" must be a boolean (got {})", describe_type(val)));
     }
     if let Some(cwd) = a.get("cwd")
         && !cwd.as_str().is_some_and(|s| !easyhub_js::js_trim(s).is_empty())
@@ -854,7 +861,7 @@ fn render_foreground_result(
 }
 
 /// The result of a command that outlived the hold (`renderBackgroundedResult`).
-fn backgrounded(job: &Job, command: &str, guard_note: &str, message: &str) -> ToolOutcome {
+fn backgrounded(job: &Job, command: &str, guard_note: &str, message: &str, include_in_report: bool) -> ToolOutcome {
     let block = job.render(true, None);
     let partial = job.read_output(ReadOptions { digest: true, initial: true, ..ReadOptions::default() });
     let mut lines = Vec::new();
@@ -863,6 +870,9 @@ fn backgrounded(job: &Job, command: &str, guard_note: &str, message: &str) -> To
     }
     lines.push(block);
     lines.push(message.to_owned());
+    if include_in_report {
+        lines.push("Tracked in task report (include_in_report: true).".to_owned());
+    }
     if !partial.is_empty() {
         lines.push(format!("\n{partial}"));
     }
@@ -1504,6 +1514,7 @@ impl ShellTool {
         let args: Args = serde_json::from_value(args).map_err(|e| {
             failed(ToolErrorCode::InvalidArgs { field: "arguments".into(), reason: e.to_string() }, tool_failure(&format!("invalid arguments: {e}")))
         })?;
+        let include_in_report = args.include_in_report.unwrap_or(false);
         let runtime = &self.runtime;
         let background_enabled = self.background_enabled;
         let PreparedCommand { command, analysis_command, rewrite_note, guard_note, hoist_path, hard_cap, cwd, shell_program } =
@@ -1595,7 +1606,7 @@ impl ShellTool {
                     "shell admission wait exceeded {sat_ms}ms; queued as background task [task_id: {}] that starts when an execution slot frees. Completion arrives automatically; call task wait (not task read polling) when the result is due.",
                     job.id
                 );
-                return backgrounded(&job, &command, &guard_note, &queued_msg);
+                return backgrounded(&job, &command, &guard_note, &queued_msg, include_in_report);
             }
         };
 
@@ -1842,7 +1853,7 @@ impl ShellTool {
             if let Some(tee) = tee_path.clone() {
                 runtime.remove_when_settled(&job, tee).await;
             }
-            backgrounded(&job, &command, &guard_note, &background_message(reason, runtime.now_ms().saturating_sub(job.started_ms)))
+            backgrounded(&job, &command, &guard_note, &background_message(reason, runtime.now_ms().saturating_sub(job.started_ms)), include_in_report)
         } else {
             drop(lease);
             runtime.release(&job.id);

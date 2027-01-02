@@ -143,3 +143,34 @@ async fn unloaded_expired_goal_probes_deduplicate_and_release_ephemeral_slot() {
     assert_eq!(stored.get("status").and_then(|v| v.as_str()), Some("duration_reached"));
     runtime.close().await;
 }
+
+#[tokio::test]
+async fn goal_revise_updates_objective_and_restart_causes_keep_goal_active() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = GoalRuntime::new(GoalConfig::new(dir.path().to_string_lossy().into_owned()), GoalEnv::system(easyhub_rt::testing::tokens().durability_io));
+
+    let created = runtime.tool_create("s-revise", "Ship phase 1".into(), Some(600_000.0)).await.unwrap().unwrap();
+    assert_eq!(created["objective"], "Ship phase 1");
+    assert_eq!(created["status"], "active");
+
+    // User-requested revise updates objective/title and keeps status active.
+    let revised = runtime.tool_revise("s-revise", "Ship phase 1 and 2".into()).await.unwrap().unwrap();
+    assert_eq!(revised["objective"], "Ship phase 1 and 2");
+    assert_eq!(revised["status"], "active");
+    let stored_path = dir.path().join("goals").join("s-revise.json");
+    let stored_json: serde_json::Value = serde_json::from_str(&easyhub_fsio::read_to_string(&easyhub_fsio::Unlaned, &stored_path).unwrap()).unwrap();
+    assert_eq!(stored_json["goal"]["objectiveRevision"], 1);
+
+    // Daemon shutdown, Send-now steal, and post-undo bg completion all keep the Goal active.
+    for cause in ["daemon_shutdown", "send_now_steal", "post_undo_bg_completion"] {
+        runtime.start_turn("s-revise").await.unwrap();
+        let settled = runtime.settle_turn("s-revise", serde_json::json!({ "status": "cancelled", "cancelCause": cause })).await.unwrap().unwrap();
+        assert_eq!(settled["status"], "active", "cause={cause} must keep active Goal running");
+    }
+
+    // Genuine user cancel pauses the Goal.
+    runtime.start_turn("s-revise").await.unwrap();
+    let paused = runtime.settle_turn("s-revise", serde_json::json!({ "status": "cancelled", "cancelCause": "user_cancel" })).await.unwrap().unwrap();
+    assert_eq!(paused["status"], "paused");
+    runtime.close().await;
+}

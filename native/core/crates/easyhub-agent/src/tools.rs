@@ -96,6 +96,58 @@ const MAX_SYNTAX_CHECK_BYTES: usize = 2 * 1024 * 1024;
 const MAX_OUTPUT_DIGEST_EDGE_BYTES: usize = 65_536;
 
 // ---------------------------------------------------------------------------
+// Per-tool loading policy (immediate vs on-demand)
+// ---------------------------------------------------------------------------
+
+/// Controls whether a tool's full schema is sent immediately in the initial tool list
+/// or loaded on demand via tool search (`defer_loading: true`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolLoadMode {
+    Immediate,
+    OnDemand,
+}
+
+/// Per-tool loading policy combining built-in defaults with user/session overrides.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolLoadingPolicy {
+    defaults: HashMap<String, ToolLoadMode>,
+    overrides: HashMap<String, ToolLoadMode>,
+}
+
+impl ToolLoadingPolicy {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_default(mut self, tool_name: impl Into<String>, mode: ToolLoadMode) -> Self {
+        self.defaults.insert(tool_name.into(), mode);
+        self
+    }
+
+    pub fn set_override(&mut self, tool_name: impl Into<String>, mode: ToolLoadMode) {
+        self.overrides.insert(tool_name.into(), mode);
+    }
+
+    pub fn clear_override(&mut self, tool_name: &str) {
+        self.overrides.remove(tool_name);
+    }
+
+    /// Resolves effective loading mode for `tool_name`: explicit override beats default,
+    /// falling back to `fallback` (or `Immediate` when unconfigured).
+    pub fn resolve(&self, tool_name: &str, fallback: ToolLoadMode) -> ToolLoadMode {
+        self.overrides.get(tool_name).or_else(|| self.defaults.get(tool_name)).copied().unwrap_or(fallback)
+    }
+
+    /// Applies this policy to a slice of tool definitions, setting `defer_loading` cleanly.
+    pub fn apply_to_definitions(&self, defs: &mut [ToolDefinition]) {
+        for def in defs {
+            let fallback = if def.defer_loading { ToolLoadMode::OnDemand } else { ToolLoadMode::Immediate };
+            def.defer_loading = self.resolve(&def.name, fallback) == ToolLoadMode::OnDemand;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tool set and environment
 // ---------------------------------------------------------------------------
 
@@ -3028,5 +3080,32 @@ impl Run {
                 self.recorded_commands.push(easyhub_tools::orch::acceptance::RecordedCommand { command: cmd.to_owned(), status, output: bounded_output });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod loading_policy_tests {
+    use super::*;
+
+    fn def(name: &str, defer_loading: bool) -> ToolDefinition {
+        ToolDefinition { name: name.to_owned(), description: String::new(), input_schema: serde_json::json!({"type": "object"}), defer_loading, freeform: None }
+    }
+
+    #[test]
+    fn tool_loading_policy_applies_defaults_and_overrides() {
+        let mut policy = ToolLoadingPolicy::new().with_default("shell", ToolLoadMode::Immediate).with_default("mcp_heavy", ToolLoadMode::OnDemand);
+        policy.set_override("mcp_heavy", ToolLoadMode::Immediate);
+        policy.set_override("read", ToolLoadMode::OnDemand);
+
+        let mut defs = vec![def("shell", true), def("mcp_heavy", true), def("read", false), def("grep", false)];
+        policy.apply_to_definitions(&mut defs);
+        assert!(!defs[0].defer_loading, "default immediate clears defer_loading");
+        assert!(!defs[1].defer_loading, "override immediate beats on-demand default");
+        assert!(defs[2].defer_loading, "override on-demand sets defer_loading");
+        assert!(!defs[3].defer_loading, "unconfigured tool preserves fallback");
+
+        policy.clear_override("mcp_heavy");
+        policy.apply_to_definitions(&mut defs);
+        assert!(defs[1].defer_loading, "clearing override restores on-demand default");
     }
 }

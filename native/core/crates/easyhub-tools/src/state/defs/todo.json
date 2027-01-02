@@ -65,8 +65,8 @@
           ]
         },
         "minItems": 1,
-        "maxItems": 50,
-        "description": "set/init/append: steps as wording or {content, status?, depends_on?}."
+        "maxItems": 12,
+        "description": "set/init/append: up to 12 steps for the current request as wording or {content, status?, depends_on?}."
       },
       "done": {
         "type": "integer",

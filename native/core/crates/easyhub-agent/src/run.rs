@@ -621,6 +621,9 @@ pub struct Run {
     /// Shared repeat guards used by concurrent [`crate::handed::HandedCalls`] lanes so skip/record mutate under one lock.
     pub(crate) shared_repeat: Option<Arc<std::sync::Mutex<crate::tools::RepeatGuards>>>,
     pub(crate) quiet_compact_retry_used: bool,
+    pub(crate) background_compaction_enabled: bool,
+    pub(crate) background_compaction: crate::compact::BackgroundCompaction,
+    pub(crate) compaction_guard: crate::compact::CompactionGuard,
     pub(crate) eager: std::collections::HashMap<String, tokio::task::JoinHandle<crate::tools::Executed>>,
     /// What each streamed call and the batch tell each other about the call's group retry and its place at the file lock.
     pub(crate) eager_settles: std::collections::HashMap<String, crate::batch::SettleSlot>,
@@ -827,6 +830,9 @@ impl Run {
             carry,
             shared_repeat: None,
             quiet_compact_retry_used: false,
+            background_compaction_enabled: true,
+            background_compaction: crate::compact::BackgroundCompaction::default(),
+            compaction_guard: crate::compact::CompactionGuard::new(),
             eager: std::collections::HashMap::new(),
             eager_settles: std::collections::HashMap::new(),
             settle_gate: tokio::sync::watch::Sender::new(true),
@@ -862,6 +868,14 @@ impl Run {
     /// Sets the effort judge after construction (tests; hosts set RunEnv).
     pub fn set_step_judge(&mut self, judge: Arc<dyn crate::step_effort::StepEffortJudge>) {
         self.env.step_judge = Some(judge);
+    }
+
+    /// Enables or disables non-blocking background compaction for this run (defaults to `true`).
+    pub fn set_background_compaction(&mut self, enabled: bool) {
+        self.background_compaction_enabled = enabled;
+        if !enabled {
+            self.background_compaction.discard();
+        }
     }
 
     pub(crate) fn with_shared_repeat(mut self, repeat: Arc<std::sync::Mutex<crate::tools::RepeatGuards>>) -> Self {

@@ -235,9 +235,11 @@ pub(super) fn pending_key(owner: &str, checkpoint_id: &str) -> String {
 
 pub struct Inner {
     pub(super) cfg: Config,
+    pub(super) data_dir: PathBuf,
     pub(super) differ: LineDiffer,
     pub(super) cards: CardDiffs,
     pub(super) store: Store,
+    pub(super) reapply: super::reapply::ReapplyStore,
     pub(super) baselines: super::baselines::Baselines,
     pub(super) disk: Arc<dyn ReviewDisk>,
     pub(super) git: Arc<dyn ReviewGit>,
@@ -277,9 +279,11 @@ impl TurnReview {
         Self {
             inner: Arc::new(Inner {
                 cfg,
+                data_dir: data_dir.to_path_buf(),
                 differ: LineDiffer::new(),
                 cards: CardDiffs::default(),
                 store: Store::new(disk.clone(), data_dir),
+                reapply: super::reapply::ReapplyStore::new(disk.clone(), data_dir),
                 baselines: super::baselines::Baselines::new(disk.clone(), data_dir),
                 disk,
                 git,
@@ -346,6 +350,55 @@ impl TurnReview {
         paths: &[String],
     ) -> Result<Vec<String>, easyhub_core_api::turn_review::ReviewError> {
         self.inner.worktrees.restore_overwritten_commit(worktree, commit_or_ref, paths).await
+    }
+
+    /// Rolls workspace files back to `checkpoint_id` using the shadow snapshot engine.
+    ///
+    /// When `force_restore` is `true`, hand-edited files are backed up to a GC-pinned
+    /// `overwritten` commit and persisted as a carry-forward reapply handle that survives
+    /// later turns until explicitly reapplied or cleared.
+    pub async fn undo_to_checkpoint(&self, req: super::undo::UndoCheckpointRequest) -> Result<super::undo::UndoCheckpointOutcome, SnapshotRestoreError> {
+        self.inner.undo_to_checkpoint(req).await
+    }
+
+    /// Reapplies hand-edited changes saved by an earlier `force_restore` undo, even after
+    /// later turns have run.
+    pub async fn reapply_carried_changes(
+        &self,
+        session_id: &str,
+        reapply_ref: Option<&str>,
+        paths: &[String],
+    ) -> Result<Vec<String>, easyhub_core_api::turn_review::ReviewError> {
+        self.inner.reapply_carried_changes(session_id, reapply_ref, paths).await
+    }
+
+    /// Returns any carry-forward reapply handle retained for `session_id`.
+    pub async fn pending_reapply(&self, session_id: &str) -> Option<super::reapply::ReapplyEntry> {
+        self.inner.reapply.load(session_id).await
+    }
+
+    /// Computes total checkpoint storage usage (shadow repos + turn change records).
+    pub async fn checkpoint_storage_usage(&self) -> Result<super::checkpoints::CheckpointStorageUsage, easyhub_core_api::turn_review::ReviewError> {
+        super::checkpoints::compute_checkpoint_storage_usage(self.inner.disk.as_ref(), &self.inner.data_dir).await
+    }
+
+    /// Safely clears all checkpoint storage for inactive sessions without touching workspace
+    /// files, conversations, Git repositories, or active turns.
+    pub async fn clear_all_checkpoints(
+        &self,
+        active_sessions: &std::collections::HashSet<String>,
+    ) -> Result<super::checkpoints::ClearCheckpointsReport, easyhub_core_api::turn_review::ReviewError> {
+        self.inner.clear_all_checkpoints(active_sessions).await
+    }
+
+    /// Prunes unreferenced checkpoint records and shadow repositories not referenced by any
+    /// live session or live project root (e.g. after auto-retention deletes sessions).
+    pub async fn prune_unreferenced_checkpoints(
+        &self,
+        live_sessions: &std::collections::HashSet<String>,
+        live_roots: &std::collections::HashSet<String>,
+    ) -> Result<super::checkpoints::PruneCheckpointsReport, easyhub_core_api::turn_review::ReviewError> {
+        self.inner.prune_unreferenced_checkpoints(live_sessions, live_roots).await
     }
 
     /// After a restart: the review start of the thread's last sealed turn, from its durable snapshot

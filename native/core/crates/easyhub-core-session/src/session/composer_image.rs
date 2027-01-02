@@ -159,7 +159,11 @@ where
         return Err("resizeImage: image too large".into());
     }
     let mime = text_or(input, "mimeType", "image/png");
-    let filename = text_or(input, "filename", "Pasted image");
+    let filename = ["filename", "source", "name"]
+        .into_iter()
+        .map(|key| text_or(input, key, ""))
+        .find(|value| !easyhub_js::js_trim(value).is_empty())
+        .unwrap_or_else(|| "Pasted image".to_owned());
     let bytes = node_base64_decode(&base64);
     let attachment = image_attachment(resizer, thread, &bytes, &mime, &filename, provider).await?;
     let original_ref = if attachment.content == base64 { None } else { stage(bytes).await.ok() };
@@ -188,4 +192,33 @@ where
         return Err("stageAttachmentOriginal: file too large".into());
     }
     Ok(json!({ "originalRef": stage(node_base64_decode(&data)).await? }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use easyhub_core_api::domain::ext::ResizedImage;
+
+    struct EchoResizer;
+    #[async_trait::async_trait]
+    impl ProfiledImageResizer for EchoResizer {
+        async fn resize_profiled(&self, _: &ThreadId, bytes: &[u8], _: &str, _: ImageProfile) -> Result<Option<ResizedImage>, ProfiledResizeError> {
+            Ok(Some(ResizedImage { data_base64: base64_of(bytes), mime: "image/png".into(), original_w: 100, original_h: 50, display_w: 100, display_h: 50 }))
+        }
+    }
+
+    #[tokio::test]
+    async fn pasted_image_caption_uses_source_or_filename_before_default() {
+        let data = base64_of(b"pngdata");
+        let out = resize_image(
+            &EchoResizer,
+            &ThreadId::from("t1"),
+            &json!({ "data": data, "mimeType": "image/png", "source": "mockup-v2.png" }),
+            "anthropic",
+            |_| async { Ok("ref-1".into()) },
+        )
+        .await
+        .unwrap();
+        assert!(out["metadataText"].as_str().unwrap().contains("source: mockup-v2.png"), "{}", out["metadataText"]);
+    }
 }

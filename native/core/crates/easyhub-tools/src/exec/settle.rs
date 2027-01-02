@@ -8,6 +8,12 @@ use std::sync::Arc;
 
 use easyhub_core_api::turn_review::TurnReviewApi;
 
+/// Returns `true` when a turn that launched a background shell command should wait for the
+/// background command's follow-up reply to serve as the final answer instead of closing early.
+pub fn wait_for_background_followup_as_final_answer(has_include_in_report_pending: bool, has_explicit_user_reply: bool) -> bool {
+    has_include_in_report_pending && !has_explicit_user_reply
+}
+
 /// `onCommandToolSettled((cwd) => noteTurnWorktreeChange(cwd ? [cwd] : null))`. Without a review
 /// wired nothing follows the worktree, as when Node's review API is not loaded.
 pub(crate) fn note_command_settled(review: Option<&Arc<dyn TurnReviewApi>>, cwd: &str) {

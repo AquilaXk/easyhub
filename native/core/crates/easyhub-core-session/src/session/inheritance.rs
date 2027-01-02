@@ -42,7 +42,53 @@ struct Plan {
 pub(super) enum CarryMode {
     Existing { compact: bool },
     New { compact: bool },
+    FromMessage { item_id: String, compact: bool },
     Recovery { rows: Vec<Value> },
+}
+
+/// Returns `true` for bot chats and group rooms, which cannot be forked from an arbitrary message.
+pub fn is_bot_or_room_session(header: &Map<String, Value>) -> bool {
+    let truthy =
+        |key: &str| matches!(header.get(key), Some(Value::Bool(true))) || header.get(key).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+    let mode = header.get("sessionMode").and_then(Value::as_str).unwrap_or_default();
+    let source = header.get("sourceType").and_then(Value::as_str).unwrap_or_default();
+    truthy("agentHome") || truthy("agentRoom") || truthy("roomId") || mode.eq_ignore_ascii_case("agent") || source == "agent-room"
+}
+
+/// Slices a source transcript through the message matching `item_id` (inclusive), checking
+/// top-level `id`, `meta.transcript.messageId`, `meta.transcript.clientSubmissionId`, and
+/// `meta.transcript.queueId`. Returns `None` fail-closed when no matching message exists.
+pub fn slice_messages_through(messages: &[Value], item_id: &str) -> Option<Vec<Value>> {
+    let target = easyhub_js::js_trim(item_id);
+    if target.is_empty() {
+        return None;
+    }
+    let idx = messages.iter().position(|msg| {
+        msg.get("id").and_then(Value::as_str) == Some(target)
+            || msg.pointer("/meta/transcript/messageId").and_then(Value::as_str) == Some(target)
+            || msg.pointer("/meta/transcript/clientSubmissionId").and_then(Value::as_str) == Some(target)
+            || msg.pointer("/meta/transcript/queueId").and_then(Value::as_str) == Some(target)
+    })?;
+    Some(messages[..=idx].to_vec())
+}
+
+/// Strips subagent/worker ownership keys from a forked session header so the fork never
+/// inherits ownership of the source session's running subagents.
+pub fn strip_subagent_ownership(header: &mut Map<String, Value>) {
+    for key in [
+        "acpSession",
+        "agentOwnership",
+        "ownedSubagents",
+        "activeWorkers",
+        "runningAgents",
+        "parentSessionId",
+        "ownerSessionId",
+        "taskOrigin",
+        "agentSession",
+        "delegatedFrom",
+    ] {
+        header.shift_remove(key);
+    }
 }
 
 /// The heir's route (`inheritanceRouteTarget`): only a route naming a provider and a model has one.
@@ -294,11 +340,24 @@ impl SessionDirectory {
         if clean(held.get("title")).is_empty() && !source_title.is_empty() {
             set.insert("title".into(), json!(source_title));
         }
-        let compact = match mode {
+        let (from_item, compact) = match mode {
             CarryMode::Recovery { rows } => return Ok((rows, set, false)),
-            CarryMode::Existing { compact } | CarryMode::New { compact } => compact,
+            CarryMode::Existing { compact } | CarryMode::New { compact } => (None, compact),
+            CarryMode::FromMessage { item_id, compact } => (Some(item_id), compact),
         };
-        let source_rows = source.completed_history(snapshot).await?;
+        if from_item.is_some() && is_bot_or_room_session(&snapshot.header) {
+            return Err(easyhub_core_base::support::failed(
+                "inheritance",
+                "fork from message is only supported in regular chats; bot chats and rooms cannot be forked",
+            ));
+        }
+        strip_subagent_ownership(&mut set);
+        let mut source_rows = source.completed_history(snapshot).await?;
+        if let Some(item_id) = from_item {
+            source_rows = slice_messages_through(&source_rows, &item_id).ok_or_else(|| {
+                easyhub_core_base::support::failed("inheritance", format!("fork from message: message \"{item_id}\" was not found in source session"))
+            })?;
+        }
         let source_system = system_rows(&source_rows);
         let heir_system = system_rows(&self.rows_of(heir.as_str()).await?);
         let system_differs = !source_system.is_empty() && !heir_system.is_empty() && source_system != heir_system;
@@ -485,5 +544,45 @@ mod tests {
     fn a_carried_conversation_leaves_the_sources_system_blocks_behind() {
         let rows = vec![json!({ "role": "system", "content": "s" }), json!({ "role": "user", "content": "u" }), json!({ "role": "assistant", "content": "a" })];
         assert_eq!(inheritable(rows), vec![json!({ "role": "user", "content": "u" }), json!({ "role": "assistant", "content": "a" })]);
+    }
+
+    #[test]
+    fn fork_from_message_rejects_bot_and_room_sessions_and_strips_subagent_ownership() {
+        let bot_header = json!({ "agentHome": true, "sessionMode": "agent" }).as_object().cloned().unwrap();
+        let room_header = json!({ "sourceType": "agent-room", "roomId": "r-1" }).as_object().cloned().unwrap();
+        let regular_header = json!({ "sourceType": "lead", "owner": "user" }).as_object().cloned().unwrap();
+        assert!(is_bot_or_room_session(&bot_header));
+        assert!(is_bot_or_room_session(&room_header));
+        assert!(!is_bot_or_room_session(&regular_header));
+
+        let messages = vec![
+            json!({ "id": "m1", "role": "user", "content": "first" }),
+            json!({ "id": "m2", "role": "assistant", "content": "reply 1" }),
+            json!({ "id": "m3", "role": "user", "content": "second", "meta": { "transcript": { "queueId": "q-2" } } }),
+            json!({ "id": "m4", "role": "assistant", "content": "reply 2" }),
+        ];
+        let sliced = slice_messages_through(&messages, "m2").expect("sliced by item id");
+        assert_eq!(sliced.len(), 2);
+        let sliced_by_qid = slice_messages_through(&messages, "q-2").expect("sliced by queue id");
+        assert_eq!(sliced_by_qid.len(), 3);
+        assert!(slice_messages_through(&messages, "missing").is_none());
+
+        let mut header = json!({
+            "title": "Demo",
+            "ownedSubagents": ["sub-1"],
+            "activeWorkers": ["sub-1"],
+            "runningAgents": ["t-1"],
+            "parentSessionId": "parent-1",
+            "delegatedFrom": "lead",
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        strip_subagent_ownership(&mut header);
+        assert_eq!(header.get("title"), Some(&json!("Demo")));
+        assert!(!header.contains_key("ownedSubagents"));
+        assert!(!header.contains_key("activeWorkers"));
+        assert!(!header.contains_key("runningAgents"));
+        assert!(!header.contains_key("parentSessionId"));
     }
 }

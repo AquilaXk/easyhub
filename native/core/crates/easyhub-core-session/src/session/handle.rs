@@ -873,9 +873,27 @@ impl SessionHandle {
         rx.await.map_err(|_| self.closing())?.map_err(|_| super::actor::history_conflict())?;
         let source = self.fork_source(false).await?;
         let compact = params.compact == Some(true);
+        let from_item = req
+            .params
+            .get("fromItemId")
+            .or_else(|| req.params.get("messageId"))
+            .and_then(Value::as_str)
+            .map(easyhub_js::js_trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        if from_item.is_some() && super::inheritance::is_bot_or_room_session(&source.header) {
+            return Err(easyhub_core_base::support::failed(
+                "inheritance",
+                "fork from message is only supported in regular chats; bot chats and rooms cannot be forked",
+            ));
+        }
         if let Some(heir) = &params.into_thread_id {
             if heirs.try_stored_header(heir).await?.is_some() {
-                return heirs.carry_into(self, heir, &source, super::inheritance::CarryMode::Existing { compact }).await;
+                let mode = match from_item {
+                    Some(item_id) => super::inheritance::CarryMode::FromMessage { item_id, compact },
+                    None => super::inheritance::CarryMode::Existing { compact },
+                };
+                return heirs.carry_into(self, heir, &source, mode).await;
             }
             if heir == &self.id {
                 return Err(easyhub_core_base::support::failed("inheritance", "inheritFrom: a session cannot inherit from itself"));
@@ -928,7 +946,11 @@ impl SessionHandle {
                 directory.deps.new_route.boot(&created.id, &created.cell.header.load_full());
             }
             directory.deps.empty_surface.refresh_empty(&created.id).await.map_err(|message| easyhub_core_base::support::failed("session", message))?;
-            heirs.carry_into(self, &created.id, &source, super::inheritance::CarryMode::New { compact }).await
+            let mode = match from_item {
+                Some(item_id) => super::inheritance::CarryMode::FromMessage { item_id, compact },
+                None => super::inheritance::CarryMode::New { compact },
+            };
+            heirs.carry_into(self, &created.id, &source, mode).await
         }
         .await;
         if result.is_err() {
@@ -939,6 +961,7 @@ impl SessionHandle {
 
     fn fresh_copy_header(&self, mut header: easyhub_store::schema::record::Header) -> easyhub_store::schema::record::Header {
         fresh_heir_state(&mut header);
+        super::inheritance::strip_subagent_ownership(&mut header);
         header.insert("inheritedFromSessionId".into(), json!(self.id));
         let now = json!(self.deps.clock.now_ms());
         for key in ["createdAt", "updatedAt", "lastUsedAt"] {

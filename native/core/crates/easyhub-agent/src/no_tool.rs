@@ -296,6 +296,13 @@ impl Run {
         if continuation_signal(response.stop.as_ref()).is_some() && self.resume_continuation(&response, has_content).await? {
             return Ok(Outcome::Continue);
         }
+        // Stop cleanly with an empty reply after a background completion notice (no lone `.`
+        // placeholder and no redundant follow-up nudge request).
+        let trimmed = easyhub_js::js_trim(&response.content);
+        if self.latest_is_background_notice() && (trimmed.is_empty() || trimmed == ".") {
+            let clean = ModelResponse { content: String::new(), ..response };
+            return Ok(self.finish_turn(clean));
+        }
         // Hidden roles define a different output contract: a text-only or
         // empty terminal turn is the correct shape for them. Nor does a turn
         // whose kept answer only todo bookkeeping followed: that answer is its
@@ -493,6 +500,14 @@ impl Run {
         self.no_tool.continuations_since_tool_batch = 0;
         self.env.guards.note_progress();
         let results = self.messages[results_from..].to_vec();
+        for call in calls {
+            let is_mutating = !self.tools.call_read_only(&call.name, &call.arguments);
+            let succeeded = !results
+                .iter()
+                .find(|m| m.tool_call_id() == Some(call.id.as_str()))
+                .is_some_and(|m| matches!(m.tool_kind, Some(ToolKind::Error | ToolKind::Skipped)));
+            self.compaction_guard.record_activity(is_mutating, succeeded);
+        }
         let stale = or_cancelled(&self.cancel, self.env.guards.stale_reminder(calls, &results)).await.ok_or(AgentError::Aborted)?;
         if let Some(stale) = stale {
             self.push(AgentMessage::sourced(Source::Hook, stale)).await?;
@@ -535,6 +550,21 @@ impl Run {
     fn latest_input(&self) -> Option<&AgentMessage> {
         let reactions = self.env.reactions.as_ref()?;
         self.messages.iter().rev().find(|m| reactions.is_reactable(m) || reactions.room_row(m).is_some())
+    }
+
+    /// Returns `true` when the latest user-role message in the transcript is a background task
+    /// completion notice (`task-notification`), so an empty or lone-`.` reply stops cleanly
+    /// without firing a redundant follow-up nudge request.
+    fn latest_is_background_notice(&self) -> bool {
+        let Some(latest_user) = self.messages.iter().rev().find(|m| m.role() == easyhub_core_api::domain::provider::Role::User) else {
+            return false;
+        };
+        if matches!(latest_user.source, Some(Source::TaskNotification)) {
+            return true;
+        }
+        let text = latest_user.text();
+        let trimmed = easyhub_js::js_trim(&text);
+        trimmed.starts_with("<task-notification") || trimmed.starts_with("[background-task")
     }
 
     fn latest_input_id(&self) -> String {

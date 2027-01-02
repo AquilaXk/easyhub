@@ -67,7 +67,7 @@ const RETIRED_FIELDS: [&str; 16] = [
 
 /// `COMPACTION_CONFIG_KEYS`: the fields of `session.compaction` the saved config owns.
 pub fn compaction_config_keys() -> Vec<&'static str> {
-    let mut keys = vec!["auto", "onModelChange", "summaryMode"];
+    let mut keys = vec!["auto", "onModelChange", "summaryMode", "backgroundCompaction", "compactAheadWhileResting"];
     keys.extend(RETIRED_FIELDS);
     keys.extend([
         "enabled",
@@ -176,6 +176,10 @@ pub fn normalize_compaction(value: Option<&Value>) -> Doc {
     let flag_off = |key: &str| raw.get(key) == Some(&Value::Bool(false));
     next.insert("auto".into(), Value::Bool(!flag_off("auto") && !flag_off("enabled")));
     next.insert("onModelChange".into(), Value::Bool(!flag_off("onModelChange")));
+    next.insert("backgroundCompaction".into(), Value::Bool(!flag_off("backgroundCompaction") && !flag_off("background_compaction")));
+    next.insert("compactAheadWhileResting".into(), Value::Bool(!flag_off("compactAheadWhileResting") && !flag_off("compact_ahead_while_resting")));
+    next.shift_remove("background_compaction");
+    next.shift_remove("compact_ahead_while_resting");
     let mode = match raw.get("summaryMode").and_then(Value::as_str) {
         Some(mode) if SUMMARY_MODES.contains(&mode) => mode,
         _ if flag_off("useMaintainer") => "self",
@@ -202,6 +206,15 @@ pub fn set_compaction_settings(agent: &Doc, input: &Doc) -> Result<Doc, Settings
     }
     if let Some(on_change) = input.get("onModelChange") {
         next.insert("onModelChange".into(), Value::Bool(*on_change != Value::Bool(false)));
+    }
+    if let Some(bg) = input.get("backgroundCompaction").or_else(|| input.get("background_compaction")) {
+        next.insert("backgroundCompaction".into(), Value::Bool(*bg != Value::Bool(false)));
+    }
+    if let Some(resting) = input.get("compactAheadWhileResting").or_else(|| input.get("compact_ahead_while_resting")) {
+        next.insert("compactAheadWhileResting".into(), Value::Bool(*resting != Value::Bool(false)));
+    }
+    if let Some(timeout) = input.get("timeoutMs").and_then(Value::as_u64).filter(|ms| *ms > 0) {
+        next.insert("timeoutMs".into(), Value::from(timeout));
     }
     if let Some(mode) = input.get("summaryMode") {
         match mode.as_str() {

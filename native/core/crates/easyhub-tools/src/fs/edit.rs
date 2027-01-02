@@ -105,6 +105,37 @@ fn preserves_trailing_blanks(path: &AbsPath) -> bool {
     name.ends_with(".md") || name.ends_with(".mdx") || name.ends_with(".diff") || name.ends_with(".patch")
 }
 
+// WHY: caps batch multi-replacement edit lists so a single edit call stays bounded.
+const MAX_BATCH_EDITS: usize = 64;
+
+struct EditOp {
+    old: String,
+    new: String,
+    replace_all: bool,
+}
+
+fn parse_edit_ops(args: &JsonValue) -> Result<Vec<EditOp>, ToolError> {
+    if let Some(edits_val) = args.get("edits") {
+        if args.get("old_string").is_some() || args.get("old_str").is_some() || args.get("new_string").is_some() || args.get("new_str").is_some() {
+            return Err(invalid("edits", "ambiguous", "Error: edit accepts either edits[] or old_string/new_string, not both".to_owned()));
+        }
+        let Some(items) = edits_val.as_array() else {
+            return Err(invalid("edits", "type", "Error: edit edits must be a non-empty array".to_owned()));
+        };
+        if items.is_empty() || items.len() > MAX_BATCH_EDITS {
+            return Err(invalid("edits", "bounds", format!("Error: edit edits requires 1-{MAX_BATCH_EDITS} entries")));
+        }
+        let mut ops = Vec::with_capacity(items.len());
+        for item in items {
+            let (old, new) = string_args(item)?;
+            ops.push(EditOp { old: old.to_owned(), new: new.to_owned(), replace_all: replace_all_arg(item) });
+        }
+        return Ok(ops);
+    }
+    let (old, new) = string_args(args)?;
+    Ok(vec![EditOp { old: old.to_owned(), new: new.to_owned(), replace_all: replace_all_arg(args) }])
+}
+
 #[async_trait]
 impl Tool for EditTool {
     fn spec(&self) -> &ToolSpec {
@@ -112,8 +143,8 @@ impl Tool for EditTool {
     }
 
     async fn call(&self, ctx: &ToolContext, args: JsonValue) -> ToolOutcome {
-        let (old, new) = string_args(&args)?;
-        let replace_all = replace_all_arg(&args);
+        let ops = parse_edit_ops(&args)?;
+        let single_create = ops.len() == 1 && ops[0].old.is_empty();
         // An empty target is no target (Node tests the argument's truthiness).
         let raw = arg_str(&args, "file_path")
             .filter(|p| !p.is_empty())
@@ -126,8 +157,8 @@ impl Tool for EditTool {
         let _locked = lock_edit_target(ctx, &abs).await?;
         let stat = match guarded(ctx, "edit", ctx.files.stat(ctx.io.interactive, abs.clone())).await? {
             Ok(stat) => stat,
-            Err(e) if e.kind == FsErrorKind::NotFound && old.is_empty() => {
-                return create(ctx, self.state.as_deref(), &abs, &shown, &full, new).await;
+            Err(e) if e.kind == FsErrorKind::NotFound && single_create => {
+                return create(ctx, self.state.as_deref(), &abs, &shown, &full, &ops[0].new).await;
             }
             Err(e) if e.kind == FsErrorKind::NotFound => return Err(missing_file(&full)),
             Err(e) => return Err(unreadable(&full, &read_message(&e, abs.as_path()))),
@@ -155,7 +186,7 @@ impl Tool for EditTool {
                 ),
             )
         })?;
-        if old.is_empty() {
+        if single_create {
             if !content.is_empty() {
                 return Err(fail(
                     ToolErrorCode::Conflict { matches: 0 },
@@ -164,32 +195,43 @@ impl Tool for EditTool {
                     ),
                 ));
             }
-            if new.is_empty() {
+            if ops[0].new.is_empty() {
                 return Err(fail(ToolErrorCode::Conflict { matches: 0 }, format!("Error: cannot create {full}: file exists (already empty)")));
             }
-            let after = encode_text(new, codec);
+            let after = encode_text(&ops[0].new, codec);
             let observed = Observed { stat, bytes, pre };
             return commit_replacement(ctx, self.state.as_deref(), &abs, &full, observed, after, text_output(format!("Updated {shown} (filled empty file)")))
                 .await;
         }
-        if old == new {
-            return Err(same_strings_error(Some(&shown), &content, old));
+        let mut current = content.clone();
+        let mut total_applied = 0usize;
+        let mut any_typographic = false;
+        let preserve_trailing = preserves_trailing_blanks(&abs);
+        let single_op = ops.len() == 1;
+        for op in ops {
+            if op.old.is_empty() {
+                return Err(invalid("old_string", "required", "Error: batch edit entries require non-empty old_string".to_owned()));
+            }
+            if op.old == op.new {
+                return Err(same_strings_error(Some(&shown), &current, &op.old));
+            }
+            let occupation = if single_op { ctx.options.edit_occurrence } else { None };
+            let (old, new, dialect_typographic) = match occupation {
+                Some(_) => (op.old, op.new, false),
+                None => dialect(&current, preserve_trailing, op.old, op.new, op.replace_all)?,
+            };
+            if old == new {
+                return Err(same_strings_error(Some(&shown), &current, &old));
+            }
+            let (next, applied, applied_typographic) = apply(&current, &old, &new, op.replace_all, codec.encoding == Encoding::Utf8, occupation, Some(&shown))?;
+            current = next;
+            total_applied += applied;
+            any_typographic |= dialect_typographic || applied_typographic;
         }
-        // Dialect normalization is skipped for a same-anchor batch member: its occurrence count is bound to the original
-        // old_string (`adaptStrReplace`).
-        let occupation = ctx.options.edit_occurrence;
-        let (old, new, dialect_typographic) = match occupation {
-            Some(_) => (old.to_owned(), new.to_owned(), false),
-            None => dialect(&content, preserves_trailing_blanks(&abs), old.to_owned(), new.to_owned(), replace_all)?,
-        };
-        if old == new {
-            return Err(same_strings_error(Some(&shown), &content, &old));
-        }
-        let (next, applied, applied_typographic) = apply(&content, &old, &new, replace_all, codec.encoding == Encoding::Utf8, occupation, Some(&shown))?;
-        let after = encode_text(&next, codec);
+        let after = encode_text(&current, codec);
         let observed = Observed { stat, bytes, pre };
-        let note = if dialect_typographic || applied_typographic { " (matched after typographic normalization)" } else { "" };
-        let text = format!("Updated {shown} ({applied} replacement{}){note}", if applied == 1 { "" } else { "s" });
+        let note = if any_typographic { " (matched after typographic normalization)" } else { "" };
+        let text = format!("Updated {shown} ({total_applied} replacement{}){note}", if total_applied == 1 { "" } else { "s" });
         let mut output = text_output(text);
         output.edit_before = Some(std::sync::Arc::new(content));
         commit_replacement(ctx, self.state.as_deref(), &abs, &full, observed, after, output).await
@@ -385,5 +427,33 @@ mod tests {
             let abs = AbsPath::new(base.join(name)).unwrap();
             assert!(!preserves_trailing_blanks(&abs), "{name}");
         }
+    }
+
+    #[test]
+    fn batch_edits_parse_and_apply_multiple_replacements_atomically() {
+        let args = serde_json::json!({
+            "file_path": "demo.rs",
+            "edits": [
+                { "old_string": "alpha", "new_string": "ALPHA" },
+                { "old_string": "beta", "new_string": "BETA", "replace_all": true }
+            ]
+        });
+        let ops = parse_edit_ops(&args).expect("batch ops");
+        assert_eq!(ops.len(), 2);
+        assert!(!ops[0].replace_all);
+        assert!(ops[1].replace_all);
+
+        let mut text = "alpha beta beta".to_owned();
+        let mut total = 0;
+        for op in ops {
+            let (next, count, _) = apply(&text, &op.old, &op.new, op.replace_all, true, None, Some("demo.rs")).expect("apply");
+            text = next;
+            total += count;
+        }
+        assert_eq!(text, "ALPHA BETA BETA");
+        assert_eq!(total, 3);
+
+        let empty = serde_json::json!({ "file_path": "demo.rs", "edits": [] });
+        assert!(parse_edit_ops(&empty).is_err(), "empty batch must fail closed");
     }
 }

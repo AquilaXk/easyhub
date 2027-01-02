@@ -30,15 +30,6 @@ pub enum TodoStatus {
 }
 
 impl TodoStatus {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::InProgress => "in_progress",
-            Self::Completed => "completed",
-            Self::Abandoned => "abandoned",
-        }
-    }
-
     fn open(self) -> bool {
         matches!(self, Self::Pending | Self::InProgress)
     }
@@ -237,15 +228,9 @@ impl TurnGuards for TodoGuards {
         check.stale_mutations = Some(0);
         if phases.is_empty() {
             check.create_nudged = true;
-            return Some(reminder([
-                "No todo list exists for this work yet. If more than one step is left, set one now with the steps left and advance it as you go; if it is a single step, ignore this. Keep working; do not mention this reminder.".to_owned(),
-            ]));
         }
-        let mut lines = vec![
-            "The todo list has not moved for a while. Advance past the steps that are finished, or set the list again if the plan changed, so the step in progress is the one you are on. Keep working; do not mention this reminder.".to_owned(),
-        ];
-        lines.extend(phases.iter().flat_map(|p| &p.tasks).map(|t| format!("- [{}] {}", t.status.label(), t.content)));
-        Some(reminder(lines))
+        // Nagging automatic mid-turn todo reminders are removed; counters still reset cleanly.
+        None
     }
 
     async fn completion_reminder(&self, turn_limited: bool) -> Option<String> {
@@ -368,8 +353,8 @@ mod tests {
         assert_eq!(guards.saved(), Some(with(0)), "a todo call resets to a stored 0");
 
         let (calls, results) = batch(&["edit"; 10]);
-        assert!(guards.stale_reminder(&calls, &results).await.is_some(), "the tenth mutation fires the reminder");
-        assert_eq!(guards.saved(), Some(with(0)), "a fired reminder resets to a stored 0");
+        assert!(guards.stale_reminder(&calls, &results).await.is_none(), "nagging automatic reminder is removed");
+        assert_eq!(guards.saved(), Some(with(0)), "counter still resets at threshold");
 
         let closed = TodoGuards::new(
             Arc::new(View { phases: vec![TodoPhase { tasks: vec![TodoTask { content: "done".into(), status: TodoStatus::Completed }] }], goal: false }),
@@ -398,7 +383,7 @@ mod tests {
 
         let untold = TodoGuards::new(empty(), false);
         untold.start_turn(true).await;
-        assert!(untold.stale_reminder(&calls, &results).await.is_some(), "without the start reminder the ten-call one still fires");
+        assert!(untold.stale_reminder(&calls, &results).await.is_none(), "nagging automatic creation reminder is removed");
     }
 
     /// `todo-check.mjs` `mutatingCall`: only a result whose `toolKind` is `error` or `skipped` keeps a mutating
@@ -494,8 +479,7 @@ mod tests {
         third.start_turn(true).await;
         assert_eq!(third.saved().unwrap()["promptsSinceTodo"], 2);
         let (calls, results) = batch(&["edit"; 2]);
-        let nudge = third.stale_reminder(&calls, &results).await.expect("tenth mutation across three prompts fires");
-        assert!(nudge.contains("The todo list has not moved for a while"), "{nudge}");
+        assert!(third.stale_reminder(&calls, &results).await.is_none(), "nagging automatic reminder is removed");
         assert_eq!(third.saved().unwrap()["staleMutations"], 0);
 
         // A todo call resets both staleMutations and promptsSinceTodo.

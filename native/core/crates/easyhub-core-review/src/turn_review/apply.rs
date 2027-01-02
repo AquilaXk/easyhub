@@ -147,6 +147,22 @@ fn scan_dir_sync(fs: &dyn ReadFs, start: &Path, label: &str) -> Result<bool, Rev
     Ok(false)
 }
 
+/// Refuses deleting or overwriting a case-only rename on a case-insensitive filesystem, where
+/// deleting the old path would silently remove the renamed file itself.
+pub(super) fn check_case_only_rename_deletion(files: &[Obj], ignores_case: bool) -> Result<(), ReviewError> {
+    if !ignores_case {
+        return Ok(());
+    }
+    for file in files {
+        let path = clean(obj_str(file, "path"));
+        let old_path = clean(obj_str(file, "oldPath"));
+        if !path.is_empty() && !old_path.is_empty() && path != old_path && path.to_lowercase() == old_path.to_lowercase() {
+            return Err(ReviewError::new(format!("restore refused: cannot delete case-only rename ({old_path} -> {path}) on a case-insensitive filesystem")));
+        }
+    }
+    Ok(())
+}
+
 /// The scope of a replay: the directory the patches were taken against and how they were taken.
 pub struct ReplayRoot<'a> {
     pub root: &'a str,
@@ -258,6 +274,8 @@ pub async fn apply_turn_change_files(
         }
     }
     check_restore_nested_git(disk, &root, record.kind != "git", &rel_paths).await?;
+    let ignores_case = super::shadow::probe_ignores_case(disk, &root).await;
+    check_case_only_rename_deletion(files, ignores_case)?;
     let input = patch_input(files, reverse)?;
     // An older Git record (worktree diff) replays with the repository's own line-ending
     // conversion, the semantics the shadow snapshot hashed with. A record of the session's own tool

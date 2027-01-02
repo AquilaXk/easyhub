@@ -168,6 +168,36 @@ impl Tx<'_> {
         self.commit(Some(goal), None)
     }
 
+    /// Updates the objective of an active or paused Goal for user-requested objective changes.
+    pub fn revise_goal(&mut self, objective: Option<&Value>, expected_goal_id: &str) -> GoalResult<Option<Goal>> {
+        let mut goal = self.require_goal()?;
+        assert_expected_goal(&goal, expected_goal_id, "revise")?;
+        let status = string(&goal, "status");
+        if status != "active" && status != "paused" {
+            return Err(GoalError::new(format!("goal revise works only on an active or paused Goal (status {status})")));
+        }
+        let validated = validate_objective(objective)?;
+        let at = self.now();
+        if status == "active" {
+            self.settle_active_clock(&mut goal, at);
+        }
+        let next_revision = super::js::number(&goal, "objectiveRevision") + 1.0;
+        put(&mut goal, "objective", validated.clone());
+        put(&mut goal, "title", compact_session_title(&validated));
+        put_num(&mut goal, "objectiveRevision", next_revision);
+        put_num(&mut goal, "updatedAt", at);
+        let revised = self.commit(Some(goal.clone()), None)?;
+        {
+            let mut mem = self.slot.mem();
+            if mem.turn_goal_id.as_deref() == Some(string(&goal, "id").as_str()) {
+                mem.turn_objective_revision = Some(next_revision);
+            }
+            mem.continuation_tier = None;
+        }
+        self.schedule_title(&goal);
+        Ok(revised)
+    }
+
     /// Explicit retirement of a superseded Goal.
     pub fn abandon_goal(&mut self, expected_goal_id: &str, archive: bool) -> GoalResult<Option<Goal>> {
         let mut goal = self.require_goal()?;

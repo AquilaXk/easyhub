@@ -15,6 +15,17 @@ pub fn is_one_shot_maintenance(kind: Option<&str>, tool_schema_profile: Option<&
     kind == Some("maintenance") && tool_schema_profile == Some("none")
 }
 
+/// Shared prompt cache scope for same-role subagents so concurrent or sequential workers of
+/// the same role reuse one cached system+tool prefix instead of cold-starting per session.
+pub fn same_role_subagent_scope(role: &str) -> Option<String> {
+    let trimmed = role.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let safe: String = trimmed.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '-' }).collect();
+    Some(format!("{SHARED}:role:{safe}"))
+}
+
 /// The scope a hidden agent's requests carry.
 pub fn one_shot_scope(kind: Option<&str>, tool_schema_profile: Option<&str>) -> Option<String> {
     is_one_shot_maintenance(kind, tool_schema_profile).then(|| SHARED.to_owned())

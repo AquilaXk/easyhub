@@ -498,6 +498,10 @@ mod tests {
         assert!(extra_wt.contains("extra"), "{extra_wt}");
 
         assert!(validate_session_input(&serde_json::json!({"action": "send", "session_id": "sess_other", "prompt": "hi"}), &schema).is_ok());
+        assert!(
+            validate_session_input(&serde_json::json!({"action": "send", "session_id": "sess_other", "prompt": "hi", "notify": false}), &schema).is_ok(),
+            "bot session send supports notify: false"
+        );
         assert!(validate_session_input(&serde_json::json!({"path": "C:/repo"}), &schema).is_ok());
     }
 }

@@ -784,8 +784,9 @@ impl SessionDirectory {
             return handle.inbox.send(msg(true, durable)).await.is_ok();
         }
         let ctx = CallContext::internal("task-notification");
+        let wakes_unloaded = origin.is_some() || surface == "agent";
         match self.inner.open(owner, &ctx).await {
-            Ok(handle) => handle.inbox.send(msg(origin.is_some(), durable)).await.is_ok(),
+            Ok(handle) => handle.inbox.send(msg(wakes_unloaded, durable)).await.is_ok(),
             Err(_) => false,
         }
     }

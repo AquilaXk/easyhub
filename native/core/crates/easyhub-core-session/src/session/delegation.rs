@@ -120,6 +120,11 @@ impl TurnState {
     pub fn bots(&self) -> Vec<String> {
         self.lock().bots.clone()
     }
+
+    /// A genuine user message in a bot chat resets the bot-to-bot round-trip counter to 0.
+    pub fn reset_for_user_message(&self) {
+        *self.lock() = Turn::default();
+    }
 }
 
 /// `getSession(id)` (`mgr.getSession`): the session as the agent registry answers it, read from the index when it is
@@ -416,6 +421,9 @@ mod tests {
         remember_submission("delegation-test-sub", &strings(&["x"]));
         turn.stamp(Some(&json!({ "checkpointId": "delegation-test-sub" })));
         assert_eq!(turn.bots(), strings(&["x"]));
+        turn.stamp(Some(&json!({ "hop": 4, "botChain": ["bot-a", "bot-b"] })));
+        turn.reset_for_user_message();
+        assert_eq!((turn.hop(), turn.bots()), (0, Vec::<String>::new()), "human user message resets bot-to-bot round-trip counter");
     }
 
     /// `delegationChainOf`: the ancestry's turn chains and acting agents, oldest first.

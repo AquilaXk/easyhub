@@ -58,6 +58,7 @@ struct State {
     record: RetentionRecord,
     archived: Vec<String>,
     deleted_asked: Vec<(String, f64)>,
+    checkpoint_cleanups: Vec<Vec<String>>,
     logs: Vec<String>,
     /// Listings read: one per pass.
     listings: usize,
@@ -208,6 +209,10 @@ impl AutoRetentionHost for Fake {
             gate.notified().await;
         }
         Ok(self.state().worktree.contains(id))
+    }
+    async fn cleanup_unreferenced_checkpoints(&self, deleted_sessions: &[String]) -> Result<(), String> {
+        self.state().checkpoint_cleanups.push(deleted_sessions.to_vec());
+        Ok(())
     }
     fn log(&self, line: &str) {
         self.state().logs.push(line.to_owned());
@@ -601,6 +606,9 @@ impl AutoRetentionHost for Opens {
     async fn worktree_work(&self, id: &str) -> Result<bool, String> {
         self.0.worktree_work(id).await
     }
+    async fn cleanup_unreferenced_checkpoints(&self, deleted_sessions: &[String]) -> Result<(), String> {
+        self.0.cleanup_unreferenced_checkpoints(deleted_sessions).await
+    }
     fn log(&self, line: &str) {
         self.0.log(line);
     }
@@ -877,4 +885,21 @@ async fn an_archive_the_actor_refuses_is_counted_refused_and_changes_nothing() {
     assert_eq!(report.refused, ["a"]);
     assert_eq!(report.archived, ["b"]);
     assert!(host.state().sessions.iter().any(|s| s.id == "a" && !s.archived));
+}
+
+#[tokio::test]
+async fn new_profile_defaults_to_7d_archive_30d_delete_and_cleans_checkpoints_on_auto_delete() {
+    let default_policy = Policy::default_new_profile();
+    assert_eq!(default_policy, Policy { archive_days: 7, delete_days: 30 });
+
+    let mut old = session("stale-1", 45.0);
+    old.archived = true;
+    old.archived_stamp = Some(NOW - days(35.0));
+    let host = Fake::with(vec![old]);
+    host.state().stamps.insert("stale-1".into(), NOW - days(35.0));
+    host.state().policy = Some(default_policy);
+
+    let report = pass(&host).await.unwrap();
+    assert_eq!(report.deleted, ["stale-1"]);
+    assert_eq!(host.state().checkpoint_cleanups, vec![vec!["stale-1".to_owned()]]);
 }

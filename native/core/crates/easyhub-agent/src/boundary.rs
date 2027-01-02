@@ -506,12 +506,85 @@ impl Run {
         let session = self.session_pressure_for(compactor.as_ref(), &tools).await;
         let pressure = self.pressure_tokens(&policy, compactor.as_ref(), reactive, session.tokens);
         let trigger = policy.trigger_tokens.max(1);
+        let hard_limit = policy.context_window.unwrap_or(policy.boundary_tokens).max(trigger);
         // Tool-result media arms a pass whatever the pressure.
         let media_pressure = compactor.request_media(&self.messages);
         let estimate_only = session.tokens.is_none() && self.baseline.is_none();
         let measured_below = estimate_only && session.reading_count == Some(self.messages.len()) && session.reading.is_some_and(|reading| reading < trigger);
         let over = !session.unanchored && !(policy.single_shot && session.single_shot_consumed) && !measured_below && pressure >= trigger;
-        let mut should = !skip_proactive && (reactive || media_pressure || over);
+        let guard_allows = reactive || media_pressure || self.compaction_guard.auto_compaction_allowed();
+        let mut defer_for_bg = false;
+        if self.background_compaction_enabled && guard_allows && !reactive && !media_pressure && !skip_proactive {
+            // Once over trigger, atomically swap in any completed non-blocking background summary.
+            if over
+                && let Some(Ok(swapped)) = self.background_compaction.try_swap_ready(&self.messages).await
+                && !swapped.output.skipped
+                && swapped.messages != self.messages
+            {
+                let before = self.messages.len();
+                let before_tokens = self.context.display_before(pressure);
+                let rewrite = Rewrite { dropped_count: swapped.output.dropped_count, dropped: swapped.output.dropped, compaction: true };
+                self.adopt_compacted(swapped.messages, &rewrite);
+                compactor.adopted(&self.messages).await;
+                let _ = self.fold_compacted().await;
+                let after_tokens = policy.estimate_with_reserve(compactor.estimate_tokens(&self.messages));
+                if let Some(usage) = &swapped.output.usage {
+                    self.record_compact_usage(usage, swapped.output.input_excludes_cache);
+                }
+                self.emit(RunEvent::Compact(CompactEvent {
+                    dropped_count: rewrite.dropped_count,
+                    dropped: rewrite.dropped,
+                    trigger: CompactTrigger::Auto,
+                    status: CompactStatus::Compacted,
+                    before_tokens,
+                    duration_ms: swapped.output.pipeline_ms.max(0.0) as u64,
+                    after_tokens,
+                    before_messages: before,
+                    after_messages: self.messages.len(),
+                    pressure_tokens: before_tokens,
+                    trigger_tokens: policy.trigger_tokens,
+                    boundary_tokens: policy.boundary_tokens,
+                    target_budget_tokens: policy.target_budget(),
+                }));
+                self.record_auto_compaction_cycle().await?;
+                return Ok(true);
+            }
+            let near_hard = crate::compact::BackgroundCompaction::near_hard_limit(pressure, hard_limit);
+            if self.background_compaction.is_running() {
+                if over && near_hard {
+                    if let Some(Ok(swapped)) = self.background_compaction.wait_briefly_near_hard_limit(&self.messages, &self.cancel).await
+                        && !swapped.output.skipped
+                        && swapped.messages != self.messages
+                    {
+                        let rewrite = Rewrite { dropped_count: swapped.output.dropped_count, dropped: swapped.output.dropped, compaction: true };
+                        self.adopt_compacted(swapped.messages, &rewrite);
+                        compactor.adopted(&self.messages).await;
+                        let _ = self.fold_compacted().await;
+                        self.record_auto_compaction_cycle().await?;
+                        return Ok(true);
+                    }
+                } else if over {
+                    // Let the session keep running past the trigger while the background summary finishes.
+                    defer_for_bg = true;
+                }
+            } else if crate::compact::BackgroundCompaction::should_prepare_ahead(pressure, trigger) && !near_hard && !over {
+                let budget = policy.target_budget();
+                let probe = CompactRequest {
+                    messages: &self.messages,
+                    budget_tokens: budget,
+                    trigger: CompactTrigger::Auto,
+                    require_reduction: true,
+                    reference_latest_attachments: false,
+                    active_turn: true,
+                    latest_user_prefix: "",
+                    pii_redaction: self.config.pii_redaction.as_ref(),
+                };
+                if compactor.reduces(&probe).await {
+                    self.background_compaction.start(compactor.clone(), self.messages.clone(), budget, self.config.pii_redaction.clone(), &self.cancel);
+                }
+            }
+        }
+        let mut should = !skip_proactive && !defer_for_bg && guard_allows && (reactive || media_pressure || over);
         let budget = if should { policy.target_budget() } else { policy.boundary_tokens };
         let trigger_kind = if reactive { CompactTrigger::Reactive } else { CompactTrigger::Auto };
         // A proactive pass never replaces the transcript with an equal-sized
@@ -545,8 +618,19 @@ impl Run {
         if !should {
             return Ok(false);
         }
-        Ok(self.run_compaction(compactor, CompactionPassSpec { policy: &policy, trigger_kind, pressure, budget, reactive, require_reduction }).await?
-            == Ran::Changed)
+        let ran = self.run_compaction(compactor, CompactionPassSpec { policy: &policy, trigger_kind, pressure, budget, reactive, require_reduction }).await?;
+        if ran == Ran::Changed && !reactive {
+            self.record_auto_compaction_cycle().await?;
+        }
+        Ok(ran == Ran::Changed)
+    }
+
+    async fn record_auto_compaction_cycle(&mut self) -> Result<(), AgentError> {
+        if let Some(notice) = self.compaction_guard.on_auto_compaction() {
+            self.background_compaction.discard();
+            self.push(AgentMessage::sourced(crate::message::Source::Hook, notice)).await?;
+        }
+        Ok(())
     }
 
     /// The loop's answer to the cache owner's cold decision for the attempt it refused: a delegated agent session

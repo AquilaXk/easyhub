@@ -822,6 +822,34 @@ impl SessionActor {
     }
 
     pub(super) fn rewind(&mut self, req: &CoreRequest) -> Result<Plan, CoreError> {
+        // Undo on a queued message of a busy agent: match by preserved queueId or clientSubmissionId
+        // and remove the queued entry cleanly without cancelling the active turn.
+        let queued_target =
+            req.params.get("queueId").or_else(|| req.params.get("itemId")).and_then(Value::as_str).map(easyhub_js::js_trim).filter(|id| !id.is_empty());
+        if let Some(qid) = queued_target
+            && let Some(pos) = self
+                .projected
+                .queue
+                .iter()
+                .position(|entry| entry.qid == qid || entry.entry.pointer("/options/clientSubmissionId").and_then(Value::as_str) == Some(qid))
+        {
+            let target_entry = self.projected.queue[pos].clone();
+            let text = target_entry.entry.get("message").and_then(Value::as_str).unwrap_or_default().to_owned();
+            let removed_entries: Vec<super::super::state::Queued> = self.projected.queue[pos..].to_vec();
+            let value = json!({
+                "text": text,
+                "removedQueued": removed_entries.len(),
+                "queueId": target_entry.qid,
+            });
+            let mut records = Vec::with_capacity(removed_entries.len());
+            for (idx, entry) in removed_entries.into_iter().enumerate() {
+                let op = if idx == 0 { self.op_ref(req, Some(&value))? } else { None };
+                let record =
+                    Record::Queue(QueueRecord { qid: id(&entry.qid), action: QueueAction::Dequeue, reason: Some(DequeueReason::Cancelled), op, entry: None });
+                records.push((record, Class::Control, Display::None, Vec::new()));
+            }
+            return Ok(Plan { kind: PlanKind::Records(records, Vec::new()), value, after: Some(false), prompt: None });
+        }
         let _: ThreadRewindParams = parse(&req.params, "ThreadRewindParams")?;
         self.history_revision(true)?;
         // The target as the stored history resolved it (the handle's read, however old the prompt), valid for the

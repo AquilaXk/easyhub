@@ -244,11 +244,13 @@ impl SessionActor {
             RunOutcome::Interrupted => ApprovalResolution::Interrupted { at },
             RunOutcome::Completed(_) | RunOutcome::Failed(_) => ApprovalResolution::Cancelled { at },
         };
-        // A call the run let go of goes on past it with its approvals, unless the run was stopped, which stopped the call too.
+        // A call the run let go of — and any waiting `ask_user` card — stays open past normal turn end,
+        // unless the run was explicitly stopped by the user.
         let detached = &self.detached;
         let stopped = slot.token.is_cancelled();
-        let stays =
-            |ask: &easyhub_core_api::domain::approval::ApprovalAsk| !stopped && ask.call_id.as_ref().is_some_and(|call| detached.contains(call.as_str()));
+        let stays = |ask: &easyhub_core_api::domain::approval::ApprovalAsk| {
+            !stopped && (ask.tool.as_deref() == Some("ask_user") || ask.call_id.as_ref().is_some_and(|call| detached.contains(call.as_str())))
+        };
         for aid in self.book.take_run_but(turn, stays) {
             self.resolve(aid, turn, resolution.clone());
         }
@@ -265,7 +267,20 @@ impl SessionActor {
             RunOutcome::Interrupted => ("cancelled", None),
             RunOutcome::Failed(error) => ("failed", Some(error)),
         };
-        let settle = super::super::goal_lane::settle_detail(status, error, slot.automatic, slot.tool_calls);
+        let cancel_cause = if matches!(outcome, RunOutcome::Interrupted) {
+            if self.shutting_down {
+                easyhub_core_goal::goal::CancelCause::DaemonShutdown
+            } else if self.reserved_successor().is_some() {
+                easyhub_core_goal::goal::CancelCause::SendNowSteal
+            } else if slot.wake && self.transcript_rewritten {
+                easyhub_core_goal::goal::CancelCause::PostUndoBgCompletion
+            } else {
+                easyhub_core_goal::goal::CancelCause::UserCancel
+            }
+        } else {
+            easyhub_core_goal::goal::CancelCause::UserCancel
+        };
+        let settle = super::super::goal_lane::settle_detail_with_cause(status, error, slot.automatic, slot.tool_calls, cancel_cause);
         // The next turn waits for the settlement, as Node's queue drains after `runTurn` returns.
         self.settling = true;
         self.settling_wake = slot.wake;

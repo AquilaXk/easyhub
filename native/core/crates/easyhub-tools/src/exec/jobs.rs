@@ -95,6 +95,91 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Silent background shell check-in schedule: 10, 20, 40, and 80 minutes without output.
+pub const BG_SHELL_CHECKIN_SCHEDULE_MS: [u64; 4] = [10 * 60_000, 20 * 60_000, 40 * 60_000, 80 * 60_000];
+
+/// Tracks silent-output check-in intervals (10 / 20 / 40 / 80 min) for a running background shell.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackgroundCheckinSchedule {
+    next_index: usize,
+}
+
+impl BackgroundCheckinSchedule {
+    pub fn new() -> Self {
+        Self { next_index: 0 }
+    }
+
+    /// Resets the check-in ladder whenever the command emits new output.
+    pub fn on_output(&mut self) {
+        self.next_index = 0;
+    }
+
+    /// Returns the next check-in threshold in milliseconds, or `None` after the 80m check-in fired.
+    pub fn next_threshold_ms(&self) -> Option<u64> {
+        BG_SHELL_CHECKIN_SCHEDULE_MS.get(self.next_index).copied()
+    }
+
+    /// Checks whether a silent check-in is due for `silent_ms`; advances the ladder when due.
+    pub fn poll_due(&mut self, silent_ms: u64) -> Option<u64> {
+        let threshold = self.next_threshold_ms()?;
+        if silent_ms >= threshold {
+            self.next_index += 1;
+            Some(threshold)
+        } else {
+            None
+        }
+    }
+}
+
+/// Kind of interactive terminal prompt waiting for user input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InteractivePromptKind {
+    /// Password, passphrase, sudo, or secret prompt (input echo must stay hidden).
+    SecretPassword,
+    /// Yes/No confirmation or interactive continuation prompt.
+    Confirmation,
+}
+
+/// Immediate event emitted when a running command outputs an interactive prompt awaiting user input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InteractivePromptWait {
+    pub prompt_text: String,
+    pub hidden_echo: bool,
+    pub kind: InteractivePromptKind,
+}
+
+/// Detects whether the trailing line of terminal output is an interactive prompt awaiting user
+/// input (`sudo`, password/passphrase with `hidden_echo: true`, or `y/n` confirmation with
+/// `hidden_echo: false`). Returns `None` for ordinary command output.
+pub fn detect_interactive_prompt(chunk: &str) -> Option<InteractivePromptWait> {
+    let trimmed = chunk.trim_end_matches([' ', '\t']);
+    let last_line = trimmed.rsplit(['\n', '\r']).next()?.trim();
+    if last_line.is_empty() || last_line.len() > 240 {
+        return None;
+    }
+    let lower = last_line.to_ascii_lowercase();
+    let is_secret = lower.starts_with("[sudo]")
+        || lower.contains("sudo password")
+        || lower.ends_with("password:")
+        || lower.ends_with("passphrase:")
+        || (lower.contains("password for") && lower.ends_with(':'))
+        || (lower.contains("enter passphrase") && lower.ends_with(':'))
+        || (lower.contains("pin:") && lower.len() <= 64);
+    if is_secret {
+        return Some(InteractivePromptWait { prompt_text: last_line.to_owned(), hidden_echo: true, kind: InteractivePromptKind::SecretPassword });
+    }
+    let is_confirm = lower.contains("[y/n]")
+        || lower.contains("(y/n)")
+        || lower.contains("[yes/no]")
+        || lower.contains("(yes/no)")
+        || (lower.ends_with("? (y/n)") || lower.ends_with("? [y/n]"))
+        || (lower.contains("continue?") && (lower.contains("y/n") || lower.contains("yes/no")));
+    if is_confirm {
+        return Some(InteractivePromptWait { prompt_text: last_line.to_owned(), hidden_echo: false, kind: InteractivePromptKind::Confirmation });
+    }
+    None
+}
+
 /// Pushed to the owner when a detached job finishes. Awaited in the completing job's task, so a
 /// slow consumer pushes back on the job instead of queueing behind it. `surface` is the
 /// completion's execution surface (`"shell"`, `"agent"`, `"tool"`), given by the caller.
@@ -3244,5 +3329,44 @@ impl ExecRuntime {
         let mut ended = self.reconciled.subscribe();
         let whole = ended.wait_for(Option::is_some).await.ok().and_then(|whole| *whole)?;
         whole.then(|| self.list(owner).iter().map(|job| job.id.clone()).collect())
+    }
+}
+
+#[cfg(test)]
+mod checkin_and_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn background_shell_checkins_fire_at_10_20_40_80_minutes_when_silent() {
+        let mut sched = BackgroundCheckinSchedule::new();
+        assert_eq!(sched.poll_due(9 * 60_000), None);
+        assert_eq!(sched.poll_due(10 * 60_000), Some(10 * 60_000));
+        assert_eq!(sched.poll_due(19 * 60_000), None);
+        assert_eq!(sched.poll_due(20 * 60_000), Some(20 * 60_000));
+        assert_eq!(sched.poll_due(40 * 60_000), Some(40 * 60_000));
+        assert_eq!(sched.poll_due(80 * 60_000), Some(80 * 60_000));
+        assert_eq!(sched.poll_due(200 * 60_000), None, "no check-ins after 80m cap");
+
+        // Fresh output resets silence schedule.
+        sched.on_output();
+        assert_eq!(sched.poll_due(5 * 60_000), None);
+        assert_eq!(sched.poll_due(10 * 60_000), Some(10 * 60_000));
+    }
+
+    #[test]
+    fn interactive_prompt_detection_flags_secrets_and_confirmations() {
+        let sudo = detect_interactive_prompt("[sudo] password for alice: ").expect("sudo prompt");
+        assert!(sudo.hidden_echo);
+        assert_eq!(sudo.kind, InteractivePromptKind::SecretPassword);
+
+        let ssh = detect_interactive_prompt("Enter passphrase for key '/Users/alice/.ssh/id_ed25519':").expect("ssh passphrase");
+        assert!(ssh.hidden_echo);
+        assert_eq!(ssh.kind, InteractivePromptKind::SecretPassword);
+
+        let yn = detect_interactive_prompt("Proceed with deployment? [y/N] ").expect("y/n confirm");
+        assert!(!yn.hidden_echo);
+        assert_eq!(yn.kind, InteractivePromptKind::Confirmation);
+
+        assert_eq!(detect_interactive_prompt("Compiling easyhub-tools v0.1.0\nFinished dev profile"), None);
     }
 }

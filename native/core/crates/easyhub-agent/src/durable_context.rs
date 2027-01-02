@@ -38,6 +38,50 @@ pub const TASK_NOTES_RENDER_CHAR_BUDGET: usize = 12_000;
 pub const DELEGATIONS_RENDER_CHAR_BUDGET: usize = 8_000;
 pub const SKILLS_RENDER_CHAR_BUDGET: usize = 8_000;
 pub const ARTIFACTS_RENDER_CHAR_BUDGET: usize = 8_000;
+// WHY: allows rich skill trigger descriptions (250 chars per skill) within the 8,000-char listing cap.
+pub const SKILL_TRIGGER_MAX_CHARS: usize = 250;
+
+/// One skill entry considered for the model-visible skill trigger listing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillTriggerEntry {
+    pub name: String,
+    pub trigger: String,
+    pub disable_model_invocation: bool,
+}
+
+/// Formats model-invocable skill triggers up to [`SKILL_TRIGGER_MAX_CHARS`] (250) chars each,
+/// omitting skills with `disable_model_invocation == true` and staying within
+/// [`SKILLS_RENDER_CHAR_BUDGET`] (8,000) chars total.
+pub fn format_skill_trigger_listing(entries: &[SkillTriggerEntry]) -> String {
+    let mut out = String::new();
+    for entry in entries {
+        if entry.disable_model_invocation {
+            continue;
+        }
+        let name = entry.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let trigger_clean = entry.trigger.split_whitespace().collect::<Vec<_>>().join(" ");
+        let trigger = if trigger_clean.chars().count() > SKILL_TRIGGER_MAX_CHARS {
+            let mut truncated: String = trigger_clean.chars().take(SKILL_TRIGGER_MAX_CHARS.saturating_sub(1)).collect();
+            truncated.push('…');
+            truncated
+        } else {
+            trigger_clean
+        };
+        let line = if trigger.is_empty() { format!("- {name}") } else { format!("- {name}: {trigger}") };
+        let next_len = if out.is_empty() { line.chars().count() } else { out.chars().count() + 1 + line.chars().count() };
+        if next_len > SKILLS_RENDER_CHAR_BUDGET {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&line);
+    }
+    out
+}
 
 // WHY: 16 hex chars (64 bits) of SHA-256 suffice for deterministic per-section change detection.
 const SECTION_DIGEST_HEX_CHARS: usize = 16;
@@ -742,5 +786,28 @@ mod tests {
         // Unchanged re-plan with parsed history emits zero further delta!
         let p3 = planner.plan(&input2, &parsed, None).unwrap();
         assert!(p3.trailing_block.is_none());
+    }
+
+    #[test]
+    fn skill_trigger_listing_uses_250_char_cap_within_8000_char_budget_and_honors_disable_model_invocation() {
+        let long_trigger = "a".repeat(300);
+        let entries = vec![
+            SkillTriggerEntry { name: "visible-long".into(), trigger: long_trigger, disable_model_invocation: false },
+            SkillTriggerEntry { name: "hidden-skill".into(), trigger: "manual only".into(), disable_model_invocation: true },
+            SkillTriggerEntry { name: "visible-short".into(), trigger: "exact trigger".into(), disable_model_invocation: false },
+        ];
+        let rendered = format_skill_trigger_listing(&entries);
+        assert!(!rendered.contains("hidden-skill"), "disable-model-invocation skill must be omitted");
+        assert!(rendered.contains("visible-short: exact trigger"));
+        let first_line = rendered.lines().next().expect("first line");
+        let desc = first_line.strip_prefix("- visible-long: ").expect("prefix");
+        assert_eq!(desc.chars().count(), SKILL_TRIGGER_MAX_CHARS, "trigger description capped at 250 chars");
+        assert!(desc.ends_with('…'));
+
+        // Large catalog stays strictly within 8,000-char cap.
+        let many: Vec<SkillTriggerEntry> =
+            (0..100).map(|i| SkillTriggerEntry { name: format!("skill-{i:03}"), trigger: "x".repeat(200), disable_model_invocation: false }).collect();
+        let capped = format_skill_trigger_listing(&many);
+        assert!(capped.chars().count() <= SKILLS_RENDER_CHAR_BUDGET);
     }
 }

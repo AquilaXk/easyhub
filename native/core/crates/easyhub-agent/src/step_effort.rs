@@ -24,6 +24,65 @@ use easyhub_rt::TaskClass;
 use crate::run::AgentError;
 use crate::run::Run;
 
+/// Target backend for the Auto reasoning effort judge: local model, any connected provider
+/// model, or an explicit custom HTTP API endpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EffortJudgeTarget {
+    Local,
+    ConnectedModel { provider: String, model: String },
+    CustomEndpoint { base_url: String, model: String, api_key_env: Option<String>, timeout_ms: u64 },
+}
+
+// WHY: bounds custom effort-judge endpoint timeouts so a slow remote judge never stalls a turn.
+pub const MAX_CUSTOM_JUDGE_TIMEOUT_MS: u64 = 15_000;
+
+impl EffortJudgeTarget {
+    /// Validates target configuration fail-closed before routing judge requests.
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Local => Ok(()),
+            Self::ConnectedModel { provider, model } => {
+                if provider.trim().is_empty() || model.trim().is_empty() {
+                    return Err("connected effort judge requires non-empty provider and model".into());
+                }
+                Ok(())
+            }
+            Self::CustomEndpoint { base_url, model, timeout_ms, .. } => {
+                let url = base_url.trim();
+                if !(url.starts_with("https://") || url.starts_with("http://")) {
+                    return Err("custom effort judge base_url must start with http:// or https://".into());
+                }
+                if model.trim().is_empty() {
+                    return Err("custom effort judge requires a non-empty model".into());
+                }
+                if *timeout_ms == 0 || *timeout_ms > MAX_CUSTOM_JUDGE_TIMEOUT_MS {
+                    return Err(format!("custom effort judge timeout_ms must be between 1 and {MAX_CUSTOM_JUDGE_TIMEOUT_MS}"));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Parses a judge response into a normalized effort level within `allowed`, returning `None`
+/// when the response does not name a valid allowed level.
+pub fn parse_judge_effort_level(raw: &str, allowed: &[String]) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = if trimmed.starts_with('{') {
+        serde_json::from_str::<serde_json::Value>(trimmed).ok()?.get("effort")?.as_str()?.trim().to_owned()
+    } else {
+        trimmed.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '.')).to_owned()
+    };
+    if candidate.is_empty() {
+        return None;
+    }
+    let lower = candidate.to_ascii_lowercase();
+    allowed.iter().find(|opt| opt.eq_ignore_ascii_case(&lower)).cloned()
+}
+
 /// What the turn's auto effort is anchored to.
 #[derive(Clone, Debug)]
 pub struct StepAutoEffort {
@@ -253,5 +312,50 @@ impl Run {
             *writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = judged;
         });
         self.step_effort = Some(PendingStep { target: last, slot, task: Judging(handle), superseded, sent: false, applied: false });
+    }
+}
+
+#[cfg(test)]
+mod effort_judge_target_tests {
+    use super::*;
+
+    #[test]
+    fn judge_target_validates_connected_and_custom_endpoints() {
+        assert!(EffortJudgeTarget::Local.validate().is_ok());
+        assert!(EffortJudgeTarget::ConnectedModel { provider: "openai".into(), model: "gpt-4.1-mini".into() }.validate().is_ok());
+        assert!(EffortJudgeTarget::ConnectedModel { provider: "  ".into(), model: "m".into() }.validate().is_err());
+        assert!(
+            EffortJudgeTarget::CustomEndpoint {
+                base_url: "https://judge.example.com/v1".into(),
+                model: "fast-judge".into(),
+                api_key_env: Some("JUDGE_KEY".into()),
+                timeout_ms: 5_000,
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            EffortJudgeTarget::CustomEndpoint {
+                base_url: "ftp://invalid.example.com".into(),
+                model: "fast-judge".into(),
+                api_key_env: None,
+                timeout_ms: 5_000,
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            EffortJudgeTarget::CustomEndpoint { base_url: "https://judge.example.com/v1".into(), model: "fast-judge".into(), api_key_env: None, timeout_ms: 0 }
+                .validate()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn judge_effort_level_parses_plain_and_json_responses() {
+        let allowed = vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()];
+        assert_eq!(parse_judge_effort_level("HIGH", &allowed), Some("high".to_owned()));
+        assert_eq!(parse_judge_effort_level(r#"{"effort": "medium"}"#, &allowed), Some("medium".to_owned()));
+        assert_eq!(parse_judge_effort_level("unknown", &allowed), None);
     }
 }

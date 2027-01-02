@@ -640,3 +640,145 @@ async fn restore_refusal_on_non_empty_dir_does_not_partially_delete_other_absent
     assert!(ws.join("foo").is_file());
     assert_eq!(std::fs::read_to_string(ws.join("foo")).unwrap(), "original foo\n");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn force_restore_saves_reapply_that_carries_forward_across_later_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = PathBuf::from(plain(&dir.path().canonicalize().unwrap()));
+    let (ws, data) = (base.join("ws"), base.join("data"));
+    std::fs::create_dir_all(&ws).unwrap();
+    init_git_repo(&ws);
+
+    let ws_text = plain(&ws);
+    let review = review_at(&data);
+
+    // Turn 1 edits a.txt and completes.
+    let token1 = review.begin_turn(&ws_text, "s-reapply", TurnOpen { checkpoint_id: "cp-1".into() }).await.unwrap();
+    let before = std::fs::read(ws.join("a.txt")).unwrap();
+    let after1 = b"turn1-edit\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n".to_vec();
+    std::fs::write(ws.join("a.txt"), &after1).unwrap();
+    review
+        .record_tool_changes(
+            "s-reapply",
+            &ws_text,
+            vec![CallChange { path: plain(&ws.join("a.txt")), new_path: None, before: ReviewContent::bytes(before), after: ReviewContent::bytes(after1) }],
+        )
+        .await;
+    assert!(review.complete_turn("s-reapply", Some(&token1)).await);
+
+    // User hand-edits a.txt after Turn 1.
+    let hand_edited = "hand-edited-line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n";
+    std::fs::write(ws.join("a.txt"), hand_edited).unwrap();
+
+    // Non-forced undo refuses with Conflict on the hand-edited file.
+    let conflict = review
+        .undo_to_checkpoint(super::UndoCheckpointRequest {
+            worktree: ws_text.clone(),
+            session_id: "s-reapply".into(),
+            checkpoint_id: "cp-1".into(),
+            paths: vec![],
+            force_restore: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(conflict, SnapshotRestoreError::Conflict { .. }), "expected Conflict, got {conflict:?}");
+    assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), hand_edited);
+
+    // Forced undo restores baseline AND persists a reapply handle.
+    let undone = review
+        .undo_to_checkpoint(super::UndoCheckpointRequest {
+            worktree: ws_text.clone(),
+            session_id: "s-reapply".into(),
+            checkpoint_id: "cp-1".into(),
+            paths: vec![],
+            force_restore: true,
+        })
+        .await
+        .unwrap();
+    let reapply_ref = undone.reapply_ref.clone().expect("force_restore must persist reapply_ref");
+    assert!(std::fs::read_to_string(ws.join("a.txt")).unwrap().starts_with("line1\n"));
+
+    // Later Turn 2 runs on another file and completes — reapply handle MUST carry forward.
+    let token2 = review.begin_turn(&ws_text, "s-reapply", TurnOpen { checkpoint_id: "cp-2".into() }).await.unwrap();
+    std::fs::write(ws.join("other.txt"), "turn2 work\n").unwrap();
+    review
+        .record_tool_changes(
+            "s-reapply",
+            &ws_text,
+            vec![CallChange {
+                path: plain(&ws.join("other.txt")),
+                new_path: None,
+                before: ReviewContent::Absent,
+                after: ReviewContent::bytes(b"turn2 work\n".to_vec()),
+            }],
+        )
+        .await;
+    assert!(review.complete_turn("s-reapply", Some(&token2)).await);
+
+    let pending = review.pending_reapply("s-reapply").await.expect("reapply handle must survive later turns");
+    assert_eq!(pending.overwritten_ref, reapply_ref);
+
+    // Reapplying the carried-forward backup restores the user's hand-edited a.txt without disturbing other.txt.
+    let restored = review.reapply_carried_changes("s-reapply", Some(&reapply_ref), &["a.txt".into()]).await.unwrap();
+    assert_eq!(restored, vec!["a.txt".to_owned()]);
+    assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), hand_edited);
+    assert_eq!(std::fs::read_to_string(ws.join("other.txt")).unwrap(), "turn2 work\n");
+}
+
+#[test]
+fn case_only_rename_deletion_is_refused_on_case_insensitive_filesystems() {
+    let mut entry = super::review_diff::Obj::new();
+    entry.insert("path".into(), serde_json::json!("src/Readme.md"));
+    entry.insert("oldPath".into(), serde_json::json!("src/readme.md"));
+    let err = super::apply::check_case_only_rename_deletion(&[entry.clone()], true).unwrap_err();
+    assert!(err.message.contains("case-only rename"), "{}", err.message);
+    assert!(err.message.contains("case-insensitive"), "{}", err.message);
+    assert!(super::apply::check_case_only_rename_deletion(&[entry], false).is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn checkpoint_usage_clear_all_and_unreferenced_pruning_preserve_active_and_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = PathBuf::from(plain(&dir.path().canonicalize().unwrap()));
+    let (ws, data) = (base.join("ws"), base.join("data"));
+    std::fs::create_dir_all(&ws).unwrap();
+    init_git_repo(&ws);
+    let ws_text = plain(&ws);
+    let review = review_at(&data);
+
+    // Completed session s-old creates checkpoint storage.
+    let t_old = review.begin_turn(&ws_text, "s-old", TurnOpen { checkpoint_id: "cp-old".into() }).await.unwrap();
+    let before = std::fs::read(ws.join("a.txt")).unwrap();
+    let after = b"updated\nline2\n".to_vec();
+    std::fs::write(ws.join("a.txt"), &after).unwrap();
+    review
+        .record_tool_changes(
+            "s-old",
+            &ws_text,
+            vec![CallChange { path: plain(&ws.join("a.txt")), new_path: None, before: ReviewContent::bytes(before), after: ReviewContent::bytes(after) }],
+        )
+        .await;
+    assert!(review.complete_turn("s-old", Some(&t_old)).await);
+
+    // Active session s-active has an in-progress turn.
+    let _t_active = review.begin_turn(&ws_text, "s-active", TurnOpen { checkpoint_id: "cp-active".into() }).await.unwrap();
+
+    let usage = review.checkpoint_storage_usage().await.unwrap();
+    assert!(usage.total_bytes > 0, "usage must count checkpoint bytes: {usage:?}");
+    assert!(usage.session_record_count >= 1);
+    assert!(usage.shadow_repo_count >= 1);
+
+    // Clear all while s-active is running: skips s-active, removes s-old's records, never touches ws/a.txt or .git.
+    let active = std::collections::HashSet::from(["s-active".to_owned()]);
+    let cleared = review.clear_all_checkpoints(&active).await.unwrap();
+    assert!(cleared.removed_session_records >= 1);
+    assert!(cleared.skipped_active_sessions >= 1);
+    assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "updated\nline2\n");
+    assert!(ws.join(".git").is_dir(), "user .git must never be touched");
+
+    // Once s-active finishes, pruning with empty live sets clears everything cleanly.
+    assert!(review.complete_turn("s-active", None).await);
+    let pruned = review.prune_unreferenced_checkpoints(&std::collections::HashSet::new(), &std::collections::HashSet::new()).await.unwrap();
+    assert!(pruned.removed_session_records >= 1 || pruned.removed_shadow_repos >= 1);
+    assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "updated\nline2\n");
+}

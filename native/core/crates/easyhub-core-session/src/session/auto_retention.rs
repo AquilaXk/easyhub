@@ -58,11 +58,21 @@ pub const MIN_IDLE_SECONDS: f64 = 15.0 * 60.0;
 /// `SESSION_RETENTION_PASS_CAP`: candidates examined (each may cost a fresh read, a jobs listing and a worktree check) in one pass.
 pub const PASS_CAP: usize = 50;
 
+/// Default retention policy for newly initialized profiles: archive after 7 days, delete after 30 days.
+pub const DEFAULT_NEW_PROFILE_ARCHIVE_DAYS: i64 = 7;
+pub const DEFAULT_NEW_PROFILE_DELETE_DAYS: i64 = 30;
+
 /// `SessionRetentionPolicy`: days of no use before an archive, days archived before a delete; `0` turns the step off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Policy {
     pub archive_days: i64,
     pub delete_days: i64,
+}
+
+impl Policy {
+    pub const fn default_new_profile() -> Self {
+        Self { archive_days: DEFAULT_NEW_PROFILE_ARCHIVE_DAYS, delete_days: DEFAULT_NEW_PROFILE_DELETE_DAYS }
+    }
 }
 
 /// What the rule reads of one listed session (Node's `DesktopSessionSummary` fields and `hasBackgroundJobs`, `isVisible`,
@@ -163,6 +173,10 @@ pub trait AutoRetentionHost: Send + Sync {
     async fn delete_if_idle(&self, id: &str, last_used_at: f64, activity: f64, cancel: &CancellationToken) -> Result<IdleDelete, String>;
     /// It owns a worktree with dirty or unmerged work.
     async fn worktree_work(&self, id: &str) -> Result<bool, String>;
+    /// Auto-cleans unreferenced checkpoint storage after sessions are auto-deleted.
+    async fn cleanup_unreferenced_checkpoints(&self, _deleted_ids: &[String]) -> Result<(), String> {
+        Ok(())
+    }
     fn log(&self, line: &str);
 }
 
@@ -460,6 +474,11 @@ pub async fn run_pass(
                 host.log(&format!("[easyhub-session] auto-retention failed: {} {id}: {error}", if action == Action::Archive { "archive" } else { "delete" }));
             }
         }
+    }
+    if !report.deleted.is_empty()
+        && let Err(error) = host.cleanup_unreferenced_checkpoints(&report.deleted).await
+    {
+        host.log(&format!("[easyhub-session] auto-retention checkpoint cleanup failed: {error}"));
     }
     if !report.archived.is_empty() || !report.deleted.is_empty() || !report.kept_for_worktree.is_empty() {
         host.log(&format!(

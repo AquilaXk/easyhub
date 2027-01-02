@@ -29,7 +29,7 @@ pub fn todo_call_mutates(args: &Value) -> bool {
     arg_line(args, "op").to_lowercase() != "view"
 }
 /// A plan of more steps than this is a backlog, not the steps of one request.
-pub const MAX_TODO_ITEMS: usize = 50;
+pub const MAX_TODO_ITEMS: usize = 12;
 pub const MAX_TODO_TEXT_LENGTH: usize = 200;
 pub const MAX_TODO_NOTE_LENGTH: usize = 200;
 const DEFAULT_TODO_PHASE: &str = "Tasks";
@@ -966,7 +966,7 @@ Tasks
         assert_eq!(run(&TodoList::default(), &json!({"op":"set"}), 1).unwrap_err(), "todo: set requires items or phases");
         assert_eq!(run(&TodoList::default(), &json!({"op":"set","items":["A","A"]}), 1).unwrap_err(), "todo: duplicate step \"A\"");
         let many: Vec<String> = (0..=MAX_TODO_ITEMS).map(|n| format!("step {n}")).collect();
-        assert_eq!(run(&TodoList::default(), &json!({"op":"set","items":many}), 1).unwrap_err(), "todo: at most 50 steps");
+        assert_eq!(run(&TodoList::default(), &json!({"op":"set","items":many}), 1).unwrap_err(), "todo: at most 12 steps");
         let (list, _) = commit(&TodoList::default(), json!({"op":"set","items":["A"]}));
         assert_eq!(run(&list, &json!({"op":"done","index":2}), 1).unwrap_err(), "todo: index is a step number from 1 to 1");
         assert_eq!(run(&list, &json!({"op":"rm"}), 1).unwrap_err(), "todo: index is a step number from 1 to 1");

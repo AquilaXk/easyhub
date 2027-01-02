@@ -3,7 +3,67 @@
 //! runs, the submissions queued behind it, a signal on every turn start and end, and the stored
 //! model messages.
 
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::Mutex;
+
+/// Coordinates single-report delivery for a bot-started task session that launched
+/// `include_in_report` background commands.
+///
+/// The session reports back ONCE only after its main turn has settled AND every registered
+/// `include_in_report` background command has completed.
+#[derive(Default)]
+pub struct BotTaskReportGate {
+    state: Mutex<BotTaskReportState>,
+}
+
+#[derive(Default)]
+struct BotTaskReportState {
+    turn_settled: bool,
+    pending_commands: HashSet<String>,
+    reported: bool,
+}
+
+impl BotTaskReportGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a background command marked `include_in_report: true`.
+    pub fn track_command(&self, command_id: impl Into<String>) {
+        let id = command_id.into();
+        if !id.trim().is_empty() {
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).pending_commands.insert(id);
+        }
+    }
+
+    /// Marks the main turn settled; returns `true` if the single report should fire now.
+    pub fn mark_turn_settled(&self) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.turn_settled = true;
+        Self::try_claim_report(&mut st)
+    }
+
+    /// Marks a tracked `include_in_report` command finished; returns `true` if this was the
+    /// final pending command after turn settle and the single report should fire now.
+    pub fn mark_command_finished(&self, command_id: &str) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending_commands.remove(command_id);
+        Self::try_claim_report(&mut st)
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).pending_commands.len()
+    }
+
+    fn try_claim_report(st: &mut BotTaskReportState) -> bool {
+        if st.reported || !st.turn_settled || !st.pending_commands.is_empty() {
+            return false;
+        }
+        st.reported = true;
+        true
+    }
+}
 
 use easyhub_agent::agent_tool::flow::seams::{TurnListener, TurnOutcome, TurnSource, TurnStart};
 use easyhub_core_api::CoreError;
@@ -110,5 +170,28 @@ impl SessionDirectory {
             }
         }
         Ok(Some(rows))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BotTaskReportGate;
+
+    #[test]
+    fn bot_task_session_reports_back_once_after_all_include_in_report_commands_finish() {
+        let gate = BotTaskReportGate::new();
+        gate.track_command("cmd-1");
+        gate.track_command("cmd-2");
+        assert_eq!(gate.pending_count(), 2);
+
+        // Main turn settles while background commands still run: must NOT report yet.
+        assert!(!gate.mark_turn_settled());
+        // First command finishes while second still runs: must NOT report yet.
+        assert!(!gate.mark_command_finished("cmd-1"));
+        // Final command finishes: fires report ONCE.
+        assert!(gate.mark_command_finished("cmd-2"));
+        // Repeated signals never emit a duplicate report.
+        assert!(!gate.mark_command_finished("cmd-2"));
+        assert!(!gate.mark_turn_settled());
     }
 }

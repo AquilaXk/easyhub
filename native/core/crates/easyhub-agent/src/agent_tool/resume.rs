@@ -173,6 +173,13 @@ impl TagResume {
         let prompt = resolve_prompt(request.args, prompt_cwd, self.env.as_ref()).await?;
         let mut args = request.args.clone();
         args["tag"] = Value::String(tag.to_owned());
+        // Preserve deferred tool loading mode across subagent resume unless explicitly overridden.
+        if let Some(obj) = args.as_object_mut()
+            && !obj.contains_key("toolLoadingMode")
+            && !obj.contains_key("deferredTools")
+        {
+            obj.insert("preserveDeferredTools".to_owned(), Value::Bool(true));
+        }
         let prepared = Prepared { args, session_id: session.id.clone(), session, prompt: Some(prompt), route: request.route };
         self.send_flow.adopt_caller(&prepared, request.notify).await?;
         let result =

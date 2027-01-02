@@ -27,7 +27,7 @@ use crate::orch::util::text;
 
 pub const MAX_GOAL_TIME_LIMIT_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const MAX_TOOL_MINUTES: f64 = 10_080.0;
-const ACTIONS: [&str; 5] = ["status", "create", "complete", "block", "extend"];
+const ACTIONS: [&str; 6] = ["status", "create", "revise", "complete", "block", "extend"];
 /// Fields of the retired task/revision schema a restored provider may still fill from a frozen
 /// tool list; they carry nothing now and are ignored.
 const RETIRED_FIELDS: [&str; 4] = ["tasks", "updates", "revision", "time_mode"];
@@ -35,6 +35,7 @@ const RETIRED_FIELDS: [&str; 4] = ["tasks", "updates", "revision", "time_mode"];
 fn action_fields(action: &str) -> &'static [&'static str] {
     match action {
         "create" => &["action", "objective", "time_limit_minutes"],
+        "revise" => &["action", "objective"],
         "block" => &["action", "blocker"],
         "extend" => &["action", "extend_minutes"],
         _ => &["action"],
@@ -62,6 +63,10 @@ pub enum GoalSettlement {
 pub trait GoalPort: Send + Sync {
     async fn status(&self, thread: &ThreadId) -> Result<GoalSnapshot, PortError>;
     async fn create(&self, thread: &ThreadId, objective: String, time_limit_ms: Option<u64>) -> Result<GoalSnapshot, PortError>;
+    /// Updates the objective of an active or paused Goal for user-requested objective changes.
+    async fn revise(&self, _thread: &ThreadId, _objective: String) -> Result<GoalSnapshot, PortError> {
+        Err(PortError::Failed { capability: "goal".into(), message: "goal revise is not supported by this host".into() })
+    }
     async fn settle(&self, thread: &ThreadId, settlement: GoalSettlement) -> Result<GoalSnapshot, PortError>;
     /// Adds `added_ms` to the time cap of an active or paused Goal that has one.
     async fn extend(&self, thread: &ThreadId, added_ms: u64) -> Result<GoalSnapshot, PortError>;
@@ -195,6 +200,13 @@ impl Tool for GoalTool {
                 let objective = objective_arg(&args);
                 reply(&self.goals.create(thread, objective, limit).await?, true)
             }
+            "revise" => {
+                let objective = objective_arg(&args);
+                if objective.is_empty() {
+                    return Err(invalid("objective", "goal revise requires a non-empty objective"));
+                }
+                reply(&self.goals.revise(thread, objective).await?, true)
+            }
             // The user's explicit ask for more time (the description restricts it to that).
             "extend" => {
                 let added = minutes_ms(args.get("extend_minutes").unwrap_or(&Value::Null), "extend_minutes").map_err(|m| invalid("extend_minutes", m))?;
@@ -272,7 +284,8 @@ mod tests {
         assert_eq!(validate(&json!({"action":"status","bogus":1})).unwrap_err(), "goal arguments contain unknown fields: bogus. Allowed for status: action");
         assert_eq!(validate(&json!({"action":"Status","tasks":[]})), Ok("status".to_owned()));
         assert_eq!(validate(&json!({})).unwrap_err(), "goal action is required");
-        assert_eq!(validate(&json!({"action":"stop"})).unwrap_err(), "goal action must be one of: status, create, complete, block, extend");
+        assert_eq!(validate(&json!({"action":"stop"})).unwrap_err(), "goal action must be one of: status, create, revise, complete, block, extend");
+        assert_eq!(validate(&json!({"action":"revise","objective":"Updated objective"})), Ok("revise".to_owned()));
         // `extend_minutes` is a tool field (`TOOL_FIELDS`), so it is no unknown field on another action either.
         assert_eq!(validate(&json!({"action":"extend","extend_minutes":5})), Ok("extend".to_owned()));
         assert_eq!(validate(&json!({"action":"create","extend_minutes":5})), Ok("create".to_owned()));

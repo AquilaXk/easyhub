@@ -88,6 +88,39 @@ fn ensure_pairing(messages: &mut Vec<AgentMessage>) -> usize {
     popped
 }
 
+/// Tool result text stamped on tool calls orphaned by a crash or ungraceful interruption.
+pub const INTERRUPTED_TOOL_RESULT: &str = "[Interrupted] Tool call did not complete before the session was interrupted.";
+
+/// Marks every assistant tool call that lacks a matching tool result (for example after a
+/// daemon crash) with an explicit `Interrupted` error result rather than leaving it open.
+/// Returns the number of orphaned tool calls marked `Interrupted`.
+pub fn mark_orphaned_tool_calls_interrupted(messages: &mut Vec<AgentMessage>) -> usize {
+    let mut answered: HashSet<String> = messages.iter().filter(|m| m.role() == Role::Tool).filter_map(|m| m.tool_call_id().map(str::to_owned)).collect();
+    let mut out = Vec::with_capacity(messages.len());
+    let mut marked = 0usize;
+    for msg in messages.drain(..) {
+        let missing_ids: Vec<String> =
+            if msg.role() == Role::Assistant { msg.assistant_call_ids().into_iter().filter(|id| !answered.contains(id)).collect() } else { Vec::new() };
+        out.push(msg);
+        for id in missing_ids {
+            let mut result = AgentMessage::tool_text(id.clone(), INTERRUPTED_TOOL_RESULT, crate::message::ToolKind::Error);
+            result.message.is_error = true;
+            let mut row = serde_json::Map::new();
+            row.insert("role".into(), serde_json::json!("tool"));
+            row.insert("toolCallId".into(), serde_json::json!(id));
+            row.insert("content".into(), serde_json::json!(INTERRUPTED_TOOL_RESULT));
+            row.insert("isError".into(), serde_json::json!(true));
+            row.insert("status".into(), serde_json::json!("interrupted"));
+            result.stored = Some(std::sync::Arc::new(row.into()));
+            out.push(result);
+            answered.insert(id);
+            marked += 1;
+        }
+    }
+    *messages = out;
+    marked
+}
+
 /// Pre-provider transcript repair: reattach valid results, then drop what
 /// cannot be paired. Returns whether the transcript changed.
 pub fn repair_before_send(messages: &mut Vec<AgentMessage>) -> bool {
@@ -306,5 +339,22 @@ mod tests {
         entered.push(fourth.id);
         let distinct: HashSet<&String> = entered.iter().collect();
         assert_eq!(distinct.len(), entered.len(), "no id of the session is given twice: {entered:?}");
+    }
+
+    #[test]
+    fn orphaned_tool_calls_from_crashes_are_marked_interrupted() {
+        let mut messages = vec![
+            AgentMessage::user("run checks"),
+            AgentMessage::assistant("", vec![call("c1"), call("c2")]),
+            AgentMessage::tool_text("c1", "ok", ToolKind::Normal),
+        ];
+        let marked = mark_orphaned_tool_calls_interrupted(&mut messages);
+        assert_eq!(marked, 1);
+        assert_eq!(messages.len(), 4);
+        let interrupted = messages.iter().find(|m| m.tool_call_id() == Some("c2")).expect("interrupted tool row");
+        assert!(interrupted.message.is_error);
+        assert_eq!(interrupted.tool_kind, Some(ToolKind::Error));
+        assert!(interrupted.text().contains("Interrupted"));
+        assert_eq!(interrupted.stored.as_ref().and_then(|s| s.get("status")).and_then(|v| v.as_str()), Some("interrupted"));
     }
 }

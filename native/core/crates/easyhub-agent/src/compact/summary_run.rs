@@ -47,8 +47,17 @@ const MIN_CONTINUATION_SLICE_UNITS: usize = 128;
 /// the catalog (`context_window == 0`), so compaction still batches safely
 /// without borrowing a larger source session's window.
 const UNKNOWN_ROUTE_CONTEXT_WINDOW: u64 = 32_768;
-/// `HANDOFF_TIMEOUT_MAX_MS` (`session/compact/constants.mjs`): the summary's deadline when the session states none.
-pub const HANDOFF_TIMEOUT_MAX_MS: u64 = 300_000;
+/// `HANDOFF_TIMEOUT_MAX_MS`: 10-minute default summary deadline (exempt from normal stall watch).
+pub const HANDOFF_TIMEOUT_MAX_MS: u64 = 600_000;
+
+/// Policy knobs controlling compaction summary execution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SummarizePolicy {
+    /// When true, a forked summary refusal or error falls back cleanly to an isolated summary.
+    pub fallback_on_fork_refusal: bool,
+    /// When true (manual Compact), summarize the entire conversation in a single request regardless of size.
+    pub single_request: bool,
+}
 /// The reason `AbortSignal.timeout` aborts with: the failure of a summary past its deadline.
 const SUMMARY_TIMED_OUT: &str = "The operation was aborted due to timeout";
 
@@ -446,7 +455,17 @@ fn fit_split_record(fit: &Fit<'_>, record: &AgentMessage, previous: Option<&str>
 /// summary as its previous-summary context.
 pub async fn generate_fresh_handoff_summary(ctx: &FreshContext<'_>, messages: &[AgentMessage], input: &HandoffInput<'_>) -> Result<Generated, SummaryFailure> {
     let mut spent = Vec::new();
-    generate_fresh_handoff_summary_inner(ctx, messages, input, &mut spent).await
+    generate_fresh_handoff_summary_inner(ctx, messages, input, &mut spent, false).await
+}
+
+/// Writes a manual handoff summary in a single request regardless of conversation size.
+pub async fn generate_fresh_handoff_summary_single_request(
+    ctx: &FreshContext<'_>,
+    messages: &[AgentMessage],
+    input: &HandoffInput<'_>,
+) -> Result<Generated, SummaryFailure> {
+    let mut spent = Vec::new();
+    generate_fresh_handoff_summary_inner(ctx, messages, input, &mut spent, true).await
 }
 
 async fn generate_fresh_handoff_summary_inner(
@@ -454,6 +473,7 @@ async fn generate_fresh_handoff_summary_inner(
     messages: &[AgentMessage],
     input: &HandoffInput<'_>,
     spent: &mut Vec<ForkSpend>,
+    single_request: bool,
 ) -> Result<Generated, SummaryFailure> {
     let started = tokio::time::Instant::now();
     let meter: &MessageMeter<'_> = ctx.tail.meter;
@@ -464,6 +484,40 @@ async fn generate_fresh_handoff_summary_inner(
     let mut previous: Option<String> = source.previous_summary.as_ref().map(AgentMessage::text);
     if head.is_empty() && previous.is_none() {
         return Err(SummaryFailure::Failed("generateFreshHandoffSummary: no compactable session history".into()));
+    }
+    let call = SummaryCall { model: input.model.to_owned(), max_output_tokens: input.max_output_tokens, fast: input.fast, shape: CallShape::compaction() };
+    if single_request {
+        let prompt = super::summary::build_compaction_prompt_with_active_request(&head, previous.as_deref(), input.active_request);
+        let send = input.sender.send(COMPACTION_SYSTEM_PROMPT, &prompt, &call);
+        let response = match input.call_timeout {
+            Some(limit) => before_deadline(limit, send).await??,
+            None => send.await?,
+        };
+        if let Some(call_spend) = ForkSpend::of(&response) {
+            spent.push(call_spend);
+        }
+        let accepted = accept_isolated_summary(&response, &head, input.active_request)?;
+        let message = fit_generated_handoff_message(
+            meter,
+            rows,
+            &source.live,
+            &accepted.summary,
+            budget,
+            &HandoffMeta { provider: input.provider_name, model: input.model },
+        )
+        .ok_or_else(|| SummaryFailure::Failed(format!("generateFreshHandoffSummary: summary cannot fit budget={budget}")))?;
+        drop(message);
+        return Ok(Generated {
+            summary: accepted.summary,
+            repaired: accepted.repaired,
+            stop: response.stop,
+            usage: response.usage,
+            input_excludes_cache: response.input_excludes_cache,
+            calls: 1,
+            mode: "isolated",
+            duration_ms: elapsed_ms(started),
+            ..Generated::default()
+        });
     }
     let base = if input.input_budget_tokens > 0 { input.input_budget_tokens } else { budget };
     let call_budget = ((base as f64 * COMPACTION_PROMPT_HEADROOM).floor() as u64).max(1);
@@ -478,7 +532,6 @@ async fn generate_fresh_handoff_summary_inner(
         head = chunks;
         previous = None;
     }
-    let call = SummaryCall { model: input.model.to_owned(), max_output_tokens: input.max_output_tokens, fast: input.fast, shape: CallShape::compaction() };
     let mut run = Generated { mode: "isolated", ..Generated::default() };
     let mut offset: usize = 0;
     loop {
@@ -587,7 +640,7 @@ impl ForkSpend {
 /// Summarizes through a fork of the session's cached request. A fork that
 /// cannot run, errors, answers with a tool call or yields no summary text falls back. A terminal refusal does not.
 pub async fn summarize_on_shared_prefix(fork: &dyn ForkSource, route: &SummaryRoute, conversation_input: &[AgentMessage]) -> Result<Forked, SummaryFailure> {
-    summarize_on_shared_prefix_inner(fork, route, conversation_input, None).await
+    summarize_on_shared_prefix_inner(fork, route, conversation_input, None, false).await
 }
 
 async fn summarize_on_shared_prefix_inner(
@@ -595,6 +648,7 @@ async fn summarize_on_shared_prefix_inner(
     route: &SummaryRoute,
     conversation_input: &[AgentMessage],
     active_request: Option<&str>,
+    fallback_on_refusal: bool,
 ) -> Result<Forked, SummaryFailure> {
     let Some(request) = fork.request() else {
         return Ok(Forked::Fallback { reason: "no_settled_request", spent: None });
@@ -618,7 +672,15 @@ async fn summarize_on_shared_prefix_inner(
     if usable_fork_stop(response.stop.as_ref()) && extract_response_text(&response.text).is_empty() {
         return Ok(Forked::Fallback { reason: "empty", spent: ForkSpend::of(&response) });
     }
-    let accepted = accept_fork_summary(&response, conversation_input, active_request)?;
+    let accepted = match accept_fork_summary(&response, conversation_input, active_request) {
+        Ok(accepted) => accepted,
+        Err(err) => {
+            if fallback_on_refusal {
+                return Ok(Forked::Fallback { reason: "refused", spent: ForkSpend::of(&response) });
+            }
+            return Err(err);
+        }
+    };
     Ok(Forked::Generated(Generated {
         summary: accepted.summary,
         repaired: accepted.repaired,
@@ -669,11 +731,15 @@ fn deadline(cx: &SummarizeContext<'_>) -> std::time::Duration {
     std::time::Duration::from_millis(cx.timeout_ms.filter(|ms| *ms > 0).unwrap_or(HANDOFF_TIMEOUT_MAX_MS))
 }
 
-async fn fork_on_route(cx: &SummarizeContext<'_>, route: &SummaryRoute) -> Result<Result<Generated, Unforked>, SummaryFailure> {
-    Ok(match before_deadline(deadline(cx), summarize_on_shared_prefix_inner(cx.fork, route, cx.conversation_input, cx.active_request)).await?? {
-        Forked::Generated(done) => Ok(done),
-        Forked::Fallback { reason, spent } => Err(Unforked { reason, spent }),
-    })
+async fn fork_on_route(cx: &SummarizeContext<'_>, route: &SummaryRoute, fallback_on_refusal: bool) -> Result<Result<Generated, Unforked>, SummaryFailure> {
+    Ok(
+        match before_deadline(deadline(cx), summarize_on_shared_prefix_inner(cx.fork, route, cx.conversation_input, cx.active_request, fallback_on_refusal))
+            .await??
+        {
+            Forked::Generated(done) => Ok(done),
+            Forked::Fallback { reason, spent } => Err(Unforked { reason, spent }),
+        },
+    )
 }
 
 async fn isolated_on_route(
@@ -681,6 +747,7 @@ async fn isolated_on_route(
     route: &SummaryRoute,
     unforked_reason: &'static str,
     route_spend: &mut Vec<ForkSpend>,
+    single_request: bool,
 ) -> Result<Generated, SummaryFailure> {
     let window = if route.context_window > 0 {
         route.context_window
@@ -720,6 +787,7 @@ async fn isolated_on_route(
             call_timeout: Some(deadline(cx)),
         },
         route_spend,
+        single_request,
     )
     .await?;
     Ok(Generated { mode: "isolated", shared_prefix_fallback: Some(unforked_reason), ..generated })
@@ -730,6 +798,12 @@ async fn isolated_on_route(
 /// isolated answer fails that route and falls to the next distinct route;
 /// cancellation and non-route failures end the compaction immediately.
 pub async fn summarize_on_plan(cx: &SummarizeContext<'_>, plan: &Plan) -> Result<(RouteStep, Generated), CompactError> {
+    summarize_on_plan_with_policy(cx, plan, SummarizePolicy::default()).await
+}
+
+/// Executes [`summarize_on_plan`] under explicit [`SummarizePolicy`] rules (such as falling back
+/// to an isolated summary on fork refusal/error, or forcing single-request manual compaction).
+pub async fn summarize_on_plan_with_policy(cx: &SummarizeContext<'_>, plan: &Plan, policy: SummarizePolicy) -> Result<(RouteStep, Generated), CompactError> {
     let warm = cx.fork.warm();
     let mut tried: HashSet<(String, String)> = HashSet::new();
     let mut failure: Option<CompactError> = None;
@@ -744,7 +818,7 @@ pub async fn summarize_on_plan(cx: &SummarizeContext<'_>, plan: &Plan) -> Result
     let mut unforked_reason: Option<&'static str> = None;
     if plan.fork_first {
         match cx.resolver.resolve(RouteStep::Session).await {
-            Ok(Some(route)) => match fork_on_route(cx, &route).await {
+            Ok(Some(route)) => match fork_on_route(cx, &route, policy.fallback_on_fork_refusal).await {
                 Ok(Ok(done)) => return Ok((route.step, Generated { provider_name: route.provider_name, model: route.model, ..done })),
                 Ok(Err(not_forked)) => {
                     if let Some(spent) = not_forked.spent {
@@ -753,7 +827,9 @@ pub async fn summarize_on_plan(cx: &SummarizeContext<'_>, plan: &Plan) -> Result
                     unforked_reason = Some(not_forked.reason);
                 }
                 Err(error) if matches!(error, SummaryFailure::NextRoute(_) | SummaryFailure::Overflow(_)) => {
-                    tried.insert((route.provider_name.clone(), route.model.clone()));
+                    if !policy.fallback_on_fork_refusal {
+                        tried.insert((route.provider_name.clone(), route.model.clone()));
+                    }
                     failure = Some(on_route(error, &route));
                     unforked_reason = Some("timeout");
                 }
@@ -783,7 +859,7 @@ pub async fn summarize_on_plan(cx: &SummarizeContext<'_>, plan: &Plan) -> Result
         let reason = if let Some(reason) = unforked_reason {
             reason
         } else if warm {
-            match fork_on_route(cx, &route).await {
+            match fork_on_route(cx, &route, policy.fallback_on_fork_refusal).await {
                 Ok(Ok(mut done)) => {
                     merge_prior_spend(&mut done, prior_spend);
                     return Ok((route.step, Generated { provider_name: route.provider_name, model: route.model, ..done }));
@@ -795,15 +871,19 @@ pub async fn summarize_on_plan(cx: &SummarizeContext<'_>, plan: &Plan) -> Result
                     not_forked.reason
                 }
                 Err(error) if matches!(error, SummaryFailure::NextRoute(_) | SummaryFailure::Overflow(_)) => {
-                    failure = Some(on_route(error, &route));
-                    continue;
+                    if policy.fallback_on_fork_refusal {
+                        "timeout"
+                    } else {
+                        failure = Some(on_route(error, &route));
+                        continue;
+                    }
                 }
                 Err(error) => return Err(on_route(error, &route)),
             }
         } else {
             "cold_cache"
         };
-        match isolated_on_route(cx, &route, reason, &mut route_spend).await {
+        match isolated_on_route(cx, &route, reason, &mut route_spend, policy.single_request).await {
             Ok(mut done) => {
                 merge_prior_spend(&mut done, prior_spend);
                 return Ok((route.step, Generated { provider_name: route.provider_name, model: route.model, ..done }));
@@ -816,4 +896,173 @@ pub async fn summarize_on_plan(cx: &SummarizeContext<'_>, plan: &Plan) -> Result
         }
     }
     Err(failure.unwrap_or_else(|| CompactError::Failed("compact summary route unavailable".into())))
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    use crate::compact::dropped::Redactor;
+    use crate::compact::estimate::MediaMeter;
+    use crate::compact::execution_tail::TailContext;
+    use crate::compact::fresh::AttachmentSeam;
+    use crate::compact::fresh::FreshContext;
+    use crate::compact::fresh::Preflight;
+    use crate::offload::Artifact;
+    use crate::offload::ArtifactStore;
+    use easyhub_protocol::ProviderId;
+
+    struct DummyMedia;
+    #[async_trait]
+    impl MediaMeter for DummyMedia {
+        fn part(&self, _: &easyhub_core_api::domain::provider::ContentPart) -> crate::compact::estimate::PartMeter {
+            crate::compact::estimate::PartMeter { text: String::new(), tokens: 0 }
+        }
+    }
+
+    struct DummyRows;
+    impl MessageRows for DummyRows {
+        fn row(&self, m: &AgentMessage) -> serde_json::Value {
+            serde_json::json!({ "role": format!("{:?}", m.role()).to_lowercase(), "content": m.text() })
+        }
+    }
+
+    struct DummyArchive;
+    #[async_trait]
+    impl ArtifactStore for DummyArchive {
+        async fn persist(&self, _: &str) -> Option<Artifact> {
+            None
+        }
+        async fn preview(&self, _: &str) -> Option<Artifact> {
+            None
+        }
+    }
+
+    struct DummyRedactor;
+    impl Redactor for DummyRedactor {
+        fn redact(&self, rows: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+            rows
+        }
+    }
+
+    struct DummyAttachments;
+    #[async_trait]
+    impl AttachmentSeam for DummyAttachments {
+        async fn preflight(&self, _: &[AgentMessage], _: u64, _: bool) -> Option<Preflight> {
+            None
+        }
+        async fn reference_media(&self, message: &AgentMessage) -> AgentMessage {
+            message.clone()
+        }
+        fn has_referencable_media(&self, _: &AgentMessage) -> bool {
+            false
+        }
+        fn attachment_tokens(&self, _: &AgentMessage) -> u64 {
+            0
+        }
+    }
+
+    struct RefusingFork;
+    #[async_trait]
+    impl ForkSource for RefusingFork {
+        fn warm(&self) -> bool {
+            true
+        }
+        fn request(&self) -> Option<ForkRequest> {
+            Some(ForkRequest { provider_name: "p".into(), model: "m".into(), prompt_tokens: 100, shared_prefix_messages: 2 })
+        }
+        async fn send(&self, _: &SummaryRoute) -> Result<SummaryResponse, SummaryFailure> {
+            Ok(SummaryResponse { text: String::new(), tool_call: false, stop: Some(StopReason::Refusal), usage: None, input_excludes_cache: false })
+        }
+    }
+
+    struct CountingSender {
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl SummarySender for CountingSender {
+        async fn send(&self, _: &str, prompt: &str, _: &SummaryCall) -> Result<SummaryResponse, SummaryFailure> {
+            self.calls.lock().unwrap().push(prompt.to_owned());
+            Ok(SummaryResponse {
+                text: "## Goal\nFinish work\n\n## Accomplished\n- Done\n\n## Open Work\n- None\n\n## Key Files\n- src/lib.rs".into(),
+                tool_call: false,
+                stop: Some(StopReason::EndTurn),
+                usage: Some(Usage { input_tokens: 50, output_tokens: 20, ..Default::default() }),
+                input_excludes_cache: false,
+            })
+        }
+    }
+
+    struct SingleRoute {
+        sender: Arc<CountingSender>,
+    }
+
+    #[async_trait]
+    impl RouteResolver for SingleRoute {
+        async fn resolve(&self, step: RouteStep) -> Result<Option<SummaryRoute>, SummaryFailure> {
+            if step == RouteStep::Session {
+                Ok(Some(SummaryRoute {
+                    step,
+                    provider_name: "p".into(),
+                    model: "m".into(),
+                    context_window: 200_000,
+                    calibration: 1.0,
+                    fast: false,
+                    effort: None,
+                    sender: self.sender.clone(),
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    #[test]
+    fn default_compaction_timeout_is_ten_minutes() {
+        assert_eq!(HANDOFF_TIMEOUT_MAX_MS, 600_000);
+    }
+
+    #[tokio::test]
+    async fn fork_refusal_falls_back_to_isolated_summary_and_manual_uses_single_request() {
+        let media = DummyMedia;
+        let provider_id = ProviderId::from("p");
+        let meter = MessageMeter { media: &media, replay_owner: &provider_id };
+        let rows = DummyRows;
+        let archive = DummyArchive;
+        let redactor = DummyRedactor;
+        let attachments = DummyAttachments;
+        let fresh =
+            FreshContext { tail: TailContext { meter: &meter, rows: &rows, archive: &archive, redactor: &redactor, preview: true }, attachments: &attachments };
+
+        let sender = Arc::new(CountingSender { calls: std::sync::Mutex::new(Vec::new()) });
+        let resolver = SingleRoute { sender: sender.clone() };
+        let fork = RefusingFork;
+        let mut msgs = Vec::new();
+        for i in 0..8 {
+            msgs.push(AgentMessage::user(format!("user turn {i}: {}", "alpha ".repeat(400))));
+            msgs.push(AgentMessage::assistant(format!("assistant turn {i}: {}", "beta ".repeat(400)), vec![]));
+        }
+
+        let cx = SummarizeContext {
+            fresh: &fresh,
+            fork: &fork,
+            resolver: &resolver,
+            reserve_tokens: 0,
+            compact_budget_tokens: 100_000,
+            hard_budget_tokens: 100_000,
+            context_window: 200_000,
+            conversation_input: &msgs,
+            active_request: Some("finish work"),
+            timeout_ms: None,
+        };
+        let (step, generated) =
+            summarize_on_plan_with_policy(&cx, &plan(SummaryMode::Session, true), SummarizePolicy { fallback_on_fork_refusal: true, single_request: true })
+                .await
+                .expect("fork refusal must fall back cleanly to isolated single-request summary");
+        assert_eq!(step, RouteStep::Session);
+        assert_eq!(generated.mode, "isolated");
+        assert_eq!(generated.shared_prefix_fallback, Some("refused"));
+        assert_eq!(generated.calls, 1, "manual Compact must summarize in a single request regardless of size");
+        assert_eq!(sender.calls.lock().unwrap().len(), 1);
+    }
 }

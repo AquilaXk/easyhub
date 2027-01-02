@@ -57,6 +57,50 @@ fn context_usage_below_threshold(status: &ContextStatus, min_percent: f64) -> bo
     (used / trigger) * 100.0 < min_percent
 }
 
+/// Tracks per-user-message resting pre-compaction for idle bot chats (`compact_ahead_while_resting`,
+/// default `true`), guaranteeing at most one resting pre-compaction is paid per user message.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestingPrecompactTracker {
+    last_compacted_user_message: Option<String>,
+}
+
+impl RestingPrecompactTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` when an idle bot chat should pre-compact ahead while resting:
+    /// - `is_bot_chat` is true,
+    /// - `compact_ahead_while_resting` is enabled (defaults to `true`),
+    /// - `user_message_watermark` is non-empty and differs from the last pre-compacted message,
+    /// - context usage is at or above `min_percent` of the trigger (defaults to 10%).
+    pub fn should_precompact(
+        &self,
+        is_bot_chat: bool,
+        compact_ahead_while_resting: Option<bool>,
+        user_message_watermark: &str,
+        status: &ContextStatus,
+        min_percent: Option<f64>,
+    ) -> bool {
+        if !is_bot_chat || !compact_ahead_while_resting.unwrap_or(true) {
+            return false;
+        }
+        let watermark = js_trim(user_message_watermark);
+        if watermark.is_empty() || self.last_compacted_user_message.as_deref() == Some(watermark) {
+            return false;
+        }
+        !context_usage_below_threshold(status, min_percent.unwrap_or(10.0))
+    }
+
+    /// Records that resting pre-compaction was already paid for `user_message_watermark`.
+    pub fn mark_paid(&mut self, user_message_watermark: &str) {
+        let watermark = js_trim(user_message_watermark);
+        if !watermark.is_empty() {
+            self.last_compacted_user_message = Some(watermark.to_owned());
+        }
+    }
+}
+
 /// `idleAutoClearDue({ cfg, activityAt, at, runtime })`: whether the idle gate clears the thread before a submit at
 /// `at`: auto-clear on, idle at least the window since the activity stamp, and a context not below the minimum share of
 /// the compaction trigger. The submit gate adds its own transient conditions (busy, queued input, a clear running).
@@ -223,6 +267,18 @@ mod tests {
             "attached\n[Image]"
         );
         assert_eq!(prompt_content_text(&json!(7), &no_attachments), "7");
+    }
+
+    #[test]
+    fn resting_bot_precompact_pays_at_most_once_per_user_message() {
+        let mut tracker = RestingPrecompactTracker::new();
+        let status = half_full();
+        assert!(!tracker.should_precompact(false, None, "u1", &status, None), "only bot chats pre-compact while resting");
+        assert!(tracker.should_precompact(true, None, "u1", &status, None), "compact_ahead_while_resting defaults to true");
+        tracker.mark_paid("u1");
+        assert!(!tracker.should_precompact(true, None, "u1", &status, None), "must not pay twice for same user message");
+        assert!(tracker.should_precompact(true, None, "u2", &status, None), "new user message re-enables precompaction");
+        assert!(!tracker.should_precompact(true, Some(false), "u2", &status, None), "disabled setting suppresses resting precompaction");
     }
 }
 

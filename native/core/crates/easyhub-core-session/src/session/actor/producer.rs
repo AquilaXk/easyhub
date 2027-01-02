@@ -394,8 +394,17 @@ impl SessionActor {
                 continue;
             }
             // `raiseTurnHop(opts.session, merged.transcriptMeta)` (`steering.mjs:145`): a
-            // bot's message at a higher hop makes the running turn bot-descended at that hop.
-            self.cell.turn_chain.raise(pending::steered_meta(&entry));
+            // bot's message at a higher hop makes the running turn bot-descended at that hop,
+            // while a direct human user message in a bot chat resets the bot-to-bot round-trip counter.
+            let steered_meta = pending::steered_meta(&entry);
+            let is_human_user_msg = entry.get(easyhub_agent::message_row::TYPED).and_then(Value::as_bool) == Some(true)
+                && steered_meta.and_then(|m| m.get("hop")).is_none()
+                && steered_meta.and_then(|m| m.get("fromAgent")).is_none();
+            if is_human_user_msg {
+                self.cell.turn_chain.reset_for_user_message();
+            } else {
+                self.cell.turn_chain.raise(steered_meta);
+            }
             let entry = delivered;
             out.push(pending::steered(qid.clone(), &entry));
             taken.push(qid);

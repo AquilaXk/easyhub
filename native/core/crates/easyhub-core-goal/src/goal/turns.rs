@@ -16,6 +16,40 @@ fn idle_review_key(goal: &Goal) -> String {
     format!("{}:{}", string(goal, "id"), easyhub_js::number_to_string(number(goal, "turnCount")))
 }
 
+/// Distinguishes genuine user cancellation from restarts, "Send now" steals, and post-undo
+/// background command completions that must keep an active Goal running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelCause {
+    UserCancel,
+    DaemonShutdown,
+    SendNowSteal,
+    PostUndoBgCompletion,
+}
+
+impl CancelCause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UserCancel => "user_cancel",
+            Self::DaemonShutdown => "daemon_shutdown",
+            Self::SendNowSteal => "send_now_steal",
+            Self::PostUndoBgCompletion => "post_undo_bg_completion",
+        }
+    }
+
+    pub fn from_detail(detail: &Value) -> Self {
+        match detail.get("cancelCause").and_then(Value::as_str) {
+            Some("daemon_shutdown") => Self::DaemonShutdown,
+            Some("send_now_steal") => Self::SendNowSteal,
+            Some("post_undo_bg_completion") => Self::PostUndoBgCompletion,
+            _ => Self::UserCancel,
+        }
+    }
+
+    pub fn preserves_active_goal(self) -> bool {
+        matches!(self, Self::DaemonShutdown | Self::SendNowSteal | Self::PostUndoBgCompletion)
+    }
+}
+
 /// Folds a settled turn's outcome (usage limit, cancel, failure, or a clean finish) into the
 /// Goal status and clocks.
 fn apply_turn_outcome(goal: &mut Goal, detail: &Value, at: f64) {
@@ -145,7 +179,8 @@ impl Tx<'_> {
             return Ok(self.visible_snapshot());
         };
         let at = self.now();
-        if detail.get("preserveGoalState") == Some(&json!(true)) {
+        let preserve = detail.get("preserveGoalState") == Some(&json!(true)) || CancelCause::from_detail(detail).preserves_active_goal();
+        if preserve {
             if string(&goal, "status") == "active" {
                 checkpoint_active_clock(&mut goal, at);
             }

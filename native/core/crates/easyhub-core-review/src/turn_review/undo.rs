@@ -611,8 +611,8 @@ impl Inner {
             // Invalidate every producer of the old history BEFORE the awaited deletion, so nothing
             // begun before the delete can write it back.
             inner.discard_session_change_state(&owner2);
-            // The session's first-seen baselines go too: later edits start fresh ones.
-            let (turns, ()) = tokio::join!(inner.store.clear_session_change_history(&owner2), inner.baselines.clear(&owner2));
+            // The session's first-seen baselines and carried reapply handles go too.
+            let (turns, (), _) = tokio::join!(inner.store.clear_session_change_history(&owner2), inner.baselines.clear(&owner2), inner.reapply.clear(&owner2));
             let turns = turns.map_err(|e| ReviewError::new(e.to_string()))?;
             let mut reply = Reply::new();
             reply.insert("turns".into(), Value::from(turns));
@@ -620,4 +620,145 @@ impl Inner {
         })
         .await
     }
+
+    /// Rolls workspace files back to `req.checkpoint_id`, optionally forcing restore over hand-edited
+    /// files while saving a carry-forward reapply handle that persists across later turns.
+    pub(super) async fn undo_to_checkpoint(self: &Arc<Self>, req: UndoCheckpointRequest) -> Result<UndoCheckpointOutcome, SnapshotRestoreError> {
+        let mode = if req.force_restore { RestoreMode::ForceWithBackup } else { RestoreMode::Strict };
+        let outcome = self.restore_turn_with_mode(&req.worktree, &req.session_id, &req.checkpoint_id, &req.paths, mode).await?;
+        let mut reapply_ref = None;
+        if req.force_restore
+            && let (Some(commit), Some(ref_name)) = (outcome.overwritten_commit.as_ref(), outcome.overwritten_ref.as_ref())
+        {
+            let entry = super::reapply::ReapplyEntry {
+                session_id: clean(&req.session_id).to_owned(),
+                checkpoint_id: clean(&req.checkpoint_id).to_owned(),
+                worktree: req.worktree.clone(),
+                overwritten_commit: commit.clone(),
+                overwritten_ref: ref_name.clone(),
+                paths: req.paths.clone(),
+                created_at_ms: self.disk.now_ms().max(0.0) as u64,
+            };
+            self.reapply.save(&entry).await.map_err(|e| SnapshotRestoreError::Review(ReviewError::new(format!("failed to persist reapply handle: {e}"))))?;
+            reapply_ref = Some(ref_name.clone());
+        }
+        Ok(UndoCheckpointOutcome {
+            checkpoint_id: clean(&req.checkpoint_id).to_owned(),
+            restored_paths: outcome.restored_paths,
+            merged_paths: outcome.merged_paths,
+            overwritten_commit: outcome.overwritten_commit,
+            reapply_ref,
+        })
+    }
+
+    /// Reapplies hand-edited changes captured by an earlier `force_restore` undo.
+    pub(super) async fn reapply_carried_changes(
+        self: &Arc<Self>,
+        session_id: &str,
+        reapply_ref: Option<&str>,
+        paths: &[String],
+    ) -> Result<Vec<String>, ReviewError> {
+        let owner = clean(session_id).to_owned();
+        if owner.is_empty() {
+            return Err(ReviewError::new("reapply is unavailable without a session"));
+        }
+        let inner = self.clone();
+        let owner2 = owner.clone();
+        let expected_ref = reapply_ref.map(|r| clean(r).to_owned()).filter(|r| !r.is_empty());
+        let paths_owned = paths.to_vec();
+        self.serialize_mutation(&owner, async move {
+            if inner.session_turn_busy(&owner2) {
+                return Err(ReviewError::new("reapply cannot run while this session is running a turn"));
+            }
+            let Some(entry) = inner.reapply.load(&owner2).await else {
+                return Err(ReviewError::new("no carried reapply backup exists for this session"));
+            };
+            if let Some(expected) = expected_ref.as_deref()
+                && entry.overwritten_ref != expected
+                && entry.overwritten_commit != expected
+            {
+                return Err(ReviewError::new("reapply backup reference changed; refresh and retry"));
+            }
+            let target_paths = if paths_owned.is_empty() { entry.paths.clone() } else { paths_owned };
+            inner.worktrees.restore_overwritten_commit(&entry.worktree, &entry.overwritten_ref, &target_paths).await
+        })
+        .await
+    }
+
+    /// Collects sessions that currently have an active or sealing turn plus any caller-provided active set.
+    fn active_protected_sessions(
+        &self,
+        external_active: &std::collections::HashSet<String>,
+    ) -> (std::collections::HashSet<String>, std::collections::HashSet<std::path::PathBuf>) {
+        let mut sessions = external_active.clone();
+        let mut shadow_dirs = std::collections::HashSet::new();
+        let reg = self.reg();
+        for (owner, tracker) in &reg.trackers {
+            if tracker.meta.owner_generation > 0 && (!tracker.sealed() || tracker.freezing().is_some()) {
+                sessions.insert(owner.clone());
+                if let Some(snapshot) = tracker.snapshot() {
+                    shadow_dirs.insert(super::shadow::shadow_dir_for_root(&self.data_dir, &snapshot.root()));
+                }
+            }
+        }
+        for key in reg.pending_freezes.keys() {
+            if let Some((owner, _)) = key.split_once('\0') {
+                sessions.insert(owner.to_owned());
+            }
+        }
+        (sessions, shadow_dirs)
+    }
+
+    pub(super) async fn clear_all_checkpoints(
+        self: &Arc<Self>,
+        active_sessions: &std::collections::HashSet<String>,
+    ) -> Result<super::checkpoints::ClearCheckpointsReport, ReviewError> {
+        let (protected_sessions, protected_shadow_dirs) = self.active_protected_sessions(active_sessions);
+        // Discard in-memory caches for non-active sessions before deleting storage files.
+        let inactive_owners: Vec<String> = {
+            let reg = self.reg();
+            reg.trackers.keys().filter(|owner| !protected_sessions.contains(*owner)).cloned().collect()
+        };
+        for owner in inactive_owners {
+            self.discard_session_change_state(&owner);
+        }
+        super::checkpoints::clear_checkpoints_storage(self.disk.as_ref(), &self.data_dir, &protected_sessions, &protected_shadow_dirs).await
+    }
+
+    pub(super) async fn prune_unreferenced_checkpoints(
+        self: &Arc<Self>,
+        live_sessions: &std::collections::HashSet<String>,
+        live_roots: &std::collections::HashSet<String>,
+    ) -> Result<super::checkpoints::PruneCheckpointsReport, ReviewError> {
+        let (mut keep_sessions, mut keep_shadow_dirs) = self.active_protected_sessions(live_sessions);
+        for session in live_sessions {
+            keep_sessions.insert(clean(session).to_owned());
+        }
+        for root in live_roots {
+            if !clean(root).is_empty() {
+                keep_shadow_dirs.insert(super::shadow::shadow_dir_for_root(&self.data_dir, root));
+            }
+        }
+        super::checkpoints::prune_unreferenced_storage(self.disk.as_ref(), &self.data_dir, &keep_sessions, &keep_shadow_dirs).await
+    }
+}
+
+/// Request parameters for rolling workspace files back to a sent-message checkpoint.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UndoCheckpointRequest {
+    pub worktree: String,
+    pub session_id: String,
+    pub checkpoint_id: String,
+    pub paths: Vec<String>,
+    pub force_restore: bool,
+}
+
+/// Result returned by [`TurnReview::undo_to_checkpoint`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UndoCheckpointOutcome {
+    pub checkpoint_id: String,
+    pub restored_paths: Vec<String>,
+    pub merged_paths: Vec<String>,
+    pub overwritten_commit: Option<String>,
+    pub reapply_ref: Option<String>,
 }

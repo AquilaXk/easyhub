@@ -268,17 +268,30 @@ pub fn usage_limited(error: &easyhub_protocol::TurnError) -> bool {
     error.provider_error.as_ref().is_some_and(|p| matches!(p.kind.as_str(), "quota_exhausted" | "entitlement" | "billing"))
 }
 
-/// `onGoalTurnSettled`'s detail. A daemon turn is never stale, reset, disposed or interrupted
-/// for steering, so `preserveGoalState` is false.
-pub fn settle_detail(status: &str, error: Option<&easyhub_protocol::TurnError>, automatic: bool, tool_calls: u64) -> Value {
+/// `onGoalTurnSettled`'s detail, preserving active Goal state across daemon restarts,
+/// "Send now" steals, and post-undo background command completions.
+pub fn settle_detail_with_cause(
+    status: &str,
+    error: Option<&easyhub_protocol::TurnError>,
+    automatic: bool,
+    tool_calls: u64,
+    cause: easyhub_core_goal::goal::CancelCause,
+) -> Value {
+    let preserve = cause.preserves_active_goal();
     json!({
         "status": status,
         "error": error.map(|e| Value::String(e.message.clone())).unwrap_or(Value::Null),
         "usageLimited": error.is_some_and(usage_limited),
         "automatic": automatic,
         "toolCalls": tool_calls,
-        "preserveGoalState": false,
+        "preserveGoalState": preserve,
+        "cancelCause": cause.as_str(),
     })
+}
+
+/// `onGoalTurnSettled`'s detail for standard user-cancelled or normal turns.
+pub fn settle_detail(status: &str, error: Option<&easyhub_protocol::TurnError>, automatic: bool, tool_calls: u64) -> Value {
+    settle_detail_with_cause(status, error, automatic, tool_calls, easyhub_core_goal::goal::CancelCause::UserCancel)
 }
 
 /// A Goal refusal as the wire carries it: Node's plain `Error`, its message the whole answer.

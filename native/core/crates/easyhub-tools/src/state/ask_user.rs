@@ -60,6 +60,20 @@ pub const RESERVED_FIELD_NAMES: [&str; 13] = [
     "__lookupSetter__",
 ];
 
+/// Who requested cancelling an open `ask_user` card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AskUserCancelInitiator {
+    User,
+    Model,
+    SessionDelete,
+}
+
+/// Blocks model-initiated cancellation of open `ask_user` cards; only the user or session
+/// deletion may close a waiting question card.
+pub fn can_cancel_ask_user(initiator: AskUserCancelInitiator) -> bool {
+    !matches!(initiator, AskUserCancelInitiator::Model)
+}
+
 /// Supported input kinds for optional multi-field `ask_user` forms.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -623,5 +637,12 @@ mod tests {
         let c_idx = combined.find(CONTINUE).expect("continue guidance");
         assert!(q_idx < f_idx && f_idx < c_idx, "unexpected ordering: {combined}");
         assert!(combined.ends_with(CONTINUE));
+    }
+
+    #[test]
+    fn model_cannot_cancel_open_ask_user_cards() {
+        assert!(!can_cancel_ask_user(AskUserCancelInitiator::Model));
+        assert!(can_cancel_ask_user(AskUserCancelInitiator::User));
+        assert!(can_cancel_ask_user(AskUserCancelInitiator::SessionDelete));
     }
 }

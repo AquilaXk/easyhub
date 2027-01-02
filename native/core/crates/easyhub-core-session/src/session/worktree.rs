@@ -538,8 +538,9 @@ impl SessionWorkspaces {
 
     /// Arm the creation-time intent of a new task (`mode` `worktree`, `default` or `branch`).
     pub async fn register_creation_intent(&self, session: &str, mode: Option<&str>, name: Option<String>) {
+        let name = name.map(|n| easyhub_js::js_trim(&n).to_owned()).filter(|n| !n.is_empty());
         let intent = match mode {
-            Some("worktree") => Some(Intent { name, confirm_large: false, explicit: true, armed: false, tx_id: None }),
+            Some("worktree") => Some(Intent { name, confirm_large: false, explicit: true, armed: true, tx_id: None }),
             Some("default") if self.inner.ops.settings.worktree_settings().await.new_task_default == "worktree" => {
                 Some(Intent { name: None, confirm_large: false, explicit: false, armed: false, tx_id: None })
             }

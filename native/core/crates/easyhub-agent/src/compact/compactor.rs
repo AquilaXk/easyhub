@@ -24,6 +24,10 @@ use super::fresh::FreshError;
 use super::fresh::FreshOptions;
 use super::fresh::fresh_context_compact_messages_with_skills;
 use super::pii::PiiRedactor;
+use super::retention::ActiveContextSnapshot;
+use super::retention::build_retained_active_context_message;
+use super::retention::extract_exploration_index;
+use super::retention::prune_uncached_old_tool_bodies;
 use super::skills::CurrentSkills;
 use super::summary_run::ForkRequest;
 use super::summary_run::ForkSource;
@@ -31,13 +35,14 @@ use super::summary_run::Generated;
 use super::summary_run::RouteResolver;
 use super::summary_run::RouteStep;
 use super::summary_run::SummarizeContext;
+use super::summary_run::SummarizePolicy;
 use super::summary_run::SummaryFailure;
 use super::summary_run::SummaryMode;
 use super::summary_run::SummaryResponse;
 use super::summary_run::SummaryRoute;
 use super::summary_run::elapsed_ms;
 use super::summary_run::plan;
-use super::summary_run::summarize_on_plan;
+use super::summary_run::summarize_on_plan_with_policy;
 use super::triggers::ToolMediaMeter;
 use super::triggers::should_compact_for_request_media;
 use crate::boundary::CompactPolicy;
@@ -90,6 +95,19 @@ pub trait HandoffSource: Send + Sync {
             return Err(CompactError::PolicyRefused("Opt-in PII redaction failed closed: handoff source does not support PII masking".into()));
         }
         self.handoff(messages, budget_tokens).await
+    }
+
+    /// Trigger-aware handoff allowing manual Compact (`single_request == true`) to summarize
+    /// in a single request regardless of size while falling back cleanly to isolated summary
+    /// if a forked summary fails or refuses.
+    async fn handoff_for_trigger(
+        &self,
+        messages: &[AgentMessage],
+        budget_tokens: u64,
+        pii: Option<&PiiRedactor>,
+        _single_request: bool,
+    ) -> Result<Handoff, CompactError> {
+        self.handoff_with_pii(messages, budget_tokens, pii).await
     }
 
     /// This source for the route the run moved to: its window-derived budgets from the route's compaction settings, and
@@ -298,7 +316,8 @@ impl Compactor for FreshCompactor {
         if let Some(summary) = self.summary.as_ref()
             && summary.triggered(request.messages).await
         {
-            let handoff = summary.handoff_with_pii(request.messages, request.budget_tokens, pii_redactor.as_ref()).await?;
+            let single_request = !request.active_turn && !request.require_reduction;
+            let handoff = summary.handoff_for_trigger(request.messages, request.budget_tokens, pii_redactor.as_ref(), single_request).await?;
             handoff_text = handoff.text;
             usage = handoff.usage;
             input_excludes_cache = handoff.input_excludes_cache;
@@ -308,9 +327,24 @@ impl Compactor for FreshCompactor {
         let meter = self.parts.meter();
         let ctx = self.parts.context(&meter, false);
         let options = self.options(&request, handoff_text, false, false);
-        let result = fresh_context_compact_messages_with_skills(&ctx, request.messages, request.budget_tokens, &options, self.parts.skills.as_deref())
+        let mut result = fresh_context_compact_messages_with_skills(&ctx, request.messages, request.budget_tokens, &options, self.parts.skills.as_deref())
             .await
             .map_err(failure)?;
+        // Drop uncached old tool bodies exceeding 2,000 chars while retaining failure lines and file pointers.
+        prune_uncached_old_tool_bodies(&mut result.messages, 4);
+        // Retain exploration index + active skills within remaining post-compaction token budget.
+        let used_tokens = meter.compact_messages(&result.messages);
+        let remaining_budget = request.budget_tokens.saturating_sub(used_tokens);
+        let exploration_index = extract_exploration_index(request.messages);
+        if !exploration_index.is_empty() && remaining_budget >= 64 {
+            let active_skills: Vec<String> = crate::skill_update::latest_skill_bodies(&result.messages).into_iter().map(|s| s.name).collect();
+            let snapshot = ActiveContextSnapshot { exploration_index, active_files: Vec::new(), active_skills };
+            if let Some(retained) = build_retained_active_context_message(&snapshot, remaining_budget)
+                && meter.compact_messages(&result.messages).saturating_add(meter.compact_message(&retained)) <= request.budget_tokens
+            {
+                result.messages.push(retained);
+            }
+        }
         // A generated summary can differ from its prediction: an automatic
         // result is never equal-sized or larger than the original.
         let reduces = !request.require_reduction || meter.compact_messages(&result.messages) < meter.compact_messages(request.messages);
@@ -447,7 +481,18 @@ impl HandoffSource for PlannedHandoff {
     }
 
     async fn handoff_with_pii(&self, messages: &[AgentMessage], budget_tokens: u64, pii: Option<&PiiRedactor>) -> Result<Handoff, CompactError> {
-        let (step, generated) = self.summarize_with_pii(messages, budget_tokens, pii).await?;
+        self.handoff_for_trigger(messages, budget_tokens, pii, false).await
+    }
+
+    async fn handoff_for_trigger(
+        &self,
+        messages: &[AgentMessage],
+        budget_tokens: u64,
+        pii: Option<&PiiRedactor>,
+        single_request: bool,
+    ) -> Result<Handoff, CompactError> {
+        let (step, generated) =
+            self.summarize_with_policy(messages, budget_tokens, pii, SummarizePolicy { fallback_on_fork_refusal: true, single_request }).await?;
         let route = SummaryRouteUsed {
             step: step.name(),
             forked: generated.mode == "shared-prefix",
@@ -499,6 +544,16 @@ impl PlannedHandoff {
         budget_tokens: u64,
         pii: Option<&PiiRedactor>,
     ) -> Result<(RouteStep, Generated), CompactError> {
+        self.summarize_with_policy(messages, budget_tokens, pii, SummarizePolicy { fallback_on_fork_refusal: true, single_request: false }).await
+    }
+
+    pub async fn summarize_with_policy(
+        &self,
+        messages: &[AgentMessage],
+        budget_tokens: u64,
+        pii: Option<&PiiRedactor>,
+        policy: SummarizePolicy,
+    ) -> Result<(RouteStep, Generated), CompactError> {
         let meter = self.parts.meter();
         let ctx = self.parts.context(&meter, false);
         let input = conversation_summary_input_with_pii(&ctx, messages, pii).await?;
@@ -520,6 +575,6 @@ impl PlannedHandoff {
             active_request: input.active_request.as_deref(),
             timeout_ms: self.config.timeout_ms,
         };
-        summarize_on_plan(&cx, &plan(mode, warm)).await
+        summarize_on_plan_with_policy(&cx, &plan(mode, warm), policy).await
     }
 }

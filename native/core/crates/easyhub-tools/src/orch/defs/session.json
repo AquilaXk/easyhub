@@ -142,7 +142,7 @@
       },
       "notify": {
         "type": "boolean",
-        "description": "create: report results back, default true."
+        "description": "create/send: report results back or notify target, default true; send supports notify:false."
       },
       "attachments": {
         "type": "array",

@@ -8338,8 +8338,8 @@ async fn a_quiet_sessions_two_states_and_its_live_header_hold_one_header() {
     let handle = start_thread(&directory).await;
     turn(&handle, "hello", "op-1").await;
     eventually_on!(&[&handle.cell.stepped], || (idle(&handle) && !handle.turn_busy()).then_some(())).await;
-    // Past the usage books' debounce: a book still waiting is laid over a copy of the header.
-    tokio::time::advance(Duration::from_secs(120)).await;
+    // Past the usage books' debounce (and before idle eviction): a book still waiting is laid over a copy of the header.
+    tokio::time::advance(super::actor::IDLE_EVICT / 2).await;
     caught_up(&handle).await;
     caught_up(&handle).await;
     let live = handle.cell.header.load_full();

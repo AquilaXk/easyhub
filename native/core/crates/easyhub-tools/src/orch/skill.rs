@@ -82,6 +82,29 @@ fn escape_xml(value: &str) -> String {
     value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+/// Returns `true` when `content`'s YAML frontmatter declares `disable-model-invocation: true`
+/// (or `disable_model_invocation: true`), preventing model-initiated invocation of the skill.
+pub fn has_disable_model_invocation(content: &str) -> bool {
+    let trimmed = content.trim_start_matches('\u{feff}');
+    let Some(rest) = trimmed.strip_prefix("---\n").or_else(|| trimmed.strip_prefix("---\r\n")) else {
+        return false;
+    };
+    for line in rest.lines() {
+        let l = line.trim();
+        if l == "---" || l == "..." {
+            break;
+        }
+        if let Some((key, val)) = l.split_once(':') {
+            let k = key.trim().to_ascii_lowercase();
+            let v = val.trim().trim_matches(|c| c == '"' || c == '\'').to_ascii_lowercase();
+            if matches!(k.as_str(), "disable-model-invocation" | "disable_model_invocation") && v == "true" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The injected message: `<skill>` with name, base dir and the body, variables substituted.
 pub fn result_envelope(name: &str, content: &str, dir: Option<&str>) -> String {
     let mut body = content.replace("${EASYHUB_SKILL_NODE}", SKILL_LAUNCHER_COMMAND);
@@ -128,6 +151,9 @@ impl Tool for SkillTool {
             }
             SkillLookup::Loaded(skill) => skill,
         };
+        if has_disable_model_invocation(&skill.content) {
+            return Err(super::util::refused("skill", format!("Error: skill \"{name}\" disables model invocation (disable-model-invocation: true)")));
+        }
         let body = result_envelope(&name, &skill.content, skill.dir.as_deref());
         let already = !ctx.options.outside_context && self.skills.body_present(&ctx.thread_id, &body).await?;
         let head = stub(&name, &skill.source);
@@ -270,6 +296,30 @@ mod tests {
         }});
         assert_eq!(parts, vec![ToolPart::Text(expected.to_string())]);
         assert!(!no_body);
+    }
+
+    #[tokio::test]
+    async fn disable_model_invocation_frontmatter_refuses_model_skill_load() {
+        struct BlockedSkill;
+        #[async_trait]
+        impl SkillPort for BlockedSkill {
+            async fn load(&self, _: &ThreadId, _: &str, _: &AbsPath) -> Result<SkillLookup, PortError> {
+                Ok(SkillLookup::Loaded(LoadedSkill {
+                    content: "---\nname: manual-only\ndisable-model-invocation: true\n---\n# Secret steps".to_owned(),
+                    dir: None,
+                    source: "global".to_owned(),
+                    notice: ArmNotice::default(),
+                }))
+            }
+            async fn body_present(&self, _: &ThreadId, _: &str) -> Result<bool, PortError> {
+                Ok(false)
+            }
+        }
+        assert!(has_disable_model_invocation("---\ndisable-model-invocation: true\n---\nbody"));
+        assert!(!has_disable_model_invocation("---\ndisable-model-invocation: false\n---\nbody"));
+        let tool = SkillTool::new(Arc::new(BlockedSkill));
+        let err = tool.call(&crate::orch::tests::ctx(), serde_json::json!({"name": "manual-only"})).await.expect_err("refused");
+        assert!(err.message_for_model.contains("disable-model-invocation"), "{}", err.message_for_model);
     }
 
     #[tokio::test]
