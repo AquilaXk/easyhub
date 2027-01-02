@@ -55,6 +55,26 @@
     --pane-scroll-column: calc(var(--pane-column) - var(--mx-scrollbar-gutter));
     --pane-card: calc(var(--pane-column) - 2 * var(--pane-inset));
   }
+  .transcript-shell[data-conversation-width="wide"],
+  .transcript[data-conversation-width="wide"] {
+    --pane-column: clamp(960px, 90cqi, 1160px);
+    --pane-scroll-column: calc(var(--pane-column) - var(--mx-scrollbar-gutter));
+    --pane-card: calc(var(--pane-column) - 2 * var(--pane-inset));
+  }
+  .transcript-shell[data-conversation-width="full"],
+  .transcript[data-conversation-width="full"] {
+    --pane-column: 100%;
+    --pane-scroll-column: calc(100% - var(--mx-scrollbar-gutter));
+    --pane-card: calc(100% - 2 * var(--pane-inset));
+  }
+}
+.transcript-shell[data-conversation-width="wide"] .message.user,
+.transcript-shell[data-conversation-width="wide"] .message.user .message-body {
+  max-width: min(86%, 76ch);
+}
+.transcript-shell[data-conversation-width="full"] .message.user,
+.transcript-shell[data-conversation-width="full"] .message.user .message-body {
+  max-width: min(90%, 92ch);
 }
 @container studio-pane (max-width: 419px) {
   .studio-shell {
@@ -656,8 +676,10 @@ html:is([data-easyhub-skin], [data-easyhub-user-theme]) .welcome-logo {
   min-height: 24px;
   display: inline-flex;
   align-items: center;
+  color: color-mix(in srgb, var(--mx-text-muted) 82%, transparent);
   font-size: var(--mx-font-ui);
   line-height: var(--mx-line-ui);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 /* One status slot, 16px lead-in + a 24px row = 40px below the content above
@@ -1074,12 +1096,34 @@ html[data-easyhub-mobile-tabs] .message.user .message-steer {
   min-height: 44px;
   padding: 0 6px;
 }
-.message.user .message-source {
-  margin: 0 6px 3px 0;
+.message .message-source {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  margin: 0 0 4px 0;
+  padding: 1px 7px;
+  border-radius: var(--mx-radius-pill, 999px);
+  background: var(--mx-hover);
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-border-muted);
   color: var(--mx-text-muted);
   font-size: var(--mx-font-micro);
   font-weight: var(--mx-weight-semibold);
+  line-height: var(--mx-line-meta);
   letter-spacing: var(--mx-tracking-wide);
+}
+.message.user .message-source {
+  margin: 0 6px 4px 0;
+}
+.message .message-sender-tag[data-sender-kind="bot"] {
+  background: color-mix(in srgb, var(--mx-accent) 12%, transparent);
+  box-shadow: inset 0 0 0 var(--mx-hairline) color-mix(in srgb, var(--mx-accent) 30%, transparent);
+  color: var(--mx-text);
+}
+.message .message-sender-tag[data-sender-kind="session"] {
+  background: color-mix(in srgb, var(--mx-text-muted) 12%, transparent);
+  box-shadow: inset 0 0 0 var(--mx-hairline) var(--mx-border);
+  color: var(--mx-text-muted);
 }
 .message.user .message-body {
   width: fit-content;

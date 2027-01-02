@@ -50,7 +50,7 @@ import {
   SYNC_MARKDOWN_PARSE_MAX_UTF16_UNITS,
   syncMarkdownParserLoad,
 } from './markdown-worker-client';
-import { CopyControl } from './transcript-primitives';
+import { CopyControl, resolveExternalSenderTag, SenderTagBadge } from './transcript-primitives';
 import {
   quoteWholeReplyToComposer,
   resolveHostMessageActionHooks,
@@ -297,11 +297,11 @@ export function transcriptSourceLabel(item: TranscriptItem): string {
   return String(item.sender || '').toLowerCase() === 'lead' ? 'LEAD' : '';
 }
 
-/** The name of the bot that sent a user-kind row (trusted romAgent metadata), where a
+/** The name of the bot that sent a user-kind row (trusted fromAgent metadata), where a
  *  lead's brief would read LEAD. */
 function BotSourceLabel({ agentId }: { agentId: string }) {
   const { label } = useRoomContacts(true);
-  return <small className="message-source">{label(agentId).name}</small>;
+  return <SenderTagBadge label={label(agentId).name} kind="bot" />;
 }
 
 /** Whether the conversation was used from more than one device. Only then does
@@ -668,6 +668,8 @@ export const TranscriptRow = memo(
     if (item.kind !== 'user' && item.kind !== 'assistant') return null;
     const user = item.kind === 'user';
     const sourceLabel = transcriptSourceLabel(item);
+    const externalSender = !sourceLabel && !(user && item.fromAgent) ? resolveExternalSenderTag(item) : null;
+    const hasSenderBadge = Boolean(sourceLabel || (user && item.fromAgent) || externalSender);
     const text = user ? userTranscriptDisplayText(item) : String(item.text || '');
     if (user && isTranscriptCancelledStatusText(text)) {
       const cause = isProcessRestartStatusText(text) ? 'restart' : undefined;
@@ -718,7 +720,7 @@ export const TranscriptRow = memo(
       <>
         <article
           ref={rowRef}
-          className={`message ${user ? 'user' : 'assistant'} ${sourceLabel || (user && item.fromAgent) ? 'sourced-message' : ''} ${streaming || live ? 'streaming' : 'settled'} ${item.pending ? 'pending' : ''} ${user && attachedUser ? 'attached-user' : ''}`}
+          className={`message ${user ? 'user' : 'assistant'} ${hasSenderBadge ? 'sourced-message' : ''} ${streaming || live ? 'streaming' : 'settled'} ${item.pending ? 'pending' : ''} ${user && attachedUser ? 'attached-user' : ''}`}
           aria-live={streaming || announceSettled ? 'off' : undefined}
           aria-busy={item.pending === true ? 'true' : undefined}
         >
@@ -731,6 +733,7 @@ export const TranscriptRow = memo(
           )}
           {sourceLabel && <small className="message-source">{sourceLabel}</small>}
           {user && item.fromAgent ? <BotSourceLabel agentId={item.fromAgent} /> : null}
+          {externalSender ? <SenderTagBadge label={externalSender.label} kind={externalSender.kind} /> : null}
           {user && item.room?.to?.length ? <RoomAddressChip room={item.room} fromUser /> : null}
           {user &&
             (attachedImages.length > 0 ||

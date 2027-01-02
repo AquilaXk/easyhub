@@ -310,7 +310,10 @@ function transcriptScrollTo({
       requestEndPin();
       return;
     }
-    if (spacer.current) spacer.current.style.height = `${instance.getTotalSize()}px`;
+    const nextHeight = `${instance.getTotalSize()}px`;
+    if (spacer.current && spacer.current.style.height !== nextHeight) {
+      spacer.current.style.height = nextHeight;
+    }
     const intended = offset + (options?.adjustments ?? 0);
     // A measured-size correction during a wheel ramp or a touch scroll moves
     // the rows, never the native offset (see transcript-list-touch-deviation).

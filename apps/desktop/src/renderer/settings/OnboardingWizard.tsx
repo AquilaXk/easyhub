@@ -3,6 +3,7 @@ import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom';
 
 import type { DesktopApi, DesktopCapability, DesktopGithubCliLoginFlow } from '../../shared/contract';
+import { acpAgentGroups, type AcpAgentGroup } from '../acp-agent-status';
 import { t } from '../i18n';
 import { scrimDismiss } from '../scrim-dismiss';
 import { useMobileBack } from '../mobile-back';
@@ -12,7 +13,9 @@ import { ErrorNotice, screenNoticeProps } from '../ErrorNotice';
 import { OpenSelect } from '../OpenSelect';
 import { PaneSurfaceGate } from '../PaneSurfaceGate';
 import { providerDisplayName } from '../provider-display';
-import { rows } from '../record-utils';
+import { record, rows } from '../record-utils';
+import { useSection } from '../section-store';
+import { requestStartInteractiveTour } from '../StarterTour';
 import { acquireTitleBarDim } from '../titlebar-dim';
 import { AppearanceChoice } from './appearance-choice';
 import type { RecordValue } from './capability-data';
@@ -93,7 +96,32 @@ function providerTitle(value: RecordValue): string {
   return providerDisplayName(id);
 }
 
-export function OnboardingWizard({ api, onDone }: { api: DesktopApi; onDone(): void }) {
+export const ANTIGRAVITY_ACP_SLOT_INDEX = 2;
+export const ANTIGRAVITY_ACP_COMMAND = 'agy acp';
+
+export type OnboardingOAuthSlot = { kind: 'oauth'; provider: RecordValue } | { kind: 'antigravity-acp' };
+
+/** Orders the onboarding subscription/OAuth provider rows with Antigravity ACP
+ *  (`agy acp` ONLY — never `antigravity-oauth`) placed in the 3rd slot (index 2). */
+export function orderOnboardingOAuthSlots(oauthProviders: readonly RecordValue[]): OnboardingOAuthSlot[] {
+  const filtered = oauthProviders.filter(
+    (provider) => String(provider.id || provider.provider || '').toLowerCase() !== 'antigravity-oauth'
+  );
+  const slots: OnboardingOAuthSlot[] = filtered.map((provider) => ({ kind: 'oauth', provider }));
+  const insertAt = Math.min(ANTIGRAVITY_ACP_SLOT_INDEX, slots.length);
+  slots.splice(insertAt, 0, { kind: 'antigravity-acp' });
+  return slots;
+}
+
+export function OnboardingWizard({
+  api,
+  onDone,
+  onStartTour,
+}: {
+  api: DesktopApi;
+  onDone(): void;
+  onStartTour?(): void;
+}) {
   // Provider setup works remotely on a current host; only an older host still
   // refuses it, and re-renders this wizard when its level is learned.
   useRemoteHostOpenAccess();
@@ -147,11 +175,15 @@ export function OnboardingWizard({ api, onDone }: { api: DesktopApi; onDone(): v
 
   // Every step saves as it changes (models stay untouched: the first turn picks
   // a connected provider's model), so Finish and Skip both only mark it done.
-  const finish = async () => {
+  const finish = async (startTour = false) => {
     const result = await run('skipOnboarding', [], 'finish-onboarding');
     if (result !== undefined) {
       clearResume();
       onDone();
+      if (startTour) {
+        onStartTour?.();
+        requestStartInteractiveTour();
+      }
     }
   };
 
@@ -279,7 +311,8 @@ export function OnboardingWizard({ api, onDone }: { api: DesktopApi; onDone(): v
           onSkip={requestSkip}
           onBack={() => setStep((value) => value - 1)}
           onNext={() => advanceRef.current()}
-          onFinish={() => void finish()}
+          onFinish={() => void finish(false)}
+          onFinishWithTour={() => void finish(true)}
         />
         {confirmSkip && (
           <OnboardingSkipConfirmation onCancel={closeSkipConfirmation} onConfirm={confirmSkipOnboarding} />
@@ -331,6 +364,143 @@ function OnboardingSkipConfirmation({ onCancel, onConfirm }: { onCancel(): void;
   );
 }
 
+function AntigravityAcpOnboardingRow({
+  api,
+  acpState,
+  pending,
+  run,
+  onReload,
+  slotIndex,
+}: {
+  api: DesktopApi;
+  acpState: unknown;
+  pending: string;
+  run: RunCapability;
+  onReload(): void;
+  slotIndex: number;
+}) {
+  const [installing, setInstalling] = useState(false);
+  const [signingIn, setSigningIn] = useState(false);
+  const acpRecord = record(acpState);
+  const enabled = acpRecord.enabled === true;
+  const groups: AcpAgentGroup[] = acpAgentGroups(acpState);
+  const group =
+    groups.find(
+      (entry) =>
+        entry.agent.provider === 'acp-antigravity' ||
+        entry.agent.provider === 'acp-antigravity-cli' ||
+        entry.agent.id.toLowerCase().includes('antigravity')
+    ) ?? groups[0];
+  const agent = group?.agent;
+  const connected = Boolean(enabled && group?.connected);
+  const needsInstall =
+    enabled &&
+    Boolean(
+      agent?.canInstall &&
+        (agent.state === 'notInstalled' || agent.state === 'versionTooOld' || agent.state === 'versionUnknown')
+    );
+  const needsSignIn = enabled && !connected && Boolean(agent && agent.state === 'signedOut' && agent.canSignIn);
+  const busy = Boolean(pending) || installing || signingIn;
+
+  let statusText = t('Not enabled');
+  if (installing) statusText = t('Installing…');
+  else if (signingIn) statusText = t('Signing in…');
+  else if (connected) statusText = t('Connected');
+  else if (enabled && needsInstall) statusText = t('Not installed');
+  else if (enabled && needsSignIn) statusText = t('Signed out');
+  else if (enabled) statusText = t('Ready');
+
+  const enableAcp = async () => {
+    const result = await run('setBuiltinToolEnabled', ['acpAgents', true], 'acp-enable');
+    if (result !== undefined) onReload();
+  };
+
+  const installAcp = async () => {
+    if (installing || !api.invokeCapability) return;
+    setInstalling(true);
+    try {
+      await api.invokeCapability({ capability: 'installBuiltinFeature', args: ['acpAgents'] });
+      onReload();
+    } finally {
+      setInstalling(false);
+    }
+  };
+
+  const signInAcp = async () => {
+    const targetMember =
+      group?.members.find((member) => member.canSignIn && member.state === 'signedOut') ??
+      group?.usable.find((member) => member.canSignIn) ??
+      agent;
+    const providerId = targetMember?.provider || 'acp-antigravity';
+    setSigningIn(true);
+    try {
+      const started = await run<RecordValue>('beginOAuthProviderLogin', [providerId], `acp-sign-in-${providerId}`);
+      const page = String(record(started).url || record(started).manualUrl || '');
+      if (page && /^https?:\/\//.test(page)) openExternalUrl(page);
+      onReload();
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const disconnectAcp = async () => {
+    const targets = group?.usable.filter((member) => member.canSignOut) ?? [];
+    for (const member of targets) {
+      await run('forgetProviderAuth', [member.provider], `acp-forget-${member.id}`);
+    }
+    onReload();
+  };
+
+  return (
+    <div
+      className="onboarding-provider-row onboarding-acp-row"
+      data-provider-slot="antigravity-acp"
+      data-slot-index={slotIndex}
+      data-acp-command={ANTIGRAVITY_ACP_COMMAND}
+    >
+      <div>
+        <b>
+          {t('Antigravity ACP')} <code className="onboarding-acp-badge">{ANTIGRAVITY_ACP_COMMAND}</code>
+        </b>
+        <small className={`onboarding-acp-state${connected ? ' connected' : ''}`}>{statusText}</small>
+      </div>
+      {!enabled && (
+        <span className="onboarding-provider-action">
+          <button type="button" disabled={busy} onClick={() => void enableAcp()}>
+            {t('Enable')}
+          </button>
+        </span>
+      )}
+      {enabled && needsInstall && (
+        <span className="onboarding-provider-action">
+          <button type="button" disabled={busy} onClick={() => void installAcp()}>
+            {agent?.state === 'notInstalled' ? t('Install') : t('Update')}
+          </button>
+        </span>
+      )}
+      {enabled && !needsInstall && needsSignIn && (
+        <span className="onboarding-provider-action">
+          <button type="button" disabled={busy} onClick={() => void signInAcp()}>
+            {t('Sign in')}
+          </button>
+        </span>
+      )}
+      {enabled && !needsInstall && !needsSignIn && !connected && (
+        <span className="onboarding-provider-action">
+          <button type="button" disabled={busy} onClick={() => void signInAcp()}>
+            {t('Sign in')}
+          </button>
+        </span>
+      )}
+      {connected && Boolean(group?.usable.some((member) => member.canSignOut)) && (
+        <button type="button" className="ghost" disabled={busy} onClick={() => void disconnectAcp()}>
+          {t('Disconnect')}
+        </button>
+      )}
+    </div>
+  );
+}
+
 function ProviderStep({
   api,
   setup,
@@ -346,9 +516,13 @@ function ProviderStep({
   onSaveApiKey(event: FormEvent<HTMLFormElement>, provider: string): void;
   onReload(): void;
 }) {
+  const liveToolModules = useSection<RecordValue>('toolModules');
   if (setup.managedByClient === true) return <ClientManagedProviders setup={setup} />;
-  const apiProviders = rows(setup.api).filter((provider) => provider.id !== 'vertex-ai');
-  const oauthProviders = rows(setup.oauth);
+  const acpState = setup.acpAgents ?? record(liveToolModules).acpAgents;
+  const apiProviders = rows(setup.api).filter(
+    (provider) => provider.id !== 'vertex-ai' && String(provider.id || '').toLowerCase() !== 'antigravity-oauth'
+  );
+  const oauthSlots = orderOnboardingOAuthSlots(rows(setup.oauth));
   const forget = (provider: RecordValue) => {
     void run('forgetProviderAuth', [provider.id], `forget-${provider.id}`).then((result) => {
       if (result !== undefined) onReload();
@@ -356,19 +530,33 @@ function ProviderStep({
   };
   return (
     <>
-      {oauthProviders.length > 0 && (
+      {oauthSlots.length > 0 && (
         <div className="onboarding-model-section">
           <h3>{t('OAuth')}</h3>
           <div className="onboarding-provider-list">
             {/* One status slot for every provider kind: the state reads under the
           name, never above the row's actions.
           The token file/store location is plumbing, not setup guidance. */}
-            {oauthProviders.map((provider) => {
+            {oauthSlots.map((slot, slotIndex) => {
+              if (slot.kind === 'antigravity-acp') {
+                return (
+                  <AntigravityAcpOnboardingRow
+                    key="antigravity-acp"
+                    api={api}
+                    acpState={acpState}
+                    pending={pending}
+                    run={run}
+                    onReload={onReload}
+                    slotIndex={slotIndex}
+                  />
+                );
+              }
+              const { provider } = slot;
               const connected =
                 provider.usable === true ||
                 (provider.usable == null && Boolean(provider.authenticated) && !provider.reauthRequired);
               return (
-                <div className="onboarding-provider-row" key={String(provider.id)}>
+                <div className="onboarding-provider-row" key={String(provider.id)} data-slot-index={slotIndex}>
                   <div>
                     <b>{providerTitle(provider)}</b>
                     <small className={`onboarding-provider-state${connected ? ' connected' : ''}`}>

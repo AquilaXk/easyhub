@@ -12,6 +12,35 @@ const HELD_CONTENT = 'img, video, audio, iframe, canvas, object, embed, details,
 /** How far beyond the viewport, in viewports, blocks stay mounted. */
 const REACH_VIEWPORTS = 1;
 
+/** Minimum top-level blocks before a settled long reply performs an immediate
+ *  bottom-first / viewport-first initial park pass on attach. */
+export const LONG_REPLY_LAZY_DRAW_MIN_BLOCKS = 24;
+
+/** Computes the initial visible window of a long reply so opening at the
+ *  bottom draws the tail blocks immediately and defers earlier blocks until
+ *  the reader scrolls near them. */
+export function planLongReplyInitialDraw({
+  totalBlocks,
+  initialTailBlocks = 16,
+  anchorBottom = true,
+}: {
+  totalBlocks: number;
+  initialTailBlocks?: number;
+  anchorBottom?: boolean;
+}): { startIndex: number; endIndex: number; lazyEarlierCount: number } {
+  if (totalBlocks <= 0) return { startIndex: 0, endIndex: -1, lazyEarlierCount: 0 };
+  const windowSize = Math.max(2, Math.min(totalBlocks, initialTailBlocks));
+  if (!anchorBottom || totalBlocks <= windowSize) {
+    return { startIndex: 0, endIndex: Math.min(totalBlocks - 1, windowSize - 1), lazyEarlierCount: 0 };
+  }
+  const startIndex = Math.max(0, totalBlocks - windowSize);
+  return {
+    startIndex,
+    endIndex: totalBlocks - 1,
+    lazyEarlierCount: startIndex,
+  };
+}
+
 export interface ParkedBlock {
   height: number;
   /** The gaps to the neighbours, as margins: next to a mounted block they
@@ -130,7 +159,12 @@ function amongLastTwo(element: Element): boolean {
   return true;
 }
 
-function measureBlock(element: HTMLElement, rect: DOMRect, basis: string): ParkedBlock | null {
+function measureBlock(
+  element: HTMLElement,
+  rect: DOMRect,
+  basis: string,
+  rectCache?: Map<Element, DOMRect>
+): ParkedBlock | null {
   const style = getComputedStyle(element);
   if (!BLOCK_DISPLAYS.has(style.display)) return null;
   if (style.float !== 'none' || (style.position !== 'static' && style.position !== 'relative')) return null;
@@ -147,8 +181,15 @@ function measureBlock(element: HTMLElement, rect: DOMRect, basis: string): Parke
   // Nor to a block without height (an empty heading, which has no box at all
   // while the reply streams): the margins around it meet through it, so the
   // gap is not one between this block and it.
-  const aboveRect = previous.getBoundingClientRect();
-  const belowRect = next.getBoundingClientRect();
+  const readRect = (node: Element) => {
+    const cached = rectCache?.get(node);
+    if (cached) return cached;
+    const measured = node.getBoundingClientRect();
+    rectCache?.set(node, measured);
+    return measured;
+  };
+  const aboveRect = readRect(previous);
+  const belowRect = readRect(next);
   if (aboveRect.height <= 0 || belowRect.height <= 0) return null;
   const before = rect.top - aboveRect.bottom;
   const after = belowRect.top - rect.bottom;
@@ -292,7 +333,9 @@ function createParking(beforePark?: (element: HTMLElement) => void, lastTwo = fa
     const toPark: Array<[string, ParkedBlock, HTMLElement]> = [];
     const latest = new Map<Element, IntersectionObserverEntry>();
     for (const entry of entries) latest.set(entry.target, entry);
-    // Every block is measured before any of them changes.
+    // Batch every layout read into one pass (reusing sibling rects) before any
+    // DOM write / React state update so Chromium never forces interleaved layouts.
+    const rectCache = new Map<Element, DOMRect>();
     for (const [target, entry] of latest) {
       const element = target as HTMLElement;
       if (!element.isConnected || element.parentElement !== container) {
@@ -300,7 +343,8 @@ function createParking(beforePark?: (element: HTMLElement) => void, lastTwo = fa
         observed.delete(element);
         continue;
       }
-      const rect = element.getBoundingClientRect();
+      const rect = rectCache.get(element) ?? element.getBoundingClientRect();
+      rectCache.set(element, rect);
       const parkedId = element.getAttribute(PARKED_ATTRIBUTE);
       if (parkedId !== null) {
         if (!entry.isIntersecting && !near(rect)) continue;
@@ -319,7 +363,7 @@ function createParking(beforePark?: (element: HTMLElement) => void, lastTwo = fa
         continue;
       }
       if (element.contains(document.activeElement) || element.querySelector(HELD_CONTENT)) continue;
-      const box = measureBlock(element, rect, basis);
+      const box = measureBlock(element, rect, basis, rectCache);
       if (box) toPark.push([id, box, element]);
     }
     for (const id of returning) set(id, null);
@@ -439,7 +483,40 @@ function createParking(beforePark?: (element: HTMLElement) => void, lastTwo = fa
       // A holder back in the DOM with what was parked of it shows in its
       // first frame what is near the reader or selected; the observer's
       // report comes a frame later.
-      if (boxes.size > 0) giveBack(selectionOver(), true);
+      if (boxes.size > 0) {
+        giveBack(selectionOver(), true);
+      } else if (!growing && container && scroller && container.children.length >= LONG_REPLY_LAZY_DRAW_MIN_BLOCKS) {
+        // Long settled reply: park blocks already far outside the viewport
+        // (e.g. earlier blocks above the reader on bottom-first open) in one
+        // batched read pass so only the visible window stays mounted and
+        // earlier blocks lazy-draw as the reader scrolls toward them.
+        const view = scroller.getBoundingClientRect();
+        if (measuredView(view)) {
+          const basis = basisOf(container);
+          const selection = selectionOver();
+          const rectCache = new Map<Element, DOMRect>();
+          const toPark: Array<[string, ParkedBlock, HTMLElement]> = [];
+          for (const child of container.children) {
+            const element = child as HTMLElement;
+            const id = element.getAttribute(UNIT_ATTRIBUTE);
+            if (!id || unshown(element)) continue;
+            const rect = element.getBoundingClientRect();
+            rectCache.set(element, rect);
+            if (rect.height <= 0 || nearView(rect, view)) continue;
+            if (selection?.containsNode(element, true)) {
+              selected.add(element);
+              continue;
+            }
+            if (element.contains(document.activeElement) || element.querySelector(HELD_CONTENT)) continue;
+            const box = measureBlock(element, rect, basis, rectCache);
+            if (box) toPark.push([id, box, element]);
+          }
+          for (const [id, box, element] of toPark) {
+            beforePark?.(element);
+            set(id, box);
+          }
+        }
+      }
     },
     /** The holder left the DOM. What is parked of it stays, for its return
      *  (place). */
@@ -455,11 +532,14 @@ function createParking(beforePark?: (element: HTMLElement) => void, lastTwo = fa
     parkAll() {
       if (!container || !observer) return;
       const basis = basisOf(container);
+      const rectCache = new Map<Element, DOMRect>();
       const toPark: Array<[string, ParkedBlock]> = [];
       for (const element of container.children) {
         const id = element.getAttribute(UNIT_ATTRIBUTE);
         if (id === null) continue;
-        const box = measureBlock(element as HTMLElement, element.getBoundingClientRect(), basis);
+        const rect = rectCache.get(element) ?? element.getBoundingClientRect();
+        rectCache.set(element, rect);
+        const box = measureBlock(element as HTMLElement, rect, basis, rectCache);
         if (box) toPark.push([id, box]);
       }
       for (const [id, box] of toPark) set(id, box);

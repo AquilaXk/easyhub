@@ -1,6 +1,7 @@
 import { decodeString } from 'micromark-util-decode-string';
 import { filePreviewTypeForPath } from '../shared/file-preview';
 import { isOsDocumentExtension, parseLocalFileLocation } from '../shared/local-files';
+import { findSingleDollarMathSpans } from './markdown-math-detect';
 import { isLocalMarkdownLink, isUncPath, localMarkdownPath } from './markdown-url';
 
 interface SourcePoint {
@@ -766,6 +767,91 @@ export function linkifyLocalPaths() {
         linked.push(child);
       }
       node.children = linked;
+    };
+    visit(tree);
+  };
+}
+
+const SINGLE_DOLLAR_SKIP_NODES = new Set([
+  'code',
+  'inlineCode',
+  'math',
+  'inlineMath',
+  'html',
+  'link',
+  'linkReference',
+  'definition',
+]);
+
+/** Remark plugin that converts validated single-dollar inline math (`$...$`)
+ *  inside prose text nodes into standard mdast `inlineMath` nodes while
+ *  strictly skipping code spans, fenced code blocks, links, currency amounts,
+ *  and shell variables. Preserves source positions for streaming fade offsets. */
+export function parseSingleDollarInlineMath() {
+  return (tree: HastLikeNode, file?: SourceFile) => {
+    const source = sourceOf(file);
+    const visit = (node: HastLikeNode) => {
+      if (node.type && SINGLE_DOLLAR_SKIP_NODES.has(node.type)) return;
+      const children = node.children;
+      if (!children) return;
+      let changed = false;
+      const next: HastLikeNode[] = [];
+
+      for (const child of children) {
+        if (child.type === 'text' && typeof child.value === 'string' && child.value.includes('$')) {
+          const value = child.value;
+          const startOffset = child.position?.start?.offset;
+          const endOffset = child.position?.end?.offset;
+          const offsets =
+            source !== undefined && typeof startOffset === 'number' && typeof endOffset === 'number'
+              ? sourceOffsets(source, startOffset, endOffset, value, false)
+              : null;
+          const isSourceEscaped =
+            source !== undefined && offsets
+              ? (index: number) => {
+                  const srcIdx = offsets[index];
+                  return srcIdx !== undefined && srcIdx < source.length && source[srcIdx] === '\\';
+                }
+              : undefined;
+          const spans = findSingleDollarMathSpans(value, isSourceEscaped);
+          if (spans.length > 0) {
+            changed = true;
+            let cursor = 0;
+            for (const span of spans) {
+              if (span.start > cursor) {
+                next.push(textSlice(child, cursor, span.start, source));
+              }
+              const mathNode: HastLikeNode & { data?: Record<string, unknown> } = {
+                type: 'inlineMath',
+                value: span.value,
+                data: {
+                  hName: 'code',
+                  hProperties: { className: ['language-math', 'math-inline'] },
+                  hChildren: [{ type: 'text', value: span.value }],
+                },
+              };
+              if (source !== undefined && offsets && offsets[span.start] !== undefined) {
+                const spanEndOffset = span.end < value.length ? offsets[span.end] : endOffset;
+                if (typeof spanEndOffset === 'number') {
+                  mathNode.position = {
+                    start: pointAt(source, offsets[span.start]),
+                    end: pointAt(source, spanEndOffset),
+                  };
+                }
+              }
+              next.push(mathNode);
+              cursor = span.end;
+            }
+            if (cursor < value.length) {
+              next.push(textSlice(child, cursor, value.length, source));
+            }
+            continue;
+          }
+        }
+        visit(child);
+        next.push(child);
+      }
+      if (changed) node.children = next;
     };
     visit(tree);
   };

@@ -6,6 +6,7 @@ import { ComposerAddMenu } from './ComposerAddMenu';
 import type { RoomMemberLabel } from './agent-room-parts';
 import { ComposerGoalDialog } from './ComposerGoalDialog';
 import { ModelSelector } from './model-controls';
+import { isModelSelectionEmpty, requestOpenModelPicker } from './model-picker-event';
 import { persistAgentChatRoute } from './agent-chat-route';
 import { errorMessageText } from './ErrorNotice';
 import { showDesktopToast } from './notifications';
@@ -14,6 +15,9 @@ import { ComposerSendMenu } from './composer-send-menu';
 import { ReadoutLayoutContext } from './composer-usage-readout';
 import { useConnectionLink } from './connection-link-store';
 import { t } from './i18n';
+import { record } from './record-utils';
+import { providerConnected } from './setup-facts';
+import { useSidebarReferences } from './sidebar-reference-cache';
 import type { useComposerDictation } from './use-composer-dictation';
 import type { useComposerSkill } from './composer-skill';
 import type { useComposerPalettes } from './use-composer-palettes';
@@ -77,6 +81,21 @@ export function useAgentChatRouteApplied(
   return agentMode ? applyAgentRoute : onRoutePreferenceApplied;
 }
 
+const PROVIDER_SETUP_KEYS = ['providerSetup'] as const;
+
+/** Reads whether any provider is configured from the shared sidebar reference
+ *  cache. Returns `null` while provider setup has not been read yet so we never
+ *  flash an empty state before setup loads. */
+function useHasConfiguredProvider(enabled: boolean): boolean | null {
+  const api = typeof window !== 'undefined' ? window.easyhubDesktop : undefined;
+  const { values } = useSidebarReferences(api, PROVIDER_SETUP_KEYS, enabled, false);
+  const setup = values.providerSetup;
+  if (!setup || typeof setup !== 'object') return null;
+  const rec = record(setup);
+  if (!Array.isArray(rec.api) && !Array.isArray(rec.oauth)) return null;
+  return providerConnected(setup);
+}
+
 /** The model picker and the context gauge beside it. */
 export const ComposerModelControls = memo(function ComposerModelControls({
   modelAside,
@@ -94,8 +113,38 @@ export const ComposerModelControls = memo(function ComposerModelControls({
   routeLabel?: RouteLabelParts | null;
 }) {
   const routeApplied = useAgentChatRouteApplied(onRoutePreferenceApplied, modelProps.sessionId, agentMode);
+  const modelEmpty = isModelSelectionEmpty(modelProps.provider, modelProps.model);
+  const hasConfiguredProvider = useHasConfiguredProvider(modelEmpty && paneActive);
+  const showConnectProviderEmptyState = modelEmpty && hasConfiguredProvider === false;
+
+  // When the composer's model field is empty (no model selected yet), 1 click
+  // opens the model picker pane directly instead of stopping on the outer sheet.
+  // Never intercept the "Connect a provider" empty-state button.
+  const openEmptyModelPickerOnce = useCallback(
+    (event: React.SyntheticEvent<HTMLElement>) => {
+      if (!modelEmpty || showConnectProviderEmptyState || transitioning || !paneActive) return;
+      const target = event.target instanceof Element ? event.target.closest<HTMLButtonElement>('.model-trigger') : null;
+      if (!target || target.disabled || target.dataset.emptyState === 'connect-provider') return;
+      if (target.getAttribute('aria-expanded') === 'true') return;
+      if (requestOpenModelPicker()) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    },
+    [modelEmpty, paneActive, showConnectProviderEmptyState, transitioning]
+  );
+
   return (
-    <span className="composer-model-line-controls">
+    <span
+      className="composer-model-line-controls"
+      data-model-empty={modelEmpty ? 'true' : undefined}
+      onPointerDownCapture={(event) => {
+        if (event.button === 0) openEmptyModelPickerOnce(event);
+      }}
+      onClickCapture={(event) => {
+        if (event.detail === 0) openEmptyModelPickerOnce(event);
+      }}
+    >
       {routeLabel && (
         <>
           <ComposerRouteLabel parts={routeLabel} />
@@ -103,16 +152,28 @@ export const ComposerModelControls = memo(function ComposerModelControls({
         </>
       )}
       <ServerAccountBadge />
-      <ModelSelector
-        {...modelProps}
-        sheetAlign={sheetAlign}
-        // Model writes are queued by the session API. A preceding write must
-        // not disable the next selection while its acknowledgement travels.
-        modelDisabled={transitioning}
-        answersModelPickerRequests={paneActive}
-        tuningDisabled={commandBusy || transitioning}
-        onRoutePreferenceApplied={routeApplied}
-      />
+      {showConnectProviderEmptyState ? (
+        <button
+          type="button"
+          className="model-trigger composer-connect-provider"
+          data-empty-state="connect-provider"
+          disabled={transitioning}
+          onClick={() => modelProps.onOpenSettings('providers')}
+        >
+          {t('Connect a provider')}
+        </button>
+      ) : (
+        <ModelSelector
+          {...modelProps}
+          sheetAlign={sheetAlign}
+          // Model writes are queued by the session API. A preceding write must
+          // not disable the next selection while its acknowledgement travels.
+          modelDisabled={transitioning}
+          answersModelPickerRequests={paneActive}
+          tuningDisabled={commandBusy || transitioning}
+          onRoutePreferenceApplied={routeApplied}
+        />
+      )}
       {modelAside && <span className="composer-model-aside">{modelAside}</span>}
     </span>
   );

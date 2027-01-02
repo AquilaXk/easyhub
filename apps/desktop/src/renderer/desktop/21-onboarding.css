@@ -324,11 +324,24 @@ html[data-easyhub-mobile-tabs] .onboarding-progress-bar::before {
 }
 /* Provider rows: the state sits under the name for every kind, and the OAuth
    action shares the API rows' action column. */
-.onboarding-provider-state {
+.onboarding-provider-state,
+.onboarding-acp-state {
   color: var(--mx-text-muted);
 }
-.onboarding-provider-state.connected {
+.onboarding-provider-state.connected,
+.onboarding-acp-state.connected {
   color: var(--mx-success);
+}
+.onboarding-acp-badge {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: var(--mx-radius-sm);
+  background: var(--mx-hover);
+  color: var(--mx-text-muted);
+  font-family: var(--mx-font-mono);
+  font-size: var(--mx-font-micro);
+  font-weight: var(--mx-weight-regular);
+  vertical-align: middle;
 }
 .onboarding-provider-row > .onboarding-provider-action > button {
   width: 100%;

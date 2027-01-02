@@ -27,6 +27,12 @@ import { ComposerStyleGroup } from './composer-style-preview';
 import { record } from '../record-utils';
 import { getStartupView, setStartupView, type StartupView } from '../startup-view-preference';
 import { getTimeFormat, setTimeFormat, subscribeTimeFormat, type TimeFormat } from '../time-format-preference';
+import {
+  getTranscriptWidth,
+  setTranscriptWidth,
+  subscribeTranscriptWidth,
+  type TranscriptWidth,
+} from '../transcript-width-preference';
 import { isNativeDesktopWindow, isRemoteBrowserRenderer, isRemoteHostRenderer } from '../remote-ui-projection';
 import {
   getSidePanelMode,
@@ -336,6 +342,25 @@ export function DisplayPanel({ pending }: PanelContext) {
   );
 }
 
+/** Per-device reading column width for desktop transcripts. */
+function ConversationWidthChoice({ pending }: Pick<PanelContext, 'pending'>) {
+  const width = useSyncExternalStore(subscribeTranscriptWidth, getTranscriptWidth, () => 'default' as TranscriptWidth);
+  return (
+    <SelectRow
+      title={t('Conversation width')}
+      description={t('Choose how wide messages span in the conversation view.')}
+      value={width}
+      disabled={Boolean(pending)}
+      options={[
+        { value: 'default', label: t('Default') },
+        { value: 'wide', label: t('Wide') },
+        { value: 'full', label: t('Full width') },
+      ]}
+      onChange={(next) => setTranscriptWidth(next as TranscriptWidth)}
+    />
+  );
+}
+
 /** Opens the dialog that copies Codex / Claude Code / Cowork conversations into new sessions. */
 function ImportConversationsRow({ pending }: Pick<PanelContext, 'pending'>) {
   const [open, setOpen] = useState(false);
@@ -394,6 +419,9 @@ export function GeneralPanel({ data, pending, run }: PanelContext) {
           options={experienceLevelOptions}
           onChange={(experienceLevel) => void run('setProfile', [{ experienceLevel }])}
         />
+      </Group>
+      <Group title={t('Conversation')}>
+        <ConversationWidthChoice pending={pending} />
       </Group>
       {!remoteSurface && (
         <Group>

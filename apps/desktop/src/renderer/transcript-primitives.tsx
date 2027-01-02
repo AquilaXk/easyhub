@@ -205,3 +205,67 @@ export function completionTone(item: TranscriptItem): 'complete' | 'failed' | 'i
   if (item.kind === 'statusdone' && (status === 'compacted' || /compact/i.test(label))) return 'compaction';
   return 'complete';
 }
+
+export type ExternalSenderTag = {
+  label: string;
+  kind: 'bot' | 'session';
+};
+
+function nonEmptyString(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+/** Resolves a sender tag badge for messages sent by another session or bot
+ *  (returns null for direct human prompts, LEAD briefs, or standard assistant replies). */
+export function resolveExternalSenderTag(item: TranscriptItem | undefined): ExternalSenderTag | null {
+  if (!item) return null;
+  const meta =
+    item.metadata && typeof item.metadata === 'object' ? (item.metadata as Record<string, unknown>) : undefined;
+
+  // Explicit bot sender metadata (on assistant rows; user rows with fromAgent use BotSourceLabel).
+  const botName =
+    nonEmptyString(item.fromAgentName) ||
+    nonEmptyString(meta?.fromAgentName) ||
+    (item.kind === 'assistant' ? nonEmptyString(item.fromAgent) || nonEmptyString(meta?.fromAgent) : '');
+  if (botName) return { label: botName, kind: 'bot' };
+
+  // Explicit cross-session sender metadata on user or assistant messages.
+  const sessionLabel =
+    nonEmptyString(item.sourceSessionTitle) ||
+    nonEmptyString(item.fromSessionTitle) ||
+    nonEmptyString(meta?.sourceSessionTitle) ||
+    nonEmptyString(meta?.fromSessionTitle) ||
+    nonEmptyString(item.fromSession) ||
+    nonEmptyString(item.sourceSession) ||
+    nonEmptyString(item.senderSession) ||
+    nonEmptyString(meta?.fromSession) ||
+    nonEmptyString(meta?.sourceSession) ||
+    nonEmptyString(meta?.senderSession);
+  if (sessionLabel) return { label: sessionLabel, kind: 'session' };
+
+  // Fallback for user rows tagged with a non-human, non-lead sender (e.g. "session:...", "bot:...").
+  if (item.kind === 'user' && !item.fromAgent) {
+    const rawSender = nonEmptyString(item.sender);
+    const lower = rawSender.toLowerCase();
+    if (!rawSender || lower === 'user' || lower === 'human' || lower === 'self' || lower === 'lead') return null;
+    if (lower.startsWith('bot:')) {
+      const cleaned = rawSender.slice(4).trim();
+      return cleaned ? { label: cleaned, kind: 'bot' } : null;
+    }
+    if (lower.startsWith('session:')) {
+      const cleaned = rawSender.slice(8).trim();
+      return cleaned ? { label: cleaned, kind: 'session' } : null;
+    }
+    return { label: rawSender, kind: lower.includes('bot') || lower.includes('agent') ? 'bot' : 'session' };
+  }
+  return null;
+}
+
+/** Compact pill badge over messages sent by another session or bot. */
+export function SenderTagBadge({ label, kind }: ExternalSenderTag) {
+  return (
+    <small className="message-source message-sender-tag" data-sender-kind={kind}>
+      {label}
+    </small>
+  );
+}

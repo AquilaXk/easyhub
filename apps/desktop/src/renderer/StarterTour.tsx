@@ -11,6 +11,16 @@ import { useMobileBack } from './mobile-back';
 import { FOCUSABLE_SELECTOR, trapTab } from './settings/dialog-modality';
 import './starter-tour.css';
 
+/** Custom event dispatched when the 5-step onboarding wizard hands off into
+ *  the interactive screen tour. */
+export const START_INTERACTIVE_TOUR_EVENT = 'easyhub:start-interactive-tour';
+
+export function requestStartInteractiveTour(): void {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
+  const EventCtor = window.CustomEvent ?? CustomEvent;
+  window.dispatchEvent(new EventCtor(START_INTERACTIVE_TOUR_EVENT));
+}
+
 export interface TourStop {
   /** CSS selector, or selectors in priority order (a precise control first,
    *  then its container); the first VISIBLE match is spotlighted. */
@@ -385,9 +395,19 @@ export function StarterTour({
         }
       >
         {stops.length > 1 && (
-          <span className="starter-tour-count">
-            {index + 1}/{stops.length}
-          </span>
+          <div className="starter-tour-header-meta">
+            <span className="starter-tour-count">
+              {index + 1}/{stops.length}
+            </span>
+            <span className="starter-tour-dots" aria-hidden="true">
+              {stops.map((entry, dotIndex) => (
+                <span
+                  key={entry.title}
+                  className={`starter-tour-dot${dotIndex === index ? ' active' : dotIndex < index ? ' complete' : ''}`}
+                />
+              ))}
+            </span>
+          </div>
         )}
         <h2 id={titleId}>{stop.title}</h2>
         <p id={bodyId}>{stop.body}</p>

@@ -17,6 +17,7 @@ import { TranscriptFindBar } from './TranscriptFindBar';
 import { TranscriptDevicesContext, TranscriptViewerDeviceContext } from './transcript-row';
 import type { TranscriptRowModel } from './transcript-rows';
 import { projectReplyStyleRows, useReplyStyle } from './transcript-reply-style-preference';
+import { useTranscriptWidth } from './transcript-width-preference';
 import {
   centerSearchMatchInViewport,
   clearTranscriptSearchHighlight,
@@ -221,6 +222,7 @@ export function ConversationTranscript({
 }) {
   const { viewport, content, follow, scrollToRowRef } = view;
   const replyStyle = useReplyStyle();
+  const conversationWidth = useTranscriptWidth();
   const displayRows = useMemo(
     () => projectReplyStyleRows(timeline.transcriptRows, agentMode ? 'full' : replyStyle),
     [timeline.transcriptRows, agentMode, replyStyle]
@@ -359,7 +361,7 @@ export function ConversationTranscript({
     visibleWarmPaintHandoff,
   });
   return (
-    <div className="transcript-shell">
+    <div className="transcript-shell" data-conversation-width={conversationWidth}>
       {/* The top scroll fade (12-transcript.css). A real hidden element, not
         the shell's ::before: its scroll-driven opacity restyles it on every
         scroll frame, and a pseudo-element's restyle made Chromium's
@@ -373,6 +375,7 @@ export function ConversationTranscript({
         aria-label={t('Conversation transcript')}
         style={revealed ? undefined : { visibility: 'hidden' }}
         data-session-key={sessionKey}
+        data-conversation-width={conversationWidth}
         data-following={follow.following ? 'true' : 'false'}
         aria-live="polite"
         aria-relevant="additions"
@@ -449,6 +452,7 @@ export function ConversationTranscript({
                   scrollToRowRef={scrollToRowRef}
                   renderRow={renderRow}
                   surface={agentMode ? agentSurface : 'coding'}
+                  conversationWidth={conversationWidth}
                 />
               )}
             </TranscriptRowContexts>

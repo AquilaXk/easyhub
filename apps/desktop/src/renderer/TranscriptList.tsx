@@ -29,6 +29,7 @@ import { createTranscriptRowNodes, paintsNothing, type TranscriptRowNodes } from
 import { useTouchScrollDeviation } from './transcript-list-touch-deviation';
 import { useActiveRowIndexes, useTranscriptVirtualizer } from './transcript-list-virtualizer';
 import { BandDividerContext, isCompactionDivider, isThreadDivider } from './transcript-primitives';
+import { useTranscriptWidth, type TranscriptWidth } from './transcript-width-preference';
 import type { TranscriptRowSurface } from './transcript-row-estimates';
 import type { TranscriptRowModel } from './transcript-rows';
 import { readTranscriptVirtualSnapshot, TRANSCRIPT_VIRTUAL_OVERSCAN } from './transcript-virtual-cache';
@@ -66,6 +67,8 @@ type TranscriptListProps = {
   onSelectionHold?(held: boolean): void;
   /** Who paints the rows: an agent chat's rows learn their heights apart. */
   surface?: TranscriptRowSurface;
+  /** Conversation width preference ('default' | 'wide' | 'full'). */
+  conversationWidth?: TranscriptWidth;
 };
 
 /** The virtualized transcript timeline; one instance per session (the caller keys it). */
@@ -86,7 +89,10 @@ export function TranscriptList({
   onSelectionAutoScroll,
   onSelectionHold = noSelectionHold,
   surface = 'coding',
+  conversationWidth,
 }: TranscriptListProps) {
+  const storedWidth = useTranscriptWidth();
+  const effectiveWidth = conversationWidth ?? storedWidth;
   const surfaceRef = useRef(surface);
   surfaceRef.current = surface;
   // The same live decision the rows take (taskReportHidden): data-variant
@@ -265,6 +271,35 @@ export function TranscriptList({
   });
   useSelectionDrag({ viewport, sessionKey, rowsRef, setSelectionPin, onSelectionAutoScroll, onSelectionHold });
 
+  // Keep reading position steady when images finish loading or `<details>`
+  // disclosures fold/unfold inside mounted rows by re-measuring the affected
+  // row synchronously through the virtualizer's scroll-compensation path.
+  useEffect(() => {
+    const root = spacer.current;
+    if (!root) return undefined;
+    const remeasureTargetRow = (event: Event) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      if (event.type === 'load' && target.tagName !== 'IMG') return;
+      if (event.type === 'toggle' && target.tagName !== 'DETAILS') return;
+      const rowEl = target.closest<HTMLElement>('.transcript-virtual-row');
+      if (!rowEl || rowEl.parentElement !== root) return;
+      const key = rowEl.dataset.timelineKey;
+      const index = indexForPendingKey(key, Number(rowEl.dataset.index));
+      if (index < 0) return;
+      const height = Math.ceil(rowEl.getBoundingClientRect().height);
+      if (height <= 0) return;
+      virtualizerRef.current.resizeItem(index, height);
+      if (readingAnchorHeld()) restoreReadingAnchor();
+    };
+    root.addEventListener('load', remeasureTargetRow, true);
+    root.addEventListener('toggle', remeasureTargetRow, true);
+    return () => {
+      root.removeEventListener('load', remeasureTargetRow, true);
+      root.removeEventListener('toggle', remeasureTargetRow, true);
+    };
+  }, [indexForPendingKey, readingAnchorHeld, restoreReadingAnchor, virtualizerRef]);
+
   useEffect(
     () => () => {
       if (resizePinFrame.current) window.cancelAnimationFrame(resizePinFrame.current);
@@ -321,7 +356,7 @@ export function TranscriptList({
       {/* directDomUpdates owns this height synchronously through containerRef.
         A React height prop can commit an older render after a native wheel
         reaches the bottom and temporarily clip one pane at stale geometry. */}
-      <div className="transcript-virtual-space" ref={bindSpacer}>
+      <div className="transcript-virtual-space" data-conversation-width={effectiveWidth} ref={bindSpacer}>
         {mounted.map((virtualRow) => {
           const row = rows[virtualRow.index];
           if (!row) return null;

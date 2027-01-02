@@ -42,8 +42,8 @@ export function OnboardingProgress({
   );
 }
 
-/** Skip, Back, and Next — or Finish on the last step, which does exactly what
- *  Skip does: one exit only. */
+/** Skip, Back, and Next — or Finish (plus optional Interactive Tour launch)
+ *  on the last step. */
 export function OnboardingFooter({
   step,
   stepCount,
@@ -53,6 +53,7 @@ export function OnboardingFooter({
   onBack,
   onNext,
   onFinish,
+  onFinishWithTour,
 }: {
   step: number;
   stepCount: number;
@@ -62,6 +63,7 @@ export function OnboardingFooter({
   onBack(): void;
   onNext(): void;
   onFinish(): void;
+  onFinishWithTour?(): void;
 }) {
   return (
     <footer>
@@ -81,9 +83,21 @@ export function OnboardingFooter({
             {t('Next')} <ArrowRight size={14} />
           </button>
         ) : (
-          <button type="button" className="primary" disabled={loading || busy} onClick={onFinish}>
-            <Check size={14} /> {t('Finish')}
-          </button>
+          <>
+            {onFinishWithTour && (
+              <button
+                type="button"
+                className="secondary onboarding-start-tour"
+                disabled={loading || busy}
+                onClick={onFinishWithTour}
+              >
+                {t('Finish & start tour')}
+              </button>
+            )}
+            <button type="button" className="primary" disabled={loading || busy} onClick={onFinish}>
+              <Check size={14} /> {t('Finish')}
+            </button>
+          </>
         )}
       </div>
     </footer>

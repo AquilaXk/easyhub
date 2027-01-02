@@ -19,6 +19,65 @@ export function firstChangedRowIndex(
   return index;
 }
 
+/** Detects how many rows (such as earlier messages or prepended date headers)
+ *  were inserted at the start of `next` before `previous[0]`. Returns `0` when
+ *  `next` is not a clean prefix-prepend of `previous`. */
+export function detectPrependedPrefixCount(
+  previous: readonly Pick<TranscriptRowModel, 'key'>[],
+  next: readonly Pick<TranscriptRowModel, 'key'>[]
+): number {
+  if (previous.length === 0 || next.length <= previous.length) return 0;
+  const firstKey = previous[0]?.key;
+  if (firstKey === undefined) return 0;
+  if (Object.is(next[0]?.key, firstKey)) return 0;
+  const delta = next.length - previous.length;
+  if (Object.is(next[delta]?.key, firstKey)) {
+    const verifyCount = Math.min(4, previous.length);
+    for (let i = 0; i < verifyCount; i += 1) {
+      if (!Object.is(previous[i]?.key, next[delta + i]?.key)) return 0;
+    }
+    return delta;
+  }
+  return 0;
+}
+
+/** Computes the exact scroll offset adjustment needed to keep the reader's
+ *  visual position steady when older rows/date headers prepend, a row above
+ *  folds/unfolds, or an image finishes loading. */
+export function computeScrollAnchorAdjustment({
+  anchorKey,
+  anchorOffsetBefore,
+  rowsAfter,
+  measurementsAfter,
+  previousScrollTop,
+  isAnchoredBottom,
+}: {
+  anchorKey: unknown;
+  anchorOffsetBefore: number;
+  rowsAfter: readonly Pick<TranscriptRowModel, 'key'>[];
+  measurementsAfter: readonly { start: number; size: number }[];
+  previousScrollTop: number;
+  isAnchoredBottom: boolean;
+}): { nextScrollTop: number; delta: number; anchorIndexAfter: number } {
+  if (isAnchoredBottom) {
+    return { nextScrollTop: previousScrollTop, delta: 0, anchorIndexAfter: -1 };
+  }
+  const anchorIndexAfter = rowsAfter.findIndex((row) => Object.is(row.key, anchorKey));
+  if (anchorIndexAfter < 0) {
+    return { nextScrollTop: previousScrollTop, delta: 0, anchorIndexAfter: -1 };
+  }
+  const measurement = measurementsAfter[anchorIndexAfter];
+  if (!measurement) {
+    return { nextScrollTop: previousScrollTop, delta: 0, anchorIndexAfter };
+  }
+  const nextScrollTop = Math.max(0, measurement.start - anchorOffsetBefore);
+  return {
+    nextScrollTop,
+    delta: nextScrollTop - previousScrollTop,
+    anchorIndexAfter,
+  };
+}
+
 export interface IncrementalOffsetResult {
   readonly flat: Float64Array;
   readonly startIndex: number;

@@ -3,6 +3,7 @@ import { ComposerRouteChoices } from './composer-route-choices';
 import type { RouteSessionChoice } from './route-editor-panes';
 import { t } from './i18n';
 import { getComposerStyle, subscribeComposerStyle } from './composer-style-preference';
+import { requestOpenModelPicker } from './model-picker-event';
 import { routeMenuTrigger } from './route-menu-trigger';
 
 export type RouteLabelParts = { workflow: string; mode: string };
@@ -42,8 +43,13 @@ export function ComposerRouteLabel({ parts, choices }: { parts: RouteLabelParts;
         aria-haspopup={own ? 'menu' : undefined}
         aria-expanded={own ? open : undefined}
         onClick={(event) => {
-          if (own) setOpen((value) => !value);
-          else routeMenuTrigger(event.currentTarget)?.click();
+          if (own) {
+            setOpen((value) => !value);
+            return;
+          }
+          const controls = event.currentTarget.closest<HTMLElement>('.composer-model-line-controls');
+          if (controls?.dataset.modelEmpty === 'true' && requestOpenModelPicker()) return;
+          routeMenuTrigger(event.currentTarget)?.click();
         }}
       >
         <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">

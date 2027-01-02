@@ -42,6 +42,8 @@ const FAILED_ACTION: Partial<Record<DesktopCapability, () => string>> = {
   skipOnboarding: () => t("Couldn't finish setup."),
   forgetProviderAuth: () => t("Couldn't sign out of this provider."),
   setProfile: () => t("Couldn't save your profile."),
+  setBuiltinToolEnabled: () => t("Couldn't update Antigravity ACP."),
+  installBuiltinFeature: () => t("Couldn't install Antigravity ACP."),
 };
 
 /** The wizard's capability runner: a mutation runs after the ones before it,
