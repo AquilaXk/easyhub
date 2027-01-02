@@ -108,6 +108,21 @@ impl SummaryRoutes {
         let model = session.summary_model.as_deref().filter(|model| !model.is_empty()).unwrap_or(&session.model);
         self.route(RouteStep::Session, &session.provider, model, false, None).await
     }
+
+    /// Antigravity sessions without a configured Maintainer fall back to Gemini Helium for compaction summaries.
+    async fn antigravity_helium_fallback(&self) -> Result<Option<SummaryRoute>, SummaryFailure> {
+        let session = self.host.session();
+        if !easyhub_agent::compact::stretches::is_antigravity_provider(&session.provider) {
+            return Ok(None);
+        }
+        let fallback_model = easyhub_agent::compact::stretches::ANTIGRAVITY_FALLBACK_SUMMARY_MODEL;
+        for candidate_provider in [session.provider.as_str(), "google", "gemini"] {
+            if self.host.provider_ready(candidate_provider, true).await? {
+                return self.route(RouteStep::Maintainer, candidate_provider, fallback_model, false, Some("low".to_owned())).await.map(Some);
+            }
+        }
+        Ok(None)
+    }
 }
 
 #[async_trait]
@@ -116,8 +131,8 @@ impl RouteResolver for SummaryRoutes {
         match step {
             RouteStep::Session => self.session_route().await.map(Some),
             RouteStep::Maintainer => match self.host.maintainer_route() {
-                None => Ok(None),
                 Some(route) => self.route(RouteStep::Maintainer, &route.provider, &route.model, route.fast, Some(route.effort)).await.map(Some),
+                None => self.antigravity_helium_fallback().await,
             },
             // The newest lighter model of a subscription provider's saved catalog; none on any
             // other provider, without a saved catalog, when none is listed, or when the
@@ -327,6 +342,16 @@ mod tests {
         empty.session.context_window = None;
         let Err(SummaryFailure::Failed(text)) = SummaryRoutes::new(Arc::new(empty)).resolve(RouteStep::Session).await else { panic!("fails") };
         assert_eq!(text, "compact summary route unavailable: unknown/unknown");
+    }
+
+    #[tokio::test]
+    async fn antigravity_without_maintainer_falls_back_to_gemini_helium() {
+        let routes = SummaryRoutes::new(Arc::new(host("acp-antigravity", "gemini-4-neon")));
+        let fallback = routes.resolve(RouteStep::Maintainer).await.unwrap().expect("falls back to gemini-helium");
+        assert_eq!(fallback.step, RouteStep::Maintainer);
+        assert_eq!(fallback.provider_name, "acp-antigravity");
+        assert_eq!(fallback.model, "gemini-helium");
+        assert_eq!(fallback.effort.as_deref(), Some("low"));
     }
 
     #[tokio::test]

@@ -4,6 +4,7 @@ use std::time::Duration;
 
 mod admission;
 pub(crate) mod archive;
+pub mod await_restart;
 mod bashism;
 mod benign;
 pub mod codepage;

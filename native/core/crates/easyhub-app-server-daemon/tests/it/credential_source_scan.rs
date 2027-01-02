@@ -120,6 +120,12 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("easyhub-ai/src/registry/builder.rs", "resolve_project(&credential, &|n| env.var(n))", "the Vertex project variables: identifiers"),
     ("easyhub-ai/src/registry/builder.rs", ".find_map(|name| env.var(name)", "vertex::PROJECT_ENV: project identifiers"),
     ("easyhub-ai/src/service/api_usage.rs", "XAI_TEAM_ID", "a team identifier, not a secret"),
+    (
+        "easyhub-ai/src/service/api_usage.rs",
+        "self.env.var(\"STEPFUN_BASE_URL\")",
+        "StepFun endpoint URL override (not a credential; API key is read via agent_key)",
+    ),
+    ("easyhub-ai/src/service/api_usage.rs", "self.env.var(\"STEPFUN_REGION\")", "StepFun region/endpoint routing selector (not a credential)"),
     ("easyhub-ai/src/catalog/listing.rs", "EASYHUB_MODEL_STALE_MONTHS", "a staleness bound (code after an inline test module, unscanned before this round)"),
     (
         "easyhub-ai/src/providers/google/mod.rs",

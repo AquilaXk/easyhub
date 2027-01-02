@@ -36,6 +36,7 @@ use serde_json::json;
 
 #[path = "worktree_consumers.rs"]
 pub mod worktree_consumers;
+pub use worktree_steps::same_workspace_path_with_drives;
 #[path = "worktree_gate.rs"]
 mod worktree_gate;
 #[cfg(test)]

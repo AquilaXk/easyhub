@@ -25,6 +25,7 @@ mod patch_window;
 mod path_admit;
 mod read;
 mod read_batch;
+pub mod read_dedup;
 mod read_legacy;
 mod read_paths;
 pub mod read_state;

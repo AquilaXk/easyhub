@@ -195,13 +195,13 @@ mod tests {
     }
 
     #[test]
-    fn the_handoff_limit_is_stored_value_in_range_else_three() {
-        assert_eq!(bot_handoff_limit(&Map::new()), 3);
+    fn the_handoff_limit_is_stored_value_in_range_else_ten() {
+        assert_eq!(bot_handoff_limit(&Map::new()), 10);
         assert_eq!(bot_handoff_limit(&config(json!({ "botHandoffLimit": 7 }))), 7);
         assert_eq!(bot_handoff_limit(&config(json!({ "botHandoffLimit": 1 }))), 1);
         assert_eq!(bot_handoff_limit(&config(json!({ "botHandoffLimit": 20 }))), 20);
         for stored in [json!(0), json!(21), json!(-4), json!("5"), json!(2.5), json!(null)] {
-            assert_eq!(bot_handoff_limit(&config(json!({ "botHandoffLimit": stored }))), 3, "{stored}");
+            assert_eq!(bot_handoff_limit(&config(json!({ "botHandoffLimit": stored }))), 10, "{stored}");
         }
     }
 

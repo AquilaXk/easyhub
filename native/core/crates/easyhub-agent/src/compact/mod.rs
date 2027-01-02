@@ -25,6 +25,7 @@ pub mod retention;
 pub mod settings;
 pub mod settings_service;
 pub mod skills;
+pub mod stretches;
 pub mod summary;
 pub mod summary_run;
 pub mod summary_schema;

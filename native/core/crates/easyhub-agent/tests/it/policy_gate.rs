@@ -355,7 +355,7 @@ async fn a_no_from_the_person_denies_waits_and_marks_the_turn_as_waiting_on_them
     r.approvals.script.lock().expect("script").push_back(decided(false, None));
     let got = r.gate.check_call("c", &call("mcp__notes__append", json!({}))).await;
     let GateDecision::Deny(text) = got else { panic!("{got:?}") };
-    assert!(text.starts_with("Error: tool \"mcp__notes__append\" was not approved: "), "{text}");
+    assert!(text.starts_with("Error: tool \"mcp__notes__append\" was not approved for this request: "), "{text}");
     assert_eq!(waits(&r.events), [true, false]);
     assert_eq!(*r.guards.0.lock().expect("waits"), 1);
 }

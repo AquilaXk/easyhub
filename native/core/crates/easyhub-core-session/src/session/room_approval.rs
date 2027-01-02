@@ -198,22 +198,33 @@ fn add_outbound_fields(input: &Obj, fields: &mut Obj) {
                 shown.insert(name.into(), json!(text(value, limit)));
             }
         }
-        let payload = match outbound.get("payload") {
-            Some(Value::String(s)) => slice_utf16(s, PAYLOAD_LIMIT),
-            _ => String::new(),
+        let (payload, omitted_length) = match outbound.get("payload") {
+            Some(Value::String(s)) => {
+                let total = easyhub_js::utf16_len(s);
+                let cut = slice_utf16(s, PAYLOAD_LIMIT);
+                let omitted = total.saturating_sub(easyhub_js::utf16_len(&cut));
+                (cut, omitted)
+            }
+            _ => (String::new(), 0),
         };
         let editable: Vec<Value> = outbound.get("editable").and_then(Value::as_array).into_iter().flatten().filter(|v| v.is_string()).cloned().collect();
-        fields.insert(
-            "outbound".into(),
-            json!({
-                "category": text(outbound.get("category"), TEXT_LIMIT),
-                "target": text(outbound.get("target"), TEXT_LIMIT),
-                "account": text(outbound.get("account"), TEXT_LIMIT),
-                "payload": payload,
-                "editable": editable,
-                "details": shown,
-            }),
-        );
+        let mut outbound_obj = json!({
+            "category": text(outbound.get("category"), TEXT_LIMIT),
+            "target": text(outbound.get("target"), TEXT_LIMIT),
+            "account": text(outbound.get("account"), TEXT_LIMIT),
+            "payload": payload,
+            "editable": editable,
+            "details": shown,
+        });
+        if omitted_length > 0
+            && let Some(map) = outbound_obj.as_object_mut()
+        {
+            map.insert("omittedLength".into(), json!(omitted_length));
+        }
+        fields.insert("outbound".into(), outbound_obj);
+        if let Some(sender_meta) = input.get("senderMeta").filter(|v| v.is_object()) {
+            fields.insert("senderMeta".into(), sender_meta.clone());
+        }
     }
 }
 

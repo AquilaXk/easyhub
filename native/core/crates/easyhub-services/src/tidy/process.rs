@@ -205,9 +205,15 @@ mod tests {
         let cancel = CancellationToken::new();
         let mut options = RunOptions::new(dir.path());
         options.cancel = Some(&cancel);
-        let processes = Processes::new(Arc::new(easyhub_spawn::LocalProcessManager::new(tokens.spawn_io, easyhub_spawn::ProcessConfig::default())), lane);
+        let manager = Arc::new(easyhub_spawn::LocalProcessManager::new(tokens.spawn_io, easyhub_spawn::ProcessConfig::default()));
+        let processes = Processes::new(manager.clone(), lane);
         let run = processes.run(bin, &args, options);
         let drive = async {
+            while manager.list().is_empty() {
+                easyhub_rt::time::sleep(Duration::from_millis(1)).await;
+            }
+            tokio::task::yield_now().await;
+            easyhub_rt::time::sleep(Duration::from_millis(1)).await;
             cancel.cancel();
             crate::lane::on_lane(lane, easyhub_spawn::testing::wait_kill_window_entered).await.unwrap();
             a_task_runs().await;

@@ -5,6 +5,11 @@ use easyhub_protocol::RemovalRemnant;
 
 use super::*;
 
+/// Compares two workspace paths while unifying Windows mapped network drives and their UNC shares.
+pub fn same_workspace_path_with_drives(table: &easyhub_workspace::pathguard::MappedDriveTable, left: &str, right: &str) -> bool {
+    same_path(left, right) || table.same_workspace_identity(left, right)
+}
+
 impl Inner {
     /// Apply the new workspace: runtime cwd, record, worker lock, prompt context of the Lead
     /// and its idle workers, durable save. Journals the exact undo.

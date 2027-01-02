@@ -143,6 +143,8 @@ pub mod agent_route;
 pub mod approval_notification;
 pub mod composer_image;
 mod context_lens;
+pub mod crash_durability;
+pub mod damage_repair;
 pub mod delegated_host;
 #[cfg(test)]
 mod durability_invariant_tests;

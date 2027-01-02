@@ -75,6 +75,12 @@ impl RowOverlay {
     }
 }
 
+/// Canonical workspace identity matching Windows mapped drive letters (`Z:\...`) and UNC shares
+/// (`\\server\share\...`) for project-filtered thread listing.
+pub fn same_project_workspace(table: &easyhub_workspace::pathguard::MappedDriveTable, left: &str, right: &str) -> bool {
+    table.same_workspace_identity(left, right)
+}
+
 /// The sessions with live work now: `own`, those with a turn in flight
 /// here, and `agents`, the Leads an Agent session in flight works for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

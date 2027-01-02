@@ -97,7 +97,17 @@ async fn an_installed_session_follows_the_empty_compaction_section_of_a_config_w
     let (_dir, seams) = seams(Some(json!({ "agent": {} })), HashMap::new()).await;
     let header = header(json!({ "compaction": { "auto": true, "bufferTokens": 0, "bufferRatio": 0, "lastStage": "pre_send_check" } }));
     let got = seams.synced_compaction(&header, true).expect("the session follows the empty section");
-    assert_eq!(got, json!({ "auto": true, "lastStage": "pre_send_check", "onModelChange": true, "summaryMode": "smart" }));
+    assert_eq!(
+        got,
+        json!({
+            "auto": true,
+            "backgroundCompaction": true,
+            "compactAheadWhileResting": true,
+            "lastStage": "pre_send_check",
+            "onModelChange": true,
+            "summaryMode": "smart"
+        })
+    );
 }
 /// A session resumed after the auto-clear changed takes the cache policy the saved auto-clear derives (`refreshSessionProviderCacheOpts`
 /// on resume): off, or an idle window of an hour or more, is a 1h message tail; a shorter window 5m; a session with its own policy keeps it.

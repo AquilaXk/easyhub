@@ -12,7 +12,7 @@ const CHROME_PATH =
 const BASE_URL = process.env.DOCS_URL ?? "http://127.0.0.1:4330/easyhub/";
 const SHOT_DIR = process.env.SHOT_DIR ?? "";
 const CDP_PORT = Number(process.env.CDP_PORT ?? "9229");
-const STARTUP_TIMEOUT_MS = 20_000;
+const STARTUP_TIMEOUT_MS = 45_000;
 const CDP_TIMEOUT_MS = 20_000;
 const DIAGNOSTIC_TIMEOUT_MS = 1_500;
 const FONT_POLL_INTERVAL_MS = 50;
@@ -240,10 +240,23 @@ const chromeArgs = [
   "--use-mock-keychain",
   "--enable-unsafe-swiftshader",
 ];
-if (process.platform === "linux") chromeArgs.push("--no-sandbox");
+if (process.platform === "linux") {
+  chromeArgs.push(
+    "--no-sandbox",
+    "--disable-gpu",
+    "--disable-features=dbus",
+    "--remote-debugging-address=127.0.0.1",
+  );
+}
 chromeArgs.push("about:blank");
 
-const chrome = spawn(CHROME_PATH, chromeArgs, { stdio: ["ignore", "ignore", "pipe"] });
+const chromeSpawnOptions = {
+  stdio: ["ignore", "ignore", "pipe"],
+  ...(process.platform === "linux"
+    ? { env: { ...process.env, DBUS_SESSION_BUS_ADDRESS: "/dev/null" } }
+    : {}),
+};
+const chrome = spawn(CHROME_PATH, chromeArgs, chromeSpawnOptions);
 chrome.stderr?.setEncoding("utf8");
 chrome.stderr?.on("data", (chunk) => {
   chromeStderr = (chromeStderr + chunk).slice(-CHROME_STDERR_LIMIT);

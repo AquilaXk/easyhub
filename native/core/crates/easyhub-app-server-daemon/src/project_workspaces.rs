@@ -201,3 +201,35 @@ impl Bound for LateProjectWorkspaces {
         self.0.get().is_some()
     }
 }
+
+/// Unifies Windows mapped network drive paths (`Z:\repo`) and UNC share paths (`\\server\share\repo`)
+/// into the same canonical workspace identity while preserving the mapped drive letter for display.
+pub fn canonical_project_identity(table: &easyhub_workspace::pathguard::MappedDriveTable, path: &str) -> String {
+    table.canonical_workspace_identity(path)
+}
+
+pub fn display_project_path(table: &easyhub_workspace::pathguard::MappedDriveTable, path: &str) -> String {
+    table.preserve_mapped_drive_display(path)
+}
+
+#[cfg(test)]
+mod mapped_drive_tests {
+    use super::*;
+    use easyhub_workspace::pathguard::MappedDriveTable;
+
+    #[test]
+    fn windows_mapped_drive_and_unc_share_unify_while_preserving_drive_letter() {
+        let mut table = MappedDriveTable::new();
+        table.insert('Z', r"\\fileserver\projects");
+
+        let from_drive = canonical_project_identity(&table, r"Z:\EasyHub\core");
+        let from_unc = canonical_project_identity(&table, r"\\FILESERVER\Projects\easyhub\core\");
+        let from_extended_unc = canonical_project_identity(&table, r"\\?\UNC\fileserver\projects\EasyHub\core");
+        assert_eq!(from_drive, "//fileserver/projects/easyhub/core");
+        assert_eq!(from_drive, from_unc);
+        assert_eq!(from_drive, from_extended_unc);
+
+        assert_eq!(display_project_path(&table, r"z:\EasyHub\core"), r"Z:\EasyHub\core");
+        assert_eq!(display_project_path(&table, r"\\?\UNC\fileserver\projects\EasyHub\core"), r"Z:\EasyHub\core");
+    }
+}

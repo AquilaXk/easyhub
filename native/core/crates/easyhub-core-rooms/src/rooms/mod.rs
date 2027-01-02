@@ -4,6 +4,7 @@
 //! home and agent memory are serialized per agent (`easyhub_rt::KeyedChains`), so different agents
 //! never wait on each other.
 
+pub mod bot_handoff;
 pub mod calls;
 pub mod catalog_rows;
 pub mod config;

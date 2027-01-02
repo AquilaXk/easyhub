@@ -153,6 +153,160 @@ pub fn canonical_path<P: ReadProof>(lane: &P, path: &Path) -> PathBuf {
     }
 }
 
+/// Pure, cross-platform Windows mapped-drive-to-UNC table used to preserve mapped drive letters
+/// (`Z:\...`) in displayed/stored paths while unifying UNC share paths (`\\server\share\...`) and
+/// mapped drive paths (`Z:\...`) into a single canonical workspace identity.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MappedDriveTable {
+    /// Uppercase ASCII drive letter (`'A'..='Z'`) -> normalized UNC root (`//server/share`).
+    drives: std::collections::BTreeMap<char, String>,
+}
+
+impl MappedDriveTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a drive letter (e.g. `'Z'`) mapped to a UNC share (e.g. `\\fileserver\projects` or
+    /// `\\?\UNC\fileserver\projects\`).
+    pub fn insert(&mut self, drive_letter: char, unc_share: &str) {
+        if !drive_letter.is_ascii_alphabetic() {
+            return;
+        }
+        if let Some(norm) = normalize_unc_prefix(unc_share) {
+            self.drives.insert(drive_letter.to_ascii_uppercase(), norm);
+        }
+    }
+
+    /// Resolves the canonical workspace identity for `raw`:
+    /// - Strips `\\?\UNC\` and `\\?\` extended-length prefixes.
+    /// - Normalizes backslashes to `/` and trims trailing slashes (except root).
+    /// - If `raw` begins with a mapped drive letter present in `self`, expands it to the mapped
+    ///   UNC share root so `Z:\repo\sub` and `\\fileserver\share\repo\sub` produce the EXACT same
+    ///   case-folded identity (`//fileserver/share/repo/sub`).
+    /// - Otherwise returns a case-folded Windows key for drive/UNC paths, or normalized POSIX path.
+    pub fn canonical_workspace_identity(&self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        if let Some(unc) = normalize_unc_prefix(trimmed) {
+            return unc.to_ascii_lowercase();
+        }
+        if let Some((letter, rest)) = split_windows_drive(trimmed) {
+            let clean_rest = clean_windows_relative(rest);
+            if let Some(unc_root) = self.drives.get(&letter) {
+                let unified = if clean_rest.is_empty() { unc_root.clone() } else { format!("{unc_root}/{clean_rest}") };
+                return unified.to_ascii_lowercase();
+            }
+            let local =
+                if clean_rest.is_empty() { format!("{}:", letter.to_ascii_lowercase()) } else { format!("{}:/{clean_rest}", letter.to_ascii_lowercase()) };
+            return local.to_ascii_lowercase();
+        }
+        let slash = trimmed.replace('\\', "/");
+        let stripped = slash.trim_end_matches('/');
+        if stripped.is_empty() && slash.starts_with('/') { "/".to_owned() } else { stripped.to_owned() }
+    }
+
+    /// Preserves a mapped drive letter for user-visible / stored Windows paths instead of rewriting
+    /// `Z:\repo` to `\\server\share\repo`, while still stripping `\\?\` prefixes and cleaning
+    /// redundant separators.
+    pub fn preserve_mapped_drive_display(&self, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if let Some(stripped) = trimmed.strip_prefix(r"\\?\UNC\").or_else(|| trimmed.strip_prefix(r"\\?\unc\")) {
+            let unc = format!(r"\\{}", stripped.trim_start_matches(['\\', '/']));
+            if let Some(mapped) = self.unc_to_drive_display(&unc) {
+                return mapped;
+            }
+            return clean_windows_display_slashes(&unc);
+        }
+        if let Some(stripped) = trimmed.strip_prefix(r"\\?\") {
+            return clean_windows_display_slashes(stripped);
+        }
+        if let Some((letter, rest)) = split_windows_drive(trimmed) {
+            let clean_rest = clean_windows_relative(rest).replace('/', r"\");
+            return if clean_rest.is_empty() { format!("{letter}:\\") } else { format!("{letter}:\\{clean_rest}") };
+        }
+        trimmed.to_owned()
+    }
+
+    fn unc_to_drive_display(&self, unc: &str) -> Option<String> {
+        let norm_lower = normalize_unc_prefix(unc)?.to_ascii_lowercase();
+        for (letter, share) in &self.drives {
+            let share_lower = share.to_ascii_lowercase();
+            if norm_lower == share_lower {
+                return Some(format!("{letter}:\\"));
+            }
+            if let Some(tail) = norm_lower.strip_prefix(&format!("{share_lower}/")) {
+                let original_norm = normalize_unc_prefix(unc)?;
+                let original_tail = &original_norm[original_norm.len().saturating_sub(tail.len())..];
+                return Some(format!("{letter}:\\{}", original_tail.replace('/', r"\")));
+            }
+        }
+        None
+    }
+
+    /// Returns `true` when `left` and `right` refer to the same canonical workspace identity
+    /// (including matching a mapped drive path against its underlying UNC share path).
+    pub fn same_workspace_identity(&self, left: &str, right: &str) -> bool {
+        let a = self.canonical_workspace_identity(left);
+        let b = self.canonical_workspace_identity(right);
+        !a.is_empty() && a == b
+    }
+}
+
+fn split_windows_drive(raw: &str) -> Option<(char, &str)> {
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    let mut chars = stripped.chars();
+    let letter = chars.next()?;
+    if !letter.is_ascii_alphabetic() || chars.next() != Some(':') {
+        return None;
+    }
+    let rest = chars.as_str();
+    if rest.is_empty() || rest.starts_with(['\\', '/']) { Some((letter.to_ascii_uppercase(), rest)) } else { None }
+}
+
+fn normalize_unc_prefix(raw: &str) -> Option<String> {
+    let body = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\").or_else(|| raw.strip_prefix(r"\\?\unc\")) {
+        rest
+    } else if let Some(rest) = raw.strip_prefix(r"\\").filter(|r| !r.starts_with('?') && !r.starts_with('.')) {
+        rest
+    } else {
+        raw.strip_prefix("//")?
+    };
+    let clean = clean_windows_relative(body);
+    let mut segs = clean.split('/');
+    let server = segs.next().filter(|s| !s.is_empty())?;
+    let share = segs.next().filter(|s| !s.is_empty())?;
+    let rest: Vec<&str> = segs.collect();
+    if rest.is_empty() { Some(format!("//{server}/{share}")) } else { Some(format!("//{server}/{share}/{}", rest.join("/"))) }
+}
+
+fn clean_windows_relative(rest: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split(['\\', '/']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+fn clean_windows_display_slashes(raw: &str) -> String {
+    if let Some(unc) = normalize_unc_prefix(raw) {
+        return format!(r"\\{}", unc.trim_start_matches('/').replace('/', r"\"));
+    }
+    if let Some((letter, rest)) = split_windows_drive(raw) {
+        let clean_rest = clean_windows_relative(rest).replace('/', r"\");
+        return if clean_rest.is_empty() { format!("{letter}:\\") } else { format!("{letter}:\\{clean_rest}") };
+    }
+    raw.to_owned()
+}
+
 /// Absolute path of a project-relative entry; neither `..` nor a link may
 /// leave the project.
 pub fn project_entry_path<P: ReadProof>(lane: &P, root: &Path, rel: &str) -> WsResult<PathBuf> {

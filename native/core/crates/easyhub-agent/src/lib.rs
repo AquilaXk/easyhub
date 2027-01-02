@@ -36,6 +36,7 @@ mod offload_synopsis;
 pub mod one_shot;
 pub mod prefix_guard;
 pub mod project;
+pub mod prompt_sync;
 pub mod recovery;
 pub mod repair;
 pub mod response;

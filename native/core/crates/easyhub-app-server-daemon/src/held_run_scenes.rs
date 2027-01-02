@@ -661,8 +661,8 @@ async fn the_cards_of_a_turn_are_shown_one_at_a_time_in_the_order_asked_and_each
     answer.send(decided(false, Some("not this one"))).unwrap();
     let denied = second.await.unwrap();
     let text = denied["denial"].as_str().unwrap_or_else(|| panic!("the second call is denied: {denied}"));
-    // A person's refusal is worded "was not approved: <their note>" (`pipeline.rs` `ask`); "denied" is a hook's wording.
-    assert!(text.starts_with("Error: tool \"read\" was not approved: not this one"), "{text}");
+    // A person's refusal is worded "was not approved for this request: <their note>" (`pipeline.rs` `ask`); "denied" is a hook's wording.
+    assert!(text.starts_with("Error: tool \"read\" was not approved for this request: not this one"), "{text}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -950,7 +950,7 @@ async fn with_the_opt_in_limit_a_card_nobody_answers_expires_at_the_limit_and_th
     turn.pass(1).await;
     let outcome = turn.results.recv().await.expect("the call settles at the limit");
     let told = outcome["denial"].as_str().unwrap_or_else(|| panic!("the call is denied: {outcome}"));
-    assert!(told.contains("tool \"shell\" was not approved: approval timed out"), "{told}");
+    assert!(told.contains("tool \"shell\" was not approved for this request: approval timed out"), "{told}");
     easyhub_rt::time::timeout(Duration::from_secs(1), turn.published.resolved_arrived.acquire())
         .await
         .expect("the actor published the resolution")
