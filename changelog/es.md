@@ -5,6 +5,8 @@ la sección Unreleased esté vacía, y la marca con la versión publicada.
 
 ## Unreleased
 
+## v0.3.0 - 2027-01-02
+
 ### Añadido
 
 - Se añadieron la compactación en segundo plano por tramos con resúmenes continuos, reglas activas citadas, bifurcación de sesiones en curso, bifurcación a nivel de mensaje, reaplicación tras deshacer y reparación de sesiones dañadas.
