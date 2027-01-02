@@ -194,6 +194,129 @@ test('loadFirstFramePreview prefers poster for video, falls back to thumb, range
   assert.deepEqual(blobPreview.bytes, blobHeadBytes);
 });
 
+test('streamMediaRanges fails closed on missing, repeating, overlapping, mismatched, or unbounded 206 Content-Range responses', async () => {
+  // 1. Missing Content-Range header on 206 must fail closed.
+  await assert.rejects(
+    () =>
+      streamMediaRanges({
+        route: ROUTE,
+        assetId: '0123456789abcdef',
+        mimeType: 'video/mp4',
+        chunkBytes: 1024,
+        paceDelayMs: 0,
+        fetchImpl: async () => new Response(new Uint8Array(100), { status: 206 }),
+      }),
+    /missing or invalid Content-Range/
+  );
+
+  // 2. Repeating/non-advancing Content-Range (0-99/1000000 twice) must fail closed on 2nd chunk instead of looping/OOM.
+  let repeatCalls = 0;
+  await assert.rejects(
+    () =>
+      streamMediaRanges({
+        route: ROUTE,
+        assetId: '0123456789abcdef',
+        mimeType: 'video/mp4',
+        chunkBytes: 1024,
+        paceDelayMs: 0,
+        fetchImpl: async () => {
+          repeatCalls += 1;
+          return new Response(new Uint8Array(100), {
+            status: 206,
+            headers: { 'Content-Range': 'bytes 0-99/1000000' },
+          });
+        },
+      }),
+    /does not match expected offset/
+  );
+  assert.equal(repeatCalls, 2);
+
+  // 3. Body length mismatching Content-Range span must fail closed.
+  await assert.rejects(
+    () =>
+      streamMediaRanges({
+        route: ROUTE,
+        assetId: '0123456789abcdef',
+        mimeType: 'video/mp4',
+        chunkBytes: 1024,
+        paceDelayMs: 0,
+        fetchImpl: async () =>
+          new Response(new Uint8Array(50), {
+            status: 206,
+            headers: { 'Content-Range': 'bytes 0-99/1000' },
+          }),
+      }),
+    /does not match Content-Range span/
+  );
+
+  // 4. Chunk exceeding requested chunkBytes must fail closed.
+  await assert.rejects(
+    () =>
+      streamMediaRanges({
+        route: ROUTE,
+        assetId: '0123456789abcdef',
+        mimeType: 'video/mp4',
+        chunkBytes: 1024,
+        paceDelayMs: 0,
+        fetchImpl: async () =>
+          new Response(new Uint8Array(2048), {
+            status: 206,
+            headers: { 'Content-Range': 'bytes 0-2047/4096' },
+          }),
+      }),
+    /out of bounds/
+  );
+
+  // 5. Mid-stream totalBytes mutation must fail closed.
+  let step = 0;
+  await assert.rejects(
+    () =>
+      streamMediaRanges({
+        route: ROUTE,
+        assetId: '0123456789abcdef',
+        mimeType: 'video/mp4',
+        chunkBytes: 1024,
+        paceDelayMs: 0,
+        fetchImpl: async () => {
+          step += 1;
+          if (step === 1) {
+            return new Response(new Uint8Array(1024), {
+              status: 206,
+              headers: { 'Content-Range': 'bytes 0-1023/4096' },
+            });
+          }
+          return new Response(new Uint8Array(1024), {
+            status: 206,
+            headers: { 'Content-Range': 'bytes 1024-2047/9999' },
+          });
+        },
+      }),
+    /total changed mid-stream/
+  );
+
+  // 6. Exceeding maxIterations cap must fail closed.
+  await assert.rejects(
+    () =>
+      streamMediaRanges({
+        route: ROUTE,
+        assetId: '0123456789abcdef',
+        mimeType: 'video/mp4',
+        chunkBytes: 1024,
+        paceDelayMs: 0,
+        maxIterations: 2,
+        fetchImpl: async (_url, init) => {
+          const match = /^bytes=(\d+)-/.exec((init?.headers as Record<string, string>)?.Range ?? '');
+          const start = Number(match?.[1] ?? 0);
+          return new Response(new Uint8Array(1024), {
+            status: 206,
+            headers: { 'Content-Range': `bytes ${start}-${start + 1023}/100000` },
+          });
+        },
+      }),
+    /exceeded maximum chunk iterations/
+  );
+});
+
 test('captureVideoElementFirstFrame extracts JPEG poster data URL and handles missing DOM safely', () => {
   assert.equal(captureVideoElementFirstFrame({ videoWidth: 0, videoHeight: 0 }), null);
   let drawn: unknown[] = [];

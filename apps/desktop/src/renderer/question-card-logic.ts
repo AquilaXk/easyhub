@@ -114,16 +114,7 @@ export const RESERVED_FIELD_NAMES: ReadonlySet<string> = new Set([
   '__lookupSetter__',
 ]);
 
-export const FORM_FIELD_TYPES = [
-  'text',
-  'textarea',
-  'secret',
-  'number',
-  'select',
-  'multi_select',
-  'checkbox',
-  'date',
-] as const;
+export const FORM_FIELD_TYPES = ['text', 'textarea', 'number', 'select', 'multi_select', 'checkbox', 'date'] as const;
 
 export type FormFieldType = (typeof FORM_FIELD_TYPES)[number];
 
@@ -165,8 +156,6 @@ export function parseFormFieldType(raw: unknown): FormFieldType | null {
       return 'text';
     case 'textarea':
       return 'textarea';
-    case 'secret':
-      return 'secret';
     case 'number':
       return 'number';
     case 'select':
@@ -189,7 +178,6 @@ export function formFieldRequiresOptions(type: FormFieldType): boolean {
       return true;
     case 'text':
     case 'textarea':
-    case 'secret':
     case 'number':
     case 'checkbox':
     case 'date':
@@ -317,7 +305,6 @@ export function initFormDraft(fields: readonly FormField[]): Map<string, FormFie
         break;
       case 'text':
       case 'textarea':
-      case 'secret':
       case 'number':
       case 'select':
       case 'date':
@@ -340,7 +327,6 @@ export function isFormFieldFilled(field: FormField, value: FormFieldValue | unde
       return typeof value === 'string' && value.trim().length > 0 && Number.isFinite(Number(value.trim()));
     case 'text':
     case 'textarea':
-    case 'secret':
     case 'select':
     case 'date':
       return typeof value === 'string' && value.trim().length > 0;
@@ -403,7 +389,6 @@ export function buildEditedArgs(fields: readonly FormField[], draft: FormDraft):
       }
       case 'text':
       case 'textarea':
-      case 'secret':
       case 'date':
         formatted = typeof value === 'string' ? value.trim() : '';
         break;

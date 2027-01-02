@@ -6,6 +6,7 @@
 import { readFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 
+import { isRoutingId } from './ids.mjs';
 import { browserSocketOriginAllowed, clientIp, endText, rejectUnauthorizedText, requestUrl } from './relay-http.mjs';
 import { pairingCookieHeaders, requestCookieToken } from './static-http.mjs';
 
@@ -139,6 +140,11 @@ export function parsePageHost(raw, options = {}) {
   const connectHost = isIpv6 ? LOOPBACK_IPV6 : LOOPBACK_IPV4;
   const hostHeader = isIpv6 ? `[${LOOPBACK_IPV6}]:${port}` : `${hostRaw}:${port}`;
   const ownerDeviceId = String(options.ownerDeviceId ?? options.env?.PAGE_HOST_OWNER_DEVICE_ID ?? '').trim();
+  if (!isRoutingId(ownerDeviceId)) {
+    throw new PageHostConfigError(
+      'PAGE_HOST requires a valid PAGE_HOST_OWNER_DEVICE_ID (ownerDeviceId) routing identifier.'
+    );
+  }
 
   return Object.freeze({
     raw: text,
@@ -147,7 +153,7 @@ export function parsePageHost(raw, options = {}) {
     port,
     hostHeader,
     blockedPorts,
-    ownerDeviceId: ownerDeviceId || null,
+    ownerDeviceId,
   });
 }
 
@@ -197,30 +203,39 @@ function extractBearerToken(request) {
   return match ? match[1] : '';
 }
 
+function pairedPhoneDeviceId(store, token) {
+  if (!token) return null;
+  const access = typeof store?.clientAccessForToken === 'function' ? store.clientAccessForToken(token) : null;
+  if (!access?.clientId || !access?.deviceId) return null;
+  return access.deviceId;
+}
+
 /**
  * Authenticate a paired phone request for the PAGE_HOST proxy.
+ * Strictly requires a paired phone client session (`clientAccessForToken` with a non-empty `clientId`),
+ * rejecting unauthenticated TOFU desktop tokens (`set-client-token`) that have no paired phone client.
  * Checks cookie, Bearer header, `relay_token` query param, and `token` query param
  * so Vite's own `?token=<hmr>` query parameter never collides with the relay cookie.
  */
 function authenticatePageRequest(store, request, url) {
   const cookieToken = requestCookieToken(request);
   if (cookieToken) {
-    const deviceId = store.deviceIdForClientToken(cookieToken);
+    const deviceId = pairedPhoneDeviceId(store, cookieToken);
     if (deviceId) return { deviceId, persistQueryToken: '', stripTokenParam: false };
   }
   const bearerToken = extractBearerToken(request);
   if (bearerToken) {
-    const deviceId = store.deviceIdForClientToken(bearerToken);
+    const deviceId = pairedPhoneDeviceId(store, bearerToken);
     if (deviceId) return { deviceId, persistQueryToken: '', stripTokenParam: false };
   }
   const relayToken = url.searchParams.get('relay_token') || '';
   if (relayToken) {
-    const deviceId = store.deviceIdForClientToken(relayToken);
+    const deviceId = pairedPhoneDeviceId(store, relayToken);
     if (deviceId) return { deviceId, persistQueryToken: relayToken, stripTokenParam: false };
   }
   const queryToken = url.searchParams.get('token') || '';
   if (queryToken) {
-    const deviceId = store.deviceIdForClientToken(queryToken);
+    const deviceId = pairedPhoneDeviceId(store, queryToken);
     if (deviceId) return { deviceId, persistQueryToken: queryToken, stripTokenParam: true };
   }
   return null;
@@ -273,7 +288,7 @@ export function createPageHostProxy(rawPageHost, options = {}) {
     if (boundPort > 0 && target.port === boundPort) {
       return { ok: false, status: 403, message: 'Forbidden: relay listening port is blocked.' };
     }
-    if (target.ownerDeviceId && auth.deviceId !== target.ownerDeviceId) {
+    if (!target.ownerDeviceId || auth.deviceId !== target.ownerDeviceId) {
       return { ok: false, status: 403, message: 'Forbidden: cross-user page host access denied.' };
     }
     let ownerCheck;
@@ -390,8 +405,8 @@ export function createPageHostProxy(rawPageHost, options = {}) {
   }
 
   function handleUpgrade(store, unauthorizedLimiter, request, url, rawSocket, head) {
-    // Enforce same-origin browser WebSocket check whenever an Origin header is sent.
-    if (request.headers?.origin && !browserSocketOriginAllowed(request)) {
+    // Enforce same-origin browser WebSocket check whenever an Origin header is present (including empty string).
+    if (request.headers?.origin !== undefined && !browserSocketOriginAllowed(request)) {
       rejectRawUpgrade(rawSocket, 403, 'Forbidden');
       return;
     }
@@ -463,12 +478,8 @@ export function createPageHostProxy(rawPageHost, options = {}) {
 
       proxySocket.on('error', () => cleanup(proxySocket));
       rawSocket.on('error', () => cleanup(proxySocket));
-      proxySocket.on('close', () => {
-        if (!rawSocket.destroyed) rawSocket.end();
-      });
-      rawSocket.on('close', () => {
-        if (!proxySocket.destroyed) proxySocket.end();
-      });
+      proxySocket.on('close', () => cleanup(proxySocket));
+      rawSocket.on('close', () => cleanup(proxySocket));
     });
 
     upstreamReq.on('response', (proxyRes) => {

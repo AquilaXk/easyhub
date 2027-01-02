@@ -127,6 +127,19 @@ function ToolApprovalCard({
   const secretRef = useRef<HTMLInputElement | null>(null);
   const usernameRef = useRef<HTMLInputElement | null>(null);
   const inlineSecretRef = useRef<HTMLInputElement | null>(null);
+  const inlineSecretPendingRef = useRef(false);
+  const [inlineSecretPending, setInlineSecretPending] = useState(false);
+  const clearInlineSecret = () => {
+    if (inlineSecretRef.current) inlineSecretRef.current.value = '';
+  };
+  useEffect(
+    () => () => {
+      if (inlineSecretRef.current) inlineSecretRef.current.value = '';
+      if (secretRef.current) secretRef.current.value = '';
+      if (usernameRef.current) usernameRef.current.value = '';
+    },
+    []
+  );
   const [codeFilled, setCodeFilled] = useState(0);
   const saveDefault = useSaveChatLogins(model.secretForm === 'login');
   const [saveLogin, setSaveLogin] = useState<boolean | null>(null);
@@ -154,7 +167,7 @@ function ToolApprovalCard({
     openPage,
     openScreen,
   });
-  const disabled = resolving || Boolean(settled);
+  const disabled = resolving || inlineSecretPending || Boolean(settled);
 
   const openTakeoverPage = async () => {
     setError('');
@@ -209,22 +222,31 @@ function ToolApprovalCard({
     const withWords = trimmedWords && !baseDecision.reason ? { ...baseDecision, reason: trimmedWords } : baseDecision;
     const inlineToken = inlineSecretRef.current?.value ?? '';
     if (inlineToken && model.inlineSecret && secretEntry && decision.approved) {
+      if (resolvingRef.current || inlineSecretPendingRef.current) return;
+      inlineSecretPendingRef.current = true;
+      setInlineSecretPending(true);
       const secretRequestId = model.inlineSecret.requestId;
-      void provideSecret(secretRequestId, inlineToken, '', false).then(
-        (held) => {
-          if (!held) {
-            setError(t('This PC could not take the value. Please try again.'));
-            return;
+      void provideSecret(secretRequestId, inlineToken, '', false)
+        .then(
+          (held) => {
+            if (!held) {
+              setError(t('This PC could not take the value. Please try again.'));
+              return;
+            }
+            clearInlineSecret();
+            void decide(withWords);
+          },
+          (reason) => {
+            setError(reason instanceof Error ? reason.message : String(reason || t('Could not provide secret token.')));
           }
-          if (inlineSecretRef.current) inlineSecretRef.current.value = '';
-          void decide(withWords);
-        },
-        (reason) => {
-          setError(reason instanceof Error ? reason.message : String(reason || t('Could not provide secret token.')));
-        }
-      );
+        )
+        .finally(() => {
+          inlineSecretPendingRef.current = false;
+          setInlineSecretPending(false);
+        });
       return;
     }
+    if (!decision.approved) clearInlineSecret();
     void decide(withWords);
   };
 
@@ -235,6 +257,7 @@ function ToolApprovalCard({
   let onDeny: ((reason: string) => void) | undefined;
   if (denyDecision && typeof denyDecision === 'object') {
     onDeny = (reason) => {
+      clearInlineSecret();
       const effectiveReason = reason || ownWords.trim();
       void decide(effectiveReason ? { ...denyDecision, reason: effectiveReason } : denyDecision);
     };

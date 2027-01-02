@@ -150,6 +150,9 @@ function concatUint8(parts: readonly Uint8Array[]): Uint8Array {
  * and automatically falling back to `ProtocolClient.readBlobProgressive` when
  * the HTTP media lane is unavailable or returns 503.
  */
+export const MAX_STREAM_TOTAL_BYTES = 256 * 1024 * 1024;
+export const MAX_STREAM_ITERATIONS = 4096;
+
 export async function streamMediaRanges(options: {
   route: MediaRouteConfig;
   assetId: string;
@@ -157,6 +160,8 @@ export async function streamMediaRanges(options: {
   variant?: MediaVariant;
   chunkBytes?: number;
   paceDelayMs?: number;
+  maxTotalBytes?: number;
+  maxIterations?: number;
   signal?: AbortSignal;
   fetchImpl?: FetchLike;
   blobRef?: BlobRef;
@@ -170,6 +175,14 @@ export async function streamMediaRanges(options: {
     chunkBytes: options.chunkBytes,
     paceDelayMs: options.paceDelayMs,
   });
+  const maxTotalBytes = Math.max(
+    plan.chunkBytes,
+    Math.min(MAX_STREAM_TOTAL_BYTES, Math.floor(options.maxTotalBytes ?? MAX_STREAM_TOTAL_BYTES))
+  );
+  const maxIterations = Math.max(
+    1,
+    Math.min(MAX_STREAM_ITERATIONS, Math.floor(options.maxIterations ?? MAX_STREAM_ITERATIONS))
+  );
   const url = buildMediaVariantUrl(options.route, options.assetId, variant);
   const fetcher: FetchLike | undefined = options.fetchImpl ?? (typeof fetch === 'function' ? fetch : undefined);
 
@@ -197,6 +210,9 @@ export async function streamMediaRanges(options: {
 
   for (;;) {
     if (options.signal?.aborted) throw new Error('Media stream aborted.');
+    if (chunkIndex >= maxIterations) {
+      throw new Error(`Media stream exceeded maximum chunk iterations (${maxIterations}).`);
+    }
     if (chunkIndex > 0 && plan.paceDelayMs > 0) {
       await sleepPaced(plan.paceDelayMs, options.signal);
       if (options.signal?.aborted) throw new Error('Media stream aborted.');
@@ -220,20 +236,57 @@ export async function streamMediaRanges(options: {
 
     const bytes = new Uint8Array(await response.arrayBuffer());
     if (response.status === 200) {
+      if (bytes.length > maxTotalBytes) {
+        throw new Error(
+          `Media stream payload (${bytes.length} bytes) exceeds maximum allowed size (${maxTotalBytes}).`
+        );
+      }
       const event: MediaChunkEvent = { offset: 0, totalBytes: bytes.length, bytes, done: true };
       if (chunkIndex === 0) options.onFirstChunk?.(event);
       options.onChunk?.(event);
       return bytes;
     }
 
+    // Fail-closed 206 Content-Range validation: prevent infinite loops, byte corruption, and OOM DoS.
     const parsedRange = parseContentRange(response.headers.get('content-range'));
-    if (parsedRange?.total !== null && parsedRange?.total !== undefined) {
+    if (!parsedRange) {
+      throw new Error('Media stream 206 response missing or invalid Content-Range header.');
+    }
+    if (parsedRange.start !== offset) {
+      throw new Error(
+        `Media stream 206 Content-Range start (${parsedRange.start}) does not match expected offset (${offset}).`
+      );
+    }
+    const expectedSpan = parsedRange.end - parsedRange.start + 1;
+    if (bytes.length !== expectedSpan) {
+      throw new Error(
+        `Media stream 206 body length (${bytes.length}) does not match Content-Range span (${expectedSpan}).`
+      );
+    }
+    if (bytes.length === 0 || bytes.length > plan.chunkBytes) {
+      throw new Error(`Media stream 206 chunk size (${bytes.length}) out of bounds (1..${plan.chunkBytes}).`);
+    }
+    if (parsedRange.total !== null) {
+      if (parsedRange.total <= 0 || parsedRange.end >= parsedRange.total || parsedRange.total > maxTotalBytes) {
+        throw new Error(`Media stream 206 Content-Range total (${parsedRange.total}) is invalid or exceeds limit.`);
+      }
+      if (totalBytes !== null && parsedRange.total !== totalBytes) {
+        throw new Error(
+          `Media stream 206 Content-Range total changed mid-stream (${totalBytes} -> ${parsedRange.total}).`
+        );
+      }
       totalBytes = parsedRange.total;
     }
-    const chunkOffset = parsedRange ? parsedRange.start : offset;
+
+    const nextOffset = offset + bytes.length;
+    if (nextOffset <= offset || nextOffset > maxTotalBytes) {
+      throw new Error(`Media stream exceeded maximum allowed size (${maxTotalBytes} bytes).`);
+    }
+
     parts.push(bytes);
-    offset = chunkOffset + bytes.length;
-    const done = bytes.length === 0 || (totalBytes !== null ? offset >= totalBytes : bytes.length < plan.chunkBytes);
+    const chunkOffset = offset;
+    offset = nextOffset;
+    const done = totalBytes !== null ? offset >= totalBytes : bytes.length < plan.chunkBytes;
     const event: MediaChunkEvent = { offset: chunkOffset, totalBytes, bytes, done };
     if (chunkIndex === 0) options.onFirstChunk?.(event);
     options.onChunk?.(event);

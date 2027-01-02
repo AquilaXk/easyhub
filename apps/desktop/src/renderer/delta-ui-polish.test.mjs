@@ -104,25 +104,90 @@ test('ApprovalCard shows Bcc on mail cards, truncation notice for long text, fre
   assert.equal(decisions.at(-1).reason, 'Run in staging only');
 });
 
-test('QuestionCard supports inline secret form field and truncation notice with backward-compatible wire shape', async (t) => {
-  installTestDom(t, {
+test('QuestionCard fails closed on secret/password fields so secrets never leak into editedArgs; ApprovalCard clears inlineSecret on deny/unmount and prevents double-submit', async (t) => {
+  const dom = installTestDom(t, {
     rootId: 'root',
     expose: ['Element', 'Node', 'HTMLElement', 'HTMLButtonElement', 'HTMLInputElement', 'Event', 'KeyboardEvent'],
   });
-  const { approvalFields, buildEditedArgs, initFormDraft } = await import('./question-card-logic.ts');
+  dom.window.Element.prototype.scrollIntoView = () => {};
+  dom.window.document.hasFocus = () => true;
+  const { approvalFields } = await import('./question-card-logic.ts');
 
-  const fields = approvalFields({
-    fields: [
-      { name: 'api_token', label: 'API Token', type: 'secret', required: true },
-      { name: 'env', label: 'Environment', type: 'text', required: false },
-    ],
+  // Secrets must NEVER enter QuestionCard formValues / editedArgs / transcript history.
+  assert.equal(approvalFields({ fields: [{ name: 'api_token', label: 'API Token', type: 'secret' }] }), null);
+  assert.equal(approvalFields({ fields: [{ name: 'pw', label: 'Password', type: 'password' }] }), null);
+
+  // ApprovalCard inlineSecret: prevents double-submit while pending and clears input on deny & unmount.
+  let resolveSecret;
+  let secretCalls = 0;
+  dom.window.easyhubDesktop = {
+    provideSecretInput: () => {
+      secretCalls += 1;
+      return new Promise((resolve) => {
+        resolveSecret = resolve;
+      });
+    },
+  };
+  const { ApprovalCard } = await import('./ApprovalCard.tsx');
+  const decisions = [];
+  await act(async () =>
+    dom.root.render(
+      React.createElement(ApprovalCard, {
+        approval: {
+          id: 'tool-sec-guard',
+          kind: 'approval',
+          name: 'shell',
+          args: { command: 'deploy --prod' },
+          inlineSecret: { requestId: 'sec-guard-1', label: 'Deploy token' },
+        },
+        resolve: async (decision) => {
+          decisions.push(decision);
+          return true;
+        },
+      })
+    )
+  );
+
+  const secretInput = dom.document.querySelector('[data-inline-secret-input="true"]');
+  assert.ok(secretInput);
+  secretInput.value = 'tok_never_leak';
+  const allowBtn = [...dom.document.querySelectorAll('.approval-button')].find((b) => b.dataset.tone === 'primary');
+  assert.ok(allowBtn);
+  await act(async () => {
+    allowBtn.click();
+    allowBtn.click();
   });
-  assert.ok(fields && fields.length === 2);
-  assert.equal(fields[0].type, 'secret');
-  const draft = initFormDraft(fields);
-  draft.set('api_token', 's3cr3t-token');
-  draft.set('env', 'staging');
-  assert.deepEqual(buildEditedArgs(fields, draft), { api_token: 's3cr3t-token', env: 'staging' });
+  assert.equal(secretCalls, 1, 'double-submit while provideSecret is pending must be ignored');
+  await act(async () => {
+    resolveSecret(true);
+  });
+  assert.equal(secretInput.value, '', 'inline secret cleared after submission');
+
+  // Re-mount fresh card and verify Deny clears the uncontrolled secret input immediately.
+  await act(async () =>
+    dom.root.render(
+      React.createElement(ApprovalCard, {
+        key: 'deny-card',
+        approval: {
+          id: 'tool-sec-deny',
+          kind: 'approval',
+          name: 'shell',
+          args: { command: 'deploy --staging' },
+          inlineSecret: { requestId: 'sec-deny-1', label: 'Deploy token' },
+        },
+        resolve: async (decision) => {
+          decisions.push(decision);
+          return true;
+        },
+      })
+    )
+  );
+  const denySecretInput = dom.document.querySelector('[data-inline-secret-input="true"]');
+  denySecretInput.value = 'tok_clear_on_deny';
+  const denyBtn = [...dom.document.querySelectorAll('.approval-button')].find((b) => b.dataset.deny === 'true');
+  assert.ok(denyBtn);
+  await act(async () => denyBtn.click());
+  assert.equal(denySecretInput.value, '', 'inline secret cleared on Deny');
 });
 
 test('Storage cleanup Shift-uncheck range fix unchecks inclusive range between anchor and target', async () => {

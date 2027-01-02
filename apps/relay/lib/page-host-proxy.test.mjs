@@ -27,21 +27,46 @@ test('unset or empty PAGE_HOST disables the proxy completely (zero behavioral ch
   }
 });
 
-test('parsePageHost accepts single loopback host:port forms only', () => {
-  const v4 = parsePageHost('127.0.0.1:5173', { relayPort: 9800 });
+const TEST_OWNER_DEVICE_ID = '01234567-89ab-cdef-0123-456789abcdef';
+
+test('parsePageHost accepts single loopback host:port forms only when valid ownerDeviceId is provided', () => {
+  const v4 = parsePageHost('127.0.0.1:5173', { relayPort: 9800, ownerDeviceId: TEST_OWNER_DEVICE_ID });
   assert.equal(v4.connectHost, '127.0.0.1');
   assert.equal(v4.port, 5173);
   assert.equal(v4.hostHeader, '127.0.0.1:5173');
+  assert.equal(v4.ownerDeviceId, TEST_OWNER_DEVICE_ID);
 
-  const local = parsePageHost('LOCALHOST:3000', { relayPort: 9800 });
+  const local = parsePageHost('LOCALHOST:3000', { relayPort: 9800, ownerDeviceId: TEST_OWNER_DEVICE_ID });
   assert.equal(local.connectHost, '127.0.0.1');
   assert.equal(local.port, 3000);
   assert.equal(local.hostHeader, 'localhost:3000');
 
-  const v6 = parsePageHost('[::1]:8080', { relayPort: 9800 });
+  const v6 = parsePageHost('[::1]:8080', {
+    relayPort: 9800,
+    env: { PAGE_HOST_OWNER_DEVICE_ID: TEST_OWNER_DEVICE_ID },
+  });
   assert.equal(v6.connectHost, '::1');
   assert.equal(v6.port, 8080);
   assert.equal(v6.hostHeader, '[::1]:8080');
+});
+
+test('parsePageHost and startRelay fail-closed when PAGE_HOST is set without a valid ownerDeviceId', async () => {
+  for (const ownerDeviceId of [undefined, '', '   ', 'not-a-routing-id!', 'short', 'ZZZZZZZZ']) {
+    assert.throws(
+      () => parsePageHost('127.0.0.1:5173', { relayPort: 9800, ownerDeviceId }),
+      PageHostConfigError,
+      `must reject missing/invalid ownerDeviceId: ${String(ownerDeviceId)}`
+    );
+  }
+  await assert.rejects(
+    () =>
+      startRelay({
+        port: 0,
+        dataDir: tempDir('relay-no-owner-'),
+        pageHost: '127.0.0.1:5173',
+      }),
+    PageHostConfigError
+  );
 });
 
 test('parsePageHost fail-closed rejects non-loopback SSRF, wildcards, multi-host, schemes, and invalid ports', () => {
@@ -189,10 +214,29 @@ test('PAGE_HOST proxies HTTP and Vite HMR WebSocket (subprotocol, pings, reconne
   assert.equal(relay.store.authenticate(otherDeviceId, 'other-secret-0123456789'), true);
   const ownerToken = relay.store.registerClient(ownerDeviceId, randomUUID(), { name: 'Owner Phone' }).token;
   const otherToken = relay.store.registerClient(otherDeviceId, randomUUID(), { name: 'Other Phone' }).token;
+  // Legacy desktop set-client-token (unpaired, no phone clientId) must NEVER grant PAGE_HOST access.
+  const legacyDesktopToken = 'legacy-desktop-only-token-0123456789';
+  relay.store.setClientToken(ownerDeviceId, legacyDesktopToken);
 
   // 1. Unauthenticated HTTP is rejected with 401.
   const unauth = await fetch(`http://127.0.0.1:${relay.port}/page/app`);
   assert.equal(unauth.status, 401);
+
+  // 1b. Bare legacy desktop token (no paired phone clientId) is rejected with 401 on HTTP and WS.
+  const legacyHttp = await fetch(
+    `http://127.0.0.1:${relay.port}/page/app?token=${encodeURIComponent(legacyDesktopToken)}`
+  );
+  assert.equal(legacyHttp.status, 401);
+  const legacyWs = new WebSocket(
+    `ws://127.0.0.1:${relay.port}/?relay_token=${encodeURIComponent(legacyDesktopToken)}`,
+    ['vite-hmr']
+  );
+  await new Promise((resolve) =>
+    legacyWs.once('unexpected-response', (_req, res) => {
+      assert.equal(res.statusCode, 401);
+      resolve();
+    })
+  );
 
   // 2. Cross-user device token is rejected with 403.
   const crossDevice = await fetch(`http://127.0.0.1:${relay.port}/page/app?token=${encodeURIComponent(otherToken)}`);
@@ -228,16 +272,18 @@ test('PAGE_HOST proxies HTTP and Vite HMR WebSocket (subprotocol, pings, reconne
   const cookieHeader = setCookie.split(';')[0];
   assert.equal(seenHttp[1].url, '/', 'relay query token stripped when authenticating via ?token=');
 
-  // 5. WebSocket upgrade: unauthenticated rejected, cross-origin rejected, paired Vite HMR succeeds!
-  const badOriginWs = new WebSocket(`ws://127.0.0.1:${relay.port}/?token=vite-local`, ['vite-hmr'], {
-    headers: { Cookie: cookieHeader, Origin: 'https://evil.example' },
-  });
-  await new Promise((resolve) =>
-    badOriginWs.once('unexpected-response', (_req, res) => {
-      assert.equal(res.statusCode, 403);
-      resolve();
-    })
-  );
+  // 5. WebSocket upgrade: unauthenticated rejected, cross-origin & empty-origin rejected, paired Vite HMR succeeds!
+  for (const origin of ['https://evil.example', '']) {
+    const badOriginWs = new WebSocket(`ws://127.0.0.1:${relay.port}/?token=vite-local`, ['vite-hmr'], {
+      headers: { Cookie: cookieHeader, Origin: origin },
+    });
+    await new Promise((resolve) =>
+      badOriginWs.once('unexpected-response', (_req, res) => {
+        assert.equal(res.statusCode, 403);
+        resolve();
+      })
+    );
+  }
 
   const connectHmr = () =>
     new Promise((resolve, reject) => {

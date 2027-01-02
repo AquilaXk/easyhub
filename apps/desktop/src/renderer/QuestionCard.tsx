@@ -113,29 +113,6 @@ function FormFieldControl({
           onKeyDown={onKeyDown}
         />
       );
-    case 'secret':
-      return (
-        <input
-          id={inputId}
-          name={field.name}
-          type="password"
-          className="question-form-input question-form-secret"
-          value={typeof value === 'string' ? value : ''}
-          maxLength={ASK_USER_REPLY_MAX_CHARS}
-          placeholder={field.placeholder}
-          required={field.required}
-          aria-invalid={invalid || undefined}
-          disabled={disabled}
-          autoComplete="off"
-          spellCheck={false}
-          data-secret-input="true"
-          onChange={(event) => onChange(event.target.value)}
-          onCompositionStart={() => onCompositionChange(true)}
-          onCompositionEnd={() => onCompositionChange(false)}
-          onBlur={() => onCompositionChange(false)}
-          onKeyDown={onKeyDown}
-        />
-      );
     case 'number':
       return (
         <input
