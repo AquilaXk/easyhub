@@ -4,6 +4,8 @@ Principais mudanças, das mais recentes para as mais antigas. O pipeline de Depl
 
 ## Unreleased
 
+## v0.3.0 - 2027-01-02
+
 ### Adicionado
 
 - Adicionada compactação em segundo plano em múltiplos trechos com resumos contínuos, regras ativas citadas, fork de sessão em andamento, fork por mensagem, reaplicação após desfazer e reparo de sessões danificadas.

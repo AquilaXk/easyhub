@@ -5,6 +5,8 @@ la section Unreleased est vide, et l'estampille avec la version publiée.
 
 ## Unreleased
 
+## v0.3.0 - 2027-01-02
+
 ### Ajouté
 
 - Ajout de la compaction en arrière-plan sur plusieurs tranches avec résumés continus, règles actives citées, bifurcation de session en cours, bifurcation au niveau d’un message, réapplication après annulation et réparation de sessions endommagées.

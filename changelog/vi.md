@@ -4,6 +4,8 @@ Các thay đổi đáng chú ý, mới nhất ở trên cùng. Quy trình Deploy
 
 ## Unreleased
 
+## v0.3.0 - 2027-01-02
+
 ### Đã thêm
 
 - Thêm tính năng nén nền nhiều đoạn kèm tóm tắt liên tục, trích dẫn quy tắc đang hoạt động, rẽ nhánh phiên đang chạy, rẽ nhánh theo từng tin nhắn, áp dụng lại sau khi hoàn tác và sửa chữa phiên bị hỏng.
