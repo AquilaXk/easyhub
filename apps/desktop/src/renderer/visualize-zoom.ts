@@ -18,6 +18,39 @@ import { dispatchZoomAt, dispatchZoomKey, registerZoomTarget, type ZoomPoint } f
 export const VISUALIZE_ZOOM_RANGE = PREVIEW_ZOOM_RANGE;
 /** 1x is the fit itself (the pill's lead entry), never a second entry. */
 export const VISUALIZE_ZOOM_PRESETS = PREVIEW_ZOOM_PRESETS.filter((preset) => preset !== 1);
+/** Minimum pointer movement (px) before a zoomed-image press becomes a pan drag. */
+const IMAGE_DRAG_SLOP_PX = 4;
+/** Aspect ratio threshold above which a portrait image opens fitted to panel width rather than panel height. */
+export const TALL_IMAGE_ASPECT_THRESHOLD = 1.5;
+
+/**
+ * True when an image is substantially taller than the panel's own aspect ratio
+ * so it should open fitted to panel width (scrollable top-to-bottom) rather than
+ * shrinking to a narrow strip fitted to panel height.
+ */
+export function isTallImageForPanel(
+  naturalWidth: number,
+  naturalHeight: number,
+  panelWidth: number,
+  panelHeight: number
+): boolean {
+  if (
+    !Number.isFinite(naturalWidth) ||
+    !Number.isFinite(naturalHeight) ||
+    !Number.isFinite(panelWidth) ||
+    !Number.isFinite(panelHeight) ||
+    naturalWidth <= 0 ||
+    naturalHeight <= 0 ||
+    panelWidth <= 0 ||
+    panelHeight <= 0
+  ) {
+    return false;
+  }
+  const imageRatio = naturalHeight / naturalWidth;
+  if (imageRatio < TALL_IMAGE_ASPECT_THRESHOLD) return false;
+  const panelRatio = panelHeight / panelWidth;
+  return imageRatio > panelRatio * 1.25;
+}
 
 const modifierListeners = new Set<(held: boolean) => void>();
 
@@ -326,4 +359,78 @@ export function useImagePaneTouch(
       },
     });
   }, [content, enabled]);
+}
+
+/** Enables smooth mouse-drag panning on zoomed Visualize images (`scale > 1`). */
+export function useImagePaneDrag(
+  content: HTMLElement | null,
+  enabled: boolean,
+  scale: number
+): { dragging: boolean; consumeDragged: () => boolean } {
+  const [dragging, setDragging] = useState(false);
+  const draggedRef = useRef(false);
+  const active = enabled && scale > 1;
+
+  useEffect(() => {
+    if (!content || !active) {
+      setDragging(false);
+      return undefined;
+    }
+    let pointerId: number | null = null;
+    let startX = 0;
+    let startY = 0;
+    let startLeft = 0;
+    let startTop = 0;
+    let moved = false;
+
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.pointerType === 'touch' || event.button !== 0) return;
+      pointerId = event.pointerId;
+      startX = event.clientX;
+      startY = event.clientY;
+      startLeft = content.scrollLeft;
+      startTop = content.scrollTop;
+      moved = false;
+      content.setPointerCapture?.(event.pointerId);
+      setDragging(true);
+      event.preventDefault();
+    };
+    const onPointerMove = (event: PointerEvent) => {
+      if (pointerId === null || event.pointerId !== pointerId) return;
+      const dx = event.clientX - startX;
+      const dy = event.clientY - startY;
+      if (!moved && Math.hypot(dx, dy) >= IMAGE_DRAG_SLOP_PX) moved = true;
+      if (!moved) return;
+      content.scrollLeft = startLeft - dx;
+      content.scrollTop = startTop - dy;
+    };
+    const finish = (event: PointerEvent) => {
+      if (pointerId === null || event.pointerId !== pointerId) return;
+      if (moved) draggedRef.current = true;
+      pointerId = null;
+      moved = false;
+      content.releasePointerCapture?.(event.pointerId);
+      setDragging(false);
+    };
+
+    content.addEventListener('pointerdown', onPointerDown);
+    content.addEventListener('pointermove', onPointerMove);
+    content.addEventListener('pointerup', finish);
+    content.addEventListener('pointercancel', finish);
+    return () => {
+      content.removeEventListener('pointerdown', onPointerDown);
+      content.removeEventListener('pointermove', onPointerMove);
+      content.removeEventListener('pointerup', finish);
+      content.removeEventListener('pointercancel', finish);
+      setDragging(false);
+    };
+  }, [content, active]);
+
+  const consumeDragged = useCallback(() => {
+    if (!draggedRef.current) return false;
+    draggedRef.current = false;
+    return true;
+  }, []);
+
+  return { dragging, consumeDragged };
 }

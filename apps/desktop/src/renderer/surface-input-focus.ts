@@ -106,6 +106,46 @@ export function isTextNavigationTarget(target: EventTarget | null): boolean {
   );
 }
 
+const COMPOSER_FOCUS_SELECTOR = 'form.composer textarea, .composer textarea, .studio-root textarea';
+const SIDE_PANEL_SELECTOR =
+  '.pane-side-dock, .side-dock, .browser-pane, .visualize-pane, .terminal-pane, [data-side-panel]';
+
+/** True when the active composer text input currently owns keyboard focus. */
+export function isComposerFocused(
+  active: Element | null = typeof document !== 'undefined' ? document.activeElement : null
+): boolean {
+  return Boolean(active instanceof Element && active.closest(COMPOSER_FOCUS_SELECTOR));
+}
+
+/**
+ * Side-panel focus guard:
+ * - Never steals focus from an active composer unless the user explicitly clicked/activated the side panel.
+ * - Preserves focus on a user-clicked side-panel page across reload or dialog dismissal.
+ */
+export function shouldSidePanelClaimFocus(options: {
+  activeElement?: Element | null;
+  userInitiated?: boolean;
+  wasUserFocusedPanel?: boolean;
+}): boolean {
+  const active =
+    options.activeElement !== undefined
+      ? options.activeElement
+      : typeof document !== 'undefined'
+        ? document.activeElement
+        : null;
+  if (options.userInitiated) return true;
+  if (isComposerFocused(active)) return false;
+  if (options.wasUserFocusedPanel) {
+    if (!active || active === document.body || active === document.documentElement) return true;
+    return Boolean(active.closest(SIDE_PANEL_SELECTOR));
+  }
+  return false;
+}
+
+export function isInsideSidePanel(target: Element | null): boolean {
+  return Boolean(target?.closest(SIDE_PANEL_SELECTOR));
+}
+
 export function shouldFocusComposerFromWindowKey(event: KeyboardEvent): boolean {
   if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return false;
   if (event.key.length !== 1 && event.key !== 'Process' && event.key !== 'Dead') return false;

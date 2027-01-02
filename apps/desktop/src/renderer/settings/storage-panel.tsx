@@ -8,11 +8,13 @@ import { t } from '../i18n';
 import { ActionButton, Group, ResourceRow } from './capability-controls';
 import type { PanelContext } from './capability-data';
 import {
+  applyStorageSelectionToggle,
   buildStorageDeletionPreview,
   defaultStorageCategories,
   formatStorageBytes,
   type StorageCategoryEntry,
   type StorageCategoryId,
+  type StorageSelectionState,
 } from './storage-model';
 
 export function StoragePanel({ api, pending, confirm, notice }: PanelContext) {
@@ -20,6 +22,10 @@ export function StoragePanel({ api, pending, confirm, notice }: PanelContext) {
   const [loading, setLoading] = useState(false);
   const [cleaningId, setCleaningId] = useState<StorageCategoryId | 'all' | null>(null);
   const [previewIds, setPreviewIds] = useState<StorageCategoryId[] | null>(null);
+  const [selection, setSelection] = useState<StorageSelectionState>(() => ({
+    selected: new Set<StorageCategoryId>(),
+    anchorId: null,
+  }));
 
   const loadStorage = useCallback(async () => {
     setLoading(true);
@@ -59,11 +65,55 @@ export function StoragePanel({ api, pending, confirm, notice }: PanelContext) {
       setEntries((current) =>
         current.map((entry) => (ids.includes(entry.id) ? { ...entry, bytes: 0, itemCount: 0 } : entry))
       );
+      setSelection((current) => {
+        const next = new Set(current.selected);
+        for (const id of ids) next.delete(id);
+        return { selected: next, anchorId: current.anchorId };
+      });
       setPreviewIds(null);
       notice(t('Storage cleanup completed.'), 'info');
     } finally {
       setCleaningId(null);
     }
+  };
+
+  const orderedIds = useMemo(() => entries.map((entry) => entry.id), [entries]);
+  const selectedIds = useMemo(
+    () =>
+      orderedIds.filter((id) => {
+        if (!selection.selected.has(id)) return false;
+        const entry = entries.find((item) => item.id === id);
+        return Boolean(entry && (entry.bytes > 0 || entry.itemCount > 0));
+      }),
+    [entries, orderedIds, selection.selected]
+  );
+
+  const toggleCategorySelection = (targetId: StorageCategoryId, shiftKey: boolean, explicitChecked?: boolean) => {
+    setSelection((current) => applyStorageSelectionToggle(orderedIds, current, targetId, shiftKey, explicitChecked));
+  };
+
+  const requestCleanSelected = () => {
+    if (selectedIds.length === 0) return;
+    setPreviewIds(selectedIds);
+    const selectedPreview = buildStorageDeletionPreview(entries, selectedIds);
+    const irreversibleNames = selectedPreview.irreversibleCategories.map((entry) => t(entry.label)).join(', ');
+    const description = selectedPreview.hasIrreversible
+      ? t('Will permanently delete {{size}} across {{count}} items. Irreversible categories: {{categories}}.', {
+          size: formatStorageBytes(selectedPreview.totalBytes),
+          count: selectedPreview.totalItems,
+          categories: irreversibleNames,
+        })
+      : t('Will free {{size}} across {{count}} cached items.', {
+          size: formatStorageBytes(selectedPreview.totalBytes),
+          count: selectedPreview.totalItems,
+        });
+    confirm({
+      title: t('Clean up selected storage?'),
+      description,
+      confirmLabel: t('Delete'),
+      danger: selectedPreview.hasIrreversible,
+      onConfirm: () => executeCleanup(selectedIds),
+    });
   };
 
   const requestDeleteSingle = (entry: StorageCategoryEntry) => {
@@ -122,6 +172,11 @@ export function StoragePanel({ api, pending, confirm, notice }: PanelContext) {
             <ActionButton disabled={busy} onClick={() => void loadStorage()}>
               <RefreshCw size={14} aria-hidden="true" /> {t('Refresh')}
             </ActionButton>
+            {selectedIds.length > 0 && (
+              <ActionButton danger disabled={busy} onClick={requestCleanSelected}>
+                <Trash2 size={14} aria-hidden="true" /> {t('Clean up selected')}
+              </ActionButton>
+            )}
             <ActionButton danger disabled={busy || totalBytes === 0} onClick={requestCleanAll}>
               <Trash2 size={14} aria-hidden="true" /> {t('Clean up all')}
             </ActionButton>
@@ -133,13 +188,28 @@ export function StoragePanel({ api, pending, confirm, notice }: PanelContext) {
             title={t(entry.label)}
             meta={`${formatStorageBytes(entry.bytes)} · ${t('{{count}} items', { count: entry.itemCount })} — ${t(entry.description)}`}
             badges={
-              entry.irreversible ? (
-                <span className="settings-status settings-status--warning" data-irreversible="true">
-                  <AlertTriangle size={12} aria-hidden="true" /> {t('Irreversible')}
-                </span>
-              ) : (
-                <span className="settings-status">{t('Regenerable')}</span>
-              )
+              <>
+                <input
+                  type="checkbox"
+                  className="storage-category-check"
+                  data-storage-select={entry.id}
+                  aria-label={t('Select {{category}}', { category: t(entry.label) })}
+                  checked={selection.selected.has(entry.id)}
+                  disabled={busy || (entry.bytes === 0 && entry.itemCount === 0)}
+                  onClick={(event) => {
+                    const checked = event.currentTarget.checked;
+                    toggleCategorySelection(entry.id, event.shiftKey, checked);
+                  }}
+                  onChange={() => undefined}
+                />
+                {entry.irreversible ? (
+                  <span className="settings-status settings-status--warning" data-irreversible="true">
+                    <AlertTriangle size={12} aria-hidden="true" /> {t('Irreversible')}
+                  </span>
+                ) : (
+                  <span className="settings-status">{t('Regenerable')}</span>
+                )}
+              </>
             }
             actions={
               <ActionButton

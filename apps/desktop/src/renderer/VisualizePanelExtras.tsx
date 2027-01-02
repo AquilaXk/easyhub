@@ -89,6 +89,32 @@ async function downloadPane(
   }
 }
 
+/** Save-as-self: downloads the pane's own native file bytes (image/html/pdf/svg/text) directly without re-encoding. */
+async function savePaneAsSelf(
+  sessionId: string,
+  tabId: string,
+  revision: number,
+  index: number,
+  pane: VisualizePaneView
+): Promise<string> {
+  if (pane.inline) {
+    const inline = await readVisualizeInlineBody(pane, { sessionId, tabId, revision, index });
+    const fileName = visualizeSourceFileName(pane);
+    await downloadBlob(new Blob([inline.source], { type: 'text/plain;charset=utf-8' }), fileName);
+    return fileName;
+  }
+  const fileName = pane.label || visualizeSourceFileName(pane);
+  if (pane.url) {
+    const response = await fetch(pane.url);
+    if (!response.ok) throw new WordedError(t('Source unavailable'));
+    const blob = await response.blob();
+    await downloadBlob(blob, fileName);
+    return fileName;
+  }
+  await downloadPane(sessionId, tabId, revision, index, pane);
+  return fileName;
+}
+
 /** The header's version button and its menu: versions newest first (the
  *  shown one checked), Back to live while a kept version is shown, Compare,
  *  and Restore for a kept version of a file tab. Null until the tab keeps two
@@ -302,6 +328,18 @@ export function useVisualizePanelExtras(
         }
       }
     } else {
+      actions.push({
+        id: 'save-self',
+        label: t('Save copy'),
+        icon: Save,
+        onSelect: () =>
+          void run(
+            savePaneAsSelf(sessionId, tabId, tab.revision, index, pane).then((name) =>
+              setNotice({ error: false, text: t('Saved to {{path}}', { path: name }) })
+            ),
+            t("Couldn't save this file.")
+          ),
+      });
       actions.push({ id: 'export-png', label: t('Save as PNG'), icon: Download, onSelect: () => void exportTo('png') });
       if (pane.kind === 'html') {
         actions.push({

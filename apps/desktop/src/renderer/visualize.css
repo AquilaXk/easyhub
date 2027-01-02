@@ -283,6 +283,30 @@ html[data-easyhub-mobile-tabs] .visualize-pane:has(> .browser-zoom-pill) > .visu
   max-height: 100%;
   object-fit: contain;
 }
+/* Tall portrait images open fitted to panel width (scrollable vertically from top)
+   rather than shrinking to an unreadable narrow strip fitted to panel height. */
+.visualize-pane-content[data-tall-image="true"] {
+  align-items: flex-start;
+}
+.visualize-zoom-layer[data-tall-image="true"] {
+  height: auto;
+  min-height: 100%;
+  align-items: flex-start;
+}
+.visualize-zoom-layer[data-tall-image="true"] > img {
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+  max-height: none;
+}
+/* Zoomed images support smooth pointer drag panning. */
+.visualize-pane-content[data-zoom-draggable="true"] {
+  cursor: grab;
+  user-select: none;
+}
+.visualize-pane-content[data-zoom-draggable="true"][data-dragging="true"] {
+  cursor: grabbing;
+}
 /* A zoomed image (its layer grows by the scale) is drawn at the scale times
    its fitted size: `zoom` multiplies its natural size, and the max-size caps
    resolve against the grown layer, so a small image zooms too. */

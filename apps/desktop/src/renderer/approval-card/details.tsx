@@ -3,7 +3,14 @@ import { Fragment, type KeyboardEvent, type ReactNode, type Ref, useRef, useStat
 import type { permissionChoices } from '../../shared/approval-enter-rule';
 import type { ToolApprovalDecision } from '../../shared/contract';
 import { SECRET_SAVE_SUFFIX, SECRET_USERNAME_SUFFIX } from '../../shared/secret-slots';
-import { amountText, type approvalCardModel, type CardRow, mailAccountNote, sizeText } from '../approval-card-model';
+import {
+  APPROVAL_TEXT_MAX_CHARS,
+  amountText,
+  type approvalCardModel,
+  type CardRow,
+  mailAccountNote,
+  sizeText,
+} from '../approval-card-model';
 import { type ApprovalButton, ApprovalPreviewRow, noteApprovalDecision } from '../approval-prompt';
 import type { ScreenNotice } from '../ErrorNotice';
 import { t } from '../i18n';
@@ -100,6 +107,7 @@ export function approvalActionBody(model: ApprovalModel, icon: ReactNode): React
             [
               [t('To'), model.details.to],
               [t('Cc'), model.details.cc],
+              [t('Bcc'), model.details.bcc],
               [t('Subject'), model.details.subject],
             ] as const
           )
@@ -125,19 +133,25 @@ export function ApprovalTextEditor({
   text,
   payload,
   disabled,
+  truncated = false,
+  originalLength = 0,
   onChange,
 }: {
   text: string;
   payload: string;
   disabled: boolean;
+  truncated?: boolean;
+  originalLength?: number;
   onChange(text: string): void;
 }) {
   const edited = text !== payload;
+  const atLimit = text.length >= APPROVAL_TEXT_MAX_CHARS;
+  const showTruncated = (!edited && truncated && originalLength > text.length) || atLimit;
   return (
     <div className="approval-edit" data-edited={edited || undefined}>
       <textarea
         value={text}
-        maxLength={40_000}
+        maxLength={APPROVAL_TEXT_MAX_CHARS}
         rows={2}
         disabled={disabled}
         aria-label={t('Text to send, editable')}
@@ -154,6 +168,16 @@ export function ApprovalTextEditor({
           </button>
         )}
       </div>
+      {showTruncated && (
+        <small className="approval-truncation-notice" data-truncation-notice="true" role="status">
+          {!edited && truncated && originalLength > text.length
+            ? t('Showing {{shown}} of {{total}} characters (truncated)', {
+                shown: text.length,
+                total: originalLength,
+              })
+            : t('Truncated at {{max}} characters', { max: APPROVAL_TEXT_MAX_CHARS })}
+        </small>
+      )}
     </div>
   );
 }
@@ -417,8 +441,9 @@ export function cardButtons(
     onClick: () => activate(row),
   });
   const denyButton = denyRow && denyRow !== primary ? [{ ...toButton(denyRow), deny: true }] : [];
-  // Destructive actions must never be visually highlighted as primary.
-  const primaryTone: ApprovalButton['tone'] = destructive ? undefined : 'primary';
+  // Destructive actions must never be visually highlighted as primary;
+  // use the uniform solid-red danger tone (still click-only and not initial focus).
+  const primaryTone: ApprovalButton['tone'] = destructive ? 'danger' : 'primary';
   const primaryButton: ApprovalButton =
     clickOnly || destructive
       ? { ...toButton(primary, primaryTone), hint: t('Allowing takes a click; Enter does not allow.') }

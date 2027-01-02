@@ -23,6 +23,45 @@ export interface StorageDeletionPreview {
   hasIrreversible: boolean;
 }
 
+export interface StorageSelectionState {
+  selected: ReadonlySet<StorageCategoryId>;
+  anchorId: StorageCategoryId | null;
+}
+
+/**
+ * Toggles a storage cleanup row with Shift-click range support.
+ * When Shift is held, derives the target checked state from `!current.selected.has(targetId)`
+ * so Shift-clicking an already-checked row cleanly UNCHECKS the entire inclusive range
+ * between `anchorId` and `targetId`, and Shift-clicking an unchecked row checks the range.
+ */
+export function applyStorageSelectionToggle(
+  orderedIds: readonly StorageCategoryId[],
+  current: StorageSelectionState,
+  targetId: StorageCategoryId,
+  shiftKey: boolean,
+  explicitChecked?: boolean
+): StorageSelectionState {
+  const next = new Set(current.selected);
+  const nextChecked = typeof explicitChecked === 'boolean' ? explicitChecked : !next.has(targetId);
+  const targetIndex = orderedIds.indexOf(targetId);
+  const anchorIndex = current.anchorId ? orderedIds.indexOf(current.anchorId) : -1;
+
+  if (shiftKey && anchorIndex >= 0 && targetIndex >= 0) {
+    const start = Math.min(anchorIndex, targetIndex);
+    const end = Math.max(anchorIndex, targetIndex);
+    for (let index = start; index <= end; index += 1) {
+      const id = orderedIds[index];
+      if (nextChecked) next.add(id);
+      else next.delete(id);
+    }
+    return { selected: next, anchorId: current.anchorId };
+  }
+
+  if (nextChecked) next.add(targetId);
+  else next.delete(targetId);
+  return { selected: next, anchorId: targetId };
+}
+
 export function formatStorageBytes(bytes: number): string {
   const safe = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
   if (safe < 1024) return `${Math.round(safe)} B`;

@@ -122,17 +122,24 @@ function ToolApprovalCard({
   const openPage = Boolean(pageViewer && browserPageRequestsAvailable());
   const openScreen = remoteScreenAvailable(desktopApi(), isMobileRemoteSurface());
   const [text, setText] = useState(model.payload);
+  const [ownWords, setOwnWords] = useState('');
   // A secret is never React state: the inputs hold it until submit reads them.
   const secretRef = useRef<HTMLInputElement | null>(null);
   const usernameRef = useRef<HTMLInputElement | null>(null);
+  const inlineSecretRef = useRef<HTMLInputElement | null>(null);
   const [codeFilled, setCodeFilled] = useState(0);
   const saveDefault = useSaveChatLogins(model.secretForm === 'login');
   const [saveLogin, setSaveLogin] = useState<boolean | null>(null);
   const edited = model.editable.length > 0 && text !== model.payload;
-  // Changed text or a partly filled sign-in form not sent yet keeps the
+  // Changed text, own words, or a partly filled sign-in form not sent yet keeps the
   // conversation; a field's value is only tested for emptiness, never kept.
   useConversationReleaseHold(
-    () => !settled && (edited || codeFilled > 0 || Boolean(secretRef.current?.value || usernameRef.current?.value))
+    () =>
+      !settled &&
+      (edited ||
+        ownWords.trim().length > 0 ||
+        codeFilled > 0 ||
+        Boolean(secretRef.current?.value || usernameRef.current?.value || inlineSecretRef.current?.value))
   );
   // The desktop API supplies this method locally and over SSH; the paired API omits it.
   const secretEntry = typeof window !== 'undefined' && typeof window.easyhubDesktop?.provideSecretInput === 'function';
@@ -194,11 +201,31 @@ function ToolApprovalCard({
       return;
     }
     const decision = row.decision;
-    void decide(
+    const trimmedWords = ownWords.trim();
+    const baseDecision =
       row.edits && edited
-        ? { ...decision, response: 'edit-and-approve', editedArgs: { [model.editable[0]]: text } }
-        : decision
-    );
+        ? { ...decision, response: 'edit-and-approve' as const, editedArgs: { [model.editable[0]]: text } }
+        : decision;
+    const withWords = trimmedWords && !baseDecision.reason ? { ...baseDecision, reason: trimmedWords } : baseDecision;
+    const inlineToken = inlineSecretRef.current?.value ?? '';
+    if (inlineToken && model.inlineSecret && secretEntry && decision.approved) {
+      const secretRequestId = model.inlineSecret.requestId;
+      void provideSecret(secretRequestId, inlineToken, '', false).then(
+        (held) => {
+          if (!held) {
+            setError(t('This PC could not take the value. Please try again.'));
+            return;
+          }
+          if (inlineSecretRef.current) inlineSecretRef.current.value = '';
+          void decide(withWords);
+        },
+        (reason) => {
+          setError(reason instanceof Error ? reason.message : String(reason || t('Could not provide secret token.')));
+        }
+      );
+      return;
+    }
+    void decide(withWords);
   };
 
   const destructive = model.destructive;
@@ -207,7 +234,10 @@ function ToolApprovalCard({
   const { buttons, denyDecision } = cardButtons(rows, { clickOnly, destructive, permission, activate });
   let onDeny: ((reason: string) => void) | undefined;
   if (denyDecision && typeof denyDecision === 'object') {
-    onDeny = (reason) => void decide(reason ? { ...denyDecision, reason } : denyDecision);
+    onDeny = (reason) => {
+      const effectiveReason = reason || ownWords.trim();
+      void decide(effectiveReason ? { ...denyDecision, reason: effectiveReason } : denyDecision);
+    };
   }
   const status = approvalSettledStatus(model.kind, settled);
   // The friendly service name; the raw tool id stays as its tooltip.
@@ -230,11 +260,20 @@ function ToolApprovalCard({
 
   const body = approvalActionBody(model, icon);
   const editor = model.editable.length > 0 && (
-    <ApprovalTextEditor text={text} payload={model.payload} disabled={disabled} onChange={setText} />
+    <ApprovalTextEditor
+      text={text}
+      payload={model.payload}
+      disabled={disabled}
+      truncated={model.payloadTruncated}
+      originalLength={model.payloadOriginalLength}
+      onChange={setText}
+    />
   );
   const office = model.office && <OfficeApprovalDetails args={args} />;
   const cardText = model.connector ? connectorChangeText(agentName, model.connector) : model.text;
   const ownText = model.kind !== 'outbound' && !(model.kind === 'secret' && !secretEntry) && cardText;
+  const showOwnWords = model.allowFreeText && !settled;
+  const showInlineSecret = Boolean(model.inlineSecret && secretEntry && !settled);
   const previewNode =
     body ||
     editor ||
@@ -242,6 +281,8 @@ function ToolApprovalCard({
     ownText ||
     model.requestAccount ||
     model.detail ||
+    showOwnWords ||
+    showInlineSecret ||
     (model.kind === 'secret' && secretEntry) ? (
       <>
         {ownText && (
@@ -269,8 +310,55 @@ function ToolApprovalCard({
             {t('Account')}: {model.requestAccount}
           </p>
         )}
-        {model.detail && <pre className="approval-detail">{model.detail}</pre>}
+        {model.detail && (
+          <>
+            <pre className="approval-detail">{model.detail}</pre>
+            {model.detailTruncated && (
+              <small className="approval-truncation-notice" data-truncation-notice="true" role="status">
+                {t('Showing {{shown}} of {{total}} characters (truncated)', {
+                  shown: model.detail.length,
+                  total: model.detailOriginalLength,
+                })}
+              </small>
+            )}
+          </>
+        )}
         {office}
+        {showInlineSecret && model.inlineSecret && (
+          <label className="approval-field approval-inline-secret">
+            <span className="approval-field-label">{model.inlineSecret.label || t('Secret token')}</span>
+            <input
+              ref={inlineSecretRef}
+              className="approval-secret"
+              type="password"
+              maxLength={4_096}
+              disabled={disabled}
+              placeholder={model.inlineSecret.placeholder || t('Paste secret token')}
+              aria-label={model.inlineSecret.label || t('Secret token')}
+              autoComplete="off"
+              spellCheck={false}
+              data-inline-secret-input="true"
+            />
+            <small className="approval-lock-line">{t('The agent never sees this.')}</small>
+          </label>
+        )}
+        {showOwnWords && (
+          <label className="approval-own-words">
+            <input
+              type="text"
+              className="approval-own-words-input"
+              value={ownWords}
+              maxLength={4_000}
+              disabled={disabled}
+              placeholder={t('Reply in your own words (optional)')}
+              aria-label={t('Reply in your own words (optional)')}
+              autoComplete="off"
+              spellCheck={false}
+              data-approval-free-text="true"
+              onChange={(event) => setOwnWords(event.target.value)}
+            />
+          </label>
+        )}
         {model.kind === 'secret' && secretEntry && (
           <SecretFields
             form={model.secretForm}

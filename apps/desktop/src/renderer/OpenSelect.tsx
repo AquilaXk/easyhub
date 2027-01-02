@@ -52,6 +52,9 @@ interface OpenSelectProps {
 
 type MenuPosition = CSSProperties & { transformOrigin?: string };
 
+/** Minimum width for desktop/PC dropdown menus so short triggers stay legible. */
+export const PC_DROPDOWN_MIN_WIDTH = 144;
+
 /** One row of `tiles` with its gap (16-overlays.css `.mx-menu-tile`), to place the menu before it renders. */
 const TILE_ROW_HEIGHT = 62;
 
@@ -69,7 +72,7 @@ export function OpenSelect({
   tooltip,
   leading,
   trailing,
-  menuMinWidth = 160,
+  menuMinWidth = PC_DROPDOWN_MIN_WIDTH,
   menuWidth,
   tiles,
   multiple = false,
@@ -133,10 +136,13 @@ export function OpenSelect({
       ? Math.ceil(options.length / tiles) * TILE_ROW_HEIGHT + 8
       : Math.min(240, options.length * 30 + 8);
     const rowWide = menuWidth === 'anchor';
+    const effectiveMinWidth = Math.max(PC_DROPDOWN_MIN_WIDTH, menuMinWidth);
     const geometry = anchoredPanelGeometry({
       trigger: anchorRect,
       bounds: paneBounds(trigger.current),
-      preferredWidth: rowWide ? anchorRect.width : Math.max(menuMinWidth, Math.min(368, anchorRect.width)),
+      preferredWidth: rowWide
+        ? Math.max(PC_DROPDOWN_MIN_WIDTH, anchorRect.width)
+        : Math.max(effectiveMinWidth, Math.min(368, anchorRect.width)),
       naturalHeight: estimatedHeight,
       align: settingsStyle ? 'end' : 'start',
       placement: contextPillStyle ? 'above' : 'below',

@@ -9,7 +9,7 @@
   /* Select menus open from dialog fields too (agent editor at z 940):
      transient popovers stay on top of every modal layer. */
   z-index: var(--mx-menu-z-index);
-  min-width: 160px;
+  min-width: 144px;
   max-width: min(368px, calc(100vw - 16px));
   max-height: min(240px, calc(var(--vvh, 100vh) - 16px));
   padding: var(--mx-menu-inset);
@@ -23,7 +23,11 @@
   animation: mx-menu-in var(--mx-motion-chrome);
 }
 .mx-menu[data-trigger-style="settings"] {
-  min-width: 160px;
+  min-width: 144px;
+}
+html:not([data-easyhub-mobile-tabs])
+  :is(.mx-menu, .mx-context-menu, .dock-scm-context-menu, .dock-file-menu, .composer-send-menu) {
+  min-width: 144px;
 }
 /* The chosen option is a plain plate — no ring (polish pass). */
 .mx-menu-item[aria-selected="true"] {

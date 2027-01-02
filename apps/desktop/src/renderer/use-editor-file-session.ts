@@ -88,6 +88,7 @@ export function useEditorFileSession({
   const savedText = useRef('');
   const loadedRef = useRef(false);
   const savingRef = useRef(false);
+  const lastSelfSaveAtRef = useRef(0);
   const readOnlyRef = useRef(false);
   const saveQueue = useRef<Promise<boolean>>(Promise.resolve(true));
   const skipUnmountBackup = useRef(false);
@@ -237,6 +238,7 @@ export function useEditorFileSession({
             ? await stat(projectPath, relPath, accessToken)
             : await writer(projectPath, relPath, content, expectedContent, accessToken, encoding);
         savedMtime.current = result?.mtimeMs ?? Date.now();
+        lastSelfSaveAtRef.current = Date.now();
         savedDiskText.current = content;
         savedText.current = content;
         setRecovery(null);
@@ -324,6 +326,8 @@ export function useEditorFileSession({
     readModel,
     savedMtime,
     savedText,
+    savingRef,
+    lastSelfSaveAtRef,
     held: richHeldRef,
     reload,
     setDiskChanged,

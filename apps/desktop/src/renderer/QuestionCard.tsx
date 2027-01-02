@@ -113,6 +113,29 @@ function FormFieldControl({
           onKeyDown={onKeyDown}
         />
       );
+    case 'secret':
+      return (
+        <input
+          id={inputId}
+          name={field.name}
+          type="password"
+          className="question-form-input question-form-secret"
+          value={typeof value === 'string' ? value : ''}
+          maxLength={ASK_USER_REPLY_MAX_CHARS}
+          placeholder={field.placeholder}
+          required={field.required}
+          aria-invalid={invalid || undefined}
+          disabled={disabled}
+          autoComplete="off"
+          spellCheck={false}
+          data-secret-input="true"
+          onChange={(event) => onChange(event.target.value)}
+          onCompositionStart={() => onCompositionChange(true)}
+          onCompositionEnd={() => onCompositionChange(false)}
+          onBlur={() => onCompositionChange(false)}
+          onKeyDown={onKeyDown}
+        />
+      );
     case 'number':
       return (
         <input
@@ -181,6 +204,7 @@ function FormFieldControl({
         onChange(next);
       };
       return (
+        // biome-ignore lint/a11y/useSemanticElements: styled flex group of chip buttons; a fieldset resets layout and borders
         <div
           id={inputId}
           className="question-form-multi"
@@ -191,6 +215,7 @@ function FormFieldControl({
           {field.options.map((option) => {
             const checked = selected.includes(option.value);
             return (
+              // biome-ignore lint/a11y/useSemanticElements: custom toggle chip button with aria-checked matches QuestionCard option chips
               <button
                 key={option.id}
                 type="button"
@@ -263,6 +288,7 @@ function FormFieldsSection({
   onFieldKeyDown: (event: ReactKeyboardEvent<HTMLElement>) => void;
 }) {
   return (
+    // biome-ignore lint/a11y/useSemanticElements: styled grid container; fieldset adds unwanted default border and padding
     <div className="question-form" role="group" aria-label={t('Form fields')}>
       {fields.map((field) => {
         if (isReservedFieldName(field.name)) return null;
@@ -270,7 +296,12 @@ function FormFieldsSection({
         const invalid = invalidNames.has(field.name);
         if (field.type === 'checkbox') {
           return (
-            <div key={field.name} className="question-form-field" data-field-type={field.type} data-invalid={invalid || undefined}>
+            <div
+              key={field.name}
+              className="question-form-field"
+              data-field-type={field.type}
+              data-invalid={invalid || undefined}
+            >
               <FormFieldControl
                 field={field}
                 inputId={inputId}
@@ -286,7 +317,12 @@ function FormFieldsSection({
           );
         }
         return (
-          <div key={field.name} className="question-form-field" data-field-type={field.type} data-invalid={invalid || undefined}>
+          <div
+            key={field.name}
+            className="question-form-field"
+            data-field-type={field.type}
+            data-invalid={invalid || undefined}
+          >
             {field.type === 'multi_select' ? (
               <span className="question-form-label" id={`${inputId}-label`}>
                 {field.label}
@@ -544,8 +580,7 @@ export function QuestionCard({
       const badNumbers = activeFields.filter(
         (field) =>
           field.type === 'number' &&
-          (domBadNumbers.has(field.name) ||
-            invalidNumberFields([field], formValuesRef.current).length > 0)
+          (domBadNumbers.has(field.name) || invalidNumberFields([field], formValuesRef.current).length > 0)
       );
       if (badNumbers.length > 0) {
         setInvalidFieldNames(new Set(badNumbers.map((field) => field.name)));
@@ -688,8 +723,7 @@ export function QuestionCard({
     send: t('Send'),
     close: t('Close'),
   }[primary];
-  const headerTitle =
-    mode.kind === 'fields' ? t('Additional details') : question?.header || t('Question');
+  const headerTitle = mode.kind === 'fields' ? t('Additional details') : question?.header || t('Question');
   const meta =
     mode.kind === 'fields'
       ? t('{{count}} fields', { count: activeFields.length })
@@ -702,10 +736,7 @@ export function QuestionCard({
           .join(' · ');
   const hint =
     mode.kind === 'fields'
-      ? [
-          formHasRequired ? t('Fields marked * are required') : '',
-          phone ? '' : `Ctrl+Enter ${primaryLabel}`,
-        ]
+      ? [formHasRequired ? t('Fields marked * are required') : '', phone ? '' : `Ctrl+Enter ${primaryLabel}`]
           .filter(Boolean)
           .join(' · ')
       : [
@@ -795,13 +826,15 @@ export function QuestionCard({
               }}
               type="text"
               value={draft.text}
-              maxLength={4000}
+              maxLength={ASK_USER_REPLY_MAX_CHARS}
               disabled={resolving}
               placeholder={t('Type your own answer')}
               aria-label={t('Type your own answer')}
               autoComplete="off"
               spellCheck={false}
-              onChange={(event) => apply({ type: 'text', value: event.target.value })}
+              onChange={(event) =>
+                apply({ type: 'text', value: event.target.value.slice(0, ASK_USER_REPLY_MAX_CHARS) })
+              }
               onCompositionStart={() => {
                 composingRef.current = true;
               }}
@@ -814,6 +847,11 @@ export function QuestionCard({
               onKeyDown={moveFromInput}
             />
           </label>
+          {draft.text.length >= ASK_USER_REPLY_MAX_CHARS && (
+            <small className="question-truncation-notice" data-truncation-notice="true" role="status">
+              {t('Truncated at {{max}} characters', { max: ASK_USER_REPLY_MAX_CHARS })}
+            </small>
+          )}
         </>
       )}
       {showFormNow && (

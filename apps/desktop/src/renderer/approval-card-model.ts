@@ -35,6 +35,32 @@ export function approvalReasonText(text: string): string {
   return known[text]?.() ?? text;
 }
 
+/** Max characters shown inline in a tool approval detail preview before truncating with a length notice. */
+export const APPROVAL_DETAIL_MAX_CHARS = 4_000;
+/** Max characters accepted by the editable approval text area. */
+export const APPROVAL_TEXT_MAX_CHARS = 40_000;
+
+export interface TruncatedTextResult {
+  text: string;
+  truncated: boolean;
+  originalLength: number;
+  shownLength: number;
+}
+
+/** Bounds long approval/question text deterministically and reports exact shown/original lengths. */
+export function truncateDisplayText(value: string, maxChars: number): TruncatedTextResult {
+  if (value.length <= maxChars) {
+    return { text: value, truncated: false, originalLength: value.length, shownLength: value.length };
+  }
+  const safeMax = Math.max(0, maxChars);
+  return {
+    text: value.slice(0, safeMax),
+    truncated: true,
+    originalLength: value.length,
+    shownLength: safeMax,
+  };
+}
+
 // The one argument that says what the call does, shown on its own the way a
 // command approval shows the command; anything else falls back to the JSON.
 const PRIMARY_ARG_KEYS = ['command', 'cmd', 'script', 'patch', 'file_path', 'path', 'url', 'query', 'pattern'];
@@ -303,6 +329,27 @@ export function approvalCardModel(approval: Approval) {
     const noun = toolActionNoun(String(approval.name || ''));
     if (noun) title = t('Approval: {{action}}', { action: noun });
   }
+  const rawDetail = outbound || office || kind !== 'approval' ? '' : approvalDetail(approval.args, text);
+  const detailSlice = truncateDisplayText(rawDetail, APPROVAL_DETAIL_MAX_CHARS);
+  const rawPayload = String(outbound?.payload || '');
+  const payloadOriginalFromWire = Number(outbound?.originalLength ?? outbound?.fullLength ?? 0);
+  const payloadSlice = truncateDisplayText(rawPayload, APPROVAL_TEXT_MAX_CHARS);
+  const payloadOriginalLength =
+    Number.isFinite(payloadOriginalFromWire) && payloadOriginalFromWire > payloadSlice.shownLength
+      ? payloadOriginalFromWire
+      : payloadSlice.originalLength;
+  const payloadTruncated =
+    outbound?.truncated === true || payloadSlice.truncated || payloadOriginalLength > payloadSlice.shownLength;
+  const inlineSecretRecord = asRecord(approval.inlineSecret);
+  const inlineSecretField =
+    kind !== 'secret' && inlineSecretRecord
+      ? {
+          requestId: String(inlineSecretRecord.requestId || secret?.requestId || approval.id || ''),
+          label: String(inlineSecretRecord.label || inlineSecretRecord.field || ''),
+          placeholder: String(inlineSecretRecord.placeholder || ''),
+        }
+      : null;
+  const allowFreeText = kind === 'approval' || kind === 'outbound' || kind === 'permission' || kind === 'connector';
   return {
     kind,
     action,
@@ -335,19 +382,20 @@ export function approvalCardModel(approval: Approval) {
     agentLabel,
     /** The external agent offers no single-call option: approval is always lasting. */
     lastingOnly: kind === 'approval' && approval.lastingOnly === true,
-    detail: outbound || office || kind !== 'approval' ? '' : approvalDetail(approval.args, text),
-    destructive: isDestructiveApproval(
-      approval,
-      outbound || office || kind !== 'approval' ? '' : approvalDetail(approval.args, text),
-      action,
-      office
-    ),
+    detail: detailSlice.text,
+    detailTruncated: detailSlice.truncated,
+    detailOriginalLength: detailSlice.originalLength,
+    destructive: isDestructiveApproval(approval, rawDetail, action, office),
     // A secret's site is its title; its target is never repeated under it.
     target: String(outbound?.target || ''),
     account: String(outbound?.account || ''),
     /** The connector account a connector tool call runs as (top-level `account`). */
     requestAccount: outbound?.account ? '' : String(approval.account || ''),
-    payload: String(outbound?.payload || ''),
+    payload: payloadSlice.text,
+    payloadTruncated,
+    payloadOriginalLength,
+    allowFreeText,
+    inlineSecret: inlineSecretField,
     editable: Array.isArray(outbound?.editable) ? outbound.editable.map(String) : [],
     details,
     remember: Array.isArray(approval.remember) && approval.remember.includes('agent'),

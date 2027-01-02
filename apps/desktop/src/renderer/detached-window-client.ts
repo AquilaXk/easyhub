@@ -16,6 +16,8 @@ export interface DetachedWindowDescriptor {
   /** Optional side-panel state carried with a detached conversation. */
   sidePanelView?: string | null;
   terminalId?: string | null;
+  /** Optional working directory inherited when detaching a terminal or conversation. */
+  cwd?: string | null;
   detachedAt: number;
 }
 
@@ -25,6 +27,7 @@ export interface DetachedWindowDragPayload {
   title: string;
   sidePanelView?: string | null;
   terminalId?: string | null;
+  cwd?: string | null;
 }
 
 export type CrossWindowSyncMessage =
@@ -83,7 +86,29 @@ export function buildDetachedWindowUrl(baseHref: string, payload: DetachedWindow
   url.searchParams.set('target', payload.targetId);
   if (payload.sidePanelView) url.searchParams.set('sidePanel', payload.sidePanelView);
   if (payload.terminalId) url.searchParams.set('terminalId', payload.terminalId);
+  if (payload.cwd?.trim()) url.searchParams.set('cwd', payload.cwd.trim());
   return url.toString();
+}
+
+/** Reads the inherited working directory (`cwd`) from a detached window's URL or descriptor. */
+export function readDetachedWindowCwd(href?: string): string | null {
+  try {
+    const rawHref = href ?? (typeof window !== 'undefined' ? window.location?.href : '');
+    if (!rawHref) return null;
+    const url = new URL(rawHref);
+    if (url.searchParams.get('detached') !== '1') return null;
+    const fromQuery = url.searchParams.get('cwd')?.trim();
+    if (fromQuery) return fromQuery;
+    const surface = url.searchParams.get('surface');
+    const target = url.searchParams.get('target');
+    if (surface && target) {
+      const match = readDescriptors().find((entry) => entry.kind === surface && entry.targetId === target);
+      if (match?.cwd?.trim()) return match.cwd.trim();
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 /** Detaches a surface into an independent OS window (or registers it when opened via Electron IPC). */
@@ -100,6 +125,7 @@ export function detachSurfaceToWindow(
     title: payload.title,
     sidePanelView: payload.sidePanelView ?? null,
     terminalId: payload.terminalId ?? null,
+    cwd: payload.cwd?.trim() || null,
     detachedAt: Date.now(),
   };
   const next = [
@@ -137,6 +163,7 @@ export function redockSurfaceFromWindow(
       title: match?.title || title,
       sidePanelView: match?.sidePanelView ?? null,
       terminalId: match?.terminalId ?? null,
+      cwd: match?.cwd ?? null,
     },
   });
 }

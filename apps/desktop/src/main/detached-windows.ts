@@ -33,6 +33,8 @@ export interface DetachedWindowSpec {
   readonly sidePanels?: readonly string[];
   /** Optional terminal identifier for terminal windows. */
   readonly terminalId?: string;
+  /** Optional working directory inherited by detached terminal/conversation windows. */
+  readonly cwd?: string;
   /** Optional conversation/session ID for draft preservation on close/archive. */
   readonly sessionId?: string;
   /** Requested screen bounds (clamped to the matching monitor workArea). */
@@ -66,6 +68,7 @@ export interface DetachedWindowRecord {
   readonly windowId: number;
   readonly sidePanels: readonly string[];
   readonly terminalId: string | null;
+  readonly cwd: string | null;
   readonly sessionId: string | null;
   readonly window: ManagedWindowLike;
 }
@@ -217,6 +220,7 @@ export class DetachedWindowManager {
       windowId: win.id,
       sidePanels: spec.sidePanels ? [...spec.sidePanels] : [],
       terminalId: spec.kind === 'terminal' ? (spec.terminalId ?? spec.targetId) : null,
+      cwd: typeof spec.cwd === 'string' && spec.cwd.trim() ? spec.cwd.trim() : null,
       sessionId: spec.sessionId ?? (spec.kind === 'conversation' ? spec.targetId : null),
       window: win,
     };

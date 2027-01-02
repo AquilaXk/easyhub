@@ -3,6 +3,7 @@ import { ChevronUp, RotateCcw } from 'lucide-react';
 import type { VisualizeTabView } from '../shared/visualize';
 import { tweakChanges, tweakColorInputValue, tweakValueOf, type VisualizeTweak } from '../shared/visualize-tweaks';
 import { t } from './i18n';
+import { usePhoneSurfaceMarked } from './mobile-surface';
 import { setVisualizeTweakSet, visualizePaneFile } from './visualize-feedback-store';
 import {
   resetVisualizeTweaks,
@@ -17,18 +18,28 @@ import './visualize-tweaks.css';
 function TweakControl({
   tweak,
   value,
+  phone = false,
   onChange,
   onReset,
 }: {
   tweak: VisualizeTweak;
   value: string;
+  phone?: boolean;
   onChange(raw: string | boolean): void;
   onReset(): void;
 }) {
   const moved = value !== tweak.default;
   const shown = tweak.type === 'range' ? `${value}${tweak.unit ?? ''}` : value;
+  const isBoolean = tweak.type !== 'color' && tweak.type !== 'range' && tweak.type !== 'select';
+  const selectOptions = tweak.options ?? [];
+  const nextSelectOption = () => {
+    if (selectOptions.length === 0) return;
+    const currentIndex = selectOptions.findIndex((option) => option.value === value);
+    const next = selectOptions[(currentIndex + 1) % selectOptions.length];
+    if (next) onChange(next.value);
+  };
   return (
-    <div className="visualize-tweak">
+    <div className="visualize-tweak" data-phone-tweak={phone ? 'true' : undefined}>
       <span className="visualize-tweak-label">{tweak.label}</span>
       <span className="visualize-tweak-input">
         {tweak.type === 'color' ? (
@@ -49,13 +60,37 @@ function TweakControl({
             onChange={(event) => onChange(event.currentTarget.value)}
           />
         ) : tweak.type === 'select' ? (
-          <select aria-label={tweak.label} value={value} onChange={(event) => onChange(event.currentTarget.value)}>
-            {tweak.options?.map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.label}
-              </option>
-            ))}
-          </select>
+          phone && selectOptions.length > 0 ? (
+            <button
+              type="button"
+              className="visualize-tweak-phone-toggle"
+              data-phone-option-toggle="true"
+              aria-label={tweak.label}
+              onClick={nextSelectOption}
+            >
+              {selectOptions.find((option) => option.value === value)?.label ?? value}
+            </button>
+          ) : (
+            <select aria-label={tweak.label} value={value} onChange={(event) => onChange(event.currentTarget.value)}>
+              {selectOptions.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          )
+        ) : phone ? (
+          <button
+            type="button"
+            role="switch"
+            className="visualize-tweak-phone-toggle"
+            data-phone-option-toggle="true"
+            aria-label={tweak.label}
+            aria-checked={value === 'true'}
+            onClick={() => onChange(value !== 'true')}
+          >
+            {value === 'true' ? t('On') : t('Off')}
+          </button>
         ) : (
           <input
             type="checkbox"
@@ -66,7 +101,7 @@ function TweakControl({
             onChange={(event) => onChange(event.currentTarget.checked)}
           />
         )}
-        {tweak.type === 'color' || tweak.type === 'range' ? (
+        {(tweak.type === 'color' || tweak.type === 'range') && !isBoolean ? (
           <span className="visualize-tweak-value">{shown}</span>
         ) : null}
       </span>
@@ -94,6 +129,7 @@ export function VisualizeTweaksDrawer({
   onHide(): void;
 }) {
   useVisualizeTweaksRevision();
+  const phone = usePhoneSurfaceMarked();
   const sections = tab.panes
     .map((pane, index) => ({
       pane,
@@ -142,6 +178,7 @@ export function VisualizeTweaksDrawer({
               key={tweak.id}
               tweak={tweak}
               value={tweakValueOf(tweak, section.values)}
+              phone={phone}
               onChange={(raw) => setVisualizeTweakValue(sessionId, tab.id, section.index, section.version, tweak, raw)}
               onReset={() => resetVisualizeTweaks(sessionId, tab.id, section.index, section.version, tweak.id)}
             />

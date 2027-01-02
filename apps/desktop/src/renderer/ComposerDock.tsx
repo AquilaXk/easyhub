@@ -49,6 +49,8 @@ interface ComposerDockProps {
   /** The quota card, between the island and the composer. */
   quotaCard?: ComposerQuotaCardModel | null;
   quotaResume?: ComposerIslandQuotaResume | null;
+  /** Optional damaged-session recovery banner stacked directly above the composer. */
+  damagedBanner?: ReactNode;
   showProjectSelector: boolean;
   /** Agent mode: the island carries no branch, files or PR segment. */
   agentMode?: boolean;
@@ -172,6 +174,7 @@ export function ComposerDock({
   islandFlash,
   quotaCard,
   quotaResume,
+  damagedBanner,
   showProjectSelector,
   agentMode = false,
   contextBar,
@@ -329,6 +332,7 @@ export function ComposerDock({
         />
       )}
       {!showProjectSelector && quotaCard ? <ComposerQuotaCard card={quotaCard} /> : null}
+      {!showProjectSelector && damagedBanner ? damagedBanner : null}
       {children}
     </div>
   );

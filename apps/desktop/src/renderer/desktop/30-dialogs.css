@@ -488,13 +488,15 @@
   background: var(--mx-hover);
   box-shadow: none;
 }
+/* Uniform solid-red destructive confirmation buttons across all dialogs. */
 .schedules-dialog footer button.danger,
 .settings-confirm-dialog > footer button.danger,
 .settings-oauth-dialog > footer button.danger,
 .onboarding-dialog > footer button.danger,
 .mx-dialog > footer button.danger {
-  color: var(--mx-danger);
-  background: var(--mx-danger-bg);
+  color: var(--mx-grey-50, #ffffff);
+  background: var(--mx-danger);
+  border-color: var(--mx-danger);
   box-shadow: none;
 }
 .schedules-dialog footer button.danger:hover:not(:disabled),
@@ -502,17 +504,18 @@
 .settings-oauth-dialog > footer button.danger:hover:not(:disabled),
 .onboarding-dialog > footer button.danger:hover:not(:disabled),
 .mx-dialog > footer button.danger:hover:not(:disabled) {
-  color: var(--mx-danger);
-  background: linear-gradient(var(--mx-hover), var(--mx-hover)), var(--mx-danger-bg);
+  color: var(--mx-grey-50, #ffffff);
+  background: color-mix(in srgb, var(--mx-danger) 86%, #000000);
+  border-color: color-mix(in srgb, var(--mx-danger) 86%, #000000);
   box-shadow: none;
 }
-/* The solid pressed plate carries the danger read — drop the resting ring. */
 .schedules-dialog footer button.danger:active:not(:disabled),
 .settings-confirm-dialog > footer button.danger:active:not(:disabled),
 .settings-oauth-dialog > footer button.danger:active:not(:disabled),
 .onboarding-dialog > footer button.danger:active:not(:disabled),
 .mx-dialog > footer button.danger:active:not(:disabled) {
-  background: var(--mx-flat-press-danger);
+  color: var(--mx-grey-50, #ffffff);
+  background: color-mix(in srgb, var(--mx-danger) 76%, #000000);
   box-shadow: none;
 }
 .schedules-dialog footer button:disabled,
@@ -806,7 +809,10 @@ html:not([data-easyhub-mobile-tabs])
    (or status dot) opens on the content line and the ⋯ centres on the shared
    trailing line — a 24px trigger flush with the card edge, 12px in. Group
    labels sit on the category text line. */
-html:not([data-easyhub-mobile-tabs]) .workbench-side-panel[data-side="left"] .session-sidebar-panels .routine-side-list {
+html:not([data-easyhub-mobile-tabs])
+  .workbench-side-panel[data-side="left"]
+  .session-sidebar-panels
+  .routine-side-list {
   margin-left: -8px;
 }
 html:not([data-easyhub-mobile-tabs]) .workbench-side-panel[data-side="left"] .session-sidebar-panels .routines-row,
@@ -823,7 +829,10 @@ html:not([data-easyhub-mobile-tabs])
   .row-overflow-trigger {
   width: 24px;
 }
-html:not([data-easyhub-mobile-tabs]) .workbench-side-panel[data-side="left"] .session-sidebar-panels .routine-side-head {
+html:not([data-easyhub-mobile-tabs])
+  .workbench-side-panel[data-side="left"]
+  .session-sidebar-panels
+  .routine-side-head {
   margin-inline: 0;
 }
 /* Bots (an Agents dock hosted in the left column): the header's "+" and the

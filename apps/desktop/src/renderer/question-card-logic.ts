@@ -117,6 +117,7 @@ export const RESERVED_FIELD_NAMES: ReadonlySet<string> = new Set([
 export const FORM_FIELD_TYPES = [
   'text',
   'textarea',
+  'secret',
   'number',
   'select',
   'multi_select',
@@ -164,6 +165,9 @@ export function parseFormFieldType(raw: unknown): FormFieldType | null {
       return 'text';
     case 'textarea':
       return 'textarea';
+    case 'secret':
+    case 'password':
+      return 'secret';
     case 'number':
       return 'number';
     case 'select':
@@ -186,6 +190,7 @@ export function formFieldRequiresOptions(type: FormFieldType): boolean {
       return true;
     case 'text':
     case 'textarea':
+    case 'secret':
     case 'number':
     case 'checkbox':
     case 'date':
@@ -247,7 +252,12 @@ export function approvalFields(args: unknown): FormField[] | null {
     const needsOptions = formFieldRequiresOptions(type);
     const options: FormFieldOption[] = [];
     if (item.options !== undefined && item.options !== null) {
-      if (!needsOptions || !Array.isArray(item.options) || item.options.length === 0 || item.options.length > MAX_FIELD_OPTIONS) {
+      if (
+        !needsOptions ||
+        !Array.isArray(item.options) ||
+        item.options.length === 0 ||
+        item.options.length > MAX_FIELD_OPTIONS
+      ) {
         return null;
       }
       const seenValues = new Set<string>();
@@ -308,6 +318,7 @@ export function initFormDraft(fields: readonly FormField[]): Map<string, FormFie
         break;
       case 'text':
       case 'textarea':
+      case 'secret':
       case 'number':
       case 'select':
       case 'date':
@@ -330,6 +341,7 @@ export function isFormFieldFilled(field: FormField, value: FormFieldValue | unde
       return typeof value === 'string' && value.trim().length > 0 && Number.isFinite(Number(value.trim()));
     case 'text':
     case 'textarea':
+    case 'secret':
     case 'select':
     case 'date':
       return typeof value === 'string' && value.trim().length > 0;
@@ -392,6 +404,7 @@ export function buildEditedArgs(fields: readonly FormField[], draft: FormDraft):
       }
       case 'text':
       case 'textarea':
+      case 'secret':
       case 'date':
         formatted = typeof value === 'string' ? value.trim() : '';
         break;

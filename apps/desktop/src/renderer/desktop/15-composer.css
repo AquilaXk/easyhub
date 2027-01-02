@@ -1905,6 +1905,78 @@ ul.composer-island-jobs > .composer-island-row {
 .question-other input::placeholder {
   color: var(--mx-text-muted);
 }
+.damaged-session-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  margin: 0 0 8px;
+  padding: 10px 14px;
+  border: 1px solid color-mix(in srgb, var(--mx-danger) 42%, var(--mx-border));
+  border-radius: var(--mx-radius-lg, 12px);
+  background: color-mix(in srgb, var(--mx-danger) 10%, var(--mx-bg-surface));
+  color: var(--mx-text);
+}
+.damaged-session-banner-copy {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+.damaged-session-banner-icon {
+  flex: none;
+  margin-top: 2px;
+  color: var(--mx-danger);
+}
+.damaged-session-banner-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: var(--mx-font-ui);
+}
+.damaged-session-banner-text > span {
+  font-size: var(--mx-font-minor, 12px);
+  color: var(--mx-text-muted);
+}
+.damaged-session-banner-error {
+  color: var(--mx-danger);
+  font-size: var(--mx-font-minor, 12px);
+}
+.damaged-session-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.damaged-session-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: var(--mx-radius-md, 8px);
+  border: 1px solid var(--mx-border-strong);
+  background: var(--mx-bg-base);
+  color: var(--mx-text);
+  font: inherit;
+  font-size: var(--mx-font-ui);
+  cursor: pointer;
+}
+.damaged-session-btn--repair {
+  border-color: var(--mx-danger);
+  background: var(--mx-danger);
+  color: var(--mx-grey-50, #ffffff);
+}
+.damaged-session-btn--repair:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--mx-danger) 86%, #000000);
+}
+.damaged-session-btn--fork:hover:not(:disabled) {
+  background: var(--mx-hover);
+}
+.damaged-session-btn:disabled {
+  opacity: var(--mx-op-disabled);
+  cursor: default;
+}
 /* Multi-field structured ask_user form (QuestionCard.tsx). */
 .question-form {
   display: grid;

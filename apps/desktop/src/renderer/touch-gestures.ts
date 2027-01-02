@@ -38,9 +38,22 @@ interface Press {
   x: number;
   y: number;
   timer: number;
+  /** True once the finger moved farther than TOUCH_SLOP_PX (scroll/pan, never a tap). */
+  moved: boolean;
+  /** True if the element under the finger at pointerdown was hidden/hover-only. */
+  originHoverOnly: boolean;
   /** A context menu opened for this press (ours or the platform's). */
   opened: boolean;
   endedAt: number;
+}
+
+/** True when a control rests hidden/invisible for hover-only reveal and must not capture a finger tap. */
+export function isHoverOnlyTouchControl(element: Element | null, win: Window & typeof globalThis = window): boolean {
+  if (!element) return false;
+  if (element.closest('[data-hover-only="true"], .hover-only')) return true;
+  if (typeof win.getComputedStyle !== 'function') return false;
+  const style = win.getComputedStyle(element);
+  return style.opacity === '0' || style.visibility === 'hidden' || style.pointerEvents === 'none';
 }
 
 export function installTouchGestures(
@@ -102,12 +115,26 @@ export function installTouchGestures(
       press = null;
       return;
     }
-    press = { id: event.pointerId, origin, x: event.clientX, y: event.clientY, timer: 0, opened: false, endedAt: 0 };
+    const originControl = origin.closest(CONTROL_SELECTOR);
+    press = {
+      id: event.pointerId,
+      origin,
+      x: event.clientX,
+      y: event.clientY,
+      timer: 0,
+      moved: false,
+      originHoverOnly: isHoverOnlyTouchControl(originControl, win),
+      opened: false,
+      endedAt: 0,
+    };
     if (!origin.closest(EDITABLE_SELECTOR)) press.timer = win.setTimeout(openMenu, longPressMs);
   };
   const onPointerMove = (event: PointerEvent): void => {
-    if (!sameTouch(event) || !press?.timer) return;
-    if (Math.hypot(event.clientX - press.x, event.clientY - press.y) > TOUCH_SLOP_PX) stopTimer();
+    if (!sameTouch(event) || !press) return;
+    if (Math.hypot(event.clientX - press.x, event.clientY - press.y) > TOUCH_SLOP_PX) {
+      press.moved = true;
+      stopTimer();
+    }
   };
   const onPointerEnd = (event: PointerEvent): void => {
     if (!sameTouch(event) || !press) return;
@@ -155,12 +182,18 @@ export function installTouchGestures(
     if (!fromPress(event) || !press) return;
     const current = press;
     press = null;
-    if (current.opened) {
+    // Tap-vs-scroll guard: a finger drag/scroll never fires a stray tap click.
+    if (current.opened || current.moved) {
       swallow(event);
       return;
     }
     const target = event.target instanceof win.Element ? event.target : null;
     const control = target?.closest(CONTROL_SELECTOR);
+    // Hover-only controls that were hidden at touch-down must never swallow a finger tap.
+    if (control && (current.originHoverOnly || isHoverOnlyTouchControl(control, win))) {
+      swallow(event);
+      return;
+    }
     if (!control || control.contains(current.origin)) return;
     // The finger was on the control's box, yet the press did not hit it: it
     // was hidden then and became clickable during the tap. A control merely

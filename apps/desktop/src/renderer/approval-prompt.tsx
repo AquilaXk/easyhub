@@ -68,8 +68,8 @@ export function ApprovalFace({ agentId }: { agentId: string }) {
 
 export interface ApprovalButton {
   label: string;
-  /** primary: the blue allow. */
-  tone?: 'primary';
+  /** primary: the blue allow; danger: uniform solid-red destructive confirmation. */
+  tone?: 'primary' | 'danger';
   /** deny: Esc's button; with `onDeny` a press denies at once, with no reason. */
   deny?: boolean;
   disabled?: boolean;
@@ -403,7 +403,7 @@ export function ApprovalPrompt(props: ApprovalPromptProps) {
   const now = useNow(Boolean(expiresAt || deadline) && !status);
   const openSession = useOpenSession();
   const decided = Boolean(status);
-  const primaryIndex = buttons.findIndex((button) => button.tone);
+  const primaryIndex = buttons.findIndex((button) => button.tone === 'primary');
   const denyIndex = buttons.findIndex((button) => button.deny);
   const primaryIsAlways = Boolean(buttons[primaryIndex]?.always);
   const initialIndex = (focus === 'deny' || primaryIsAlways) && denyIndex >= 0 ? denyIndex : primaryIndex;

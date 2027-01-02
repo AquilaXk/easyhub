@@ -637,6 +637,42 @@
   border-color: var(--mx-accent-bg);
   background: color-mix(in srgb, var(--mx-accent-bg) 88%, var(--mx-grey-50));
 }
+.approval-button[data-tone="danger"] {
+  border-color: var(--mx-danger);
+  background: var(--mx-danger);
+  color: var(--mx-grey-50, #ffffff);
+}
+.approval-button[data-tone="danger"]:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--mx-danger) 86%, #000000);
+  background: color-mix(in srgb, var(--mx-danger) 86%, #000000);
+}
+.approval-truncation-notice,
+.question-truncation-notice {
+  display: block;
+  margin-top: 4px;
+  font-size: var(--mx-font-minor, 11px);
+  color: var(--mx-text-muted);
+}
+.approval-own-words {
+  display: block;
+  margin-top: 8px;
+}
+.approval-own-words-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 10px;
+  border: 1px solid var(--mx-border-muted);
+  border-radius: var(--mx-radius-md);
+  background: var(--mx-bg-base);
+  color: var(--mx-text);
+  font: inherit;
+  font-size: var(--mx-font-ui);
+}
+.approval-own-words-input:focus-visible {
+  outline: none;
+  border-color: var(--mx-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--mx-accent) 25%, transparent);
+}
 /* A quiet keyboard ring: one soft halo, never a bright outline around the
    blue primary. */
 .approval-button:focus-visible {

@@ -2,6 +2,7 @@ import { Plus, Terminal, X } from 'lucide-react';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 
 import { ReadyTerminalPane } from './app-shell-components';
+import { readDetachedWindowCwd } from './detached-window-client';
 import { t } from './i18n';
 import { reportBootSurfaceReady, reportBootSurfaceStage } from './boot-metrics';
 import { disposeTerminalPane, terminalPaneModule } from './lazy-widgets';
@@ -249,7 +250,7 @@ function useShellProfiles() {
 
 export function SessionTerminalTabs({
   sessionId,
-  cwd,
+  cwd: rawCwd,
   active,
   attachOnly = false,
   expanded = false,
@@ -264,6 +265,8 @@ export function SessionTerminalTabs({
   expanded?: boolean;
   onToggleExpanded?(): void;
 }) {
+  // Detached terminal windows inherit the originating session/terminal CWD when no explicit cwd prop is supplied.
+  const cwd = rawCwd || readDetachedWindowCwd();
   const state = useSyncExternalStore(subscribeSessionTerminalTabs, () => getSessionTerminalTabs(sessionId));
   const activity = useSyncExternalStore(subscribeTerminalActivity, getTerminalActivityStates);
   // The selected tab of a shown terminal in a focused, visible window is the

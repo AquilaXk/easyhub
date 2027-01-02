@@ -1,5 +1,5 @@
 import { Columns3, Maximize2, X } from 'lucide-react';
-import { type ReactNode, type RefObject, useState } from 'react';
+import { type ReactNode, type RefObject, useEffect, useState } from 'react';
 
 import type { DesktopApi } from '../../shared/contract';
 import { type VisualizePaneView, visualizeProblemLocation } from '../../shared/visualize';
@@ -23,7 +23,9 @@ import {
   visualizeTabTooltip,
 } from '../visualize-store';
 import {
+  isTallImageForPanel,
   type useVisualizeZoom,
+  useImagePaneDrag,
   useImagePaneTouch,
   VISUALIZE_ZOOM_PRESETS,
   VISUALIZE_ZOOM_RANGE,
@@ -244,15 +246,54 @@ function VisualizePaneCell({
   // A shown image takes its own touches (pinch, pan, double tap); while
   // commenting the comment layer has them.
   const [paneContent, setPaneContent] = useState<HTMLDivElement | null>(null);
-  const touchZoom = live && !commenting && !showSource && pane.kind === 'image';
-  useImagePaneTouch(paneContent, touchZoom, zoom);
+  const [tallImage, setTallImage] = useState(false);
+  const imageInteractive = live && !commenting && !showSource && pane.kind === 'image';
+  useImagePaneTouch(paneContent, imageInteractive, zoom);
+  const { dragging, consumeDragged } = useImagePaneDrag(paneContent, imageInteractive, zoom.scale);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pane.url re-triggers tall-image measurement when the image source changes
+  useEffect(() => {
+    if (!paneContent || pane.kind !== 'image' || showSource) {
+      setTallImage(false);
+      return undefined;
+    }
+    const checkTall = () => {
+      const img = paneContent.querySelector<HTMLImageElement>('img');
+      if (!img?.naturalWidth || !img.naturalHeight) return;
+      const isTall = isTallImageForPanel(
+        img.naturalWidth,
+        img.naturalHeight,
+        paneContent.clientWidth,
+        paneContent.clientHeight
+      );
+      setTallImage((current) => (current === isTall ? current : isTall));
+    };
+    checkTall();
+    const img = paneContent.querySelector<HTMLImageElement>('img');
+    img?.addEventListener('load', checkTall);
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(checkTall) : null;
+    observer?.observe(paneContent);
+    return () => {
+      img?.removeEventListener('load', checkTall);
+      observer?.disconnect();
+    };
+  }, [paneContent, pane.kind, pane.url, showSource]);
+
+  const zoomDraggable = imageInteractive && zoom.scale > 1;
   return (
     // biome-ignore lint/a11y/noStaticElementInteractions: a pointer shortcut; the name chip is the keyboard path
     <div
       className={`visualize-pane-cell${solo === index ? ' is-solo' : ''}${clickToSolo ? ' is-zoomable' : ''}`}
       data-visualize-pane={index}
       title={split ? visualizePaneTitle(shown, pane) : undefined}
-      onClick={clickToSolo ? () => showSolo(index) : undefined}
+      onClick={
+        clickToSolo
+          ? () => {
+              if (consumeDragged()) return;
+              showSolo(index);
+            }
+          : undefined
+      }
       onKeyDown={
         clickToSolo
           ? (event) => {
@@ -291,8 +332,19 @@ function VisualizePaneCell({
           <Maximize2 size={16} aria-hidden="true" />
         </button>
       ) : null}
-      <div ref={setPaneContent} className="visualize-pane-content" data-touch-zoom={touchZoom ? '' : undefined}>
-        <div className="visualize-zoom-layer" style={visualizeZoomStyle(live ? zoom.scale : 1, pane.kind)}>
+      <div
+        ref={setPaneContent}
+        className="visualize-pane-content"
+        data-touch-zoom={imageInteractive ? '' : undefined}
+        data-zoom-draggable={zoomDraggable ? 'true' : undefined}
+        data-dragging={dragging ? 'true' : undefined}
+        data-tall-image={tallImage ? 'true' : undefined}
+      >
+        <div
+          className="visualize-zoom-layer"
+          data-tall-image={tallImage ? 'true' : undefined}
+          style={visualizeZoomStyle(live ? zoom.scale : 1, pane.kind)}
+        >
           {content}
         </div>
         {live && visualizeCommentKind(pane.kind) && !showSource && (

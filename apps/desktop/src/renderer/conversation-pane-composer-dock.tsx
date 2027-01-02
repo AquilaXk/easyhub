@@ -6,6 +6,7 @@ import { useSessionRouteChoices } from './model-controls';
 import { ComposerContextChips } from './composer-context-chips';
 import { ProjectContextSelector } from './composer-support';
 import { ComposerDock } from './ComposerDock';
+import { DamagedSessionBanner, resolveDamagedSessionState } from './DamagedSessionBanner';
 import type { ConversationProps } from './conversation-pane-props';
 import { useComposerUserMessages } from './conversation-pane-user-messages';
 import { syncTranscriptWidths } from './transcript-list-resize-patch';
@@ -284,12 +285,58 @@ export function ConversationComposerDock(props: ConversationComposerDockProps) {
   const railHeld = useRailHeld(railShown);
   // When rail ownership flips (shrinking or growing the composer dock),
   // re-measure the transcript dock inset before paint so the transcript never bounces.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: railShown and railPlace.taken are deliberate triggers for the DOM re-measurement
   useLayoutEffect(() => {
     syncTranscriptWidths({ dockInset: true });
   }, [railShown, railPlace.taken]);
   let projectScope = routeProject;
   if (draftMode) projectScope = activeProjectPath;
   else if (held) projectScope = '';
+  const damagedInfo = !draftMode && !held ? resolveDamagedSessionState(snapshot) : null;
+  const activeDamagedSessionId = String(snapshot.sessionId || routeSessionId || '');
+  const handleRepairDamagedSession = async (targetSessionId: string) => {
+    const api = window.easyhubDesktop as
+      | (typeof window.easyhubDesktop & {
+          repairSession?: (id: string) => Promise<unknown>;
+          invokeCapability?: (req: { capability: string; args?: unknown[] }) => Promise<unknown>;
+        })
+      | undefined;
+    await actions.composerInvokeResult(async () => {
+      if (typeof api?.repairSession === 'function') {
+        return api.repairSession(targetSessionId);
+      }
+      if (typeof api?.invokeCapability === 'function') {
+        return api.invokeCapability({ capability: 'repairSession', args: [targetSessionId] });
+      }
+      return undefined;
+    });
+  };
+  const handleForkDamagedSession = async () => {
+    if (onInheritSession) {
+      await actions.composerOnInherit?.();
+      return;
+    }
+    const api = window.easyhubDesktop as
+      | (typeof window.easyhubDesktop & {
+          invokeCapability?: (req: { capability: string; args?: unknown[] }) => Promise<unknown>;
+        })
+      | undefined;
+    await actions.composerInvokeResult(async () => {
+      if (typeof api?.invokeCapability === 'function') {
+        return api.invokeCapability({ capability: 'forkSession', args: [activeDamagedSessionId] });
+      }
+      return undefined;
+    });
+  };
+  const damagedBanner =
+    damagedInfo && activeDamagedSessionId ? (
+      <DamagedSessionBanner
+        sessionId={activeDamagedSessionId}
+        reason={damagedInfo.reason}
+        onRepair={handleRepairDamagedSession}
+        onFork={handleForkDamagedSession}
+      />
+    ) : null;
   return (
     <>
       {SessionRail &&
@@ -359,6 +406,7 @@ export function ConversationComposerDock(props: ConversationComposerDockProps) {
         islandFlash={island.islandFlash}
         quotaCard={island.quotaCard}
         quotaResume={island.quotaResume}
+        damagedBanner={damagedBanner}
         onOpenSessionDiff={onOpenSessionDiff}
         onOpenAgentSession={onOpenAgentSession}
         workspace={draftMode ? null : (routeSnapshot.workspace ?? null)}
