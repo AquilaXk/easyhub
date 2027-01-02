@@ -6,6 +6,31 @@ Principais mudanças, das mais recentes para as mais antigas. O pipeline de Depl
 
 ### Adicionado
 
+- Adicionada compactação em segundo plano em múltiplos trechos com resumos contínuos, regras ativas citadas, fork de sessão em andamento, fork por mensagem, reaplicação após desfazer e reparo de sessões danificadas.
+- Adicionados leitura em Rust puro e renderização para PDF de arquivos Hangul (`.hwpx`/`.hwp`), detecção de atividade de voz com Silero VAD, agendamentos cron personalizados e controles de inspeção e limpeza de disco e armazenamento.
+- Adicionados 16 temas de cores MIT predefinidos, opções de largura da conversa (`default`, `wide`, `full`), controles de estilo de resposta, matemática em linha com cifrão simples e cache LRU limitado do KaTeX, integração inicial em 5 etapas com correções do Doctor em um clique e guia do usuário em inglês e coreano.
+- Adicionados armazenamento em arquivo para múltiplas contas do Antigravity `agy acp` com fallback ciente de cota, suporte aos modelos StepFun e DeepSeek, nível de esforço `persistent` do GPT-6.3 e proxy de loopback opcional `PAGE_HOST` com streaming de mídia fragmentado por faixa `206` para celulares pareados.
+
+### Melhorado
+
+- Acelerados a virtualização da transcrição, a renderização incremental, a reprodução de terminal zero-copy e a correspondência regex com laços preguiçosos O(1) para documentos grandes, reduzindo em 3 vezes os caches compartilhados de grafo de código com paginação keyset.
+- Movida a limpeza de worktrees para segundo plano com arquivamento e restauração de trabalho não confirmado, adicionada proteção a arquivos gitignored exclusivos e desacoplados processos iniciados pelo usuário para que sobrevivam a reinicializações do aplicativo.
+- Melhorados os repasses bidirecionais entre bots (limite padrão 10) com aprovação do texto completo de saída, despertares agrupados de turnos de mídia entre reinicializações e espera de comandos resiliente a reinicializações com deduplicação de leituras.
+
+### Corrigido
+
+- Reforçados o encerramento de páginas, o controle de foco e o repouso de visualizações ocultas no navegador integrado para que fechar páginas durante execuções de agentes não trave mais o aplicativo.
+- Corrigidos a canonicalização de workspaces em unidades de rede mapeadas no Windows, a segurança na limpeza de armazenamento com links simbólicos, edições repetidas de páginas em OOXML/PDF e verificações de processos zumbis não coletados e reutilização de PID no Linux e macOS.
+
+### Segurança
+
+- Reforçadas as proteções de shell para a CLI `gh` e `git push --force`, ocultação de segredos em streaming, autenticação de proprietário e celular pareado em proxies de loopback `PAGE_HOST` e isolamento de flags em deep links `easyhub://`.
+- Atualizados `zbus` (`5.19.3`), `secret-service` (`5.2.0`), `js-yaml` (`4.4.1`), `nodemailer` (`10.6.11`), `ws` (`8.23.4`), `vite` (`7.3.8`) e `electron` (`43.10.1`) para tratar avisos de segurança.
+
+## v0.2.0 - 2026-12-20
+
+### Adicionado
+
 - Provedores de imagem personalizados agora oferecem suporte à geração e edição de imagens, com endpoints HTTP públicos em texto puro bloqueados por padrão.
 - Adicionada orquestração de ferramentas JavaScript em sandbox (`codemode`) para executar chamadas de ferramentas em várias etapas dentro de um worker isolado.
 - Adicionada busca na transcrição visível (`Ctrl+F`) na interface de terminal, junto com renderização de diagramas Unicode, imagens em linha no terminal, hiperlinks clicáveis e retomada de sessão no terminal.

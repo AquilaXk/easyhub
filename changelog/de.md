@@ -6,6 +6,31 @@ Wichtige Änderungen, die neuesten zuerst. Die Deploy-Pipeline verweigert einen 
 
 ### Hinzugefügt
 
+- Mehrstufige Hintergrund-Komprimierung mit fortlaufenden Zusammenfassungen, zitierten aktiven Regeln, Forken laufender Sitzungen, Forken auf Nachrichtenebene, erneutem Anwenden nach Rückgängigmachen und Reparatur beschädigter Sitzungen hinzugefügt.
+- Reines Rust-Lesen und PDF-Rendering für Hangul-Dateien (`.hwpx`/`.hwp`), Silero-VAD-Sprachaktivitätserkennung, benutzerdefinierte Cron-Zeitpläne sowie Werkzeuge zur Speicherprüfung und -bereinigung hinzugefügt.
+- 16 MIT-Farbthema-Voreinstellungen, Optionen für die Unterhaltungsbreite (`default`, `wide`, `full`), Steuerung des Antwortstils, Inline-Mathematik mit einfachem Dollarzeichen und begrenztem KaTeX-LRU-Cache, 5-Schritte-Onboarding mit Ein-Klick-Doctor-Korrekturen sowie ein Benutzerhandbuch auf Englisch und Koreanisch hinzugefügt.
+- Dateibasierte Mehrkonten-Speicherung für Antigravity `agy acp` mit kontingentbewusstem Fallback, Unterstützung für StepFun- und DeepSeek-Modelle, GPT-6.3-Aufwandsstufe `persistent` sowie optionales `PAGE_HOST`-Loopback-Proxying mit gestückeltem `206`-Range-Medienstreaming für gekoppelte Telefone hinzugefügt.
+
+### Verbessert
+
+- Transkript-Virtualisierung, inkrementelles Rendering, Zero-Copy-Terminalwiedergabe und O(1)-Lazy-Loop-Regex-Abgleich für große Dokumente wurden beschleunigt; gemeinsame Code-Graph-Caches wurden mit Keyset-Paginierung auf ein Drittel verkleinert.
+- Worktree-Bereinigung in den Hintergrund verlagert, einschließlich Archivierung und Wiederherstellung nicht committeter Änderungen, Schutz eindeutiger gitignored-Dateien sowie vom Nutzer gestartete Prozesse entkoppelt, sodass sie App-Neustarts überdauern.
+- Bidirektionale Bot-Übergaben (Standardlimit 10) mit Volltext-Freigabe für ausgehende Nachrichten, gebündeltes Aufwecken von Medien-Runden über Neustarts hinweg und neustartsicheres Warten auf Befehle mit Lese-Deduplizierung wurden verbessert.
+
+### Behoben
+
+- Seitenabbau, Fokusverwaltung und Ruhezustand verdeckter Ansichten im integrierten Browser gehärtet, sodass das Schließen von Seiten während Agentenläufen die App nicht mehr zum Absturz bringt.
+- Kanonisierung von Arbeitsbereichen auf zugeordneten Windows-Netzlaufwerken, sichere Bereinigung symbolisch verknüpfter Speicherpfade, wiederholte Seitenbearbeitungen in OOXML/PDF sowie Prüfungen auf unaufgeräumte Zombie-Prozesse und PID-Wiederverwendung unter Linux/macOS behoben.
+
+### Sicherheit
+
+- Shell-Schutzmechanismen für `gh`-CLI und `git push --force`, Streaming-Schwärzung von Geheimnissen, Authentifizierung für Eigentümer und gekoppelte Telefone auf `PAGE_HOST`-Loopback-Proxys sowie Flag-Isolation für `easyhub://`-Deep-Links gehärtet.
+- `zbus` (`5.19.3`), `secret-service` (`5.2.0`), `js-yaml` (`4.4.1`), `nodemailer` (`10.6.11`), `ws` (`8.23.4`), `vite` (`7.3.8`) und `electron` (`43.10.1`) aktualisiert, um Sicherheitshinweise zu beheben.
+
+## v0.2.0 - 2026-12-20
+
+### Hinzugefügt
+
 - Benutzerdefinierte Bildanbieter unterstützen nun Bilderzeugung und -bearbeitung; öffentliche unverschlüsselte HTTP-Endpunkte werden standardmäßig blockiert.
 - Sandbox-gestützte JavaScript-Tool-Orchestrierung (`codemode`) hinzugefügt, um mehrstufige Tool-Aufrufe in einem isolierten Worker auszuführen.
 - Transkriptsuche in der Ansicht (`Ctrl+F`) in der Terminal-Oberfläche sowie Unicode-Diagrammdarstellung, Inline-Terminalbilder, anklickbare Hyperlinks und Sitzungsfortsetzung im Terminal hinzugefügt.

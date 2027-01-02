@@ -6,6 +6,31 @@ Modifiche rilevanti, dalla più recente. La pipeline di deploy rifiuta di rilasc
 
 ### Aggiunto
 
+- Aggiunta la compattazione in background su più tratti con riepiloghi progressivi, regole attive citate, fork di sessioni in corso, fork a livello di messaggio, riapplicazione dopo annullamento e riparazione delle sessioni danneggiate.
+- Aggiunti lettura in puro Rust e rendering PDF di file Hangul (`.hwpx`/`.hwp`), rilevamento dell’attività vocale con Silero VAD, pianificazioni cron personalizzate e controlli di ispezione e pulizia di disco e archiviazione.
+- Aggiunti 16 temi cromatici MIT predefiniti, opzioni per la larghezza della conversazione (`default`, `wide`, `full`), controlli per lo stile di risposta, matematica inline con singolo dollaro e cache LRU KaTeX limitata, onboarding in 5 passaggi con correzioni Doctor in un clic e guida utente in inglese e coreano.
+- Aggiunti l’archiviazione su file multi-account per Antigravity `agy acp` con fallback consapevole delle quote, il supporto ai modelli StepFun e DeepSeek, il livello di sforzo `persistent` di GPT-6.3 e il proxy loopback opzionale `PAGE_HOST` con streaming multimediale a blocchi Range `206` per telefoni associati.
+
+### Migliorato
+
+- Velocizzati la virtualizzazione della trascrizione, il rendering incrementale, la riproduzione del terminale zero-copy e il matching regex con cicli lazy O(1) per documenti di grandi dimensioni, e ridotte di 3 volte le cache condivise del grafo del codice con paginazione keyset.
+- Spostata in background la pulizia dei worktree con archiviazione e ripristino del lavoro non committato, aggiunta la protezione per i file gitignored univoci e scollegati i processi avviati dall’utente affinché sopravvivano ai riavvii dell’app.
+- Migliorati i passaggi bidirezionali tra bot (limite predefinito 10) con approvazione del testo completo in uscita, i risvegli raggruppati dei turni multimediali tra i riavvii e l’attesa dei comandi resistente ai riavvii con deduplicazione delle letture.
+
+### Risolto
+
+- Rafforzati la chiusura delle pagine, la gestione del focus e la messa a riposo delle viste nascoste nel browser integrato, così che la chiusura di pagine durante le esecuzioni degli agenti non provochi più arresti anomali dell’app.
+- Risolti la canonicalizzazione degli spazi di lavoro su unità di rete mappate in Windows, la sicurezza nella pulizia dell’archiviazione con collegamenti simbolici, le modifiche ripetute di pagine OOXML/PDF e i controlli su processi zombie non raccolti e riutilizzo di PID su Linux e macOS.
+
+### Sicurezza
+
+- Rafforzati le protezioni shell per la CLI `gh` e `git push --force`, l’oscuramento dei segreti in streaming, l’autenticazione del proprietario e dei telefoni associati sui proxy loopback `PAGE_HOST` e l’isolamento dei flag nei deep-link `easyhub://`.
+- Aggiornati `zbus` (`5.19.3`), `secret-service` (`5.2.0`), `js-yaml` (`4.4.1`), `nodemailer` (`10.6.11`), `ws` (`8.23.4`), `vite` (`7.3.8`) ed `electron` (`43.10.1`) per risolvere avvisi di sicurezza.
+
+## v0.2.0 - 2026-12-20
+
+### Aggiunto
+
 - I provider di immagini personalizzati ora supportano sia la generazione sia la modifica di immagini, con gli endpoint HTTP pubblici in chiaro bloccati per impostazione predefinita.
 - Aggiunta l’orchestrazione di strumenti JavaScript in sandbox (`codemode`) per eseguire chiamate di strumenti in più passaggi all’interno di un worker isolato.
 - Aggiunta la ricerca nella trascrizione visibile (`Ctrl+F`) nell’interfaccia terminale, insieme al rendering di diagrammi Unicode, immagini inline nel terminale, collegamenti cliccabili e ripresa delle sessioni del terminale.
