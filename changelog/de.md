@@ -4,6 +4,8 @@ Wichtige Änderungen, die neuesten zuerst. Die Deploy-Pipeline verweigert einen 
 
 ## Unreleased
 
+## v0.3.0 - 2027-01-02
+
 ### Hinzugefügt
 
 - Mehrstufige Hintergrund-Komprimierung mit fortlaufenden Zusammenfassungen, zitierten aktiven Regeln, Forken laufender Sitzungen, Forken auf Nachrichtenebene, erneutem Anwenden nach Rückgängigmachen und Reparatur beschädigter Sitzungen hinzugefügt.
