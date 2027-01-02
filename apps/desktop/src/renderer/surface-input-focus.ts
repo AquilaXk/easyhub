@@ -114,7 +114,7 @@ const SIDE_PANEL_SELECTOR =
 export function isComposerFocused(
   active: Element | null = typeof document !== 'undefined' ? document.activeElement : null
 ): boolean {
-  return Boolean(active instanceof Element && active.closest(COMPOSER_FOCUS_SELECTOR));
+  return Boolean(active && typeof active.closest === 'function' && active.closest(COMPOSER_FOCUS_SELECTOR));
 }
 
 /**

@@ -488,15 +488,15 @@
   background: var(--mx-hover);
   box-shadow: none;
 }
-/* Uniform solid-red destructive confirmation buttons across all dialogs. */
+/* Uniform solid-red destructive confirmation buttons across all dialogs (>= 5.8:1 contrast with white). */
 .schedules-dialog footer button.danger,
 .settings-confirm-dialog > footer button.danger,
 .settings-oauth-dialog > footer button.danger,
 .onboarding-dialog > footer button.danger,
 .mx-dialog > footer button.danger {
-  color: var(--mx-grey-50, #ffffff);
-  background: var(--mx-danger);
-  border-color: var(--mx-danger);
+  color: #ffffff;
+  background: var(--mx-danger-solid, #c81e1e);
+  border-color: var(--mx-danger-solid, #c81e1e);
   box-shadow: none;
 }
 .schedules-dialog footer button.danger:hover:not(:disabled),
@@ -504,9 +504,9 @@
 .settings-oauth-dialog > footer button.danger:hover:not(:disabled),
 .onboarding-dialog > footer button.danger:hover:not(:disabled),
 .mx-dialog > footer button.danger:hover:not(:disabled) {
-  color: var(--mx-grey-50, #ffffff);
-  background: color-mix(in srgb, var(--mx-danger) 86%, #000000);
-  border-color: color-mix(in srgb, var(--mx-danger) 86%, #000000);
+  color: #ffffff;
+  background: var(--mx-danger-solid-hover, #a81818);
+  border-color: var(--mx-danger-solid-hover, #a81818);
   box-shadow: none;
 }
 .schedules-dialog footer button.danger:active:not(:disabled),
@@ -514,8 +514,8 @@
 .settings-oauth-dialog > footer button.danger:active:not(:disabled),
 .onboarding-dialog > footer button.danger:active:not(:disabled),
 .mx-dialog > footer button.danger:active:not(:disabled) {
-  color: var(--mx-grey-50, #ffffff);
-  background: color-mix(in srgb, var(--mx-danger) 76%, #000000);
+  color: #ffffff;
+  background: var(--mx-danger-solid-active, #911414);
   box-shadow: none;
 }
 .schedules-dialog footer button:disabled,

@@ -97,7 +97,8 @@ test('light skin CSS enforces >= 4.5:1 semantic warning/badge contrast and rende
   const skinCss = readFileSync(new URL('../desktop/33-skin.css', import.meta.url), 'utf8');
   const tokensCss = readFileSync(new URL('../desktop/01-tokens.css', import.meta.url), 'utf8');
   assert.doesNotMatch(skinCss, /\[data-window-material="mica"\]/, 'skin visibility must not be gated on Mica');
-  assert.match(skinCss, /html\[data-easyhub-skin\] body \{[^}]*background: transparent;/);
+  assert.match(skinCss, /html\[data-easyhub-skin\] body::before \{[^}]*background: var\(--mx-skin-image\)/);
+  assert.match(skinCss, /html\[data-easyhub-skin\] \{[^}]*--mx-shell-base: transparent;/);
   assert.match(skinCss, /--mx-reply-bold:\s*var\(--mx-skin-ink\);/);
   assert.match(
     skinCss,

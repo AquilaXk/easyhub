@@ -638,13 +638,13 @@
   background: color-mix(in srgb, var(--mx-accent-bg) 88%, var(--mx-grey-50));
 }
 .approval-button[data-tone="danger"] {
-  border-color: var(--mx-danger);
-  background: var(--mx-danger);
-  color: var(--mx-grey-50, #ffffff);
+  border-color: var(--mx-danger-solid, #c81e1e);
+  background: var(--mx-danger-solid, #c81e1e);
+  color: #ffffff;
 }
 .approval-button[data-tone="danger"]:hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--mx-danger) 86%, #000000);
-  background: color-mix(in srgb, var(--mx-danger) 86%, #000000);
+  border-color: var(--mx-danger-solid-hover, #a81818);
+  background: var(--mx-danger-solid-hover, #a81818);
 }
 .approval-truncation-notice,
 .question-truncation-notice {

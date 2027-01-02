@@ -166,7 +166,6 @@ export function parseFormFieldType(raw: unknown): FormFieldType | null {
     case 'textarea':
       return 'textarea';
     case 'secret':
-    case 'password':
       return 'secret';
     case 'number':
       return 'number';

@@ -1963,12 +1963,12 @@ ul.composer-island-jobs > .composer-island-row {
   cursor: pointer;
 }
 .damaged-session-btn--repair {
-  border-color: var(--mx-danger);
-  background: var(--mx-danger);
-  color: var(--mx-grey-50, #ffffff);
+  border-color: var(--mx-danger-solid, #c81e1e);
+  background: var(--mx-danger-solid, #c81e1e);
+  color: #ffffff;
 }
 .damaged-session-btn--repair:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--mx-danger) 86%, #000000);
+  background: var(--mx-danger-solid-hover, #a81818);
 }
 .damaged-session-btn--fork:hover:not(:disabled) {
   background: var(--mx-hover);
