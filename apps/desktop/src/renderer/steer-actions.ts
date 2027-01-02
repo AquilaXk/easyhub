@@ -77,6 +77,21 @@ type DraftRestoreOptions = Parameters<ComposerDraftHandoff['restore']>[1];
 /** The conversation an action started in, captured when it started. */
 type DraftOrigin = { scope: string; recoveryScope: string };
 
+function hasAttachmentChipToken(text: string, filename: string): boolean {
+  const suffix = `: ${filename}]`;
+  let from = 0;
+  while (from < text.length) {
+    const end = text.indexOf(suffix, from);
+    if (end === -1) return false;
+    const open = text.lastIndexOf('[', end);
+    if (open !== -1 && /^\[(?:PDF|File) #\d+$/.test(text.slice(open, end))) {
+      return true;
+    }
+    from = end + 1;
+  }
+  return false;
+}
+
 export function promptRestoreRecord(content: DesktopPromptContent, options?: DesktopSubmitOptions): RecordValue {
   const pastedTexts = options?.pastedTexts ? { pastedTexts: options.pastedTexts } : {};
   // A text-only message still carries its pasted texts and text files.
@@ -99,9 +114,7 @@ export function promptRestoreRecord(content: DesktopPromptContent, options?: Des
     if (!filename) continue;
     const isPdf = part.mimeType === 'application/pdf' || /\.pdf$/i.test(filename);
     const kind = isPdf ? 'PDF' : 'File';
-    const escapedName = filename.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const tokenRe = new RegExp(`\\[(?:PDF|File) #\\d+: ${escapedName}\\]`);
-    if (!tokenRe.test(text)) {
+    if (!hasAttachmentChipToken(text, filename)) {
       text = [text, `[${kind} #${fileIndex}: ${filename}]`].filter(Boolean).join('\n');
     }
   }

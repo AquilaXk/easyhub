@@ -132,6 +132,14 @@ export function findSingleDollarMathSpans(
   return spans;
 }
 
+function isClosingFenceLine(trimmed: string, fenceChar: string, minLen: number): boolean {
+  let i = 0;
+  while (i < trimmed.length && trimmed[i] === fenceChar) i += 1;
+  if (i < minLen) return false;
+  while (i < trimmed.length && (trimmed[i] === ' ' || trimmed[i] === '\t')) i += 1;
+  return i === trimmed.length || (i === trimmed.length - 1 && trimmed[i] === '\r');
+}
+
 /** Scans raw markdown while skipping fenced code blocks and inline code spans
  *  to detect whether any validated single-dollar inline math `$...$` exists. */
 export function containsSingleDollarMath(text: string): boolean {
@@ -143,8 +151,7 @@ export function containsSingleDollarMath(text: string): boolean {
   for (const line of lines) {
     if (activeFenceChar) {
       const trimmed = line.replace(/^[ \t]*(?:>[ \t]*)*/, '');
-      const closeRe = new RegExp(`^${activeFenceChar}{${activeFenceLen},}[ \\t]*\\r?$`);
-      if (closeRe.test(trimmed)) {
+      if (isClosingFenceLine(trimmed, activeFenceChar, activeFenceLen)) {
         activeFenceChar = '';
         activeFenceLen = 0;
       }
