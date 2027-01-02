@@ -116,6 +116,8 @@ export function startAutoUpdater(
     autoUpdater.allowDowngrade = false;
     autoUpdater.autoDownload = false;
     autoUpdater.autoInstallEvent = 'manual';
+    // Public GitHub release assets redirect across origins without custom auth headers.
+    autoUpdater.crossOriginHeaders = () => [];
     // The packaged dev loop serves artifacts on 127.0.0.1. Never let an
     // inherited environment redirect the shipping updater to a remote feed.
     const requestedDevFeed = String(process.env.EASYHUB_UPDATER_DEV_FEED || '').trim();
