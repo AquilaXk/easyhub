@@ -5,6 +5,8 @@ the Unreleased section is empty, and stamps it with the released version.
 
 ## Unreleased
 
+## v0.3.0 - 2027-01-02
+
 ### Added
 
 - Added multi-stretch background compaction with running summaries, quoted active rules, live-session fork, message-level fork, undo reapply, and damaged-session repair.

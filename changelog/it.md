@@ -4,6 +4,8 @@ Modifiche rilevanti, dalla più recente. La pipeline di deploy rifiuta di rilasc
 
 ## Unreleased
 
+## v0.3.0 - 2027-01-02
+
 ### Aggiunto
 
 - Aggiunta la compattazione in background su più tratti con riepiloghi progressivi, regole attive citate, fork di sessioni in corso, fork a livello di messaggio, riapplicazione dopo annullamento e riparazione delle sessioni danneggiate.
