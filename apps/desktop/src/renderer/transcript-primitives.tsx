@@ -155,7 +155,7 @@ export function CopyControl({
       data-tooltip-side={tooltipSide}
     >
       {copied ? <MxIcon name="check" size={14} /> : (icon ?? <MxIcon name="copy" size={14} />)}
-      <span className="sr-only" role="status" aria-live="polite">
+      <span className="sr-only" role={feedback ? 'status' : undefined} aria-live="polite">
         {feedback}
       </span>
     </button>

@@ -808,7 +808,12 @@ export const TranscriptRow = memo(
           ) : null}
           {user && (userSendTime || text) && !item.pending && (
             <div className="message-user-meta" role="toolbar" aria-label={t('Message actions')}>
-              {userSendTime && <time className="message-time message-user-time">{userSendTime}</time>}
+              {userSendTime && (
+                <>
+                  {' '}
+                  <time className="message-time message-user-time">{userSendTime}</time>
+                </>
+              )}
               {text && <CopyControl value={text} label="Copy message" className="message-actions message-user-copy" />}
             </div>
           )}

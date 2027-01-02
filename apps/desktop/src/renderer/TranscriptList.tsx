@@ -1,13 +1,4 @@
-import {
-  memo,
-  type MutableRefObject,
-  type ReactNode,
-  type RefObject,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from 'react';
+import { memo, type MutableRefObject, type ReactNode, type RefObject, useEffect, useMemo, useRef } from 'react';
 import { useAnchorOverride } from './transcript-list-anchor-override';
 import { useTranscriptHandles, useRememberVirtualMeasurements, useSelectionDrag } from './transcript-list-handles';
 import { useDeferredResizes } from './transcript-list-deferred-resizes';
@@ -32,7 +23,7 @@ import { BandDividerContext, isCompactionDivider, isThreadDivider } from './tran
 import { useTranscriptWidth, type TranscriptWidth } from './transcript-width-preference';
 import type { TranscriptRowSurface } from './transcript-row-estimates';
 import type { TranscriptRowModel } from './transcript-rows';
-import { readTranscriptVirtualSnapshot, TRANSCRIPT_VIRTUAL_OVERSCAN } from './transcript-virtual-cache';
+import { readTranscriptVirtualSnapshot } from './transcript-virtual-cache';
 
 export { shouldDeferTranscriptScrollAdjustment } from './transcript-list-geometry';
 
@@ -310,22 +301,6 @@ export function TranscriptList({
     [resizeFlushFrame, relearnFrame, provisionalFrame]
   );
 
-  // Render visible rows first on session reopen and defer offscreen overscan row
-  // mounts until post-paint so initial reopen paints immediately without overscan jank.
-  const [overscanReady, setOverscanReady] = useState(
-    () => typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function'
-  );
-  useEffect(() => {
-    if (overscanReady) return undefined;
-    let frame = window.requestAnimationFrame(() => {
-      frame = 0;
-      setOverscanReady(true);
-    });
-    return () => {
-      if (frame) window.cancelAnimationFrame(frame);
-    };
-  }, [overscanReady]);
-
   const virtualRows = virtualizer.getVirtualItems();
   const shown = useSurfaceActive();
   // The core's visible range (overscan excluded), current after the read above.
@@ -335,21 +310,9 @@ export function TranscriptList({
   const rowNodes = useMemo(() => createTranscriptRowNodes(rows, renderRow), [rows, renderRow, shown]);
   // A zero-height viewport has no extracted range, even in the commit
   // that reveals the pane. Its full measurement list still has the pins.
-  const deferOffscreen =
-    !overscanReady &&
-    visible !== null &&
-    rows.length > TRANSCRIPT_VIRTUAL_OVERSCAN * 2 &&
-    virtualizer.getTotalSize() > (virtualizer.scrollRect?.height ?? 0);
-  const activeSet = deferOffscreen ? new Set(activeIndexesRef.current) : null;
   const mounted =
     shown && visible
-      ? !deferOffscreen
-        ? virtualRows
-        : virtualRows.filter(
-            (item) =>
-              (item.index >= visible.startIndex && item.index <= visible.endIndex) ||
-              Boolean(activeSet?.has(item.index))
-          )
+      ? virtualRows
       : activeIndexesRef.current.flatMap((index) => virtualizer.measurementsCache[index] ?? []);
   return (
     <>

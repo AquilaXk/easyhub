@@ -259,9 +259,10 @@ export type CardRow = {
 };
 
 /** True when an approval triggers a destructive or irreversible action
- *  (permanent delete, payment, office rollback/discard, or destructive shell command). */
+ *  (permanent delete, office rollback/discard, or destructive shell command).
+ *  Payments remain pointer-only via approvalAllowIsPointerOnly with need/primary styling. */
 export function isDestructiveApproval(approval: Approval, detail: string, action: string, office: boolean): boolean {
-  if (action === 'delete' || action === 'payment') return true;
+  if (action === 'delete') return true;
   const args = asRecord(approval.args);
   const officeAction = String(args?.action || '').toLowerCase();
   if (office && (officeAction === 'rollback' || officeAction === 'discard')) return true;

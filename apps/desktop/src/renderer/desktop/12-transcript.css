@@ -720,20 +720,32 @@ html:is([data-easyhub-skin], [data-easyhub-user-theme]) .welcome-logo {
   opacity: 1;
   pointer-events: auto;
 }
-/* User message send timestamp & actions: revealed on hover/focus on pointer
-   devices, always visible on coarse-pointer / touch surfaces. */
+/* User message send timestamp & actions: tucked into the 24px breathing room
+   below the bubble (position: absolute) so sent user rows stay the exact
+   height of a queued bubble (zero mid-turn layout shift). Revealed on
+   hover/focus on pointer devices, always visible on coarse-pointer / touch. */
 .message.user .message-user-meta {
+  position: absolute;
+  top: 100%;
+  right: 0;
   display: inline-flex;
   align-items: center;
   justify-content: flex-end;
   gap: 6px;
-  min-height: 24px;
-  margin-top: 2px;
-  align-self: flex-end;
+  height: 24px;
   color: var(--mx-text-faint);
   opacity: 0;
   pointer-events: none;
   transition: opacity var(--mx-motion-ink);
+  z-index: 1;
+}
+/* When a steered message occupies that 24px slot with .message-steer (✓ on the
+   right edge), sit on the same line immediately left of the steer control. */
+.message.user:has(.message-steer) .message-user-meta {
+  top: auto;
+  bottom: 0;
+  right: 24px;
+  height: 20px;
 }
 .message.user:hover .message-user-meta,
 .message.user:focus-within .message-user-meta {
