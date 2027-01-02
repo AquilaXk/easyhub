@@ -50,7 +50,6 @@ function paceSleep(ms: number, signal?: AbortSignal): Promise<void> {
       resolve();
     };
     const timer = setTimeout(finish, ms);
-    timer.unref?.();
     signal?.addEventListener('abort', finish, { once: true });
   });
 }

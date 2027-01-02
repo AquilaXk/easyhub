@@ -359,12 +359,11 @@ const LOCATION =
 // 4. Folder path with trailing separator
 const PROSE_PATH = new RegExp(
   `(?<![\\p{L}\\p{N}_./\\\\:@-])(?:` +
+    `(?:` +
     `(?<unc>\\\\\\\\[A-Za-z0-9._-]+\\\\(?:(?:${WIN_SPACED_SEGMENT}\\\\)*${WIN_SPACED_SEGMENT}${EXTENSION}|(?:${WIN_SPACED_SEGMENT}\\\\)+|${SEGMENT}(?:\\\\${SEGMENT})*))` +
-    `${LOCATION}(?![A-Za-z0-9_/\\\\])` +
     `|(?<winSpaced>[A-Za-z]:\\\\(?:${WIN_SPACED_SEGMENT}\\\\)*${WIN_SPACED_SEGMENT}${EXTENSION})` +
-    `${LOCATION}(?![A-Za-z0-9_/\\\\])` +
     `|(?<file>(?:${PATH_PREFIX}(?:${SEGMENT}[\\\\/])*|(?:${SEGMENT}[\\\\/])+)(?:${SEGMENT})?${EXTENSION})` +
-    `${LOCATION}(?![A-Za-z0-9_/\\\\])` +
+    `)${LOCATION}(?![A-Za-z0-9_/\\\\])` +
     `|(?<folder>${PATH_PREFIX}?(?:${SEGMENT}[\\\\/])+)(?![\\p{L}\\p{N}_/\\\\]))`,
   'gu'
 );
