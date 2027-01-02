@@ -14,6 +14,22 @@ test('quit-file-watch.ts contains zero synchronous fs calls on the main thread',
   assert.equal(/\b(statSync|existsSync|lstatSync|readdirSync|accessSync)\s*\(/.test(source), false);
 });
 
+function awaitWithKeepAlive(promise, timeoutMs = 5_000) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`timed out after ${timeoutMs}ms`)), timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
+}
+
 test('watchQuitRequestFile triggers once via async fs.watch when sentinel file appears', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'easyhub-quit-watch-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -36,7 +52,7 @@ test('watchQuitRequestFile triggers once via async fs.watch when sentinel file a
 
   await new Promise((resolve) => setTimeout(resolve, 25));
   writeFileSync(join(dir, QUIT_REQUEST_FILENAME), 'quit\n');
-  await triggered;
+  await awaitWithKeepAlive(triggered);
 
   assert.equal(triggers, 1);
   assert.equal(handle.stopped, true);
@@ -77,7 +93,7 @@ test('watchQuitRequestFile falls back cleanly to async stat polling when fs.watc
     exists = true;
   }, 40);
 
-  await triggered;
+  await awaitWithKeepAlive(triggered);
   assert.equal(triggers, 1);
   assert.ok(statCalls >= 2);
   assert.equal(handle.stopped, true);

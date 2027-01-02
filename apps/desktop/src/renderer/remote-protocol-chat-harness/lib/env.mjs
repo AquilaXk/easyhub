@@ -1,15 +1,20 @@
 // Every path belongs to one recording; the daemon receives no user service or credential settings.
 import { join } from 'node:path';
 
-/** The only parent variables a child needs: Windows system locations, no PATH entries of the user. */
+/** The only parent variables a child needs: OS system locations, no PATH entries of the user. */
 const SYSTEM_ROOT = process.env.SystemRoot || process.env.SYSTEMROOT || 'C:\\Windows';
-const BASE_ENV = {
-  SystemRoot: SYSTEM_ROOT,
-  windir: SYSTEM_ROOT,
-  ComSpec: join(SYSTEM_ROOT, 'System32', 'cmd.exe'),
-  PATHEXT: '.COM;.EXE;.BAT;.CMD',
-  PATH: `${join(SYSTEM_ROOT, 'System32')};${SYSTEM_ROOT}`,
-};
+const BASE_ENV =
+  process.platform === 'win32'
+    ? {
+        SystemRoot: SYSTEM_ROOT,
+        windir: SYSTEM_ROOT,
+        ComSpec: join(SYSTEM_ROOT, 'System32', 'cmd.exe'),
+        PATHEXT: '.COM;.EXE;.BAT;.CMD',
+        PATH: `${join(SYSTEM_ROOT, 'System32')};${SYSTEM_ROOT}`,
+      }
+    : {
+        PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+      };
 export function isolatedPaths(envRoot) {
   const home = join(envRoot, 'home');
   return {

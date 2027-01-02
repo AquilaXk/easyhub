@@ -1,18 +1,18 @@
 {
   "manifest": {
-    "binary": "easyhubd.exe",
-    "binarySha256": "e6372dfd9a3b049173bcbf075f5cadfc3e3edb42545494f39637118927fb9a15",
-    "binaryBuilt": "2026-12-17T03:42:09.252Z",
+    "binary": "easyhubd",
+    "binarySha256": "0ed26bd9d2a052068fda055d664354f3046a0b55ccb51806c14c20c5daa5bbe1",
+    "binaryBuilt": "2027-01-02T10:05:16.073Z",
     "builtFrom": {
-      "sources": 4281,
-      "sourceSha256": "24292dc32a83ecc0dddd66f7020fd9278dbda6019dfbc869c5cbac256a398700"
+      "sources": 4286,
+      "sourceSha256": "6c7a2f5fe448e3bae0483346700b4d64c756fb88af9abf1931b701ff2c110ee5"
     },
     "recorder": {
       "remote-protocol-chat-refusals.record.mjs": "8a83b24571295d757d22288df375140a8ac60cb85ad2651addeb8882a714a3e3",
       "../../../../packages/protocol-client/src/client.ts": "4085d2f021207438a549f1466a93289cbee96f1e042c1d9850f19b84f993ab78",
-      "../../../../packages/protocol-client/src/client/blobs.ts": "bfd5077fd87e899815d2b431dea1b115b05294792038c26fd0793a0e1e02d716",
-      "../../../../packages/protocol-client/src/client/engine-base.ts": "7b399fcc738cd260b088dc3851914f22c5411e0959fbf90addc7172a92ab0996",
-      "../../../../packages/protocol-client/src/client/engine.ts": "ff7ced8d1f32aa5976177014aa850654d060da444097ce7336ddae55f0ab46ce",
+      "../../../../packages/protocol-client/src/client/blobs.ts": "414266f8dfc3452745a0188dba450af9ca362e5960c7593bb5998c18526d1291",
+      "../../../../packages/protocol-client/src/client/engine-base.ts": "19108d6e59b782c4fa47b3fb8fc55dc597badc040e1ddafbc343bf437045588f",
+      "../../../../packages/protocol-client/src/client/engine.ts": "ef63de805ff0187b724936841b937bff0e4581cf9cc00a90594471ba533c8501",
       "../../../../packages/protocol-client/src/client/errors.ts": "e657ab03ee3d31f00804ad47f2899b0e3c5f01618ba62994a146ae3c97e92b12",
       "../../../../packages/protocol-client/src/client/ops.ts": "b0e9d02f66dcdf05397d642917fff3f1ec9023c1c76614b8484423677801cd19",
       "../../../../packages/protocol-client/src/client/store.ts": "1a2a406e8cddeb63e9e3b70df688665b2128e8aea05e08c438e3e786ec01b68c",
@@ -20,38 +20,38 @@
       "../../../../packages/protocol-client/src/client/values.ts": "cb15733854d342383ccec716f1dbd888c37c67744aa1c6816ea93efdc704bbfe",
       "../main/protocol/service-route.ts": "690a6ca7093920aba55215e7739abc3413870b250c2a1a91a5e1007e88facaf5",
       "../shared/core-lanes/service-route.ts": "b0777624a2dd6a8b0b025fef475a49e512b43d93ab9d44601a2ef2a45ca1d766",
-      "remote-protocol-chat-abort-live.mjs": "5d10e6876730d0039543bb940897ad5afd37ca62cb0ae313b7aeb3bf3f002c07",
-      "remote-protocol-chat-record-core.mjs": "7e0a168df80f41c6bfcc9187833801a1e0d43575264564337d41d1e9ee717174",
+      "remote-protocol-chat-abort-live.mjs": "e68beaba44ca1ac8218655c2c51e2f66f07ce596f4816cb6e071eaf5159e820e",
+      "remote-protocol-chat-record-core.mjs": "92dc69548571f3baca8f2e2b4031897c02452ec4840c819a27c1220f5fff7ef9",
       "remote-protocol-chat-fixtures.mjs": "609ed3d2a90efbd50e011a570f8511da2e4fd10af6e0b21e0311f5ec3fae1262",
-      "remote-protocol-chat-abort-procs.mjs": "eb6e2eda5ea17fe03fe9028a7f98bad0333046ac56b31cd290d0c4a300dedf69"
+      "remote-protocol-chat-abort-procs.mjs": "36f34369249f3f82b0a6ffc9ed1dbc434ae05743086866a22e570d10ca656a37"
     },
     "harness": {
       "lib/deadline.mjs": "d89fb8c88b96bcb122df03c55964d2fa40d7cd0bbe36325d6ab8aa7878073539",
-      "lib/env.mjs": "82db6eb9fc98ebada1c7c16390f49cd76db69c2e93dd1cc3e08700354acad333",
+      "lib/env.mjs": "f4ea520e87d88b7efcf345e6c39aeff91220f8ad4ac254339d81e449a758eb23",
       "lib/fake-provider.mjs": "36ee1b6ae07ae493cc4157499549e4d9b6d49fcff04b40b86b10f96e43760497",
       "lib/pg-version.json": "5e8cca4e89784fde84e58ee38173ac8202f9975ef9295a80dc1570fce8b977fc",
       "lib/proc.mjs": "55b1e92d2fac78d4e46780f544a2e7d0929f9661bb76e71aac83ae8f238d8979",
       "lib/scenarios.mjs": "75d46bacf4228ead41af47ef5cbd27b21e06db6ef17de7ef7e85d7f20b42e527",
-      "lib/stage.mjs": "8fe968d1a2e07e0b5fa3c02371a0f579e215ccde5e4c1c400f49270f96edfca7"
+      "lib/stage.mjs": "569f95fc0a4d4c602abf138acea1c67fd6be8e8c857830f54e84316a6fad7d35"
     },
-    "clientVersion": "0.1.0",
+    "clientVersion": "0.2.0",
     "source": "running easyhubd serve, isolated env (the public harness remote-protocol-chat-harness/lib, pinned above), driven over the WebSocket JSON-RPC protocol"
   },
-  "thread": "sess_15504_1797482922331_1797482922331_539fc325cffc49fe9df0d50d70e9aaf5",
-  "project": "C:\\easyhub-chat-record\\refusals-427S7Y\\ws\\a",
-  "unregistered": "C:\\easyhub-chat-record\\refusals-427S7Y\\ws\\never-registered",
+  "thread": "sess_73754_1798884377281_1798884377281_53991674b5af4ab1af8af555ae84aabc",
+  "project": "/tmp/easyhub-chat-record/refusals-xSLAIF/ws/a",
+  "unregistered": "/tmp/easyhub-chat-record/refusals-xSLAIF/ws/never-registered",
   "cases": [
     {
       "name": "abortSession-idle",
       "call": "abortSession",
       "args": [
-        "sess_15504_1797482922331_1797482922331_539fc325cffc49fe9df0d50d70e9aaf5",
+        "sess_73754_1798884377281_1798884377281_53991674b5af4ab1af8af555ae84aabc",
         {}
       ],
       "request": {
         "method": "turn/interrupt",
         "params": {
-          "threadId": "sess_15504_1797482922331_1797482922331_539fc325cffc49fe9df0d50d70e9aaf5"
+          "threadId": "sess_73754_1798884377281_1798884377281_53991674b5af4ab1af8af555ae84aabc"
         }
       },
       "reply": {
@@ -71,7 +71,7 @@
       "name": "submitToSession-empty",
       "call": "submitToSession",
       "args": [
-        "sess_15504_1797482922331_1797482922331_539fc325cffc49fe9df0d50d70e9aaf5",
+        "sess_73754_1798884377281_1798884377281_53991674b5af4ab1af8af555ae84aabc",
         "",
         {
           "id": "refusals-empty"
@@ -80,7 +80,7 @@
       "request": {
         "method": "turn/start",
         "params": {
-          "threadId": "sess_15504_1797482922331_1797482922331_539fc325cffc49fe9df0d50d70e9aaf5",
+          "threadId": "sess_73754_1798884377281_1798884377281_53991674b5af4ab1af8af555ae84aabc",
           "input": {
             "prompt": "",
             "options": {
@@ -105,7 +105,7 @@
       "name": "submitToSession-blank",
       "call": "submitToSession",
       "args": [
-        "sess_15504_1797482922331_1797482922331_539fc325cffc49fe9df0d50d70e9aaf5",
+        "sess_73754_1798884377281_1798884377281_53991674b5af4ab1af8af555ae84aabc",
         "   ",
         {
           "id": "refusals-blank"
@@ -114,7 +114,7 @@
       "request": {
         "method": "turn/start",
         "params": {
-          "threadId": "sess_15504_1797482922331_1797482922331_539fc325cffc49fe9df0d50d70e9aaf5",
+          "threadId": "sess_73754_1798884377281_1798884377281_53991674b5af4ab1af8af555ae84aabc",
           "input": {
             "prompt": "   ",
             "options": {
@@ -216,12 +216,12 @@
       "name": "startProjectTask-unknown",
       "call": "startProjectTask",
       "args": [
-        "C:\\easyhub-chat-record\\refusals-427S7Y\\ws\\never-registered"
+        "/tmp/easyhub-chat-record/refusals-xSLAIF/ws/never-registered"
       ],
       "request": {
         "method": "project/directory",
         "params": {
-          "path": "C:\\easyhub-chat-record\\refusals-427S7Y\\ws\\never-registered",
+          "path": "/tmp/easyhub-chat-record/refusals-xSLAIF/ws/never-registered",
           "owner": true
         }
       },

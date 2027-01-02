@@ -51,16 +51,19 @@ function freshClusterConf(source) {
 
 /** Stages the verified runtime and a fresh cluster under `paths.dataDir`; returns the runtime key. */
 export function seedPgRuntime(paths, archive = process.env.EASYHUB_PG_RUNTIME_ARCHIVE) {
+  const isWin = process.platform === 'win32';
+  const platformKey = `${process.platform}-${process.arch}`;
   if (!archive || !existsSync(archive))
     throw new Error(
-      `EASYHUB_PG_RUNTIME_ARCHIVE must name the win32-x64 runtime tar.gz (got ${JSON.stringify(archive)})`
+      `EASYHUB_PG_RUNTIME_ARCHIVE must name the ${platformKey} runtime tar.gz (got ${JSON.stringify(archive)})`
     );
   const manifest = JSON.parse(readFileSync(MANIFEST, 'utf8'));
-  const asset = manifest.assets['win32-x64'];
+  const asset = manifest.assets[platformKey];
+  if (!asset) throw new Error(`runtime-manifest.json has no asset for ${platformKey}`);
   const bytes = readFileSync(archive);
   if (bytes.length !== asset.size || createHash('sha256').update(bytes).digest('hex') !== asset.sha256)
     throw new Error(
-      'EASYHUB_PG_RUNTIME_ARCHIVE does not match the size and sha256 of the win32-x64 asset in runtime-manifest.json'
+      `EASYHUB_PG_RUNTIME_ARCHIVE does not match the size and sha256 of the ${platformKey} asset in runtime-manifest.json`
     );
   const pkg = JSON.parse(readFileSync(new URL('./pg-version.json', import.meta.url), 'utf8'));
   if (pkg.version !== `pg${manifest.pg.major}.${manifest.pg.minor}+pgvector-${manifest.pgvector.version}`)
@@ -77,25 +80,24 @@ export function seedPgRuntime(paths, archive = process.env.EASYHUB_PG_RUNTIME_AR
   rmSync(staging, { recursive: true, force: true });
   mkdirSync(join(staging, 'tree'), { recursive: true });
   mkdirSync(base, { recursive: true });
-  const tar = join(daemonEnv(paths).SystemRoot, 'System32', 'tar.exe');
+  const tar = isWin ? join(daemonEnv(paths).SystemRoot, 'System32', 'tar.exe') : '/usr/bin/tar';
+  const initdbBin = isWin ? 'initdb.exe' : 'initdb';
+  const postgresBin = isWin ? 'postgres.exe' : 'postgres';
   const stagedArchive = join(staging, 'runtime.tar.gz');
   writeFileSync(stagedArchive, bytes);
   const names = run(tar, ['-tzf', 'runtime.tar.gz'], paths, staging).split(/\r?\n/).filter(Boolean);
   if (names.some((name) => /^([a-z]:|[\\/])/i.test(name) || name.split(/[\\/]/).includes('..')))
     throw new Error('runtime archive has an entry outside its root');
   run(tar, ['-xzf', '../runtime.tar.gz'], paths, join(staging, 'tree'));
-  if (
-    !existsSync(join(staging, 'tree', 'bin', 'initdb.exe')) ||
-    !existsSync(join(staging, 'tree', 'bin', 'postgres.exe'))
-  )
-    throw new Error('runtime archive lacks bin/initdb.exe or bin/postgres.exe');
+  if (!existsSync(join(staging, 'tree', 'bin', initdbBin)) || !existsSync(join(staging, 'tree', 'bin', postgresBin)))
+    throw new Error(`runtime archive lacks bin/${initdbBin} or bin/${postgresBin}`);
   writeFileSync(join(staging, 'tree', '.version-sha256'), asset.sha256);
   renameSync(join(staging, 'tree'), runtimeDir);
   rmSync(staging, { recursive: true, force: true });
   writeFileSync(join(base, 'active-version'), key);
 
   run(
-    join(runtimeDir, 'bin', 'initdb.exe'),
+    join(runtimeDir, 'bin', initdbBin),
     ['-D', pgdata, '--auth-local=trust', '--no-locale', '-E', 'UTF8', '-U', 'postgres'],
     paths,
     paths.tmp

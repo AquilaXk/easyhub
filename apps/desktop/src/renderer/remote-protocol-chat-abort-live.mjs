@@ -47,16 +47,19 @@ export function builtFrom(bin) {
     .split(/(?<!\\) /)
     .map((path) => path.replaceAll('\\ ', ' '))
     .filter(Boolean);
-  const root = decodeURIComponent(REPO_ROOT.pathname.replace(/^\/([A-Za-z]:)/, '$1'))
-    .replaceAll('/', '\\')
-    .toLowerCase();
+  const normPath = (p) => {
+    const slash = p.replaceAll('\\', '/').replace(/\/+$/, '');
+    return process.platform === 'win32' || process.platform === 'darwin' ? slash.toLowerCase() : slash;
+  };
+  const root = normPath(decodeURIComponent(REPO_ROOT.pathname.replace(/^\/([A-Za-z]:)/, '$1')));
   const built = statSync(bin).mtimeMs;
-  const foreign = sources.filter(
-    (path) => path.toLowerCase().includes('\\native\\core\\crates\\') && !path.toLowerCase().startsWith(root)
-  );
+  const foreign = sources.filter((path) => {
+    const normalized = normPath(path);
+    return normalized.includes('/native/core/crates/') && !normalized.startsWith(`${root}/`);
+  });
   if (foreign.length) throw new Error(`${bin} was built from another checkout (${foreign[0]}), not ${root}`);
   const newer = sources.filter(
-    (path) => path.toLowerCase().startsWith(root) && (!existsSync(path) || statSync(path).mtimeMs > built)
+    (path) => normPath(path).startsWith(`${root}/`) && (!existsSync(path) || statSync(path).mtimeMs > built)
   );
   if (newer.length)
     throw new Error(
@@ -65,10 +68,10 @@ export function builtFrom(bin) {
   // The identity of the sources: each one's repo-relative path and content hash, in path order, folded into one digest.
   // A folder in the list (a build script's rerun-if-changed) has no bytes to hash: its age is checked above, its files are listed on their own.
   const own = sources
-    .filter((path) => path.toLowerCase().startsWith(root) && !statSync(path).isDirectory())
+    .filter((path) => normPath(path).startsWith(`${root}/`) && !statSync(path).isDirectory())
     .map(
       (path) =>
-        `${path.slice(root.length + 1).replaceAll('\\', '/')}\0${createHash('sha256').update(readFileSync(path)).digest('hex')}`
+        `${path.replaceAll('\\', '/').slice(root.length + 1)}\0${createHash('sha256').update(readFileSync(path)).digest('hex')}`
     )
     .sort();
   if (!own.length)

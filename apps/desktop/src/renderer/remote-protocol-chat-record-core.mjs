@@ -90,8 +90,9 @@ export async function openRecording(name, bin) {
   let core;
   try {
     // A folder of this run's own: no run ever clears, reuses or shares another's.
-    // It sits at the drive's root under a neutral name, so the paths the core sees (workspace, task workspace, data) name no user or checkout.
-    const neutral = join(parse(tmpdir()).root, NEUTRAL_ROOT);
+    // It sits under a neutral root (drive root on Windows, /tmp on POSIX), so the paths the core sees name no user or checkout.
+    const neutral =
+      process.platform === 'win32' ? join(parse(tmpdir()).root, NEUTRAL_ROOT) : join('/tmp', NEUTRAL_ROOT);
     mkdirSync(neutral, { recursive: true });
     const root = mkdtempSync(join(neutral, `${name}-`));
     undo.push(() => rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }));

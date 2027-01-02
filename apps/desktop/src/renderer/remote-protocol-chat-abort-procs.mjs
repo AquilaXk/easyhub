@@ -17,13 +17,33 @@ function powershell(script, what) {
   return out.stdout;
 }
 
-/** Every process now: pid, parent, name, command line (the query's own powershell is left out by its marker). */
+/** Every process now: pid, parent, name, command line (the query's own helper is left out by its marker). */
 export function allProcesses() {
-  const text = powershell(
-    `# ${MARK}\nGet-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress`,
-    'listing the processes'
-  );
-  return JSON.parse(text).filter((p) => !(p.CommandLine ?? '').includes(MARK));
+  if (process.platform === 'win32') {
+    const text = powershell(
+      `# ${MARK}\nGet-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress`,
+      'listing the processes'
+    );
+    return JSON.parse(text).filter((p) => !(p.CommandLine ?? '').includes(MARK));
+  }
+  const out = spawnSync('/bin/ps', ['-eo', 'pid=,ppid=,comm=,args='], {
+    encoding: 'utf8',
+    timeout: 30_000,
+    maxBuffer: 1 << 26,
+  });
+  if (out.status !== 0) throw new Error(`listing the processes failed (${out.status ?? out.error}): ${out.stderr}`);
+  const rows = [];
+  for (const raw of out.stdout.split('\n')) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s*(.*)$/.exec(raw);
+    if (!m) continue;
+    rows.push({
+      ProcessId: Number(m[1]),
+      ParentProcessId: Number(m[2]),
+      Name: m[3],
+      CommandLine: m[4],
+    });
+  }
+  return rows;
 }
 
 /** The processes a case may have left: descendants of `rootPid` (the case's daemon) and any whose command line names `folder`. */
@@ -53,11 +73,27 @@ export function endLeftovers(rootPid, folder) {
   if (!left.length) return [];
   const ids = left.map((p) => p.ProcessId).join(',');
   process.stderr.write(`left running: ${left.map((p) => `${p.ProcessId} ${p.Name} ${p.CommandLine}`).join(' | ')}\n`);
-  // A process that already exited between the listing and the stop is no error; the second listing is the proof either way.
-  powershell(
-    `# ${MARK}\n$ids = @(${ids}); Stop-Process -Id $ids -Force -ErrorAction SilentlyContinue; Wait-Process -Id $ids -Timeout 60 -ErrorAction SilentlyContinue; exit 0`,
-    `ending ${ids}`
-  );
+  if (process.platform === 'win32') {
+    // A process that already exited between the listing and the stop is no error; the second listing is the proof either way.
+    powershell(
+      `# ${MARK}\n$ids = @(${ids}); Stop-Process -Id $ids -Force -ErrorAction SilentlyContinue; Wait-Process -Id $ids -Timeout 60 -ErrorAction SilentlyContinue; exit 0`,
+      `ending ${ids}`
+    );
+  } else {
+    for (const p of left) {
+      try {
+        process.kill(p.ProcessId, 'SIGKILL');
+      } catch {
+        // already exited
+      }
+    }
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+      const stillAlive = leftBy(rootPid, folder).filter((p) => left.some((q) => q.ProcessId === p.ProcessId));
+      if (!stillAlive.length) break;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
+  }
   const still = leftBy(rootPid, folder).filter((p) => left.some((q) => q.ProcessId === p.ProcessId));
   if (still.length)
     throw new Error(

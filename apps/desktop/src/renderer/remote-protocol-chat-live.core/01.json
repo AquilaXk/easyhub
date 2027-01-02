@@ -1,58 +1,58 @@
 {
   "manifest": {
-    "binary": "easyhubd.exe",
-    "binarySha256": "e6372dfd9a3b049173bcbf075f5cadfc3e3edb42545494f39637118927fb9a15",
-    "binaryBuilt": "2026-12-17T03:42:09.252Z",
+    "binary": "easyhubd",
+    "binarySha256": "0ed26bd9d2a052068fda055d664354f3046a0b55ccb51806c14c20c5daa5bbe1",
+    "binaryBuilt": "2027-01-02T10:05:16.073Z",
     "builtFrom": {
-      "sources": 4281,
-      "sourceSha256": "24292dc32a83ecc0dddd66f7020fd9278dbda6019dfbc869c5cbac256a398700"
+      "sources": 4286,
+      "sourceSha256": "6c7a2f5fe448e3bae0483346700b4d64c756fb88af9abf1931b701ff2c110ee5"
     },
     "recorder": {
       "remote-protocol-chat-live.record.mjs": "bdd23abd0ef8be89b0a28aeefe21b86d0d7b1b67793617f98381aa338a87bc8f",
       "../../../../packages/protocol-client/src/client.ts": "4085d2f021207438a549f1466a93289cbee96f1e042c1d9850f19b84f993ab78",
-      "../../../../packages/protocol-client/src/client/blobs.ts": "bfd5077fd87e899815d2b431dea1b115b05294792038c26fd0793a0e1e02d716",
-      "../../../../packages/protocol-client/src/client/engine-base.ts": "7b399fcc738cd260b088dc3851914f22c5411e0959fbf90addc7172a92ab0996",
-      "../../../../packages/protocol-client/src/client/engine.ts": "ff7ced8d1f32aa5976177014aa850654d060da444097ce7336ddae55f0ab46ce",
+      "../../../../packages/protocol-client/src/client/blobs.ts": "414266f8dfc3452745a0188dba450af9ca362e5960c7593bb5998c18526d1291",
+      "../../../../packages/protocol-client/src/client/engine-base.ts": "19108d6e59b782c4fa47b3fb8fc55dc597badc040e1ddafbc343bf437045588f",
+      "../../../../packages/protocol-client/src/client/engine.ts": "ef63de805ff0187b724936841b937bff0e4581cf9cc00a90594471ba533c8501",
       "../../../../packages/protocol-client/src/client/errors.ts": "e657ab03ee3d31f00804ad47f2899b0e3c5f01618ba62994a146ae3c97e92b12",
       "../../../../packages/protocol-client/src/client/ops.ts": "b0e9d02f66dcdf05397d642917fff3f1ec9023c1c76614b8484423677801cd19",
       "../../../../packages/protocol-client/src/client/store.ts": "1a2a406e8cddeb63e9e3b70df688665b2128e8aea05e08c438e3e786ec01b68c",
       "../../../../packages/protocol-client/src/client/support.ts": "41e4cbffbd969fae81599277b5d58b3a07dac67670a5e194b4bca273f65f263d",
       "../../../../packages/protocol-client/src/client/values.ts": "cb15733854d342383ccec716f1dbd888c37c67744aa1c6816ea93efdc704bbfe",
-      "remote-protocol-chat-abort-live.mjs": "5d10e6876730d0039543bb940897ad5afd37ca62cb0ae313b7aeb3bf3f002c07",
-      "remote-protocol-chat-record-core.mjs": "7e0a168df80f41c6bfcc9187833801a1e0d43575264564337d41d1e9ee717174",
+      "remote-protocol-chat-abort-live.mjs": "e68beaba44ca1ac8218655c2c51e2f66f07ce596f4816cb6e071eaf5159e820e",
+      "remote-protocol-chat-record-core.mjs": "92dc69548571f3baca8f2e2b4031897c02452ec4840c819a27c1220f5fff7ef9",
       "remote-protocol-chat-fixtures.mjs": "609ed3d2a90efbd50e011a570f8511da2e4fd10af6e0b21e0311f5ec3fae1262",
-      "remote-protocol-chat-abort-procs.mjs": "eb6e2eda5ea17fe03fe9028a7f98bad0333046ac56b31cd290d0c4a300dedf69"
+      "remote-protocol-chat-abort-procs.mjs": "36f34369249f3f82b0a6ffc9ed1dbc434ae05743086866a22e570d10ca656a37"
     },
     "harness": {
       "lib/deadline.mjs": "d89fb8c88b96bcb122df03c55964d2fa40d7cd0bbe36325d6ab8aa7878073539",
-      "lib/env.mjs": "82db6eb9fc98ebada1c7c16390f49cd76db69c2e93dd1cc3e08700354acad333",
+      "lib/env.mjs": "f4ea520e87d88b7efcf345e6c39aeff91220f8ad4ac254339d81e449a758eb23",
       "lib/fake-provider.mjs": "36ee1b6ae07ae493cc4157499549e4d9b6d49fcff04b40b86b10f96e43760497",
       "lib/pg-version.json": "5e8cca4e89784fde84e58ee38173ac8202f9975ef9295a80dc1570fce8b977fc",
       "lib/proc.mjs": "55b1e92d2fac78d4e46780f544a2e7d0929f9661bb76e71aac83ae8f238d8979",
       "lib/scenarios.mjs": "75d46bacf4228ead41af47ef5cbd27b21e06db6ef17de7ef7e85d7f20b42e527",
-      "lib/stage.mjs": "8fe968d1a2e07e0b5fa3c02371a0f579e215ccde5e4c1c400f49270f96edfca7"
+      "lib/stage.mjs": "569f95fc0a4d4c602abf138acea1c67fd6be8e8c857830f54e84316a6fad7d35"
     },
-    "clientVersion": "0.1.0",
+    "clientVersion": "0.2.0",
     "server": null,
-    "taskWorkspace": "C:\\easyhub-chat-record\\live-fauwNE\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+    "taskWorkspace": "/private/tmp/easyhub-chat-record/live-xLsZ36/home/.easyhub/data/userdata/workspace/unclassified",
     "source": "running easyhubd serve, isolated env (the public harness remote-protocol-chat-harness/lib, pinned above), driven over the WebSocket JSON-RPC protocol"
   },
   "made": {
-    "sess_0": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
-    "sess_1": "sess_18936_1797482905491_1797482906502_b8d3dd0cc19d4b45bc85bf24a61815a2",
-    "sess_3": "sess_18936_1797482905492_1797482906948_ae08b4c946e64766a2ad1684cfa3d8f1",
-    "sess_4": "sess_18936_1797482905493_1797482907407_b24aa16ff7224415a09551739e0fcc50",
-    "sess_2": "sess_18936_1797482905494_1797482907954_ee4b3fb3d7ca4f8b91a93299ab98c43a",
-    "sess_5": "sess_18936_1797482905495_1797482908963_a7c288128bb34e41993b24a3874c2f8a",
+    "sess_0": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
+    "sess_1": "sess_73561_1798884369215_1798884370539_8dc8aab508c64b098643777fe08ad1ee",
+    "sess_3": "sess_73561_1798884369216_1798884370893_4b0f842e9daa40c99ff980b1ef53310e",
+    "sess_4": "sess_73561_1798884369217_1798884371235_486472be6a664bafbfd97734d0d66aad",
+    "sess_2": "sess_73561_1798884369218_1798884371561_78f2f0d3edb044c1bcb7f3c52521335c",
+    "sess_5": "sess_73561_1798884369219_1798884372075_de613ba3809545d3b39ab954e5be668c",
     "botOne": "bot-one",
     "botTwo": "bot-two",
     "botOneHome": "sess_home_bot-one",
-    "room": "mxr2wy3o64e060df",
-    "roomLog": "sess_room_mxr2wy3o64e060df"
+    "room": "mye9b5gke52b16c6",
+    "roomLog": "sess_room_mye9b5gke52b16c6"
   },
   "projects": {
-    "a": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-    "b": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b"
+    "a": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+    "b": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b"
   },
   "steps": [
     {
@@ -60,88 +60,88 @@
       "listed": {
         "data": [
           {
-            "id": "sess_18936_1797482905494_1797482907954_ee4b3fb3d7ca4f8b91a93299ab98c43a",
+            "id": "sess_73561_1798884369218_1798884371561_78f2f0d3edb044c1bcb7f3c52521335c",
             "preview": "hello sess_0",
             "title": "Title 2",
-            "updatedAt": 1797482908248,
+            "updatedAt": 1798884371692,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-            "forkedFromId": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
-            "activityAt": 1797482907954,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+            "forkedFromId": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
+            "activityAt": 1798884371561,
             "compactCount": 0,
             "favorite": true,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482907954
+            "createdAt": 1798884371561
           },
           {
-            "id": "sess_18936_1797482905493_1797482907407_b24aa16ff7224415a09551739e0fcc50",
+            "id": "sess_73561_1798884369217_1798884371235_486472be6a664bafbfd97734d0d66aad",
             "preview": "hello sess_4",
             "title": "Title 4",
-            "updatedAt": 1797482907922,
+            "updatedAt": 1798884371537,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-            "activityAt": 1797482907922,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+            "activityAt": 1798884371537,
             "compactCount": 0,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482907407
+            "createdAt": 1798884371235
           },
           {
-            "id": "sess_18936_1797482905492_1797482906948_ae08b4c946e64766a2ad1684cfa3d8f1",
+            "id": "sess_73561_1798884369216_1798884370893_4b0f842e9daa40c99ff980b1ef53310e",
             "preview": "hello sess_3",
             "title": "Title 3",
-            "updatedAt": 1797482907371,
+            "updatedAt": 1798884371214,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-            "activityAt": 1797482907371,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+            "activityAt": 1798884371214,
             "compactCount": 0,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482906948
+            "createdAt": 1798884370893
           },
           {
-            "id": "sess_18936_1797482905491_1797482906502_b8d3dd0cc19d4b45bc85bf24a61815a2",
+            "id": "sess_73561_1798884369215_1798884370539_8dc8aab508c64b098643777fe08ad1ee",
             "preview": "hello sess_1",
             "title": "Title 1",
-            "updatedAt": 1797482906915,
+            "updatedAt": 1798884370869,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-            "activityAt": 1797482906915,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+            "activityAt": 1798884370869,
             "compactCount": 0,
             "readMessageCount": 0,
             "readRevision": 1,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482906501
+            "createdAt": 1798884370539
           },
           {
-            "id": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
+            "id": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
             "preview": "hello sess_0",
             "title": "Title 0",
-            "updatedAt": 1797482906475,
+            "updatedAt": 1798884370518,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-            "activityAt": 1797482906475,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+            "activityAt": 1798884370518,
             "compactCount": 0,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482905490
+            "createdAt": 1798884369214
           }
         ]
       },
@@ -150,22 +150,22 @@
           "method": "thread/started",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
+              "id": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
               "preview": "hello sess_0",
               "title": "",
-              "updatedAt": 1797482906025,
+              "updatedAt": 1798884369690,
               "messageCount": 1,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "activityAt": 1797482905490,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "activityAt": 1798884369214,
               "compactCount": 0,
               "working": true,
               "leadWorking": true,
               "lastMessagePreview": "hello sess_0",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482905490
+              "createdAt": 1798884369214
             }
           }
         },
@@ -173,22 +173,22 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
+              "id": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
               "preview": "hello sess_0",
               "title": "",
-              "updatedAt": 1797482906241,
+              "updatedAt": 1798884369793,
               "messageCount": 1,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "activityAt": 1797482905490,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "activityAt": 1798884369214,
               "compactCount": 0,
               "working": true,
               "leadWorking": true,
               "lastMessagePreview": "hello sess_0",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482905490
+              "createdAt": 1798884369214
             }
           }
         },
@@ -196,22 +196,22 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
+              "id": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
               "preview": "hello sess_0",
               "title": "hello sess_0",
-              "updatedAt": 1797482906241,
+              "updatedAt": 1798884369793,
               "messageCount": 1,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "activityAt": 1797482905490,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "activityAt": 1798884369214,
               "compactCount": 0,
               "working": true,
               "leadWorking": true,
               "lastMessagePreview": "hello sess_0",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482905490
+              "createdAt": 1798884369214
             }
           }
         },
@@ -219,22 +219,22 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
+              "id": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
               "preview": "hello sess_0",
               "title": "ok",
-              "updatedAt": 1797482906241,
+              "updatedAt": 1798884369793,
               "messageCount": 1,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "activityAt": 1797482905490,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "activityAt": 1798884369214,
               "compactCount": 0,
               "working": true,
               "leadWorking": true,
               "lastMessagePreview": "hello sess_0",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482905490
+              "createdAt": 1798884369214
             }
           }
         },
@@ -242,22 +242,22 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
+              "id": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
               "preview": "hello sess_0",
               "title": "ok",
-              "updatedAt": 1797482906241,
+              "updatedAt": 1798884369793,
               "messageCount": 1,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "activityAt": 1797482905490,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "activityAt": 1798884369214,
               "compactCount": 0,
               "working": true,
               "leadWorking": true,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482905490
+              "createdAt": 1798884369214
             }
           }
         },
@@ -265,20 +265,43 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
+              "id": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
               "preview": "hello sess_0",
               "title": "ok",
-              "updatedAt": 1797482906241,
-              "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+              "updatedAt": 1798884369908,
+              "messageCount": 1,
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "activityAt": 1797482905490,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "activityAt": 1798884369214,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1798884369214
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
+              "preview": "hello sess_0",
+              "title": "ok",
+              "updatedAt": 1798884369908,
+              "messageCount": 2,
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "classification": "project",
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "activityAt": 1798884369214,
               "compactCount": 0,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482905490
+              "createdAt": 1798884369214
             }
           }
         },
@@ -286,20 +309,20 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
+              "id": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
               "preview": "hello sess_0",
               "title": "ok",
-              "updatedAt": 1797482906415,
+              "updatedAt": 1798884370518,
               "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "activityAt": 1797482905490,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "activityAt": 1798884370518,
               "compactCount": 0,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482905490
+              "createdAt": 1798884369214
             }
           }
         },
@@ -307,41 +330,20 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
-              "preview": "hello sess_0",
-              "title": "ok",
-              "updatedAt": 1797482906475,
-              "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "activityAt": 1797482906475,
-              "compactCount": 0,
-              "lastMessagePreview": "ok",
-              "provider": "custom-harness",
-              "model": "harness-model",
-              "createdAt": 1797482905490
-            }
-          }
-        },
-        {
-          "method": "thread/summary/updated",
-          "params": {
-            "thread": {
-              "id": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
+              "id": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
               "preview": "hello sess_0",
               "title": "Title 0",
-              "updatedAt": 1797482906475,
+              "updatedAt": 1798884370518,
               "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "activityAt": 1797482906475,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "activityAt": 1798884370518,
               "compactCount": 0,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482905490
+              "createdAt": 1798884369214
             }
           }
         },
@@ -349,22 +351,22 @@
           "method": "thread/started",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905491_1797482906502_b8d3dd0cc19d4b45bc85bf24a61815a2",
+              "id": "sess_73561_1798884369215_1798884370539_8dc8aab508c64b098643777fe08ad1ee",
               "preview": "hello sess_1",
               "title": "",
-              "updatedAt": 1797482906631,
+              "updatedAt": 1798884370621,
               "messageCount": 1,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482906501,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884370539,
               "compactCount": 0,
               "working": true,
               "leadWorking": true,
               "lastMessagePreview": "hello sess_1",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482906501
+              "createdAt": 1798884370539
             }
           }
         },
@@ -372,22 +374,22 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905491_1797482906502_b8d3dd0cc19d4b45bc85bf24a61815a2",
+              "id": "sess_73561_1798884369215_1798884370539_8dc8aab508c64b098643777fe08ad1ee",
               "preview": "hello sess_1",
               "title": "hello sess_1",
-              "updatedAt": 1797482906631,
+              "updatedAt": 1798884370621,
               "messageCount": 1,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482906501,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884370539,
               "compactCount": 0,
               "working": true,
               "leadWorking": true,
               "lastMessagePreview": "hello sess_1",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482906501
+              "createdAt": 1798884370539
             }
           }
         },
@@ -395,22 +397,22 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905491_1797482906502_b8d3dd0cc19d4b45bc85bf24a61815a2",
+              "id": "sess_73561_1798884369215_1798884370539_8dc8aab508c64b098643777fe08ad1ee",
               "preview": "hello sess_1",
               "title": "ok",
-              "updatedAt": 1797482906631,
-              "messageCount": 1,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "updatedAt": 1798884370621,
+              "messageCount": 0,
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482906501,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884370539,
               "compactCount": 0,
               "working": true,
               "leadWorking": true,
               "lastMessagePreview": "hello sess_1",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482906501
+              "createdAt": 1798884370539
             }
           }
         },
@@ -418,22 +420,22 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905491_1797482906502_b8d3dd0cc19d4b45bc85bf24a61815a2",
+              "id": "sess_73561_1798884369215_1798884370539_8dc8aab508c64b098643777fe08ad1ee",
               "preview": "hello sess_1",
               "title": "ok",
-              "updatedAt": 1797482906631,
+              "updatedAt": 1798884370621,
               "messageCount": 1,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482906501,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884370539,
               "compactCount": 0,
               "working": true,
               "leadWorking": true,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482906501
+              "createdAt": 1798884370539
             }
           }
         },
@@ -441,20 +443,43 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905491_1797482906502_b8d3dd0cc19d4b45bc85bf24a61815a2",
+              "id": "sess_73561_1798884369215_1798884370539_8dc8aab508c64b098643777fe08ad1ee",
               "preview": "hello sess_1",
               "title": "ok",
-              "updatedAt": 1797482906631,
-              "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "updatedAt": 1798884370783,
+              "messageCount": 1,
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482906501,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884370539,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1798884370539
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_73561_1798884369215_1798884370539_8dc8aab508c64b098643777fe08ad1ee",
+              "preview": "hello sess_1",
+              "title": "ok",
+              "updatedAt": 1798884370783,
+              "messageCount": 2,
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "classification": "project",
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884370539,
               "compactCount": 0,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482906501
+              "createdAt": 1798884370539
             }
           }
         },
@@ -462,20 +487,20 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905491_1797482906502_b8d3dd0cc19d4b45bc85bf24a61815a2",
+              "id": "sess_73561_1798884369215_1798884370539_8dc8aab508c64b098643777fe08ad1ee",
               "preview": "hello sess_1",
               "title": "ok",
-              "updatedAt": 1797482906857,
+              "updatedAt": 1798884370869,
               "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482906501,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884370869,
               "compactCount": 0,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482906501
+              "createdAt": 1798884370539
             }
           }
         },
@@ -483,41 +508,20 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905491_1797482906502_b8d3dd0cc19d4b45bc85bf24a61815a2",
-              "preview": "hello sess_1",
-              "title": "ok",
-              "updatedAt": 1797482906915,
-              "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482906915,
-              "compactCount": 0,
-              "lastMessagePreview": "ok",
-              "provider": "custom-harness",
-              "model": "harness-model",
-              "createdAt": 1797482906501
-            }
-          }
-        },
-        {
-          "method": "thread/summary/updated",
-          "params": {
-            "thread": {
-              "id": "sess_18936_1797482905491_1797482906502_b8d3dd0cc19d4b45bc85bf24a61815a2",
+              "id": "sess_73561_1798884369215_1798884370539_8dc8aab508c64b098643777fe08ad1ee",
               "preview": "hello sess_1",
               "title": "Title 1",
-              "updatedAt": 1797482906915,
+              "updatedAt": 1798884370869,
               "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482906915,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884370869,
               "compactCount": 0,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482906501
+              "createdAt": 1798884370539
             }
           }
         },
@@ -525,22 +529,22 @@
           "method": "thread/started",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905492_1797482906948_ae08b4c946e64766a2ad1684cfa3d8f1",
+              "id": "sess_73561_1798884369216_1798884370893_4b0f842e9daa40c99ff980b1ef53310e",
               "preview": "hello sess_3",
               "title": "",
-              "updatedAt": 1797482907084,
+              "updatedAt": 1798884370979,
               "messageCount": 1,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482906948,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884370893,
               "compactCount": 0,
               "working": true,
               "leadWorking": true,
               "lastMessagePreview": "hello sess_3",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482906948
+              "createdAt": 1798884370893
             }
           }
         },
@@ -548,22 +552,22 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905492_1797482906948_ae08b4c946e64766a2ad1684cfa3d8f1",
+              "id": "sess_73561_1798884369216_1798884370893_4b0f842e9daa40c99ff980b1ef53310e",
               "preview": "hello sess_3",
               "title": "hello sess_3",
-              "updatedAt": 1797482907084,
+              "updatedAt": 1798884370979,
               "messageCount": 1,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482906948,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884370893,
               "compactCount": 0,
               "working": true,
               "leadWorking": true,
               "lastMessagePreview": "hello sess_3",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482906948
+              "createdAt": 1798884370893
             }
           }
         },
@@ -571,22 +575,22 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905492_1797482906948_ae08b4c946e64766a2ad1684cfa3d8f1",
+              "id": "sess_73561_1798884369216_1798884370893_4b0f842e9daa40c99ff980b1ef53310e",
               "preview": "hello sess_3",
               "title": "ok",
-              "updatedAt": 1797482907084,
-              "messageCount": 1,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "updatedAt": 1798884370979,
+              "messageCount": 0,
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482906948,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884370893,
               "compactCount": 0,
               "working": true,
               "leadWorking": true,
               "lastMessagePreview": "hello sess_3",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482906948
+              "createdAt": 1798884370893
             }
           }
         },
@@ -594,22 +598,22 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905492_1797482906948_ae08b4c946e64766a2ad1684cfa3d8f1",
+              "id": "sess_73561_1798884369216_1798884370893_4b0f842e9daa40c99ff980b1ef53310e",
               "preview": "hello sess_3",
               "title": "ok",
-              "updatedAt": 1797482907084,
+              "updatedAt": 1798884370979,
               "messageCount": 1,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482906948,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884370893,
               "compactCount": 0,
               "working": true,
               "leadWorking": true,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482906948
+              "createdAt": 1798884370893
             }
           }
         },
@@ -617,20 +621,43 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905492_1797482906948_ae08b4c946e64766a2ad1684cfa3d8f1",
+              "id": "sess_73561_1798884369216_1798884370893_4b0f842e9daa40c99ff980b1ef53310e",
               "preview": "hello sess_3",
               "title": "ok",
-              "updatedAt": 1797482907084,
-              "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "updatedAt": 1798884371141,
+              "messageCount": 1,
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482906948,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884370893,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1798884370893
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_73561_1798884369216_1798884370893_4b0f842e9daa40c99ff980b1ef53310e",
+              "preview": "hello sess_3",
+              "title": "ok",
+              "updatedAt": 1798884371141,
+              "messageCount": 2,
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "classification": "project",
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884370893,
               "compactCount": 0,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482906948
+              "createdAt": 1798884370893
             }
           }
         },
@@ -638,20 +665,20 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905492_1797482906948_ae08b4c946e64766a2ad1684cfa3d8f1",
+              "id": "sess_73561_1798884369216_1798884370893_4b0f842e9daa40c99ff980b1ef53310e",
               "preview": "hello sess_3",
               "title": "ok",
-              "updatedAt": 1797482907310,
+              "updatedAt": 1798884371214,
               "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482906948,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884371214,
               "compactCount": 0,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482906948
+              "createdAt": 1798884370893
             }
           }
         },
@@ -659,41 +686,20 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905492_1797482906948_ae08b4c946e64766a2ad1684cfa3d8f1",
-              "preview": "hello sess_3",
-              "title": "ok",
-              "updatedAt": 1797482907371,
-              "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482907371,
-              "compactCount": 0,
-              "lastMessagePreview": "ok",
-              "provider": "custom-harness",
-              "model": "harness-model",
-              "createdAt": 1797482906948
-            }
-          }
-        },
-        {
-          "method": "thread/summary/updated",
-          "params": {
-            "thread": {
-              "id": "sess_18936_1797482905492_1797482906948_ae08b4c946e64766a2ad1684cfa3d8f1",
+              "id": "sess_73561_1798884369216_1798884370893_4b0f842e9daa40c99ff980b1ef53310e",
               "preview": "hello sess_3",
               "title": "Title 3",
-              "updatedAt": 1797482907371,
+              "updatedAt": 1798884371214,
               "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482907371,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884371214,
               "compactCount": 0,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482906948
+              "createdAt": 1798884370893
             }
           }
         },
@@ -701,22 +707,22 @@
           "method": "thread/started",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905493_1797482907407_b24aa16ff7224415a09551739e0fcc50",
+              "id": "sess_73561_1798884369217_1798884371235_486472be6a664bafbfd97734d0d66aad",
               "preview": "hello sess_4",
               "title": "",
-              "updatedAt": 1797482907557,
+              "updatedAt": 1798884371316,
               "messageCount": 1,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "activityAt": 1797482907407,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "activityAt": 1798884371235,
               "compactCount": 0,
               "working": true,
               "leadWorking": true,
               "lastMessagePreview": "hello sess_4",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482907407
+              "createdAt": 1798884371235
             }
           }
         },
@@ -724,22 +730,22 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905493_1797482907407_b24aa16ff7224415a09551739e0fcc50",
+              "id": "sess_73561_1798884369217_1798884371235_486472be6a664bafbfd97734d0d66aad",
               "preview": "hello sess_4",
               "title": "hello sess_4",
-              "updatedAt": 1797482907557,
+              "updatedAt": 1798884371316,
               "messageCount": 1,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "activityAt": 1797482907407,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "activityAt": 1798884371235,
               "compactCount": 0,
               "working": true,
               "leadWorking": true,
               "lastMessagePreview": "hello sess_4",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482907407
+              "createdAt": 1798884371235
             }
           }
         },
@@ -747,22 +753,22 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905493_1797482907407_b24aa16ff7224415a09551739e0fcc50",
+              "id": "sess_73561_1798884369217_1798884371235_486472be6a664bafbfd97734d0d66aad",
               "preview": "hello sess_4",
               "title": "ok",
-              "updatedAt": 1797482907557,
-              "messageCount": 1,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+              "updatedAt": 1798884371316,
+              "messageCount": 0,
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "activityAt": 1797482907407,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "activityAt": 1798884371235,
               "compactCount": 0,
               "working": true,
               "leadWorking": true,
               "lastMessagePreview": "hello sess_4",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482907407
+              "createdAt": 1798884371235
             }
           }
         },
@@ -770,22 +776,22 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905493_1797482907407_b24aa16ff7224415a09551739e0fcc50",
+              "id": "sess_73561_1798884369217_1798884371235_486472be6a664bafbfd97734d0d66aad",
               "preview": "hello sess_4",
               "title": "ok",
-              "updatedAt": 1797482907557,
+              "updatedAt": 1798884371316,
               "messageCount": 1,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "activityAt": 1797482907407,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "activityAt": 1798884371235,
               "compactCount": 0,
               "working": true,
               "leadWorking": true,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482907407
+              "createdAt": 1798884371235
             }
           }
         },
@@ -793,20 +799,43 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905493_1797482907407_b24aa16ff7224415a09551739e0fcc50",
+              "id": "sess_73561_1798884369217_1798884371235_486472be6a664bafbfd97734d0d66aad",
               "preview": "hello sess_4",
               "title": "ok",
-              "updatedAt": 1797482907557,
-              "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+              "updatedAt": 1798884371466,
+              "messageCount": 1,
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "activityAt": 1797482907407,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "activityAt": 1798884371235,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1798884371235
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_73561_1798884369217_1798884371235_486472be6a664bafbfd97734d0d66aad",
+              "preview": "hello sess_4",
+              "title": "ok",
+              "updatedAt": 1798884371466,
+              "messageCount": 2,
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "classification": "project",
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "activityAt": 1798884371235,
               "compactCount": 0,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482907407
+              "createdAt": 1798884371235
             }
           }
         },
@@ -814,20 +843,20 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905493_1797482907407_b24aa16ff7224415a09551739e0fcc50",
+              "id": "sess_73561_1798884369217_1798884371235_486472be6a664bafbfd97734d0d66aad",
               "preview": "hello sess_4",
               "title": "ok",
-              "updatedAt": 1797482907845,
+              "updatedAt": 1798884371537,
               "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "activityAt": 1797482907407,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "activityAt": 1798884371537,
               "compactCount": 0,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482907407
+              "createdAt": 1798884371235
             }
           }
         },
@@ -835,41 +864,20 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905493_1797482907407_b24aa16ff7224415a09551739e0fcc50",
-              "preview": "hello sess_4",
-              "title": "ok",
-              "updatedAt": 1797482907922,
-              "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "activityAt": 1797482907922,
-              "compactCount": 0,
-              "lastMessagePreview": "ok",
-              "provider": "custom-harness",
-              "model": "harness-model",
-              "createdAt": 1797482907407
-            }
-          }
-        },
-        {
-          "method": "thread/summary/updated",
-          "params": {
-            "thread": {
-              "id": "sess_18936_1797482905493_1797482907407_b24aa16ff7224415a09551739e0fcc50",
+              "id": "sess_73561_1798884369217_1798884371235_486472be6a664bafbfd97734d0d66aad",
               "preview": "hello sess_4",
               "title": "Title 4",
-              "updatedAt": 1797482907922,
+              "updatedAt": 1798884371537,
               "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "activityAt": 1797482907922,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "activityAt": 1798884371537,
               "compactCount": 0,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482907407
+              "createdAt": 1798884371235
             }
           }
         },
@@ -877,21 +885,21 @@
           "method": "thread/started",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905494_1797482907954_ee4b3fb3d7ca4f8b91a93299ab98c43a",
+              "id": "sess_73561_1798884369218_1798884371561_78f2f0d3edb044c1bcb7f3c52521335c",
               "preview": "hello sess_0",
               "title": "Title 0",
-              "updatedAt": 1797482908248,
+              "updatedAt": 1798884371692,
               "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "forkedFromId": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
-              "activityAt": 1797482907954,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "forkedFromId": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
+              "activityAt": 1798884371561,
               "compactCount": 0,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482907954
+              "createdAt": 1798884371561
             }
           }
         },
@@ -899,21 +907,21 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905494_1797482907954_ee4b3fb3d7ca4f8b91a93299ab98c43a",
+              "id": "sess_73561_1798884369218_1798884371561_78f2f0d3edb044c1bcb7f3c52521335c",
               "preview": "hello sess_0",
               "title": "Title 2",
-              "updatedAt": 1797482908248,
+              "updatedAt": 1798884371692,
               "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "forkedFromId": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
-              "activityAt": 1797482907954,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "forkedFromId": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
+              "activityAt": 1798884371561,
               "compactCount": 0,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482907954
+              "createdAt": 1798884371561
             }
           }
         },
@@ -921,22 +929,22 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905494_1797482907954_ee4b3fb3d7ca4f8b91a93299ab98c43a",
+              "id": "sess_73561_1798884369218_1798884371561_78f2f0d3edb044c1bcb7f3c52521335c",
               "preview": "hello sess_0",
               "title": "Title 2",
-              "updatedAt": 1797482908248,
+              "updatedAt": 1798884371692,
               "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "forkedFromId": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
-              "activityAt": 1797482907954,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "forkedFromId": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
+              "activityAt": 1798884371561,
               "compactCount": 0,
               "favorite": true,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482907954
+              "createdAt": 1798884371561
             }
           }
         },
@@ -944,22 +952,22 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905491_1797482906502_b8d3dd0cc19d4b45bc85bf24a61815a2",
+              "id": "sess_73561_1798884369215_1798884370539_8dc8aab508c64b098643777fe08ad1ee",
               "preview": "hello sess_1",
               "title": "Title 1",
-              "updatedAt": 1797482906915,
+              "updatedAt": 1798884370869,
               "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482906915,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884370869,
               "compactCount": 0,
               "readMessageCount": 0,
               "readRevision": 1,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482906501
+              "createdAt": 1798884370539
             }
           }
         }
@@ -970,88 +978,88 @@
       "listed": {
         "data": [
           {
-            "id": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
+            "id": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
             "preview": "hello sess_0",
             "title": "Title 0",
-            "updatedAt": 1797482908903,
+            "updatedAt": 1798884372045,
             "messageCount": 4,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-            "activityAt": 1797482908903,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+            "activityAt": 1798884372045,
             "compactCount": 0,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482905490
+            "createdAt": 1798884369214
           },
           {
-            "id": "sess_18936_1797482905491_1797482906502_b8d3dd0cc19d4b45bc85bf24a61815a2",
+            "id": "sess_73561_1798884369215_1798884370539_8dc8aab508c64b098643777fe08ad1ee",
             "preview": "hello sess_1",
             "title": "Title 1",
-            "updatedAt": 1797482908574,
+            "updatedAt": 1798884371887,
             "messageCount": 4,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-            "activityAt": 1797482908574,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+            "activityAt": 1798884371887,
             "compactCount": 0,
             "readMessageCount": 0,
             "readRevision": 1,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482906501
+            "createdAt": 1798884370539
           },
           {
-            "id": "sess_18936_1797482905494_1797482907954_ee4b3fb3d7ca4f8b91a93299ab98c43a",
+            "id": "sess_73561_1798884369218_1798884371561_78f2f0d3edb044c1bcb7f3c52521335c",
             "preview": "hello sess_0",
             "title": "Title 2",
-            "updatedAt": 1797482908248,
+            "updatedAt": 1798884371692,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-            "forkedFromId": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
-            "activityAt": 1797482907954,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+            "forkedFromId": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
+            "activityAt": 1798884371561,
             "compactCount": 0,
             "favorite": true,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482907954
+            "createdAt": 1798884371561
           },
           {
-            "id": "sess_18936_1797482905493_1797482907407_b24aa16ff7224415a09551739e0fcc50",
+            "id": "sess_73561_1798884369217_1798884371235_486472be6a664bafbfd97734d0d66aad",
             "preview": "hello sess_4",
             "title": "Title 4",
-            "updatedAt": 1797482907922,
+            "updatedAt": 1798884371537,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-            "activityAt": 1797482907922,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+            "activityAt": 1798884371537,
             "compactCount": 0,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482907407
+            "createdAt": 1798884371235
           },
           {
-            "id": "sess_18936_1797482905492_1797482906948_ae08b4c946e64766a2ad1684cfa3d8f1",
+            "id": "sess_73561_1798884369216_1798884370893_4b0f842e9daa40c99ff980b1ef53310e",
             "preview": "hello sess_3",
             "title": "Title 3",
-            "updatedAt": 1797482907371,
+            "updatedAt": 1798884371214,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-            "activityAt": 1797482907371,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+            "activityAt": 1798884371214,
             "compactCount": 0,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482906948
+            "createdAt": 1798884370893
           }
         ]
       },
@@ -1060,15 +1068,15 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905491_1797482906502_b8d3dd0cc19d4b45bc85bf24a61815a2",
+              "id": "sess_73561_1798884369215_1798884370539_8dc8aab508c64b098643777fe08ad1ee",
               "preview": "hello sess_1",
               "title": "Title 1",
-              "updatedAt": 1797482906915,
+              "updatedAt": 1798884370869,
               "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482906915,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884370869,
               "compactCount": 0,
               "readMessageCount": 0,
               "readRevision": 1,
@@ -1077,7 +1085,7 @@
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482906501
+              "createdAt": 1798884370539
             }
           }
         },
@@ -1085,15 +1093,15 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905491_1797482906502_b8d3dd0cc19d4b45bc85bf24a61815a2",
+              "id": "sess_73561_1798884369215_1798884370539_8dc8aab508c64b098643777fe08ad1ee",
               "preview": "hello sess_1",
               "title": "Title 1",
-              "updatedAt": 1797482906915,
+              "updatedAt": 1798884370869,
               "messageCount": 3,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482906915,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884370869,
               "compactCount": 0,
               "readMessageCount": 0,
               "readRevision": 1,
@@ -1102,7 +1110,7 @@
               "lastMessagePreview": "again sess_1",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482906501
+              "createdAt": 1798884370539
             }
           }
         },
@@ -1110,15 +1118,15 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905491_1797482906502_b8d3dd0cc19d4b45bc85bf24a61815a2",
+              "id": "sess_73561_1798884369215_1798884370539_8dc8aab508c64b098643777fe08ad1ee",
               "preview": "hello sess_1",
               "title": "Title 1",
-              "updatedAt": 1797482906915,
+              "updatedAt": 1798884370869,
               "messageCount": 3,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482906915,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884370869,
               "compactCount": 0,
               "readMessageCount": 0,
               "readRevision": 1,
@@ -1127,7 +1135,7 @@
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482906501
+              "createdAt": 1798884370539
             }
           }
         },
@@ -1135,22 +1143,47 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905491_1797482906502_b8d3dd0cc19d4b45bc85bf24a61815a2",
+              "id": "sess_73561_1798884369215_1798884370539_8dc8aab508c64b098643777fe08ad1ee",
               "preview": "hello sess_1",
               "title": "Title 1",
-              "updatedAt": 1797482906915,
-              "messageCount": 4,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "updatedAt": 1798884371820,
+              "messageCount": 3,
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482906915,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884370869,
+              "compactCount": 0,
+              "readMessageCount": 0,
+              "readRevision": 1,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1798884370539
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_73561_1798884369215_1798884370539_8dc8aab508c64b098643777fe08ad1ee",
+              "preview": "hello sess_1",
+              "title": "Title 1",
+              "updatedAt": 1798884371820,
+              "messageCount": 4,
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "classification": "project",
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884370869,
               "compactCount": 0,
               "readMessageCount": 0,
               "readRevision": 1,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482906501
+              "createdAt": 1798884370539
             }
           }
         },
@@ -1158,22 +1191,22 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905491_1797482906502_b8d3dd0cc19d4b45bc85bf24a61815a2",
+              "id": "sess_73561_1798884369215_1798884370539_8dc8aab508c64b098643777fe08ad1ee",
               "preview": "hello sess_1",
               "title": "Title 1",
-              "updatedAt": 1797482908499,
+              "updatedAt": 1798884371887,
               "messageCount": 4,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482906915,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884371887,
               "compactCount": 0,
               "readMessageCount": 0,
               "readRevision": 1,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482906501
+              "createdAt": 1798884370539
             }
           }
         },
@@ -1181,45 +1214,22 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905491_1797482906502_b8d3dd0cc19d4b45bc85bf24a61815a2",
-              "preview": "hello sess_1",
-              "title": "Title 1",
-              "updatedAt": 1797482908574,
-              "messageCount": 4,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482908574,
-              "compactCount": 0,
-              "readMessageCount": 0,
-              "readRevision": 1,
-              "lastMessagePreview": "ok",
-              "provider": "custom-harness",
-              "model": "harness-model",
-              "createdAt": 1797482906501
-            }
-          }
-        },
-        {
-          "method": "thread/summary/updated",
-          "params": {
-            "thread": {
-              "id": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
+              "id": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
               "preview": "hello sess_0",
               "title": "Title 0",
-              "updatedAt": 1797482906475,
+              "updatedAt": 1798884370518,
               "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "activityAt": 1797482906475,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "activityAt": 1798884370518,
               "compactCount": 0,
               "working": true,
               "leadWorking": true,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482905490
+              "createdAt": 1798884369214
             }
           }
         },
@@ -1227,22 +1237,22 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
+              "id": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
               "preview": "hello sess_0",
               "title": "Title 0",
-              "updatedAt": 1797482906475,
+              "updatedAt": 1798884370518,
               "messageCount": 3,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "activityAt": 1797482906475,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "activityAt": 1798884370518,
               "compactCount": 0,
               "working": true,
               "leadWorking": true,
               "lastMessagePreview": "again sess_0",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482905490
+              "createdAt": 1798884369214
             }
           }
         },
@@ -1250,22 +1260,22 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
+              "id": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
               "preview": "hello sess_0",
               "title": "Title 0",
-              "updatedAt": 1797482906475,
+              "updatedAt": 1798884370518,
               "messageCount": 3,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "activityAt": 1797482906475,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "activityAt": 1798884370518,
               "compactCount": 0,
               "working": true,
               "leadWorking": true,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482905490
+              "createdAt": 1798884369214
             }
           }
         },
@@ -1273,20 +1283,22 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
+              "id": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
               "preview": "hello sess_0",
               "title": "Title 0",
-              "updatedAt": 1797482906475,
-              "messageCount": 4,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+              "updatedAt": 1798884371983,
+              "messageCount": 3,
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "activityAt": 1797482906475,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "activityAt": 1798884370518,
               "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482905490
+              "createdAt": 1798884369214
             }
           }
         },
@@ -1294,20 +1306,20 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
+              "id": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
               "preview": "hello sess_0",
               "title": "Title 0",
-              "updatedAt": 1797482908833,
+              "updatedAt": 1798884371983,
               "messageCount": 4,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "activityAt": 1797482906475,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "activityAt": 1798884370518,
               "compactCount": 0,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482905490
+              "createdAt": 1798884369214
             }
           }
         },
@@ -1315,20 +1327,20 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
+              "id": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
               "preview": "hello sess_0",
               "title": "Title 0",
-              "updatedAt": 1797482908903,
+              "updatedAt": 1798884372045,
               "messageCount": 4,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-              "activityAt": 1797482908903,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+              "activityAt": 1798884372045,
               "compactCount": 0,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482905490
+              "createdAt": 1798884369214
             }
           }
         }
@@ -1339,89 +1351,89 @@
       "listed": {
         "data": [
           {
-            "id": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
+            "id": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
             "preview": "hello sess_0",
             "title": "Title 0",
-            "updatedAt": 1797482908903,
+            "updatedAt": 1798884372045,
             "messageCount": 4,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-            "activityAt": 1797482908903,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+            "activityAt": 1798884372045,
             "compactCount": 0,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482905490
+            "createdAt": 1798884369214
           },
           {
-            "id": "sess_18936_1797482905491_1797482906502_b8d3dd0cc19d4b45bc85bf24a61815a2",
+            "id": "sess_73561_1798884369215_1798884370539_8dc8aab508c64b098643777fe08ad1ee",
             "preview": "hello sess_1",
             "title": "Title 1",
-            "updatedAt": 1797482908574,
+            "updatedAt": 1798884371887,
             "messageCount": 4,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-            "activityAt": 1797482908574,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+            "activityAt": 1798884371887,
             "compactCount": 0,
             "readMessageCount": 0,
             "readRevision": 1,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482906501
+            "createdAt": 1798884370539
           },
           {
-            "id": "sess_18936_1797482905494_1797482907954_ee4b3fb3d7ca4f8b91a93299ab98c43a",
+            "id": "sess_73561_1798884369218_1798884371561_78f2f0d3edb044c1bcb7f3c52521335c",
             "preview": "hello sess_0",
             "title": "Title 2",
-            "updatedAt": 1797482908248,
+            "updatedAt": 1798884371692,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-            "forkedFromId": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
-            "activityAt": 1797482907954,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+            "forkedFromId": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
+            "activityAt": 1798884371561,
             "compactCount": 0,
             "favorite": true,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482907954
+            "createdAt": 1798884371561
           },
           {
-            "id": "sess_18936_1797482905493_1797482907407_b24aa16ff7224415a09551739e0fcc50",
+            "id": "sess_73561_1798884369217_1798884371235_486472be6a664bafbfd97734d0d66aad",
             "preview": "hello sess_4",
             "title": "Title 4",
-            "updatedAt": 1797482907922,
+            "updatedAt": 1798884371537,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-            "activityAt": 1797482907922,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+            "activityAt": 1798884371537,
             "compactCount": 0,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482907407
+            "createdAt": 1798884371235
           },
           {
-            "id": "sess_18936_1797482905492_1797482906948_ae08b4c946e64766a2ad1684cfa3d8f1",
+            "id": "sess_73561_1798884369216_1798884370893_4b0f842e9daa40c99ff980b1ef53310e",
             "preview": "hello sess_3",
             "title": "Title 3",
-            "updatedAt": 1797482907371,
+            "updatedAt": 1798884371214,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-            "activityAt": 1797482907371,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+            "activityAt": 1798884371214,
             "compactCount": 0,
             "archived": true,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482906948
+            "createdAt": 1798884370893
           }
         ]
       },
@@ -1429,7 +1441,7 @@
         {
           "method": "thread/archived",
           "params": {
-            "threadId": "sess_18936_1797482905492_1797482906948_ae08b4c946e64766a2ad1684cfa3d8f1"
+            "threadId": "sess_73561_1798884369216_1798884370893_4b0f842e9daa40c99ff980b1ef53310e"
           }
         }
       ]
@@ -1439,88 +1451,88 @@
       "listed": {
         "data": [
           {
-            "id": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
+            "id": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
             "preview": "hello sess_0",
             "title": "Title 0",
-            "updatedAt": 1797482908903,
+            "updatedAt": 1798884372045,
             "messageCount": 4,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-            "activityAt": 1797482908903,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+            "activityAt": 1798884372045,
             "compactCount": 0,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482905490
+            "createdAt": 1798884369214
           },
           {
-            "id": "sess_18936_1797482905491_1797482906502_b8d3dd0cc19d4b45bc85bf24a61815a2",
+            "id": "sess_73561_1798884369215_1798884370539_8dc8aab508c64b098643777fe08ad1ee",
             "preview": "hello sess_1",
             "title": "Title 1",
-            "updatedAt": 1797482908574,
+            "updatedAt": 1798884371887,
             "messageCount": 4,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-            "activityAt": 1797482908574,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+            "activityAt": 1798884371887,
             "compactCount": 0,
             "readMessageCount": 0,
             "readRevision": 1,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482906501
+            "createdAt": 1798884370539
           },
           {
-            "id": "sess_18936_1797482905494_1797482907954_ee4b3fb3d7ca4f8b91a93299ab98c43a",
+            "id": "sess_73561_1798884369218_1798884371561_78f2f0d3edb044c1bcb7f3c52521335c",
             "preview": "hello sess_0",
             "title": "Title 2",
-            "updatedAt": 1797482908248,
+            "updatedAt": 1798884371692,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-            "forkedFromId": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
-            "activityAt": 1797482907954,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+            "forkedFromId": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
+            "activityAt": 1798884371561,
             "compactCount": 0,
             "favorite": true,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482907954
+            "createdAt": 1798884371561
           },
           {
-            "id": "sess_18936_1797482905493_1797482907407_b24aa16ff7224415a09551739e0fcc50",
+            "id": "sess_73561_1798884369217_1798884371235_486472be6a664bafbfd97734d0d66aad",
             "preview": "hello sess_4",
             "title": "Title 4",
-            "updatedAt": 1797482907922,
+            "updatedAt": 1798884371537,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-            "activityAt": 1797482907922,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+            "activityAt": 1798884371537,
             "compactCount": 0,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482907407
+            "createdAt": 1798884371235
           },
           {
-            "id": "sess_18936_1797482905492_1797482906948_ae08b4c946e64766a2ad1684cfa3d8f1",
+            "id": "sess_73561_1798884369216_1798884370893_4b0f842e9daa40c99ff980b1ef53310e",
             "preview": "hello sess_3",
             "title": "Title 3",
-            "updatedAt": 1797482907371,
+            "updatedAt": 1798884371214,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-            "activityAt": 1797482907371,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+            "activityAt": 1798884371214,
             "compactCount": 0,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482906948
+            "createdAt": 1798884370893
           }
         ]
       },
@@ -1528,7 +1540,7 @@
         {
           "method": "thread/unarchived",
           "params": {
-            "threadId": "sess_18936_1797482905492_1797482906948_ae08b4c946e64766a2ad1684cfa3d8f1"
+            "threadId": "sess_73561_1798884369216_1798884370893_4b0f842e9daa40c99ff980b1ef53310e"
           }
         }
       ]
@@ -1538,89 +1550,89 @@
       "listed": {
         "data": [
           {
-            "id": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
+            "id": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
             "preview": "hello sess_0",
             "title": "Title 0",
-            "updatedAt": 1797482908903,
+            "updatedAt": 1798884372045,
             "messageCount": 4,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-            "activityAt": 1797482908903,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+            "activityAt": 1798884372045,
             "compactCount": 0,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482905490
+            "createdAt": 1798884369214
           },
           {
-            "id": "sess_18936_1797482905491_1797482906502_b8d3dd0cc19d4b45bc85bf24a61815a2",
+            "id": "sess_73561_1798884369215_1798884370539_8dc8aab508c64b098643777fe08ad1ee",
             "preview": "hello sess_1",
             "title": "Title 1",
-            "updatedAt": 1797482908574,
+            "updatedAt": 1798884371887,
             "messageCount": 4,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-            "activityAt": 1797482908574,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+            "activityAt": 1798884371887,
             "compactCount": 0,
             "readMessageCount": 0,
             "readRevision": 1,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482906501
+            "createdAt": 1798884370539
           },
           {
-            "id": "sess_18936_1797482905494_1797482907954_ee4b3fb3d7ca4f8b91a93299ab98c43a",
+            "id": "sess_73561_1798884369218_1798884371561_78f2f0d3edb044c1bcb7f3c52521335c",
             "preview": "hello sess_0",
             "title": "Title 2",
-            "updatedAt": 1797482908248,
+            "updatedAt": 1798884371692,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-            "forkedFromId": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
-            "activityAt": 1797482907954,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+            "forkedFromId": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
+            "activityAt": 1798884371561,
             "compactCount": 0,
             "favorite": true,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482907954
+            "createdAt": 1798884371561
           },
           {
-            "id": "sess_18936_1797482905493_1797482907407_b24aa16ff7224415a09551739e0fcc50",
+            "id": "sess_73561_1798884369217_1798884371235_486472be6a664bafbfd97734d0d66aad",
             "preview": "hello sess_4",
             "title": "Title 4",
-            "updatedAt": 1797482907922,
+            "updatedAt": 1798884371537,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-            "activityAt": 1797482907922,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+            "activityAt": 1798884371537,
             "compactCount": 0,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482907407
+            "createdAt": 1798884371235
           },
           {
-            "id": "sess_18936_1797482905492_1797482906948_ae08b4c946e64766a2ad1684cfa3d8f1",
+            "id": "sess_73561_1798884369216_1798884370893_4b0f842e9daa40c99ff980b1ef53310e",
             "preview": "hello sess_3",
             "title": "Title 3",
-            "updatedAt": 1797482907371,
+            "updatedAt": 1798884371214,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-            "activityAt": 1797482907371,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+            "activityAt": 1798884371214,
             "compactCount": 0,
             "archived": true,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482906948
+            "createdAt": 1798884370893
           }
         ]
       },
@@ -1628,7 +1640,7 @@
         {
           "method": "thread/archived",
           "params": {
-            "threadId": "sess_18936_1797482905492_1797482906948_ae08b4c946e64766a2ad1684cfa3d8f1"
+            "threadId": "sess_73561_1798884369216_1798884370893_4b0f842e9daa40c99ff980b1ef53310e"
           }
         }
       ]
@@ -1638,89 +1650,89 @@
       "listed": {
         "data": [
           {
-            "id": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
+            "id": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
             "preview": "hello sess_0",
             "title": "Title 0",
-            "updatedAt": 1797482908903,
+            "updatedAt": 1798884372045,
             "messageCount": 4,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-            "activityAt": 1797482908903,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+            "activityAt": 1798884372045,
             "compactCount": 0,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482905490
+            "createdAt": 1798884369214
           },
           {
-            "id": "sess_18936_1797482905491_1797482906502_b8d3dd0cc19d4b45bc85bf24a61815a2",
+            "id": "sess_73561_1798884369215_1798884370539_8dc8aab508c64b098643777fe08ad1ee",
             "preview": "hello sess_1",
             "title": "Title 1",
-            "updatedAt": 1797482908574,
+            "updatedAt": 1798884371887,
             "messageCount": 4,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-            "activityAt": 1797482908574,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+            "activityAt": 1798884371887,
             "compactCount": 0,
             "readMessageCount": 0,
             "readRevision": 1,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482906501
+            "createdAt": 1798884370539
           },
           {
-            "id": "sess_18936_1797482905494_1797482907954_ee4b3fb3d7ca4f8b91a93299ab98c43a",
+            "id": "sess_73561_1798884369218_1798884371561_78f2f0d3edb044c1bcb7f3c52521335c",
             "preview": "hello sess_0",
             "title": "Title 2",
-            "updatedAt": 1797482908248,
+            "updatedAt": 1798884371692,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-            "forkedFromId": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
-            "activityAt": 1797482907954,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+            "forkedFromId": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
+            "activityAt": 1798884371561,
             "compactCount": 0,
             "favorite": true,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482907954
+            "createdAt": 1798884371561
           },
           {
-            "id": "sess_18936_1797482905493_1797482907407_b24aa16ff7224415a09551739e0fcc50",
+            "id": "sess_73561_1798884369217_1798884371235_486472be6a664bafbfd97734d0d66aad",
             "preview": "hello sess_4",
             "title": "Title 4",
-            "updatedAt": 1797482907922,
+            "updatedAt": 1798884371537,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-            "activityAt": 1797482907922,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+            "activityAt": 1798884371537,
             "compactCount": 0,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482907407
+            "createdAt": 1798884371235
           },
           {
-            "id": "sess_18936_1797482905492_1797482906948_ae08b4c946e64766a2ad1684cfa3d8f1",
+            "id": "sess_73561_1798884369216_1798884370893_4b0f842e9daa40c99ff980b1ef53310e",
             "preview": "hello sess_3",
             "title": "Title 3",
-            "updatedAt": 1797482907371,
+            "updatedAt": 1798884371214,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-            "activityAt": 1797482907371,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+            "activityAt": 1798884371214,
             "compactCount": 0,
             "archived": true,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482906948
+            "createdAt": 1798884370893
           }
         ]
       },
@@ -1729,22 +1741,22 @@
           "method": "thread/started",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905495_1797482908963_a7c288128bb34e41993b24a3874c2f8a",
+              "id": "sess_73561_1798884369219_1798884372075_de613ba3809545d3b39ab954e5be668c",
               "preview": "hello sess_5",
               "title": "",
-              "updatedAt": 1797482909176,
+              "updatedAt": 1798884372152,
               "messageCount": 1,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482908963,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884372075,
               "compactCount": 0,
               "working": true,
               "leadWorking": true,
               "lastMessagePreview": "hello sess_5",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482908963
+              "createdAt": 1798884372075
             }
           }
         },
@@ -1752,22 +1764,22 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905495_1797482908963_a7c288128bb34e41993b24a3874c2f8a",
+              "id": "sess_73561_1798884369219_1798884372075_de613ba3809545d3b39ab954e5be668c",
               "preview": "hello sess_5",
               "title": "hello sess_5",
-              "updatedAt": 1797482909176,
+              "updatedAt": 1798884372152,
               "messageCount": 1,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482908963,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884372075,
               "compactCount": 0,
               "working": true,
               "leadWorking": true,
               "lastMessagePreview": "hello sess_5",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482908963
+              "createdAt": 1798884372075
             }
           }
         },
@@ -1775,22 +1787,22 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905495_1797482908963_a7c288128bb34e41993b24a3874c2f8a",
+              "id": "sess_73561_1798884369219_1798884372075_de613ba3809545d3b39ab954e5be668c",
               "preview": "hello sess_5",
               "title": "ok",
-              "updatedAt": 1797482909176,
-              "messageCount": 1,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "updatedAt": 1798884372152,
+              "messageCount": 0,
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482908963,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884372075,
               "compactCount": 0,
               "working": true,
               "leadWorking": true,
               "lastMessagePreview": "hello sess_5",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482908963
+              "createdAt": 1798884372075
             }
           }
         },
@@ -1798,22 +1810,22 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905495_1797482908963_a7c288128bb34e41993b24a3874c2f8a",
+              "id": "sess_73561_1798884369219_1798884372075_de613ba3809545d3b39ab954e5be668c",
               "preview": "hello sess_5",
               "title": "ok",
-              "updatedAt": 1797482909176,
+              "updatedAt": 1798884372152,
               "messageCount": 1,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482908963,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884372075,
               "compactCount": 0,
               "working": true,
               "leadWorking": true,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482908963
+              "createdAt": 1798884372075
             }
           }
         },
@@ -1821,20 +1833,43 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905495_1797482908963_a7c288128bb34e41993b24a3874c2f8a",
+              "id": "sess_73561_1798884369219_1798884372075_de613ba3809545d3b39ab954e5be668c",
               "preview": "hello sess_5",
               "title": "ok",
-              "updatedAt": 1797482909176,
-              "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "updatedAt": 1798884372308,
+              "messageCount": 1,
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482908963,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884372075,
+              "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
+              "lastMessagePreview": "ok",
+              "provider": "custom-harness",
+              "model": "harness-model",
+              "createdAt": 1798884372075
+            }
+          }
+        },
+        {
+          "method": "thread/summary/updated",
+          "params": {
+            "thread": {
+              "id": "sess_73561_1798884369219_1798884372075_de613ba3809545d3b39ab954e5be668c",
+              "preview": "hello sess_5",
+              "title": "ok",
+              "updatedAt": 1798884372308,
+              "messageCount": 2,
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "classification": "project",
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884372075,
               "compactCount": 0,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482908963
+              "createdAt": 1798884372075
             }
           }
         },
@@ -1842,20 +1877,20 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905495_1797482908963_a7c288128bb34e41993b24a3874c2f8a",
+              "id": "sess_73561_1798884369219_1798884372075_de613ba3809545d3b39ab954e5be668c",
               "preview": "hello sess_5",
               "title": "ok",
-              "updatedAt": 1797482909447,
+              "updatedAt": 1798884372381,
               "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482908963,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884372381,
               "compactCount": 0,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482908963
+              "createdAt": 1798884372075
             }
           }
         },
@@ -1863,41 +1898,20 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905495_1797482908963_a7c288128bb34e41993b24a3874c2f8a",
-              "preview": "hello sess_5",
-              "title": "ok",
-              "updatedAt": 1797482909517,
-              "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482909517,
-              "compactCount": 0,
-              "lastMessagePreview": "ok",
-              "provider": "custom-harness",
-              "model": "harness-model",
-              "createdAt": 1797482908963
-            }
-          }
-        },
-        {
-          "method": "thread/summary/updated",
-          "params": {
-            "thread": {
-              "id": "sess_18936_1797482905495_1797482908963_a7c288128bb34e41993b24a3874c2f8a",
+              "id": "sess_73561_1798884369219_1798884372075_de613ba3809545d3b39ab954e5be668c",
               "preview": "hello sess_5",
               "title": "Title 5",
-              "updatedAt": 1797482909517,
+              "updatedAt": 1798884372381,
               "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482909517,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884372381,
               "compactCount": 0,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482908963
+              "createdAt": 1798884372075
             }
           }
         },
@@ -1905,27 +1919,27 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905495_1797482908963_a7c288128bb34e41993b24a3874c2f8a",
+              "id": "sess_73561_1798884369219_1798884372075_de613ba3809545d3b39ab954e5be668c",
               "preview": "hello sess_5",
               "title": "Title 5",
-              "updatedAt": 1797482909558,
+              "updatedAt": 1798884372403,
               "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482909517,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884372381,
               "compactCount": 0,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482908963
+              "createdAt": 1798884372075
             }
           }
         },
         {
           "method": "thread/deleted",
           "params": {
-            "threadId": "sess_18936_1797482905495_1797482908963_a7c288128bb34e41993b24a3874c2f8a"
+            "threadId": "sess_73561_1798884369219_1798884372075_de613ba3809545d3b39ab954e5be668c"
           }
         }
       ]
@@ -1938,12 +1952,12 @@
             "id": "sess_home_bot-one",
             "preview": "hello Bot One",
             "title": "ok",
-            "updatedAt": 1797482910327,
+            "updatedAt": 1798884372820,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+            "cwd": "/private/tmp/easyhub-chat-record/live-xLsZ36/home/.easyhub/data/userdata/workspace/unclassified",
             "classification": "task",
             "projectPath": null,
-            "activityAt": 1797482910327,
+            "activityAt": 1798884372820,
             "incomingTail": [
               2
             ],
@@ -1953,92 +1967,92 @@
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482909729
+            "createdAt": 1798884372519
           },
           {
-            "id": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
+            "id": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
             "preview": "hello sess_0",
             "title": "Title 0",
-            "updatedAt": 1797482908903,
+            "updatedAt": 1798884372045,
             "messageCount": 4,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-            "activityAt": 1797482908903,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+            "activityAt": 1798884372045,
             "compactCount": 0,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482905490
+            "createdAt": 1798884369214
           },
           {
-            "id": "sess_18936_1797482905491_1797482906502_b8d3dd0cc19d4b45bc85bf24a61815a2",
+            "id": "sess_73561_1798884369215_1798884370539_8dc8aab508c64b098643777fe08ad1ee",
             "preview": "hello sess_1",
             "title": "Title 1",
-            "updatedAt": 1797482908574,
+            "updatedAt": 1798884371887,
             "messageCount": 4,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-            "activityAt": 1797482908574,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+            "activityAt": 1798884371887,
             "compactCount": 0,
             "readMessageCount": 0,
             "readRevision": 1,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482906501
+            "createdAt": 1798884370539
           },
           {
-            "id": "sess_18936_1797482905494_1797482907954_ee4b3fb3d7ca4f8b91a93299ab98c43a",
+            "id": "sess_73561_1798884369218_1798884371561_78f2f0d3edb044c1bcb7f3c52521335c",
             "preview": "hello sess_0",
             "title": "Title 2",
-            "updatedAt": 1797482908248,
+            "updatedAt": 1798884371692,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-            "forkedFromId": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
-            "activityAt": 1797482907954,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+            "forkedFromId": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
+            "activityAt": 1798884371561,
             "compactCount": 0,
             "favorite": true,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482907954
+            "createdAt": 1798884371561
           },
           {
-            "id": "sess_18936_1797482905493_1797482907407_b24aa16ff7224415a09551739e0fcc50",
+            "id": "sess_73561_1798884369217_1798884371235_486472be6a664bafbfd97734d0d66aad",
             "preview": "hello sess_4",
             "title": "Title 4",
-            "updatedAt": 1797482907922,
+            "updatedAt": 1798884371537,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-            "activityAt": 1797482907922,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+            "activityAt": 1798884371537,
             "compactCount": 0,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482907407
+            "createdAt": 1798884371235
           },
           {
-            "id": "sess_18936_1797482905492_1797482906948_ae08b4c946e64766a2ad1684cfa3d8f1",
+            "id": "sess_73561_1798884369216_1798884370893_4b0f842e9daa40c99ff980b1ef53310e",
             "preview": "hello sess_3",
             "title": "Title 3",
-            "updatedAt": 1797482907371,
+            "updatedAt": 1798884371214,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-            "activityAt": 1797482907371,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+            "activityAt": 1798884371214,
             "compactCount": 0,
             "archived": true,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482906948
+            "createdAt": 1798884370893
           }
         ]
       },
@@ -2050,12 +2064,12 @@
               "id": "sess_home_bot-one",
               "preview": "hello Bot One",
               "title": "",
-              "updatedAt": 1797482909935,
+              "updatedAt": 1798884372615,
               "messageCount": 1,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+              "cwd": "/private/tmp/easyhub-chat-record/live-xLsZ36/home/.easyhub/data/userdata/workspace/unclassified",
               "classification": "task",
               "projectPath": null,
-              "activityAt": 1797482909840,
+              "activityAt": 1798884372566,
               "incomingTail": [],
               "compactCount": 0,
               "working": true,
@@ -2065,7 +2079,7 @@
               "lastMessagePreview": "hello Bot One",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482909729
+              "createdAt": 1798884372519
             }
           }
         },
@@ -2076,12 +2090,12 @@
               "id": "sess_home_bot-one",
               "preview": "hello Bot One",
               "title": "hello Bot One",
-              "updatedAt": 1797482909935,
+              "updatedAt": 1798884372615,
               "messageCount": 1,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+              "cwd": "/private/tmp/easyhub-chat-record/live-xLsZ36/home/.easyhub/data/userdata/workspace/unclassified",
               "classification": "task",
               "projectPath": null,
-              "activityAt": 1797482909840,
+              "activityAt": 1798884372566,
               "incomingTail": [],
               "compactCount": 0,
               "working": true,
@@ -2091,7 +2105,7 @@
               "lastMessagePreview": "hello Bot One",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482909729
+              "createdAt": 1798884372519
             }
           }
         },
@@ -2102,12 +2116,12 @@
               "id": "sess_home_bot-one",
               "preview": "hello Bot One",
               "title": "ok",
-              "updatedAt": 1797482909935,
-              "messageCount": 1,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+              "updatedAt": 1798884372615,
+              "messageCount": 0,
+              "cwd": "/private/tmp/easyhub-chat-record/live-xLsZ36/home/.easyhub/data/userdata/workspace/unclassified",
               "classification": "task",
               "projectPath": null,
-              "activityAt": 1797482909840,
+              "activityAt": 1798884372566,
               "incomingTail": [],
               "compactCount": 0,
               "working": true,
@@ -2117,7 +2131,7 @@
               "lastMessagePreview": "hello Bot One",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482909729
+              "createdAt": 1798884372519
             }
           }
         },
@@ -2128,12 +2142,12 @@
               "id": "sess_home_bot-one",
               "preview": "hello Bot One",
               "title": "ok",
-              "updatedAt": 1797482909935,
+              "updatedAt": 1798884372615,
               "messageCount": 1,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+              "cwd": "/private/tmp/easyhub-chat-record/live-xLsZ36/home/.easyhub/data/userdata/workspace/unclassified",
               "classification": "task",
               "projectPath": null,
-              "activityAt": 1797482909840,
+              "activityAt": 1798884372566,
               "incomingTail": [
                 2
               ],
@@ -2145,7 +2159,7 @@
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482909729
+              "createdAt": 1798884372519
             }
           }
         },
@@ -2156,22 +2170,24 @@
               "id": "sess_home_bot-one",
               "preview": "hello Bot One",
               "title": "ok",
-              "updatedAt": 1797482909935,
-              "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+              "updatedAt": 1798884372743,
+              "messageCount": 1,
+              "cwd": "/private/tmp/easyhub-chat-record/live-xLsZ36/home/.easyhub/data/userdata/workspace/unclassified",
               "classification": "task",
               "projectPath": null,
-              "activityAt": 1797482909840,
+              "activityAt": 1798884372566,
               "incomingTail": [
                 2
               ],
               "compactCount": 0,
+              "working": true,
+              "leadWorking": true,
               "agentHome": "bot-one",
               "sessionMode": "agent",
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482909729
+              "createdAt": 1798884372519
             }
           }
         },
@@ -2182,12 +2198,12 @@
               "id": "sess_home_bot-one",
               "preview": "hello Bot One",
               "title": "ok",
-              "updatedAt": 1797482910249,
+              "updatedAt": 1798884372743,
               "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+              "cwd": "/private/tmp/easyhub-chat-record/live-xLsZ36/home/.easyhub/data/userdata/workspace/unclassified",
               "classification": "task",
               "projectPath": null,
-              "activityAt": 1797482909840,
+              "activityAt": 1798884372566,
               "incomingTail": [
                 2
               ],
@@ -2197,7 +2213,7 @@
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482909729
+              "createdAt": 1798884372519
             }
           }
         },
@@ -2208,12 +2224,12 @@
               "id": "sess_home_bot-one",
               "preview": "hello Bot One",
               "title": "ok",
-              "updatedAt": 1797482910327,
+              "updatedAt": 1798884372820,
               "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+              "cwd": "/private/tmp/easyhub-chat-record/live-xLsZ36/home/.easyhub/data/userdata/workspace/unclassified",
               "classification": "task",
               "projectPath": null,
-              "activityAt": 1797482910327,
+              "activityAt": 1798884372820,
               "incomingTail": [
                 2
               ],
@@ -2223,7 +2239,7 @@
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482909729
+              "createdAt": 1798884372519
             }
           }
         }
@@ -2234,19 +2250,19 @@
       "listed": {
         "data": [
           {
-            "id": "sess_room_mxr2wy3o64e060df",
+            "id": "sess_room_mye9b5gke52b16c6",
             "preview": "",
             "title": "Room One",
-            "updatedAt": 1797482910541,
+            "updatedAt": 1798884372932,
             "messageCount": 0,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+            "cwd": "/private/tmp/easyhub-chat-record/live-xLsZ36/home/.easyhub/data/userdata/workspace/unclassified",
             "classification": "task",
             "projectPath": null,
-            "activityAt": 1797482910541,
+            "activityAt": 1798884372932,
             "incomingTail": [],
             "compactCount": 0,
             "agentRoom": {
-              "id": "mxr2wy3o64e060df",
+              "id": "mye9b5gke52b16c6",
               "name": "Room One",
               "members": [
                 "bot-one",
@@ -2262,18 +2278,18 @@
             },
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482910372
+            "createdAt": 1798884372836
           },
           {
             "id": "sess_home_bot-one",
             "preview": "hello Bot One",
             "title": "ok",
-            "updatedAt": 1797482910327,
+            "updatedAt": 1798884372820,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+            "cwd": "/private/tmp/easyhub-chat-record/live-xLsZ36/home/.easyhub/data/userdata/workspace/unclassified",
             "classification": "task",
             "projectPath": null,
-            "activityAt": 1797482910327,
+            "activityAt": 1798884372820,
             "incomingTail": [
               2
             ],
@@ -2283,92 +2299,92 @@
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482909729
+            "createdAt": 1798884372519
           },
           {
-            "id": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
+            "id": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
             "preview": "hello sess_0",
             "title": "Title 0",
-            "updatedAt": 1797482908903,
+            "updatedAt": 1798884372045,
             "messageCount": 4,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-            "activityAt": 1797482908903,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+            "activityAt": 1798884372045,
             "compactCount": 0,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482905490
+            "createdAt": 1798884369214
           },
           {
-            "id": "sess_18936_1797482905491_1797482906502_b8d3dd0cc19d4b45bc85bf24a61815a2",
+            "id": "sess_73561_1798884369215_1798884370539_8dc8aab508c64b098643777fe08ad1ee",
             "preview": "hello sess_1",
             "title": "Title 1",
-            "updatedAt": 1797482908574,
+            "updatedAt": 1798884371887,
             "messageCount": 4,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-            "activityAt": 1797482908574,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+            "activityAt": 1798884371887,
             "compactCount": 0,
             "readMessageCount": 0,
             "readRevision": 1,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482906501
+            "createdAt": 1798884370539
           },
           {
-            "id": "sess_18936_1797482905494_1797482907954_ee4b3fb3d7ca4f8b91a93299ab98c43a",
+            "id": "sess_73561_1798884369218_1798884371561_78f2f0d3edb044c1bcb7f3c52521335c",
             "preview": "hello sess_0",
             "title": "Title 2",
-            "updatedAt": 1797482908248,
+            "updatedAt": 1798884371692,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-            "forkedFromId": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
-            "activityAt": 1797482907954,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+            "forkedFromId": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
+            "activityAt": 1798884371561,
             "compactCount": 0,
             "favorite": true,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482907954
+            "createdAt": 1798884371561
           },
           {
-            "id": "sess_18936_1797482905493_1797482907407_b24aa16ff7224415a09551739e0fcc50",
+            "id": "sess_73561_1798884369217_1798884371235_486472be6a664bafbfd97734d0d66aad",
             "preview": "hello sess_4",
             "title": "Title 4",
-            "updatedAt": 1797482907922,
+            "updatedAt": 1798884371537,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-            "activityAt": 1797482907922,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+            "activityAt": 1798884371537,
             "compactCount": 0,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482907407
+            "createdAt": 1798884371235
           },
           {
-            "id": "sess_18936_1797482905492_1797482906948_ae08b4c946e64766a2ad1684cfa3d8f1",
+            "id": "sess_73561_1798884369216_1798884370893_4b0f842e9daa40c99ff980b1ef53310e",
             "preview": "hello sess_3",
             "title": "Title 3",
-            "updatedAt": 1797482907371,
+            "updatedAt": 1798884371214,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-            "activityAt": 1797482907371,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+            "activityAt": 1798884371214,
             "compactCount": 0,
             "archived": true,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482906948
+            "createdAt": 1798884370893
           }
         ]
       },
@@ -2377,19 +2393,19 @@
           "method": "thread/started",
           "params": {
             "thread": {
-              "id": "sess_room_mxr2wy3o64e060df",
+              "id": "sess_room_mye9b5gke52b16c6",
               "preview": "",
               "title": "Room One",
-              "updatedAt": 1797482910541,
+              "updatedAt": 1798884372932,
               "messageCount": 0,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+              "cwd": "/private/tmp/easyhub-chat-record/live-xLsZ36/home/.easyhub/data/userdata/workspace/unclassified",
               "classification": "task",
               "projectPath": null,
-              "activityAt": 1797482910541,
+              "activityAt": 1798884372932,
               "incomingTail": [],
               "compactCount": 0,
               "agentRoom": {
-                "id": "mxr2wy3o64e060df",
+                "id": "mye9b5gke52b16c6",
                 "name": "Room One",
                 "members": [
                   "bot-one",
@@ -2405,7 +2421,7 @@
               },
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482910372
+              "createdAt": 1798884372836
             }
           }
         },
@@ -2413,21 +2429,21 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_18936_1797482905492_1797482906948_ae08b4c946e64766a2ad1684cfa3d8f1",
+              "id": "sess_73561_1798884369216_1798884370893_4b0f842e9daa40c99ff980b1ef53310e",
               "preview": "hello sess_3",
               "title": "Title 3",
-              "updatedAt": 1797482907371,
+              "updatedAt": 1798884371214,
               "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+              "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
               "classification": "project",
-              "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-              "activityAt": 1797482907371,
+              "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+              "activityAt": 1798884371214,
               "compactCount": 0,
               "archived": true,
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482906948
+              "createdAt": 1798884370893
             }
           }
         }
@@ -2438,19 +2454,19 @@
       "listed": {
         "data": [
           {
-            "id": "sess_room_mxr2wy3o64e060df",
+            "id": "sess_room_mye9b5gke52b16c6",
             "preview": "",
             "title": "Room One",
-            "updatedAt": 1797482910541,
+            "updatedAt": 1798884372932,
             "messageCount": 0,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+            "cwd": "/private/tmp/easyhub-chat-record/live-xLsZ36/home/.easyhub/data/userdata/workspace/unclassified",
             "classification": "task",
             "projectPath": null,
-            "activityAt": 1797482910541,
+            "activityAt": 1798884372932,
             "incomingTail": [],
             "compactCount": 0,
             "agentRoom": {
-              "id": "mxr2wy3o64e060df",
+              "id": "mye9b5gke52b16c6",
               "name": "Room One",
               "members": [
                 "bot-two"
@@ -2464,18 +2480,18 @@
             },
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482910372
+            "createdAt": 1798884372836
           },
           {
             "id": "sess_home_bot-one",
             "preview": "hello Bot One",
             "title": "Bot One",
-            "updatedAt": 1797482910327,
+            "updatedAt": 1798884372820,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+            "cwd": "/private/tmp/easyhub-chat-record/live-xLsZ36/home/.easyhub/data/userdata/workspace/unclassified",
             "classification": "task",
             "projectPath": null,
-            "activityAt": 1797482910327,
+            "activityAt": 1798884372820,
             "incomingTail": [
               2
             ],
@@ -2487,92 +2503,92 @@
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482909729
+            "createdAt": 1798884372519
           },
           {
-            "id": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
+            "id": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
             "preview": "hello sess_0",
             "title": "Title 0",
-            "updatedAt": 1797482908903,
+            "updatedAt": 1798884372045,
             "messageCount": 4,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-            "activityAt": 1797482908903,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+            "activityAt": 1798884372045,
             "compactCount": 0,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482905490
+            "createdAt": 1798884369214
           },
           {
-            "id": "sess_18936_1797482905491_1797482906502_b8d3dd0cc19d4b45bc85bf24a61815a2",
+            "id": "sess_73561_1798884369215_1798884370539_8dc8aab508c64b098643777fe08ad1ee",
             "preview": "hello sess_1",
             "title": "Title 1",
-            "updatedAt": 1797482908574,
+            "updatedAt": 1798884371887,
             "messageCount": 4,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-            "activityAt": 1797482908574,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+            "activityAt": 1798884371887,
             "compactCount": 0,
             "readMessageCount": 0,
             "readRevision": 1,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482906501
+            "createdAt": 1798884370539
           },
           {
-            "id": "sess_18936_1797482905494_1797482907954_ee4b3fb3d7ca4f8b91a93299ab98c43a",
+            "id": "sess_73561_1798884369218_1798884371561_78f2f0d3edb044c1bcb7f3c52521335c",
             "preview": "hello sess_0",
             "title": "Title 2",
-            "updatedAt": 1797482908248,
+            "updatedAt": 1798884371692,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-            "forkedFromId": "sess_18936_1797482905490_1797482905490_7e2c660149344bffbfbbce7686204a29",
-            "activityAt": 1797482907954,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+            "forkedFromId": "sess_73561_1798884369214_1798884369214_1412d55203544cb4944d5baff734e265",
+            "activityAt": 1798884371561,
             "compactCount": 0,
             "favorite": true,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482907954
+            "createdAt": 1798884371561
           },
           {
-            "id": "sess_18936_1797482905493_1797482907407_b24aa16ff7224415a09551739e0fcc50",
+            "id": "sess_73561_1798884369217_1798884371235_486472be6a664bafbfd97734d0d66aad",
             "preview": "hello sess_4",
             "title": "Title 4",
-            "updatedAt": 1797482907922,
+            "updatedAt": 1798884371537,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\b",
-            "activityAt": 1797482907922,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/b",
+            "activityAt": 1798884371537,
             "compactCount": 0,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482907407
+            "createdAt": 1798884371235
           },
           {
-            "id": "sess_18936_1797482905492_1797482906948_ae08b4c946e64766a2ad1684cfa3d8f1",
+            "id": "sess_73561_1798884369216_1798884370893_4b0f842e9daa40c99ff980b1ef53310e",
             "preview": "hello sess_3",
             "title": "Title 3",
-            "updatedAt": 1797482907371,
+            "updatedAt": 1798884371214,
             "messageCount": 2,
-            "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
+            "cwd": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
             "classification": "project",
-            "projectPath": "C:\\easyhub-chat-record\\live-fauwNE\\ws\\a",
-            "activityAt": 1797482907371,
+            "projectPath": "/tmp/easyhub-chat-record/live-xLsZ36/ws/a",
+            "activityAt": 1798884371214,
             "compactCount": 0,
             "archived": true,
             "lastMessagePreview": "ok",
             "provider": "custom-harness",
             "model": "harness-model",
-            "createdAt": 1797482906948
+            "createdAt": 1798884370893
           }
         ]
       },
@@ -2584,12 +2600,12 @@
               "id": "sess_home_bot-one",
               "preview": "hello Bot One",
               "title": "Bot One",
-              "updatedAt": 1797482910327,
+              "updatedAt": 1798884372820,
               "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+              "cwd": "/private/tmp/easyhub-chat-record/live-xLsZ36/home/.easyhub/data/userdata/workspace/unclassified",
               "classification": "task",
               "projectPath": null,
-              "activityAt": 1797482910327,
+              "activityAt": 1798884372820,
               "incomingTail": [
                 2
               ],
@@ -2599,7 +2615,7 @@
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482909729
+              "createdAt": 1798884372519
             }
           }
         },
@@ -2610,12 +2626,12 @@
               "id": "sess_home_bot-one",
               "preview": "hello Bot One",
               "title": "Bot One",
-              "updatedAt": 1797482910327,
+              "updatedAt": 1798884372820,
               "messageCount": 2,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+              "cwd": "/private/tmp/easyhub-chat-record/live-xLsZ36/home/.easyhub/data/userdata/workspace/unclassified",
               "classification": "task",
               "projectPath": null,
-              "activityAt": 1797482910327,
+              "activityAt": 1798884372820,
               "incomingTail": [
                 2
               ],
@@ -2627,7 +2643,7 @@
               "lastMessagePreview": "ok",
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482909729
+              "createdAt": 1798884372519
             }
           }
         },
@@ -2635,19 +2651,19 @@
           "method": "thread/summary/updated",
           "params": {
             "thread": {
-              "id": "sess_room_mxr2wy3o64e060df",
+              "id": "sess_room_mye9b5gke52b16c6",
               "preview": "",
               "title": "Room One",
-              "updatedAt": 1797482910541,
+              "updatedAt": 1798884372932,
               "messageCount": 0,
-              "cwd": "C:\\easyhub-chat-record\\live-fauwNE\\home\\.easyhub\\data\\userdata\\workspace\\unclassified",
+              "cwd": "/private/tmp/easyhub-chat-record/live-xLsZ36/home/.easyhub/data/userdata/workspace/unclassified",
               "classification": "task",
               "projectPath": null,
-              "activityAt": 1797482910541,
+              "activityAt": 1798884372932,
               "incomingTail": [],
               "compactCount": 0,
               "agentRoom": {
-                "id": "mxr2wy3o64e060df",
+                "id": "mye9b5gke52b16c6",
                 "name": "Room One",
                 "members": [
                   "bot-two"
@@ -2661,7 +2677,7 @@
               },
               "provider": "custom-harness",
               "model": "harness-model",
-              "createdAt": 1797482910372
+              "createdAt": 1798884372836
             }
           }
         }
