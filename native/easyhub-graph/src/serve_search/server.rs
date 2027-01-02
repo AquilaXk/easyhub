@@ -257,10 +257,10 @@ impl SearchServer {
         // Only retract the route this server installed: a later server may
         // already own it.
         let installed = install_response_queue(None);
-        if let Some(installed) = installed {
-            if !Arc::ptr_eq(&installed, &queue) {
-                install_response_queue(Some(installed));
-            }
+        if let Some(installed) = installed
+            && !Arc::ptr_eq(&installed, &queue)
+        {
+            install_response_queue(Some(installed));
         }
     }
 }

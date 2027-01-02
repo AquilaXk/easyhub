@@ -378,10 +378,10 @@ pub fn graph_lang_scan_langs(graph_lang: &str) -> Vec<ScanLang> {
     };
     let mut langs = Vec::new();
     for extension in info.extract_extensions {
-        if let Some(lang) = scan_lang_for_ext(extension) {
-            if !langs.contains(&lang) {
-                langs.push(lang);
-            }
+        if let Some(lang) = scan_lang_for_ext(extension)
+            && !langs.contains(&lang)
+        {
+            langs.push(lang);
         }
     }
     langs

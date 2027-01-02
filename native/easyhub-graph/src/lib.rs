@@ -49,6 +49,8 @@ pub fn walk_classified_files_with_meta<T: Send>(
     walk_classified_files_and_dirs(root, classify, skip_dir).map(|(files, _)| files)
 }
 
+pub type ClassifiedFilesAndDirs<T> = (Vec<(PathBuf, T, std::fs::Metadata)>, Vec<PathBuf>);
+
 /// Like [`walk_classified_files_with_meta`], also returning every non-ignored directory
 /// traversed under `root` (including `root` itself) so callers can incrementally verify
 /// the directory tree on subsequent reconciles.
@@ -56,7 +58,7 @@ pub fn walk_classified_files_and_dirs<T: Send>(
     root: &Path,
     classify: impl Fn(&Path) -> Option<T> + Sync,
     skip_dir: impl Fn(&Path) -> bool + Sync,
-) -> Result<(Vec<(PathBuf, T, std::fs::Metadata)>, Vec<PathBuf>), String> {
+) -> Result<ClassifiedFilesAndDirs<T>, String> {
     use std::sync::Mutex;
 
     struct Flush<'a, T> {
@@ -96,10 +98,10 @@ pub fn walk_classified_files_and_dirs<T: Send>(
                 }
                 if dir_entry.file_type().is_some_and(|kind| kind.is_file()) {
                     let path = dir_entry.path();
-                    if let Some(lang) = classify(path) {
-                        if let Ok(meta) = dir_entry.metadata() {
-                            flush.local_files.push((path.to_path_buf(), lang, meta));
-                        }
+                    if let Some(lang) = classify(path)
+                        && let Ok(meta) = dir_entry.metadata()
+                    {
+                        flush.local_files.push((path.to_path_buf(), lang, meta));
                     }
                 }
                 ignore::WalkState::Continue

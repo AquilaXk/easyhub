@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufWriter, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -33,11 +33,13 @@ use crate::serve_search_lifecycle::InventoryLease;
 // One resident server, split by responsibility. Every child module reads
 // the shared imports and sibling items through `use super::*`, so the
 // namespace is exactly the one this file had as a single unit.
+mod codec;
 mod config;
 mod fuzzy;
 mod keys;
 mod matching;
 mod mtime;
+mod pagination;
 mod paths;
 mod protocol;
 mod response;
@@ -50,11 +52,13 @@ mod store;
 mod walk;
 mod watch;
 
+use codec::*;
 use config::*;
 use fuzzy::*;
 use keys::*;
 use matching::*;
 use mtime::*;
+use pagination::*;
 use paths::*;
 use protocol::*;
 use response::*;

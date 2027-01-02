@@ -430,19 +430,29 @@ where
     bus.call_method(Some("org.gnome.Shell"), "/io/easyhub/Windows", Some("io.easyhub.Windows"), method, body).map(|_| ()).map_err(e)
 }
 
-/// Starts `program` detached from this host's session, handed over; its pid.
+/// Starts `program` detached from this host's session, handed over; its pid. A dedicated reaper
+/// thread collects the child's exit so finished user apps never accumulate as zombies while this
+/// host continues running.
 pub(crate) fn spawn_detached(program: &str, arguments: &[String]) -> std::io::Result<u32> {
     let mut command = Command::new(program);
     command.args(arguments).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    // SAFETY: setsid in the child only detaches it from this host's session.
+    // SAFETY: only async-signal-safe `prctl` and `setsid` run between fork and exec.
     unsafe {
         command.pre_exec(|| {
-            libc::setsid();
+            let _ = libc::prctl(libc::PR_SET_PDEATHSIG, 0);
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
             Ok(())
         });
     }
     let _admitted = port().and_then(|port| port.admit(Boundary::HandOver)).map_err(std::io::Error::other)?;
-    command.spawn().map(|child| child.id())
+    let mut child = command.spawn()?;
+    let pid = child.id();
+    let _ = std::thread::Builder::new().name("computer-detached-reaper".into()).spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(pid)
 }
 
 /// Ends a process (one local signal; the wait for its exit holds nothing).

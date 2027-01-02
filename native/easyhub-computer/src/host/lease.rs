@@ -5,9 +5,13 @@
 //! request waiting: its action and sequence, and for a release the lease.
 #![cfg_attr(not(windows), allow(dead_code, reason = "only Windows has a foreground lock to lease"))]
 
-use crate::lease_api::{ForegroundLease, LeaseAnswer, NoLease};
+#[cfg(any(windows, test))]
+use crate::lease_api::LeaseAnswer;
+use crate::lease_api::{ForegroundLease, NoLease};
+#[cfg(any(windows, test))]
 use serde_json::{Value, json};
 use std::sync::{Condvar, Mutex, MutexGuard};
+#[cfg(any(windows, test))]
 use std::time::Duration;
 
 /// How long a request waits for its answer (AnswerTimeoutMs, :338).
@@ -113,6 +117,7 @@ impl Channel {
 }
 
 /// The lease as this host asks for it (IMixLeaseChannel, :317-326).
+#[cfg(any(windows, test))]
 struct StdioLease<'a> {
     channel: &'a Channel,
     /// The lease clock, in milliseconds.
@@ -121,6 +126,7 @@ struct StdioLease<'a> {
     send: Box<dyn Fn(&Value) + 'a>,
 }
 
+#[cfg(any(windows, test))]
 impl StdioLease<'_> {
     /// Sends `request` and waits until `until` on the lease clock for the
     /// answer of `kind` naming it (Ask, :417-442).
@@ -135,27 +141,25 @@ impl StdioLease<'_> {
         (self.send)(request);
         // The answer comes on the input thread, which also takes the scope's revocation. The wait holds nothing, so the
         // revocation never waits behind it; an answer is data, and the next effect is arbitrated by the port again.
-        let reply = (|| {
-            let mut state = self.channel.state();
-            loop {
-                let answered = state.waiting.as_ref().is_none_or(|waiter| waiter.reply.is_some());
-                let left = until - (self.now)();
-                if answered || state.input_ended || left.is_nan() || left <= 0.0 {
-                    break;
-                }
-                // A wake that brought no answer waits again, never past `until`.
-                let wait = Duration::from_millis(left.min(ANSWER_TIMEOUT_MS).ceil() as u64);
-                state = match self.channel.answered.wait_timeout(state, wait) {
-                    Ok((state, _)) => state,
-                    Err(poisoned) => poisoned.into_inner().0,
-                };
+        let mut state = self.channel.state();
+        loop {
+            let answered = state.waiting.as_ref().is_none_or(|waiter| waiter.reply.is_some());
+            let left = until - (self.now)();
+            if answered || state.input_ended || left.is_nan() || left <= 0.0 {
+                break;
             }
-            state.waiting.take().and_then(|waiter| waiter.reply)
-        })();
-        reply
+            // A wake that brought no answer waits again, never past `until`.
+            let wait = Duration::from_millis(left.min(ANSWER_TIMEOUT_MS).ceil() as u64);
+            state = match self.channel.answered.wait_timeout(state, wait) {
+                Ok((state, _)) => state,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+        state.waiting.take().and_then(|waiter| waiter.reply)
     }
 }
 
+#[cfg(any(windows, test))]
 impl ForegroundLease for StdioLease<'_> {
     /// Acquire (:391-407) with the caller's reading of its answer (:160-193).
     fn acquire(&self, action: i64, seq: u32, hold_ms: u32, answer_by: f64) -> LeaseAnswer {

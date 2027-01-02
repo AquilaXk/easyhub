@@ -13,6 +13,8 @@ use std::sync::Arc;
 pub(crate) mod linux;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
+#[cfg(unix)]
+pub(crate) mod unix_process;
 mod unsupported;
 #[cfg(windows)]
 pub(crate) mod windows;
@@ -536,10 +538,23 @@ pub fn elevated_launch(request: serde_json::Value, cancelled: std::sync::Arc<cra
 pub fn process_start_ticks(pid: u32) -> Result<Option<i64>, String> {
     #[cfg(windows)]
     return windows::elevated::process_start_ticks(pid);
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    return unix_process::process_start_ticks(pid);
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = pid;
         Err("process identity query is not available on this platform".into())
+    }
+}
+
+/// Runs a single `ShellExecuteExW` launch outside EasyHub's Job Object on Windows.
+pub fn detached_shell_execute() -> i32 {
+    #[cfg(windows)]
+    return crate::port::windows::run_detached_shell_execute();
+    #[cfg(not(windows))]
+    {
+        eprintln!("easyhub-computer --detached-shell-execute: only available on Windows");
+        2
     }
 }
 
@@ -572,12 +587,16 @@ pub fn recover_inactive_ledger() -> Result<(), String> {
     return Ok(());
 }
 
-/// Waits for a process its port was told to kill to be gone; the wait holds nothing.
+/// Waits for a process its port was told to kill to be gone; ignores unreaped zombies and stops
+/// immediately if the numeric PID is reused by a newer process.
 #[cfg(unix)]
 pub(crate) fn await_exit(pid: i64) {
+    let Ok(pid_u32) = u32::try_from(pid) else {
+        return;
+    };
+    let expected = unix_process::process_start_ticks(pid_u32).ok().flatten();
     for _ in 0..40 {
-        // SAFETY: signal 0 only probes whether the process still exists.
-        if unsafe { libc::kill(pid as i32, 0) } != 0 {
+        if !unix_process::is_pid_running(pid_u32, expected) {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));

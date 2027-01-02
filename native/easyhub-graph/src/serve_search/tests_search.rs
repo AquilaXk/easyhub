@@ -422,3 +422,125 @@ fn content_windows_are_path_ordered_and_offset_pages_cover_each_match_once() {
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn inventory_keyset_pagination_avoids_duplicates_and_drops_across_mutations() {
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("mg-inv-keyset-{nonce}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..12 {
+        std::fs::write(dir.join(format!("f_{i:02}.rs")), format!("// {i}\n")).unwrap();
+    }
+    let store = Arc::new(FileListStore::new());
+    let fetch = |after: Option<String>, limit: usize| {
+        let mut req = request(&["--files", "."], limit);
+        req.cwd = dir.to_string_lossy().into_owned();
+        req.keyset = true;
+        req.after = after;
+        handle(&req, &AtomicBool::new(false), &store, None).unwrap()
+    };
+
+    // Page 1: f_00 .. f_03
+    let p1 = fetch(None, 4);
+    let p1_lines: Vec<String> = p1["lines"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    assert_eq!(p1_lines.len(), 4);
+    assert_eq!(p1["hasMore"], true);
+    let c1 = p1["nextCursor"].as_str().unwrap().to_string();
+
+    // Mutate directory BEFORE the cursor: add a file before f_00 and delete f_01.
+    // Offset pagination would shift and duplicate/drop rows; keyset pagination must stay exact.
+    std::fs::write(dir.join("a_inserted_before.rs"), "// new\n").unwrap();
+    std::fs::remove_file(dir.join("f_01.rs")).unwrap();
+    let fresh_store = Arc::new(FileListStore::new());
+    let fetch_fresh = |after: Option<String>, limit: usize| {
+        let mut req = request(&["--files", "."], limit);
+        req.cwd = dir.to_string_lossy().into_owned();
+        req.keyset = true;
+        req.after = after;
+        handle(&req, &AtomicBool::new(false), &fresh_store, None).unwrap()
+    };
+
+    let mut remaining = Vec::new();
+    let mut cursor = Some(c1);
+    while let Some(cur) = cursor {
+        let page = fetch_fresh(Some(cur), 4);
+        remaining.extend(page["lines"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()));
+        cursor = page["nextCursor"].as_str().map(str::to_string);
+    }
+    let sep = std::path::MAIN_SEPARATOR;
+    let expected_remaining: Vec<String> = (4..12).map(|i| format!(".{sep}f_{i:02}.rs")).collect();
+    assert_eq!(remaining, expected_remaining, "keyset pagination must neither duplicate nor drop rows after edits before cursor");
+
+    // Malformed cursor fails closed.
+    let mut bad = request(&["--files", "."], 4);
+    bad.cwd = dir.to_string_lossy().into_owned();
+    bad.after = Some("c:3:foo:0".to_string());
+    assert!(handle(&bad, &AtomicBool::new(false), &fresh_store, None).is_err());
+
+    drop(store);
+    drop(fresh_store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn content_and_mtime_keyset_pagination_cover_every_row_once_without_drift() {
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("mg-content-keyset-{nonce}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..10 {
+        std::fs::write(dir.join(format!("m_{i:02}.txt")), format!("hit {i}-a\nskip\nhit {i}-b\n")).unwrap();
+    }
+    let store = Arc::new(FileListStore::new());
+
+    // 1. Content search keyset pagination across multi-match files (page size 3 cuts mid-file!).
+    let mut whole_req = request(&["-n", "-H", "-e", "hit", "."], 0);
+    whole_req.cwd = dir.to_string_lossy().into_owned();
+    let whole: Vec<String> = handle(&whole_req, &AtomicBool::new(false), &store, None).unwrap()["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(whole.len(), 20);
+
+    let mut paged = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut req = request(&["-n", "-H", "-e", "hit", "."], 3);
+        req.cwd = dir.to_string_lossy().into_owned();
+        req.after = cursor;
+        let resp = handle(&req, &AtomicBool::new(false), &store, None).unwrap();
+        paged.extend(resp["lines"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()));
+        if resp["hasMore"] != true {
+            assert!(resp["nextCursor"].is_null());
+            break;
+        }
+        cursor = resp["nextCursor"].as_str().map(str::to_string);
+        assert!(cursor.is_some());
+    }
+    assert_eq!(paged, whole, "content keyset pagination must reproduce exact full match order without duplicates or drops");
+
+    // 2. Mtime top-k keyset pagination covers every file exactly once.
+    let mut mtime_paged = Vec::new();
+    let mut mtime_cursor: Option<String> = None;
+    loop {
+        let mut req = request(&["--files", "."], 3);
+        req.cwd = dir.to_string_lossy().into_owned();
+        req.mtime_top_k = true;
+        req.after = mtime_cursor;
+        let resp = handle(&req, &AtomicBool::new(false), &store, None).unwrap();
+        mtime_paged.extend(resp["lines"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()));
+        if resp["hasMore"] != true {
+            assert!(resp["nextCursor"].is_null());
+            break;
+        }
+        mtime_cursor = resp["nextCursor"].as_str().map(str::to_string);
+        assert!(mtime_cursor.is_some());
+    }
+    assert_eq!(mtime_paged.len(), 10);
+    let unique: HashSet<&String> = mtime_paged.iter().collect();
+    assert_eq!(unique.len(), 10, "mtime keyset pagination must have zero duplicates");
+
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}

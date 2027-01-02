@@ -210,6 +210,11 @@ mod imp {
         /// Set when `kill()` could not freeze new spawns or open every live member of the job before
         /// `TerminateJobObject`, so teardown must not claim verified completion.
         unverified_kill: AtomicBool,
+        /// Set when a naturally finished user tool command released its job from kill-on-close so
+        /// background servers it launched survive EasyHub quit, update, or crash.
+        preserved_on_exit: AtomicBool,
+        /// True when sandbox or `no_child_processes` limits forbid relaxing job containment on exit.
+        strict_limits: bool,
     }
 
     // SAFETY: `job` is synchronized by `RwLock`, `terminating` by `Mutex`, `unverified_kill` is atomic, and Win32 job handles are thread-safe.
@@ -257,12 +262,15 @@ mod imp {
                 return Err(error);
             }
             let watch = associate_port(job);
+            let strict_limits = no_child_processes || sandbox_limits.is_some();
             Ok(Self {
                 job: RwLock::new(job),
                 breakaway_ok: resolved.breakaway_ok,
                 watch,
                 terminating: Mutex::new(Vec::new()),
                 unverified_kill: AtomicBool::new(false),
+                preserved_on_exit: AtomicBool::new(false),
+                strict_limits,
             })
         }
 
@@ -540,7 +548,41 @@ mod imp {
             !self.breakaway_ok
         }
 
+        /// Releases a naturally-finished user tool command's job from `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+        /// and enables `JOB_OBJECT_LIMIT_BREAKAWAY_OK`, so background servers survive EasyHub quit,
+        /// update, or crash while explicit `kill_tree` / `cancel` still terminates them on demand.
+        pub(crate) fn preserve_on_natural_exit(&self) {
+            if self.strict_limits {
+                return;
+            }
+            let job = self.handle();
+            if job.is_null() {
+                return;
+            }
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+            // SAFETY: `*job` is guarded live by the read lock and `&limits` matches `size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()`.
+            let relaxed = unsafe {
+                SetInformationJobObject(
+                    *job,
+                    JobObjectExtendedLimitInformation,
+                    std::ptr::addr_of!(limits).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            } != 0;
+            if relaxed {
+                self.preserved_on_exit.store(true, Ordering::Release);
+            }
+        }
+
+        pub(crate) fn preserved_on_exit(&self) -> bool {
+            self.preserved_on_exit.load(Ordering::Acquire)
+        }
+
         pub(crate) fn shutdown_outcome(&self) -> ShutdownOutcome {
+            if self.preserved_on_exit() {
+                return ShutdownOutcome::Clean;
+            }
             match self.active() {
                 Some(0) if !self.breakaway_ok && !self.unverified_kill.load(Ordering::Acquire) => ShutdownOutcome::Clean,
                 Some(1..) => ShutdownOutcome::ConfirmedFailure,
@@ -553,6 +595,9 @@ mod imp {
         }
 
         pub(crate) async fn shutdown_descendants(&self) {
+            if self.preserved_on_exit() {
+                return;
+            }
             for _ in 0..KILL_ROUNDS {
                 if self.shutdown_idle() {
                     return;
@@ -612,6 +657,9 @@ mod imp {
 #[cfg(unix)]
 mod imp {
     use std::sync::OnceLock;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::Ordering;
 
     use crate::osproc::OsReader;
     use crate::osproc::OsSignals;
@@ -629,6 +677,8 @@ mod imp {
     /// [`Tree`] follows it by identity, whether the group still has members or not.
     pub struct Containment {
         tree: OnceLock<Tree<OsReader, OsSignals, TokioClock>>,
+        root_pid: AtomicU32,
+        preserved_on_exit: AtomicBool,
     }
 
     impl Containment {
@@ -637,13 +687,28 @@ mod imp {
         /// `fork`/`vfork`/`clone3` and non-`CLONE_THREAD` `clone`); macOS relies on Seatbelt when
         /// sandboxed and stays as it is otherwise.
         pub fn create(_breakaway_ok: bool, _no_child_processes: bool) -> std::io::Result<Self> {
-            Ok(Self { tree: OnceLock::new() })
+            Ok(Self { tree: OnceLock::new(), root_pid: AtomicU32::new(0), preserved_on_exit: AtomicBool::new(false) })
         }
 
         /// `pid` is our own child, just spawned and not yet reaped: the one moment its start token is
         /// known to be its own.
         pub fn adopt(&self, pid: u32) {
+            self.root_pid.store(pid, Ordering::Release);
             let _ = self.tree.set(Tree::new(OsReader, OsSignals, TokioClock, pid, OsReader::identity(pid)));
+        }
+
+        /// Releases a naturally-finished user tool command's session from the warden and from
+        /// shutdown teardown so background servers survive EasyHub quit, update, or crash.
+        pub(crate) fn preserve_on_natural_exit(&self) {
+            self.preserved_on_exit.store(true, Ordering::Release);
+            let pid = self.root_pid.load(Ordering::Acquire);
+            if pid > 0 {
+                let _ = crate::warden::untie(pid);
+            }
+        }
+
+        pub(crate) fn preserved_on_exit(&self) -> bool {
+            self.preserved_on_exit.load(Ordering::Acquire)
         }
 
         /// The root has been reaped: its pid and group id are free for reuse from now on.
@@ -696,6 +761,9 @@ mod imp {
         }
 
         pub(crate) fn shutdown_outcome(&self) -> ShutdownOutcome {
+            if self.preserved_on_exit() {
+                return ShutdownOutcome::Unverified;
+            }
             if self.tree.get().is_some_and(Tree::shutdown_survivor_confirmed) {
                 ShutdownOutcome::ConfirmedFailure
             } else {
@@ -709,6 +777,9 @@ mod imp {
         }
 
         pub(crate) async fn shutdown_descendants(&self) {
+            if self.preserved_on_exit() {
+                return;
+            }
             if let Some(tree) = self.tree.get() {
                 tree.shutdown_descendants().await;
             }

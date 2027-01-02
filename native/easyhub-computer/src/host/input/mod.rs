@@ -192,10 +192,10 @@ impl Host {
             sleep_ms(self.last_glide_wait_ms());
         }
         let result = self.guarded_semantic(req, parse_window_id(&window), op)?;
-        if let (Some((x, y)), Some(result)) = (point, result.as_ref()) {
-            if result.get("delivery_accepted") == Some(&json!(true)) {
-                self.report_pointer(x, y, false, effect);
-            }
+        if let (Some((x, y)), Some(result)) = (point, result.as_ref())
+            && result.get("delivery_accepted") == Some(&json!(true))
+        {
+            self.report_pointer(x, y, false, effect);
         }
         Ok(result)
     }
@@ -483,10 +483,10 @@ fn exact_window_step(req: &Req) -> Res<Req> {
         "wait",
     ];
     let step = req.child("step");
-    if let Some(step) = &step {
-        if matches!(step.action().as_str(), "key_down" | "key_up") {
-            return Err("background_unsupported|a held key requires the real keyboard; use explicit foreground delivery".into());
-        }
+    if let Some(step) = &step
+        && matches!(step.action().as_str(), "key_down" | "key_up")
+    {
+        return Err("background_unsupported|a held key requires the real keyboard; use explicit foreground delivery".into());
     }
     let Some(step) = step.filter(|step| {
         ACTIONS.contains(&step.action().as_str())

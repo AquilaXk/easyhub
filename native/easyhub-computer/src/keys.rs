@@ -318,10 +318,10 @@ fn validate(nodes: &mut [Node], inherited: &HashSet<Mod>, layout: Layout) -> Res
         }
         // Checked after a character resolves to its key, so a chord cannot
         // slip past as text.
-        if let Some(key) = node.key {
-            if let Some(reason) = blocked(key, &modifiers) {
-                return Err(reason.into());
-            }
+        if let Some(key) = node.key
+            && let Some(reason) = blocked(key, &modifiers)
+        {
+            return Err(reason.into());
         }
     }
     Ok(())
@@ -442,6 +442,8 @@ pub fn is_plain_text(value: &str) -> bool {
 mod tests {
     use super::*;
 
+    type TestLayoutFn = fn(char) -> Option<(u16, Vec<Mod>)>;
+
     /// FakeKeySink of backend/tagged-keys.test.mjs: every event is logged
     /// before it fails.
     #[derive(Default)]
@@ -449,7 +451,7 @@ mod tests {
         events: Vec<String>,
         fail_tap: bool,
         fail_up: Option<Key>,
-        layout: Option<fn(char) -> Option<(u16, Vec<Mod>)>>,
+        layout: Option<TestLayoutFn>,
     }
     impl KeySink for Log {
         fn down(&mut self, key: Key) -> Result<(), String> {

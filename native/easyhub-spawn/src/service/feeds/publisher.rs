@@ -23,6 +23,59 @@ use easyhub_rt::InLane;
 use serde_json::Value;
 use serde_json::json;
 
+use crate::terminal::REPLAY_BUFFER_LIMIT;
+use crate::terminal::ReplayBuffer;
+
+/// Shared replay buffer for a terminal feed: hidden output appends into `buffer` in place and
+/// builds snapshot text inside `ReplayBuffer` only when a subscriber actually encodes a snapshot.
+pub(super) struct TerminalScreen {
+    pub(super) buffer: ReplayBuffer,
+    #[cfg(test)]
+    pub(super) snapshot_builds: usize,
+}
+
+impl TerminalScreen {
+    pub(super) fn new() -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+            buffer: ReplayBuffer::new(REPLAY_BUFFER_LIMIT, 0),
+            #[cfg(test)]
+            snapshot_builds: 0,
+        }))
+    }
+}
+
+/// Lazy terminal snapshot view bound to a point-in-time `cursor` inside [`TerminalScreen`].
+/// Zero replay text is copied on output chunks; `encode_snapshot` materializes text on demand.
+struct ReplayScreenView {
+    id: FeedId,
+    screen: Arc<Mutex<TerminalScreen>>,
+    cursor: u64,
+    exited: bool,
+}
+
+impl FeedView for ReplayScreenView {
+    fn encode_snapshot(&self, _lane: &InLane<CpuInteractive>, at: FeedPosition, _window: &Window) -> Bytes {
+        let text = {
+            #[cfg(test)]
+            let mut screen = self.screen.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(not(test))]
+            let screen = self.screen.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(test)]
+            {
+                screen.snapshot_builds += 1;
+            }
+            screen.buffer.read_up_to(self.cursor)
+        };
+        let state = if self.exited { json!({ "text": text, "exited": true }) } else { json!({ "text": text }) };
+        let params = FeedSnapshotParams { feed_id: self.id.clone(), state };
+        encode(
+            "feed/snapshot",
+            serde_json::to_value(params).expect("snapshot params serialize"),
+            FeedStamp { id: self.id.clone(), epoch: at.epoch, seq: at.seq, from: None },
+        )
+    }
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
@@ -63,6 +116,11 @@ impl FramePublisher {
         Self { feed: feeds.create(id.clone(), view), id, producer: Mutex::new(()) }
     }
 
+    pub(super) fn create_screen(feeds: &dyn ScopedFeeds, id: FeedId, screen: Arc<Mutex<TerminalScreen>>) -> Self {
+        let view = Arc::new(ReplayScreenView { id: id.clone(), screen, cursor: 0, exited: false });
+        Self { feed: feeds.create(id.clone(), view), id, producer: Mutex::new(()) }
+    }
+
     pub(crate) fn source(&self) -> Arc<dyn FeedSource> {
         let feed: Arc<dyn ScopedFeed> = self.feed.clone();
         feed
@@ -74,11 +132,21 @@ impl FramePublisher {
 
     /// Appends one notification and moves the read model to `state`.
     pub(crate) fn publish(&self, method: &str, params: Value, state: Value) {
+        let view: Arc<dyn FeedView> = Arc::new(StateView { id: self.id.clone(), state });
+        self.publish_view(method, params, view);
+    }
+
+    /// Appends one terminal notification with a zero-copy lazy [`ReplayScreenView`] pinned at `cursor`.
+    pub(super) fn publish_screen(&self, method: &str, params: Value, screen: Arc<Mutex<TerminalScreen>>, cursor: u64, exited: bool) {
+        let view: Arc<dyn FeedView> = Arc::new(ReplayScreenView { id: self.id.clone(), screen, cursor, exited });
+        self.publish_view(method, params, view);
+    }
+
+    fn publish_view(&self, method: &str, params: Value, view: Arc<dyn FeedView>) {
         let _one_producer = self.producer.lock().unwrap_or_else(|e| e.into_inner());
         let position = self.feed.position();
         let seq = position.seq + 1;
         let frame = FeedFrame::new(seq, encode(method, params, FeedStamp { id: self.id.clone(), epoch: position.epoch, seq, from: None }));
-        let view = Arc::new(StateView { id: self.id.clone(), state });
         // The only failure is a seq gap, impossible under the producer lock.
         let _ = self.feed.publish(&[frame], Some(view));
     }

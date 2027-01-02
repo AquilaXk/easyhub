@@ -28,6 +28,7 @@ use easyhub_protocol::ProcessHandle;
 use serde_json::json;
 
 pub(crate) use self::publisher::FramePublisher;
+use self::publisher::TerminalScreen;
 use crate::feed::Feed;
 use crate::manager::LocalProcessManager;
 use crate::terminal::PumpTell;
@@ -62,9 +63,9 @@ struct Entry {
     /// A terminal tab: its output also goes on the terminal lane ([`TERMINAL_LANE_FEED`]) as Node's relay lane sent it to a phone (see
     /// [`super::relay_buffer`]).
     relay: bool,
-    /// A terminal feed: its snapshot carries the screen text; a process feed's carries only the
-    /// run state (its replay is the feed's ring).
-    text: bool,
+    /// A terminal feed: holds the shared zero-copy replay screen built on demand only when a
+    /// snapshot is encoded; `None` for a process feed (whose replay is the feed's ring).
+    screen: Option<Arc<Mutex<TerminalScreen>>>,
     /// The terminal a tab's feed carries; none for a process's feed. Every frame the feed and the terminal lane carry of it names it, as
     /// the answers and the tab list do.
     terminal: Option<TerminalOutput>,
@@ -231,12 +232,19 @@ impl ProcessFeeds {
     }
 
     fn new_entry(&self, handle: &str, text: bool, terminal: Option<TerminalOutput>) -> Arc<Entry> {
-        let state = if text { json!({ "text": "" }) } else { json!({}) };
+        let feed_id = FeedId::from(format!("process:{handle}"));
+        let (screen, publisher) = if text {
+            let screen = TerminalScreen::new();
+            let publisher = FramePublisher::create_screen(self.scoped.as_ref(), feed_id, Arc::clone(&screen));
+            (Some(screen), publisher)
+        } else {
+            (None, FramePublisher::create(self.scoped.as_ref(), feed_id, json!({})))
+        };
         Arc::new(Entry {
             handle: ProcessHandle::from(handle),
-            publisher: FramePublisher::create(self.scoped.as_ref(), FeedId::from(format!("process:{handle}")), state),
+            publisher,
             relay: text,
-            text,
+            screen,
             terminal,
             started: AtomicBool::new(false),
             finished: AtomicBool::new(false),

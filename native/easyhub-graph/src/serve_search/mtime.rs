@@ -47,6 +47,9 @@ pub(super) fn retain_bounded<T: Ord>(heap: &mut std::collections::BinaryHeap<T>,
     }
 }
 
+pub(super) type MtimeCandidateRow = (usize, String, Option<u128>);
+pub(super) type MtimeCandidateBatch = (Vec<MtimeCandidateRow>, bool);
+
 pub(super) fn collect_mtime_candidates(
     files: &[PathBuf],
     base_index: usize,
@@ -54,7 +57,7 @@ pub(super) fn collect_mtime_candidates(
     trust: &TrustSnapshot,
     cancelled: &AtomicBool,
     deadline_at: Option<Instant>,
-) -> Result<(Vec<(usize, String, Option<u128>)>, bool), String> {
+) -> Result<MtimeCandidateBatch, String> {
     let mut candidates = Vec::new();
     // Check between bounded batches even on a fully cached inventory. A warm
     // path must not stat the whole tree after its request has been cancelled.
@@ -87,6 +90,7 @@ type MtimeCandidate = (usize, String, Option<u128>);
 
 struct MtimeInventory {
     cap: usize,
+    after: Option<MtimeCursor>,
     statted: std::collections::BinaryHeap<MtimeHit>,
     unstatted: std::collections::BinaryHeap<UnstattedHit>,
     total_seen: usize,
@@ -97,9 +101,10 @@ struct MtimeInventory {
 }
 
 impl MtimeInventory {
-    fn new(cap: usize) -> Self {
+    fn new(cap: usize, after: Option<MtimeCursor>) -> Self {
         Self {
             cap,
+            after,
             statted: std::collections::BinaryHeap::with_capacity(cap + 1),
             unstatted: std::collections::BinaryHeap::with_capacity(cap + 1),
             total_seen: 0,
@@ -111,8 +116,12 @@ impl MtimeInventory {
     }
 
     /// Keep a candidate in the statted top-k by mtime, or, when it could not be
-    /// stat'd in time, in the walk-order fallback.
+    /// stat'd in time, in the walk-order fallback, skipping items at or before
+    /// the keyset cursor when keyset pagination is active.
     fn retain(&mut self, (index, path, mtime_ms): MtimeCandidate) {
+        if self.after.as_ref().is_some_and(|cursor| !cursor.precedes_candidate(mtime_ms, &path)) {
+            return;
+        }
         if let Some(mtime_ms) = mtime_ms {
             retain_bounded(&mut self.statted, MtimeHit { mtime_ms, path }, self.cap);
         } else {
@@ -199,16 +208,28 @@ impl MtimeInventory {
         // MtimeHit orders newest first, then path, so the ascending heap order is
         // the response order.
         let mut unstatted = self.unstatted.into_vec();
-        unstatted.sort_by_key(|entry| entry.index);
-        let ordered: Vec<String> = self
+        if self.after.is_some() {
+            unstatted.sort_by(|a, b| a.path.cmp(&b.path));
+        } else {
+            unstatted.sort_by_key(|entry| entry.index);
+        }
+        let skip = if self.after.is_some() { 0 } else { req.offset };
+        let limit = req.limit.max(1);
+        let mut keyed: Vec<(Option<u128>, String)> = self
             .statted
             .into_sorted_vec()
             .into_iter()
-            .map(|entry| entry.path)
-            .chain(unstatted.into_iter().map(|entry| entry.path))
-            .skip(req.offset)
-            .take(req.limit.max(1))
+            .map(|entry| (Some(entry.mtime_ms), entry.path))
+            .chain(unstatted.into_iter().map(|entry| (None, entry.path)))
+            .skip(skip)
+            .take(limit.saturating_add(1))
             .collect();
+        let has_more = keyed.len() > limit;
+        if has_more {
+            keyed.truncate(limit);
+        }
+        let next_cursor = has_more.then(|| keyed.last().map(|(ms, path)| encode_mtime_cursor(*ms, path))).flatten();
+        let ordered: Vec<String> = keyed.into_iter().map(|(_, path)| path).collect();
         if cancelled.load(Ordering::Relaxed) {
             return Err(CANCELLED.to_string());
         }
@@ -218,6 +239,8 @@ impl MtimeInventory {
             "id": req.id,
             "lines": ordered,
             "complete": complete,
+            "hasMore": has_more,
+            "nextCursor": next_cursor,
             "totalSeen": self.total_seen,
             "partial": timed_out || self.scan_error_count > 0,
             "timeout": timed_out,
@@ -236,8 +259,11 @@ pub(super) fn handle_mtime_inventory(
     store: &Arc<FileListStore>,
     deadline_at: Option<Instant>,
 ) -> Result<serde_json::Value, String> {
+    let after = req.after.as_deref().map(parse_mtime_cursor).transpose()?;
     refresh_content_signature_journals(&parsed.targets, Path::new(&req.cwd));
-    let mut inventory = MtimeInventory::new(req.offset.saturating_add(req.limit.max(1)));
+    let limit = req.limit.max(1);
+    let cap = if after.is_some() { limit.saturating_add(1) } else { req.offset.saturating_add(limit).saturating_add(1) };
+    let mut inventory = MtimeInventory::new(cap, after);
     for operand in &parsed.targets {
         if cancelled.load(Ordering::Relaxed) {
             return Err(CANCELLED.to_string());

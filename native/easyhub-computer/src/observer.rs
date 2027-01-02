@@ -438,10 +438,10 @@ impl Scope {
         if !value.ready {
             return Err(format!("input_observation_unavailable: input observation lost{}", cause(value.reason)));
         }
-        if let Some(sequence) = self.sequence {
-            if value.sequence < sequence || value.relevant_sequence > sequence {
-                return Err("user_input_active: external input interrupted this action".into());
-            }
+        if let Some(sequence) = self.sequence
+            && (value.sequence < sequence || value.relevant_sequence > sequence)
+        {
+            return Err("user_input_active: external input interrupted this action".into());
         }
         Ok(())
     }

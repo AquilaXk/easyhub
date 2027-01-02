@@ -119,48 +119,17 @@ pub(super) fn content_signature_snapshot_path() -> Option<PathBuf> {
     Some(data_dir.join("search-index/content-signatures-v2.bin"))
 }
 
-/// Magic, version, signature width and the two counts the rest of the
-/// signature snapshot is framed by. A width this build does not use makes
-/// every stored signature meaningless, so it is rejected with the header.
-fn read_signature_header<R: Read>(reader: &mut R) -> io::Result<(usize, usize)> {
-    let mut magic = [0u8; 8];
-    reader.read_exact(&mut magic)?;
-    if &magic != CONTENT_SIGNATURE_SNAPSHOT_MAGIC
-        || read_snapshot_u32(reader)? != CONTENT_SIGNATURE_SNAPSHOT_VERSION
-        || read_snapshot_u32(reader)? as usize != CONTENT_SIGNATURE_WORDS
-    {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "signature snapshot header"));
-    }
-    let checkpoint_count = read_snapshot_u32(reader)? as usize;
-    let entry_count = read_snapshot_u32(reader)? as usize;
-    if checkpoint_count > 256 || entry_count > CONTENT_SIGNATURE_CACHE_MAX {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "signature snapshot count"));
-    }
-    Ok((checkpoint_count, entry_count))
-}
-
-/// One persisted signature: the file it describes, the size/mtime/identity it
-/// was computed from, and both trigram bit planes. A restored entry is
-/// complete by construction — only whole signatures are written.
-pub(super) fn read_signature_entry<R: Read>(reader: &mut R) -> io::Result<(PathBuf, ContentSignatureEntry)> {
-    let path_len = read_snapshot_u32(reader)? as usize;
-    if path_len == 0 || path_len > CONTENT_SIGNATURE_SNAPSHOT_MAX_PATH_BYTES {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "signature snapshot path"));
-    }
-    let mut path_bytes = vec![0u8; path_len];
-    reader.read_exact(&mut path_bytes)?;
-    let path = PathBuf::from(String::from_utf8(path_bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "signature snapshot utf8"))?);
-    let size = read_snapshot_u64(reader)?;
-    let modified_ns = read_snapshot_u128(reader)?;
-    let identity = crate::serve_search_usn::FileIdentity { volume: read_snapshot_u32(reader)?, file_id: read_snapshot_u64(reader)? };
-    let mut bits = [0u64; CONTENT_SIGNATURE_WORDS];
-    let mut folded_bits = [0u64; CONTENT_SIGNATURE_WORDS];
-    for word in &mut bits {
-        *word = read_snapshot_u64(reader)?;
-    }
-    for word in &mut folded_bits {
-        *word = read_snapshot_u64(reader)?;
-    }
+/// One persisted signature: the file it describes (front-coded against `prev_path`),
+/// the size/mtime/identity it was computed from, and both lossless adaptive trigram
+/// bit planes (`bits` and `bits ^ folded_bits`).
+pub(super) fn read_signature_entry_with_prev<R: Read>(reader: &mut R, prev_path: &mut Vec<u8>) -> io::Result<(PathBuf, ContentSignatureEntry)> {
+    let path = PathBuf::from(read_front_coded(reader, prev_path, CONTENT_SIGNATURE_SNAPSHOT_MAX_PATH_BYTES)?);
+    let size = read_varint_u64(reader)?;
+    let modified_ns = read_varint_u128(reader)?;
+    let volume = u32::try_from(read_varint_u64(reader)?).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "signature volume"))?;
+    let file_id = read_varint_u64(reader)?;
+    let identity = crate::serve_search_usn::FileIdentity { volume, file_id };
+    let (bits, folded_bits) = read_trigram_pair(reader)?;
     Ok((
         path,
         ContentSignatureEntry {
@@ -173,23 +142,37 @@ pub(super) fn read_signature_entry<R: Read>(reader: &mut R) -> io::Result<(PathB
     ))
 }
 
+#[cfg(test)]
+pub(super) fn read_signature_entry<R: Read>(reader: &mut R) -> io::Result<(PathBuf, ContentSignatureEntry)> {
+    let mut prev = Vec::new();
+    read_signature_entry_with_prev(reader, &mut prev)
+}
+
 pub(super) fn load_content_signature_cache_binary(path: &Path) -> bool {
-    if fs::metadata(path).ok().is_none_or(|metadata| metadata.len() > CONTENT_SIGNATURE_SNAPSHOT_MAX_BYTES) {
-        return false;
-    }
-    let Ok(file) = File::open(path) else {
+    let Some(payload) =
+        read_verified_snapshot(path, CONTENT_SIGNATURE_SNAPSHOT_MAGIC, CONTENT_SIGNATURE_SNAPSHOT_VERSION, CONTENT_SIGNATURE_SNAPSHOT_MAX_BYTES)
+    else {
         return false;
     };
-    let mut reader = BufReader::new(file);
     let mut inserted = Vec::new();
     let loaded = (|| -> io::Result<Vec<crate::serve_search_usn::JournalCheckpoint>> {
-        let (checkpoint_count, entry_count) = read_signature_header(&mut reader)?;
-        let checkpoints = read_snapshot_checkpoints(&mut reader, checkpoint_count)?;
+        let mut cursor = io::Cursor::new(payload.as_slice());
+        let words = read_varint_usize(&mut cursor, CONTENT_SIGNATURE_WORDS, "signature width")?;
+        if words != CONTENT_SIGNATURE_WORDS {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "signature width mismatch"));
+        }
+        let checkpoint_count = read_varint_usize(&mut cursor, 256, "signature checkpoint count")?;
+        let entry_count = read_varint_usize(&mut cursor, CONTENT_SIGNATURE_CACHE_MAX, "signature entry count")?;
+        let checkpoints = read_snapshot_checkpoints(&mut cursor, checkpoint_count)?;
         inserted.reserve(entry_count);
+        let mut prev_path = Vec::new();
         for _ in 0..entry_count {
-            let (path, entry) = read_signature_entry(&mut reader)?;
-            lock_recover(&raw_content_signature_cache()[content_signature_shard(&path)]).insert(path.clone(), entry);
-            inserted.push(path);
+            let (entry_path, entry) = read_signature_entry_with_prev(&mut cursor, &mut prev_path)?;
+            lock_recover(&raw_content_signature_cache()[content_signature_shard(&entry_path)]).insert(entry_path.clone(), entry);
+            inserted.push(entry_path);
+        }
+        if cursor.position() as usize != payload.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "signature trailing bytes"));
         }
         Ok(checkpoints)
     })();
@@ -199,9 +182,10 @@ pub(super) fn load_content_signature_cache_binary(path: &Path) -> bool {
             true
         }
         _ => {
-            for path in inserted {
-                lock_recover(&raw_content_signature_cache()[content_signature_shard(&path)]).remove(&path);
+            for entry_path in inserted {
+                lock_recover(&raw_content_signature_cache()[content_signature_shard(&entry_path)]).remove(&entry_path);
             }
+            remove_damaged_cache_file(path);
             false
         }
     }
@@ -240,30 +224,80 @@ fn sync_cached_signature_volumes() {
     }
 }
 
-/// Writes one entry unless its volume is untrusted or its path is unstorable;
-/// returns whether it was written.
-pub(super) fn write_signature_entry<W: Write>(writer: &mut W, path: &Path, entry: &ContentSignatureEntry, trusted_serials: &HashSet<u32>) -> io::Result<bool> {
+/// Writes one entry (front-coded against `prev_path`) unless its volume is untrusted
+/// or its path is unstorable; returns whether it was written and updates `prev_path`.
+pub(super) fn write_signature_entry_with_prev<W: Write>(
+    writer: &mut W,
+    prev_path: &mut Vec<u8>,
+    path: &Path,
+    entry: &ContentSignatureEntry,
+    trusted_serials: &HashSet<u32>,
+) -> io::Result<bool> {
     let Some(identity) = entry.identity.filter(|identity| trusted_serials.contains(&identity.volume)) else {
         return Ok(false);
     };
-    let path_bytes = path.to_string_lossy();
-    let path_bytes = path_bytes.as_bytes();
+    let path_str = path.to_string_lossy();
+    let path_bytes = path_str.as_bytes();
     if path_bytes.is_empty() || path_bytes.len() > CONTENT_SIGNATURE_SNAPSHOT_MAX_PATH_BYTES {
         return Ok(false);
     }
-    writer.write_all(&(path_bytes.len() as u32).to_le_bytes())?;
-    writer.write_all(path_bytes)?;
-    writer.write_all(&entry.size.to_le_bytes())?;
-    writer.write_all(&entry.modified_ns.to_le_bytes())?;
-    writer.write_all(&identity.volume.to_le_bytes())?;
-    writer.write_all(&identity.file_id.to_le_bytes())?;
-    for word in entry.signature.bits {
-        writer.write_all(&word.to_le_bytes())?;
-    }
-    for word in entry.signature.folded_bits {
-        writer.write_all(&word.to_le_bytes())?;
-    }
+    write_front_coded(writer, prev_path, path_bytes, CONTENT_SIGNATURE_SNAPSHOT_MAX_PATH_BYTES)?;
+    write_varint_u64(writer, entry.size)?;
+    write_varint_u128(writer, entry.modified_ns)?;
+    write_varint_u64(writer, u64::from(identity.volume))?;
+    write_varint_u64(writer, identity.file_id)?;
+    write_trigram_pair(writer, &entry.signature.bits, &entry.signature.folded_bits)?;
+    prev_path.clear();
+    prev_path.extend_from_slice(path_bytes);
     Ok(true)
+}
+
+#[cfg(test)]
+pub(super) fn write_signature_entry<W: Write>(writer: &mut W, path: &Path, entry: &ContentSignatureEntry, trusted_serials: &HashSet<u32>) -> io::Result<bool> {
+    let mut prev = Vec::new();
+    write_signature_entry_with_prev(writer, &mut prev, path, entry, trusted_serials)
+}
+
+pub(super) fn persist_content_signature_snapshot_to(
+    path: &Path,
+    checkpoints: &[crate::serve_search_usn::JournalCheckpoint],
+    mut rows: Vec<(PathBuf, ContentSignatureEntry)>,
+) -> bool {
+    if checkpoints.is_empty() {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let trusted_serials = checkpoints.iter().map(|checkpoint| checkpoint.volume_serial).collect::<HashSet<_>>();
+    // Sorting by path maximizes shared directory prefixes for front-coding.
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut entry_payload = Vec::new();
+    let mut prev_path = Vec::new();
+    let mut entry_count = 0usize;
+    for (entry_path, entry) in &rows {
+        match write_signature_entry_with_prev(&mut entry_payload, &mut prev_path, entry_path, entry, &trusted_serials) {
+            Ok(true) => entry_count = entry_count.saturating_add(1),
+            Ok(false) => {}
+            Err(_) => return false,
+        }
+    }
+    let mut payload = Vec::with_capacity(32 + checkpoints.len() * 22 + entry_payload.len());
+    let encoded = (|| -> io::Result<()> {
+        write_varint_usize(&mut payload, CONTENT_SIGNATURE_WORDS)?;
+        write_varint_usize(&mut payload, checkpoints.len())?;
+        write_varint_usize(&mut payload, entry_count)?;
+        write_snapshot_checkpoints(&mut payload, checkpoints)?;
+        payload.extend_from_slice(&entry_payload);
+        Ok(())
+    })();
+    if encoded.is_err() {
+        return false;
+    }
+    write_verified_snapshot(path, CONTENT_SIGNATURE_SNAPSHOT_MAGIC, CONTENT_SIGNATURE_SNAPSHOT_VERSION, &payload)
 }
 
 pub(super) fn persist_content_signature_cache() {
@@ -276,39 +310,17 @@ pub(super) fn persist_content_signature_cache() {
     if checkpoints.is_empty() {
         return;
     }
-    let trusted_serials = checkpoints.iter().map(|checkpoint| checkpoint.volume_serial).collect::<HashSet<_>>();
     let Some(path) = content_signature_snapshot_path() else {
         return;
     };
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    if fs::create_dir_all(parent).is_err() {
-        CONTENT_SIGNATURE_CACHE_DIRTY.fetch_add(dirty, Ordering::Relaxed);
-        return;
-    }
-    let written = replace_snapshot_file(&path, |writer| {
-        writer.write_all(CONTENT_SIGNATURE_SNAPSHOT_MAGIC)?;
-        writer.write_all(&CONTENT_SIGNATURE_SNAPSHOT_VERSION.to_le_bytes())?;
-        writer.write_all(&(CONTENT_SIGNATURE_WORDS as u32).to_le_bytes())?;
-        writer.write_all(&(checkpoints.len() as u32).to_le_bytes())?;
-        writer.write_all(&0u32.to_le_bytes())?;
-        write_snapshot_checkpoints(writer, &checkpoints)?;
-        let mut entry_count = 0u32;
-        for shard in content_signature_cache() {
-            let cache = lock_recover(shard);
-            for (path, entry) in cache.iter() {
-                if write_signature_entry(writer, path, entry, &trusted_serials)? {
-                    entry_count = entry_count.saturating_add(1);
-                }
-            }
+    let mut rows = Vec::new();
+    for shard in content_signature_cache() {
+        let cache = lock_recover(shard);
+        for (entry_path, entry) in cache.iter() {
+            rows.push((entry_path.clone(), entry.clone()));
         }
-        writer.flush()?;
-        writer.seek(SeekFrom::Start(20))?;
-        writer.write_all(&entry_count.to_le_bytes())?;
-        writer.flush()
-    });
-    if !written {
+    }
+    if !persist_content_signature_snapshot_to(&path, &checkpoints, rows) {
         CONTENT_SIGNATURE_CACHE_DIRTY.fetch_add(dirty, Ordering::Relaxed);
     }
 }
@@ -494,10 +506,10 @@ pub(super) fn file_mtime_ms(path: &Path, trust: &TrustSnapshot) -> Option<u128> 
         let cache = lock_recover(&file_metadata_cache()[shard]);
         cache.get(path).cloned()
     };
-    if let Some(entry) = cached.as_ref() {
-        if entry.identity.is_some_and(|identity| trust.usn_volumes.contains(&identity.volume)) {
-            return Some(entry.mtime_ms);
-        }
+    if let Some(entry) = cached.as_ref()
+        && entry.identity.is_some_and(|identity| trust.usn_volumes.contains(&identity.volume))
+    {
+        return Some(entry.mtime_ms);
     }
     let (metadata, identity) = crate::serve_search_usn::metadata_and_identity(path)?;
     let modified_ns = modified_ns(&metadata)?;
@@ -568,10 +580,10 @@ pub(super) fn remember_content_signature(path: &Path, signature: &TrigramSignatu
         return;
     };
     let mut cache = lock_recover(&content_signature_cache()[content_signature_shard(path)]);
-    if cache.len() >= CONTENT_SIGNATURE_CACHE_MAX / CONTENT_SIGNATURE_CACHE_SHARDS {
-        if let Some(oldest) = cache.keys().next().cloned() {
-            cache.remove(&oldest);
-        }
+    if cache.len() >= CONTENT_SIGNATURE_CACHE_MAX / CONTENT_SIGNATURE_CACHE_SHARDS
+        && let Some(oldest) = cache.keys().next().cloned()
+    {
+        cache.remove(&oldest);
     }
     cache.insert(path.to_path_buf(), ContentSignatureEntry { size, modified_ns, identity, persisted: false, signature: signature.clone() });
     CONTENT_SIGNATURE_CACHE_DIRTY.fetch_add(1, Ordering::Relaxed);

@@ -30,7 +30,7 @@ use windows::core::BSTR;
 
 #[cfg(test)]
 pub(crate) use real::send_unmarked;
-pub(crate) use real::{ReadMessage, read_message, release_recorded, restore_recorded};
+pub(crate) use real::{ReadMessage, read_message, release_recorded, restore_recorded, run_detached_shell_execute};
 
 /// A button of a window's pointer messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

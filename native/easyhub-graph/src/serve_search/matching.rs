@@ -39,12 +39,15 @@ pub(super) struct ScanCtx<'a> {
 }
 
 /// The bounded line buffer a scan appends into. `collect_until` is the hard
-/// stop for the response window, and `emitted_blocks` carries the
+/// stop for the response window, `line_keys` records `(display_file, line_idx)`
+/// for keyset cursor generation, and `emitted_blocks` carries the
 /// context-block separator state across batches and operands.
 pub(super) struct ScanOutput<'a> {
     pub(super) all_lines: &'a mut Vec<String>,
+    pub(super) line_keys: &'a mut Vec<Option<(String, usize)>>,
     pub(super) emitted_blocks: &'a mut usize,
     pub(super) collect_until: usize,
+    pub(super) after: Option<&'a ContentCursor>,
 }
 
 pub(super) struct CancelSink<'a, S> {
@@ -204,12 +207,9 @@ pub(super) fn scan_with_printer(
     if ctx.cancelled.load(Ordering::Relaxed) {
         return Ok(None);
     }
-    match result {
-        Err(_) => {
-            ctx.scan_errors.fetch_add(1, Ordering::Relaxed);
-            return Ok(None);
-        }
-        Ok(()) => {}
+    if result.is_err() {
+        ctx.scan_errors.fetch_add(1, Ordering::Relaxed);
+        return Ok(None);
     }
     if let Some(signature) = signature.as_ref() {
         remember_content_signature(path, signature, identity);
@@ -310,19 +310,35 @@ fn scan_window_file(file: &Path, scope: &OperandScope<'_>, use_prefix: bool, mat
 }
 
 /// Append per-file blocks in the order given, with rg's `--` separator
-/// between context blocks, up to the window's hard stop. True once it filled.
-pub(super) fn append_blocks(blocks: impl IntoIterator<Item = Vec<String>>, parsed: &ParsedArgs, out: &mut ScanOutput<'_>) -> bool {
+/// between context blocks, up to the window's hard stop. Skips lines at or
+/// before `out.after` when keyset pagination is active. True once it filled.
+pub(super) fn append_blocks(blocks: impl IntoIterator<Item = (String, Vec<String>)>, parsed: &ParsedArgs, out: &mut ScanOutput<'_>) -> bool {
     let separators = (parsed.before > 0 || parsed.after > 0) && !parsed.files_with_matches;
-    for block in blocks {
+    for (file, block) in blocks {
         if out.all_lines.len() >= out.collect_until {
             return true;
         }
+        let skip_lines = match out.after {
+            Some(cursor) => match file.as_str().cmp(cursor.file.as_str()) {
+                std::cmp::Ordering::Less => continue,
+                std::cmp::Ordering::Equal => cursor.line_index.saturating_add(1),
+                std::cmp::Ordering::Greater => 0,
+            },
+            None => 0,
+        };
+        if skip_lines >= block.len() {
+            continue;
+        }
         if separators && *out.emitted_blocks > 0 {
             out.all_lines.push("--".to_string());
+            out.line_keys.push(None);
         }
         *out.emitted_blocks += 1;
         let available = out.collect_until.saturating_sub(out.all_lines.len());
-        out.all_lines.extend(block.into_iter().take(available));
+        for (line_idx, line) in block.into_iter().enumerate().skip(skip_lines).take(available) {
+            out.all_lines.push(line);
+            out.line_keys.push(Some((file.clone(), line_idx)));
+        }
     }
     out.all_lines.len() >= out.collect_until
 }
@@ -338,7 +354,13 @@ pub(super) fn append_scanned_matches_ordered(
 ) -> Result<bool, ScanTimedOut> {
     let collect_until = out.collect_until;
     let mut chunk_len = (rayon::current_num_threads() * 8).max(32);
-    let mut rest = files;
+    // When keyset pagination is active, binary-search past files strictly before the cursor
+    // so earlier pages are never even opened or read.
+    let start = match out.after {
+        Some(cursor) => files.partition_point(|file| display_path(scope.operand, scope.operand_path, file).as_str() < cursor.file.as_str()),
+        None => 0,
+    };
+    let mut rest = &files[start..];
     while !rest.is_empty() {
         let remaining = collect_until.saturating_sub(out.all_lines.len());
         if remaining == 0 {
@@ -348,16 +370,24 @@ pub(super) fn append_scanned_matches_ordered(
         let take = if bounded { chunk_len.min(rest.len()) } else { rest.len() };
         let (chunk, tail) = rest.split_at(take);
         rest = tail;
-        let match_limit = bounded.then_some(remaining);
-        let blocks: Vec<FileScan> = chunk
+        // For the exact cursor file we must not cap matches before `cursor.line_index + 1` lines
+        // are read, so only apply `match_limit` once past the cursor file.
+        let cursor_in_chunk =
+            out.after.is_some_and(|cursor| chunk.first().is_some_and(|file| display_path(scope.operand, scope.operand_path, file) == cursor.file));
+        let match_limit = (bounded && !cursor_in_chunk).then_some(remaining);
+        let blocks: Vec<(String, FileScan)> = chunk
             .par_iter()
-            .map(|file| match prior.get(file) {
-                Some(block) => Ok(block.clone()),
-                None => scan_window_file(file, scope, use_prefix, match_limit, trust, ctx),
+            .map(|file| {
+                let display = display_path(scope.operand, scope.operand_path, file);
+                let scan = match prior.get(file) {
+                    Some(block) => Ok(block.clone()),
+                    None => scan_window_file(file, scope, use_prefix, match_limit, trust, ctx),
+                };
+                (display, scan)
             })
             .collect();
-        let timed_out = blocks.iter().any(Result::is_err);
-        let filled = append_blocks(blocks.into_iter().filter_map(Result::ok).flatten(), ctx.parsed, out);
+        let timed_out = blocks.iter().any(|(_, scan)| scan.is_err());
+        let filled = append_blocks(blocks.into_iter().filter_map(|(display, scan)| scan.ok().flatten().map(|block| (display, block))), ctx.parsed, out);
         if timed_out {
             return Err(ScanTimedOut);
         }

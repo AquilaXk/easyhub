@@ -15,7 +15,9 @@ pub struct RefRecord {
     /// id and bounds a later action checks the live element against.
     pub role: String,
     pub name: String,
+    #[cfg(any(windows, test))]
     pub automation_id: String,
+    #[cfg(any(windows, test))]
     pub bounds: Option<(f64, f64, f64, f64)>,
     /// The tree the element came from; "" is the desktop's own.
     pub source: &'static str,
@@ -32,7 +34,9 @@ impl RefRecord {
             identity: node.element.observed_identity(),
             role: node.role.clone(),
             name: node.name.clone(),
+            #[cfg(any(windows, test))]
             automation_id: node.automation_id.clone(),
+            #[cfg(any(windows, test))]
             bounds: Some((node.x, node.y, node.width, node.height)),
             source: node.extra.source,
         }

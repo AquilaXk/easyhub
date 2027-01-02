@@ -206,7 +206,14 @@ fn publish_exit(
     // The slot is free before the exit is announced, so a caller that saw the exit can spawn.
     inner.live.fetch_sub(1, Ordering::AcqRel);
     // The record is kept for replay and `list`, its emptied job is not (Node keeps nothing of a child after its exit).
-    proc.containment.release_if_empty();
+    if !proc.containment.release_if_empty()
+        && reaped
+        && killed.is_none()
+        && matches!(status, easyhub_core_api::domain::process::ExitStatus::Code(_))
+        && proc.preserves_finished_survivors()
+    {
+        proc.containment.preserve_on_natural_exit();
+    }
     proc.feed.push_exit(exit);
     inner.finished(proc, reaped);
 }

@@ -385,6 +385,74 @@ mod leftovers {
         std::fs::remove_dir(&dir).unwrap();
         assert!(ended, "the server outlived the shutdown: {read:?}");
     }
+
+    /// A finished user-requested tool command's background server survives `LocalProcessManager::shutdown()`,
+    /// while an unfinished tool command still terminates cleanly on shutdown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finished_tool_background_server_survives_shutdown_while_unfinished_tool_terminates() {
+        let manager = LocalProcessManager::new(easyhub_rt::testing::tokens().spawn_io, ProcessConfig::default());
+        let finished_handle = ProcessHandle::from(format!("tool-finished-{}", std::process::id()));
+        let unfinished_handle = ProcessHandle::from(format!("tool-unfinished-{}", std::process::id()));
+        let tool_owner = || ProcessOwner::Tool {
+            thread_id: easyhub_protocol::ThreadId::from("thr-detach"),
+            tool_call_id: easyhub_protocol::ToolCallId::from("call-detach"),
+        };
+
+        // 1. Finished tool command that launches a background server and exits cleanly.
+        manager
+            .spawn(SpawnRequest {
+                handle: finished_handle.clone(),
+                command: CommandSpec::Shell { script: "sleep 60 >/dev/null 2>&1 & echo CHILD=$!".to_owned(), shell: None },
+                cwd: AbsPath::new(std::env::temp_dir()).unwrap(),
+                env: EnvSpec { inherit: true, ..EnvSpec::default() },
+                pty: None,
+                stdin_piped: false,
+                output: OutputMode::Merged,
+                owner: tool_owner(),
+                time_limit: None,
+                no_child_processes: false,
+                sandbox: None,
+            })
+            .await
+            .unwrap();
+        let mut events = manager.subscribe(&finished_handle, Some(0)).unwrap();
+        let mut out = Vec::new();
+        while let ProcessEvent::Output { bytes, .. } = tokio::time::timeout(WAIT, events.next()).await.expect("finished tool exits").expect("feed open") {
+            out.extend(bytes);
+        }
+        let printed = String::from_utf8_lossy(&out);
+        let server_pid: u32 =
+            printed.split("CHILD=").nth(1).and_then(|rest| rest.split_whitespace().next()).and_then(|pid| pid.parse().ok()).expect("background server pid");
+
+        // 2. Unfinished tool command still running when shutdown occurs.
+        let unfinished = manager
+            .spawn(SpawnRequest {
+                handle: unfinished_handle.clone(),
+                command: CommandSpec::Shell { script: "exec sleep 60".to_owned(), shell: None },
+                cwd: AbsPath::new(std::env::temp_dir()).unwrap(),
+                env: EnvSpec { inherit: true, ..EnvSpec::default() },
+                pty: None,
+                stdin_piped: false,
+                output: OutputMode::Merged,
+                owner: tool_owner(),
+                time_limit: None,
+                no_child_processes: false,
+                sandbox: None,
+            })
+            .await
+            .unwrap();
+
+        manager.shutdown().await;
+
+        let server_alive = crate::pid_probe::is_pid_running(server_pid, None);
+        let unfinished_alive = crate::pid_probe::is_pid_running(unfinished.pid, None);
+        // Clean up the surviving background server we spawned for this test.
+        // SAFETY: cleanup signal to the test background server spawned above.
+        unsafe { libc::kill(server_pid as libc::pid_t, libc::SIGKILL) };
+
+        assert!(server_alive, "background server from finished tool command must survive shutdown");
+        assert!(!unfinished_alive, "unfinished tool command must terminate cleanly on shutdown");
+    }
 }
 
 #[cfg(feature = "core-test")]

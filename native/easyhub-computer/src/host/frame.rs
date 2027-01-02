@@ -75,7 +75,7 @@ impl Pixels {
                 let byte_x1 = x1 * 4;
                 for y in y0..y1 {
                     let row_start = y * row_stride;
-                    for px in self.data[row_start + byte_x0..row_start + byte_x1].chunks_exact(4) {
+                    for px in self.data[row_start + byte_x0..row_start + byte_x1].as_chunks::<4>().0 {
                         sum[0] += u32::from(px[0]);
                         sum[1] += u32::from(px[1]);
                         sum[2] += u32::from(px[2]);

@@ -15,7 +15,10 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::System::DataExchange::{EmptyClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId, GetProcessId, PROCESS_TERMINATE, TerminateProcess};
+use windows::Win32::System::Threading::{
+    AttachThreadInput, CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, GetCurrentThreadId, GetProcessId, PROCESS_TERMINATE,
+    TerminateProcess,
+};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSE_EVENT_FLAGS, MOUSEINPUT, SendInput,
@@ -287,25 +290,13 @@ impl WinDriver for Real {
     }
 
     fn shell_execute(&self, target: &str) -> windows::core::Result<u32> {
-        // Shown without activation, so the person's foreground window survives the launch.
-        let file = HSTRING::from(target);
-        let mut request = SHELLEXECUTEINFOW {
-            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
-            lpFile: PCWSTR(file.as_ptr()),
-            nShow: SW_SHOWNOACTIVATE.0,
-            ..Default::default()
-        };
-        // SAFETY: the request points at `file`, which outlives the call.
-        unsafe {
-            ShellExecuteExW(&mut request)?;
-            if request.hProcess.is_invalid() {
-                return Ok(0);
-            }
-            let pid = GetProcessId(request.hProcess);
-            let _ = CloseHandle(request.hProcess);
-            Ok(pid)
+        // Launch user-requested apps through a short-lived breakaway helper so the launched
+        // application runs outside EasyHub's kill-on-close Job Object and survives quit/update/crash.
+        // Fall back to direct `ShellExecuteExW` only when breakaway is disallowed by the parent job.
+        if let Some(result) = shell_execute_via_breakaway(target) {
+            return result;
         }
+        shell_execute_direct(target)
     }
 
     fn create_broker(&self) -> windows::core::Result<Broker> {
@@ -398,4 +389,90 @@ pub(crate) mod restore_recorded {
         // SAFETY: plain value arguments.
         let _ = unsafe { EnableWindow(hwnd(window), true) };
     }
+}
+
+// WHY: cap stdin payload for `--detached-shell-execute` to avoid unbounded memory reads.
+const MAX_DETACHED_TARGET_BYTES: usize = 64 * 1024;
+
+fn shell_execute_direct(target: &str) -> windows::core::Result<u32> {
+    // Shown without activation, so the person's foreground window survives the launch.
+    let file = HSTRING::from(target);
+    let mut request = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
+        lpFile: PCWSTR(file.as_ptr()),
+        nShow: SW_SHOWNOACTIVATE.0,
+        ..Default::default()
+    };
+    // SAFETY: the request points at `file`, which outlives the call.
+    unsafe {
+        ShellExecuteExW(&mut request)?;
+        if request.hProcess.is_invalid() {
+            return Ok(0);
+        }
+        let pid = GetProcessId(request.hProcess);
+        let _ = CloseHandle(request.hProcess);
+        Ok(pid)
+    }
+}
+
+fn shell_execute_via_breakaway(target: &str) -> Option<windows::core::Result<u32>> {
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let exe = std::env::current_exe().ok()?;
+    let mut child = match Command::new(exe)
+        .arg("--detached-shell-execute")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW.0 | CREATE_NEW_PROCESS_GROUP.0 | CREATE_BREAKAWAY_FROM_JOB.0)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED.0 as i32) => return None,
+        Err(_) => return None,
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(target.as_bytes());
+    }
+    let output = child.wait_with_output().ok()?;
+    let reply: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    if let Some(pid) = reply.get("pid").and_then(serde_json::Value::as_u64) {
+        return Some(Ok(pid as u32));
+    }
+    if let Some(code) = reply.get("hresult").and_then(serde_json::Value::as_i64) {
+        let message = reply.get("message").and_then(serde_json::Value::as_str).unwrap_or_default();
+        return Some(Err(windows::core::Error::new(windows::core::HRESULT(code as i32), message)));
+    }
+    None
+}
+
+/// Entrypoint for `--detached-shell-execute`: runs outside EasyHub's Job Object, reads one target
+/// path/URL from stdin, executes `ShellExecuteExW`, and prints `{pid}` or `{hresult,message}` JSON.
+pub(crate) fn run_detached_shell_execute() -> i32 {
+    use std::io::{Read, Write};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+
+    let mut limited = std::io::stdin().take((MAX_DETACHED_TARGET_BYTES + 1) as u64);
+    let mut raw = Vec::new();
+    if limited.read_to_end(&mut raw).is_err() || raw.len() > MAX_DETACHED_TARGET_BYTES {
+        return 2;
+    }
+    let Ok(target) = String::from_utf8(raw) else {
+        return 2;
+    };
+    // SAFETY: initializes STA COM on the one-shot helper thread before `ShellExecuteExW`.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let payload = match shell_execute_direct(&target) {
+        Ok(pid) => serde_json::json!({ "pid": pid }),
+        Err(error) => serde_json::json!({ "hresult": error.code().0, "message": error.message() }),
+    };
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{payload}");
+    let _ = out.flush();
+    0
 }

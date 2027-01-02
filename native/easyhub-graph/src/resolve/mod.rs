@@ -243,10 +243,10 @@ fn resolve_objc_header(rel: &str, spec: &str, file_set: &HashSet<String>, index:
     if let Some(hits) = index.objc_headers.get(&norm) {
         return hits.clone();
     }
-    if let Some(base) = norm.rsplit('/').next() {
-        if let Some(hits) = index.objc_headers.get(base) {
-            return hits.clone();
-        }
+    if let Some(base) = norm.rsplit('/').next()
+        && let Some(hits) = index.objc_headers.get(base)
+    {
+        return hits.clone();
     }
     Vec::new()
 }
@@ -333,10 +333,10 @@ fn build_graph_index(records: &[impl ImportRecord], root: &Path, file_set: &Hash
                     push_index_set(&mut index.swift_modules, stem, rel);
                 }
                 let parts: Vec<&str> = rel.split('/').collect();
-                if let Some(i) = parts.iter().position(|part| *part == "Sources") {
-                    if let Some(module) = parts.get(i + 1) {
-                        push_index_set(&mut index.swift_modules, module, rel);
-                    }
+                if let Some(i) = parts.iter().position(|part| *part == "Sources")
+                    && let Some(module) = parts.get(i + 1)
+                {
+                    push_index_set(&mut index.swift_modules, module, rel);
                 }
             }
             "scala" => {
@@ -345,14 +345,14 @@ fn build_graph_index(records: &[impl ImportRecord], root: &Path, file_set: &Hash
                 }
             }
             "objc" | "c" => {
-                if let Some(name) = rel.rsplit('/').next() {
-                    if name.ends_with(".h") || name.ends_with(".m") || name.ends_with(".mm") {
-                        push_index_set(&mut index.objc_headers, name, rel);
-                        if let Some((parent, _)) = rel.rsplit_once('/') {
-                            if let Some(dir) = parent.rsplit('/').next() {
-                                push_index_set(&mut index.objc_headers, &format!("{dir}/{name}"), rel);
-                            }
-                        }
+                if let Some(name) = rel.rsplit('/').next()
+                    && (name.ends_with(".h") || name.ends_with(".m") || name.ends_with(".mm"))
+                {
+                    push_index_set(&mut index.objc_headers, name, rel);
+                    if let Some((parent, _)) = rel.rsplit_once('/')
+                        && let Some(dir) = parent.rsplit('/').next()
+                    {
+                        push_index_set(&mut index.objc_headers, &format!("{dir}/{name}"), rel);
                     }
                 }
             }
@@ -393,10 +393,10 @@ fn resolve_rust_indexed(rel: &str, spec: &str, file_set: &HashSet<String>, index
     let crate_src = rust_crate_src_for(rel, &index.rust_crates.crate_srcs);
     let mut out = Vec::new();
     for one in expand_rust_use_spec(spec) {
-        if let Some(hit) = resolve_rust_use_path(rel, &one, file_set, &crate_src, &index.rust_crates.crates_by_name) {
-            if !out.contains(&hit) {
-                out.push(hit);
-            }
+        if let Some(hit) = resolve_rust_use_path(rel, &one, file_set, &crate_src, &index.rust_crates.crates_by_name)
+            && !out.contains(&hit)
+        {
+            out.push(hit);
         }
     }
     out

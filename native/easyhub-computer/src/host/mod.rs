@@ -370,10 +370,10 @@ impl Host {
 
     fn resolve_window(&self, req: &Req) -> Res<WindowInfo> {
         let (title, id) = (req.str("window"), req.str("window_id"));
-        if let (None, None, Some(app)) = (&title, &id, req.str("app")) {
-            if let Some(found) = targets::resolve_app(self, &app) {
-                return found;
-            }
+        if let (None, None, Some(app)) = (&title, &id, req.str("app"))
+            && let Some(found) = targets::resolve_app(self, &app)
+        {
+            return found;
         }
         self.resolve_window_parts(title.as_deref(), id.as_deref())
     }

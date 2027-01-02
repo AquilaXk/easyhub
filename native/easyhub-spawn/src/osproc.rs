@@ -49,6 +49,14 @@ impl Signals for OsSignals {
     }
 
     fn process(&self, pid: u32, signal: Signal) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if signal == Signal::Probe {
+            match row_of(pid) {
+                Ok(Row::Readable(_)) | Ok(Row::Unreadable) => return true,
+                Ok(Row::Absent) => return false,
+                Err(_) => {}
+            }
+        }
         Self::send(pid as libc::pid_t, signal)
     }
 
@@ -168,7 +176,7 @@ mod sys {
         let pgid = fields.next().ok_or_else(unreadable)?.parse().map_err(|_| unreadable())?;
         // Fields 4..19 (session ... itrealvalue) follow the group; the 20th is the start time.
         let token = fields.nth(16).ok_or_else(unreadable)?.to_owned();
-        Ok((state != "Z" && state != "X").then_some(Proc { pid, ppid, pgid, token }))
+        Ok((!matches!(state, "Z" | "X" | "x")).then_some(Proc { pid, ppid, pgid, token }))
     }
 
     pub(super) fn table() -> io::Result<Table> {

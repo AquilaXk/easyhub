@@ -31,7 +31,7 @@ pub fn installed() -> Vec<AppEntry> {
             apps.push(AppEntry { name, app_id: path.to_string_lossy().into_owned() });
         }
     }
-    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    apps.sort_by_key(|a| a.name.to_lowercase());
     apps
 }
 

@@ -326,7 +326,12 @@ impl Scope {
     /// Lets go of every receipt the scope's ports still hold; false when one could not be released.
     pub fn release_held(&self) -> bool {
         let holders: Vec<Arc<dyn Holder>> = locked(&self.0.holders).iter().filter_map(Weak::upgrade).collect();
-        let released = holders.iter().fold(true, |released, holder| holder.release_held() && released);
+        let mut released = true;
+        for holder in &holders {
+            if !holder.release_held() {
+                released = false;
+            }
+        }
         self.0.released.store(true, Ordering::SeqCst);
         released
     }
@@ -342,6 +347,7 @@ impl Scope {
 
     /// Fences an executor of another process by this scope: false (and nothing registered) once closed, in which case the
     /// executor must never be granted admission. It stays registered for good, so a later revocation reads it again.
+    #[cfg(any(windows, test))]
     pub(crate) fn fence(&self, endpoint: Arc<dyn Endpoint>) -> bool {
         let mut endpoints = locked(&self.0.endpoints);
         if self.is_revoked() {
@@ -415,11 +421,13 @@ pub(crate) struct Receipt<H> {
 }
 
 /// A hold whose mutation was handed over and has not completed.
+#[cfg(any(windows, target_os = "linux", test))]
 pub(crate) struct Ticket {
     id: u64,
 }
 
 /// How a handed-over mutation came out.
+#[cfg(any(windows, target_os = "linux", test))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Outcome {
     /// Nothing was changed.
@@ -431,6 +439,7 @@ pub(crate) enum Outcome {
 }
 
 /// What the port does once a pending hold completed.
+#[cfg(any(windows, target_os = "linux", test))]
 #[derive(Debug, PartialEq)]
 pub(crate) enum Settled<H> {
     /// Nothing to undo; or held now (the scope open, no release asked).
@@ -444,6 +453,7 @@ pub(crate) enum Settled<H> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
     /// Its mutation was handed over and has not completed; `requested`: its release was asked for meanwhile.
+    #[cfg(any(windows, target_os = "linux", test))]
     Pending {
         requested: bool,
     },
@@ -475,6 +485,7 @@ pub(crate) struct Ledger<H> {
     epoch: u64,
     next: AtomicU64,
     entries: Mutex<Entries<H>>,
+    #[cfg(any(windows, test))]
     releasing: Mutex<()>,
     /// The scope told of every transition that changes what its report says (`changed`).
     observer: OnceLock<Weak<Gate>>,
@@ -499,6 +510,7 @@ impl<H: Clone + PartialEq> Ledger<H> {
             epoch,
             next: AtomicU64::new(1),
             entries: Mutex::new(Entries { live: Vec::new(), drained: Vec::new(), unconfirmed: 0 }),
+            #[cfg(any(windows, test))]
             releasing: Mutex::new(()),
             observer: OnceLock::new(),
         }
@@ -533,6 +545,7 @@ impl<H: Clone + PartialEq> Ledger<H> {
     }
 
     /// A hold whose mutation is about to be handed over: pending until [`Ledger::settle`].
+    #[cfg(any(windows, target_os = "linux", test))]
     pub(crate) fn begin(&self, hold: H) -> Ticket {
         let receipt = self.receipt(hold);
         let id = receipt.id;
@@ -542,6 +555,7 @@ impl<H: Clone + PartialEq> Ledger<H> {
 
     /// The pending hold's mutation completed with `outcome`: its next state is set in one critical section (no cleanup sees it
     /// in neither). A compensation stays accounted as releasing until [`Ledger::compensated`].
+    #[cfg(any(windows, target_os = "linux", test))]
     pub(crate) fn settle(&self, ticket: Ticket, outcome: Outcome) -> Settled<H> {
         let settled = {
             let mut entries = self.entries();
@@ -551,6 +565,7 @@ impl<H: Clone + PartialEq> Ledger<H> {
         settled
     }
 
+    #[cfg(any(windows, target_os = "linux", test))]
     fn settle_locked(entries: &mut Entries<H>, ticket: Ticket, outcome: Outcome) -> Settled<H> {
         let at = entries.live.iter().position(|entry| entry.receipt.id == ticket.id).expect("a ticket of this ledger");
         let State::Pending { requested } = entries.live[at].state else { unreachable!("a ticket settles once") };
@@ -575,6 +590,7 @@ impl<H: Clone + PartialEq> Ledger<H> {
     }
 
     /// A compensation returned: let go of, or failed (an obligation that stays unconfirmed).
+    #[cfg(any(windows, target_os = "linux", test))]
     pub(crate) fn compensated(&self, receipt: Receipt<H>, done: bool) {
         {
             let mut entries = self.entries();
@@ -589,6 +605,7 @@ impl<H: Clone + PartialEq> Ledger<H> {
     }
 
     /// The first held receipt matching `wanted`, left in place.
+    #[cfg(any(windows, target_os = "linux", test))]
     pub(crate) fn find(&self, wanted: impl Fn(&H) -> bool) -> Option<Receipt<H>> {
         let entries = self.entries();
         entries.live.iter().find(|entry| entry.state == State::Held && wanted(&entry.receipt.hold)).map(|entry| entry.receipt.clone())
@@ -596,6 +613,7 @@ impl<H: Clone + PartialEq> Ledger<H> {
 
     /// Takes the receipt `wanted` for its release: held (now releasing), drained (once) or still pending (then marked
     /// release-requested, not consumed: its completion runs the compensation), or none.
+    #[cfg(any(windows, target_os = "linux", test))]
     pub(crate) fn take(&self, wanted: impl Fn(&H) -> bool) -> Owned<H> {
         let mut entries = self.entries();
         if let Some(entry) = entries.live.iter_mut().find(|entry| entry.state == State::Held && wanted(&entry.receipt.hold)) {
@@ -606,7 +624,7 @@ impl<H: Clone + PartialEq> Ledger<H> {
             entry.state = State::Pending { requested: true };
             return Owned::Drained;
         }
-        match entries.drained.iter().position(|hold| wanted(hold)) {
+        match entries.drained.iter().position(wanted) {
             Some(at) => {
                 entries.drained.remove(at);
                 Owned::Drained
@@ -628,6 +646,7 @@ impl<H: Clone + PartialEq> Ledger<H> {
                     entry.state = State::Releasing;
                     Owned::Held(entry.receipt.clone())
                 }
+                #[cfg(any(windows, target_os = "linux", test))]
                 State::Pending { .. } => {
                     entry.state = State::Pending { requested: true };
                     Owned::Drained
@@ -701,6 +720,7 @@ impl<H: Clone + PartialEq> Ledger<H> {
         let mut taken = Vec::new();
         for entry in entries.live.iter_mut() {
             match entry.state {
+                #[cfg(any(windows, target_os = "linux", test))]
                 State::Pending { .. } => entry.state = State::Pending { requested: true },
                 State::Held => {
                     entry.state = State::Releasing;
@@ -722,6 +742,7 @@ impl<H: Clone + PartialEq> Ledger<H> {
         self.changed();
     }
 
+    #[cfg(any(windows, target_os = "linux", test))]
     pub(crate) fn holds(&self) -> Vec<H> {
         self.entries().live.iter().filter(|entry| entry.state == State::Held).map(|entry| entry.receipt.hold.clone()).collect()
     }
@@ -740,6 +761,7 @@ impl<H: Clone + PartialEq> Ledger<H> {
     }
 
     /// Serializes a normal release with the revocation cleanup; never held across a provider call.
+    #[cfg(any(windows, test))]
     pub(crate) fn releasing(&self) -> MutexGuard<'_, ()> {
         locked(&self.releasing)
     }

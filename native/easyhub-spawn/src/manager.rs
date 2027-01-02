@@ -176,7 +176,7 @@ impl LocalProcessManager {
             match result {
                 Ok((observed, containment, reaped)) => {
                     outcome = outcome.max(observed);
-                    if reaped && containment.shutdown_idle() {
+                    if reaped && (containment.preserved_on_exit() || containment.shutdown_idle()) {
                         inner.table().owned.retain(|owned| !Arc::ptr_eq(&owned.containment, &containment));
                     }
                 }

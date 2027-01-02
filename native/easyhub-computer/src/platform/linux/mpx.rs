@@ -60,8 +60,10 @@ fn remove_master(conn: &impl Connection, pointer: u16) {
 }
 
 fn alive(pid: i32) -> bool {
-    // SAFETY: signal 0 only probes whether the process exists.
-    unsafe { libc::kill(pid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+    let Ok(pid_u32) = u32::try_from(pid) else {
+        return false;
+    };
+    crate::platform::unix_process::is_pid_running(pid_u32, None)
 }
 
 /// Removes masters whose host process no longer runs.

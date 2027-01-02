@@ -2,33 +2,19 @@
 // snapshot: load at startup, persist on a debounced background thread.
 use super::*;
 
-pub(super) const INVENTORY_SNAPSHOT_MAGIC: &[u8; 8] = b"MDINV001";
-pub(super) const INVENTORY_SNAPSHOT_VERSION: u32 = 3;
+pub(super) const INVENTORY_SNAPSHOT_MAGIC: &[u8; 8] = b"MDINV002";
+pub(super) const INVENTORY_SNAPSHOT_VERSION: u32 = 4;
 pub(super) const INVENTORY_SNAPSHOT_MAX_BYTES: u64 = 256 * 1024 * 1024;
 pub(super) const INVENTORY_SNAPSHOT_MAX_STRING_BYTES: usize = 1024 * 1024;
 
+// WHY: unique suffix per snapshot replacement prevents concurrent writers from clobbering each other's temp file.
+static SNAPSHOT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+// WHY: bit 4 in entry flags indicates every stored file path is relative to the operand root.
+const ENTRY_FLAG_ALL_RELATIVE: u8 = 16;
+
 pub(super) fn inventory_snapshot_path() -> Option<PathBuf> {
     content_signature_snapshot_path().map(|path| path.with_file_name("file-inventories-v1.bin"))
-}
-
-pub(super) fn read_snapshot_string<R: Read>(reader: &mut R) -> io::Result<String> {
-    let len = read_snapshot_u32(reader)? as usize;
-    if len == 0 || len > INVENTORY_SNAPSHOT_MAX_STRING_BYTES {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "inventory string length"));
-    }
-    let mut bytes = vec![0u8; len];
-    reader.read_exact(&mut bytes)?;
-    String::from_utf8(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "inventory utf8"))
-}
-
-pub(super) fn write_snapshot_string<W: Write>(writer: &mut W, value: &Path) -> io::Result<()> {
-    let value = value.to_string_lossy();
-    let bytes = value.as_bytes();
-    if bytes.is_empty() || bytes.len() > INVENTORY_SNAPSHOT_MAX_STRING_BYTES {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "inventory path length"));
-    }
-    writer.write_all(&(bytes.len() as u32).to_le_bytes())?;
-    writer.write_all(bytes)
 }
 
 pub(super) fn read_snapshot_u16<R: Read>(reader: &mut R) -> io::Result<u16> {
@@ -49,6 +35,7 @@ pub(super) fn read_snapshot_u64<R: Read>(reader: &mut R) -> io::Result<u64> {
     Ok(u64::from_le_bytes(bytes))
 }
 
+#[cfg(test)]
 pub(super) fn read_snapshot_u128<R: Read>(reader: &mut R) -> io::Result<u128> {
     let mut bytes = [0u8; 16];
     reader.read_exact(&mut bytes)?;
@@ -91,7 +78,8 @@ pub(super) fn write_snapshot_checkpoints<W: Write>(writer: &mut W, checkpoints: 
 /// `write` must flush what it wrote. Returns false — with the temp file
 /// removed and the previous snapshot untouched — when any step fails.
 pub(super) fn replace_snapshot_file(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>) -> bool {
-    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let seq = SNAPSHOT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
     let written = File::create(&temp).and_then(|file| write(&mut BufWriter::new(file))).is_ok();
     // Rename replaces an existing destination atomically, so a crash never
     // leaves the directory without a snapshot.
@@ -102,49 +90,44 @@ pub(super) fn replace_snapshot_file(path: &Path, write: impl FnOnce(&mut BufWrit
     true
 }
 
-/// Magic, version and the two counts the rest of the inventory snapshot is
-/// framed by. Counts past the cache bounds mean a file this build cannot
-/// trust, not a cache to load partially.
-fn read_inventory_header<R: Read>(reader: &mut R) -> io::Result<(usize, usize)> {
-    let mut magic = [0u8; 8];
-    reader.read_exact(&mut magic)?;
-    if &magic != INVENTORY_SNAPSHOT_MAGIC || read_snapshot_u32(reader)? != INVENTORY_SNAPSHOT_VERSION {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "inventory header"));
-    }
-    let checkpoint_count = read_snapshot_u32(reader)? as usize;
-    let entry_count = read_snapshot_u32(reader)? as usize;
-    if checkpoint_count > 256 || entry_count > FILE_LIST_CACHE_MAX {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "inventory counts"));
-    }
-    Ok((checkpoint_count, entry_count))
-}
-
 /// One cached inventory: the walk key it answers, its sorted file list and the
-/// accounting a restored cache entry carries. Sorting here keeps a restored
-/// inventory in the same deterministic order the walk published.
+/// accounting a restored cache entry carries. Paths are stored relative to
+/// `operand` with front-coding and varint counts (~4x-9x smaller on disk).
 pub(super) fn read_inventory_entry<R: Read>(reader: &mut R, now: Instant, ttl: Duration) -> io::Result<(WalkKey, ReadyEntry)> {
-    let operand = PathBuf::from(wire_path(Path::new(&read_snapshot_string(reader)?)));
-    let root_identity = Some(crate::serve_search_usn::FileIdentity { volume: read_snapshot_u32(reader)?, file_id: read_snapshot_u64(reader)? });
+    let operand_raw = read_compact_str(reader, INVENTORY_SNAPSHOT_MAX_STRING_BYTES)?;
+    let operand = PathBuf::from(wire_path(Path::new(&operand_raw)));
+    let root_prefix = normalized_root_prefix(&operand);
+    let volume = u32::try_from(read_varint_u64(reader)?).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "inventory volume"))?;
+    let file_id = read_varint_u64(reader)?;
+    let root_identity = Some(crate::serve_search_usn::FileIdentity { volume, file_id });
     let mut flags = [0u8; 1];
     reader.read_exact(&mut flags)?;
-    let max_depth = read_snapshot_u32(reader)?;
-    let prune_count = read_snapshot_u32(reader)? as usize;
-    let iglob_count = read_snapshot_u32(reader)? as usize;
-    let file_count = read_snapshot_u32(reader)? as usize;
-    if prune_count > 4096 || iglob_count > 4096 || file_count > 2_000_000 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "inventory entry counts"));
-    }
+    let all_relative = flags[0] & ENTRY_FLAG_ALL_RELATIVE != 0;
+    let max_depth = read_varint_u64(reader)?;
+    let prune_count = read_varint_usize(reader, 4096, "inventory prune count")?;
+    let iglob_count = read_varint_usize(reader, 4096, "inventory iglob count")?;
+    let file_count = read_varint_usize(reader, 2_000_000, "inventory file count")?;
     let mut prune = Vec::with_capacity(prune_count);
     for _ in 0..prune_count {
-        prune.push(read_snapshot_string(reader)?);
+        prune.push(read_compact_str(reader, INVENTORY_SNAPSHOT_MAX_STRING_BYTES)?);
     }
     let mut iglobs = Vec::with_capacity(iglob_count);
     for _ in 0..iglob_count {
-        iglobs.push(read_snapshot_string(reader)?);
+        iglobs.push(read_compact_str(reader, INVENTORY_SNAPSHOT_MAX_STRING_BYTES)?);
     }
     let mut files = Vec::with_capacity(file_count);
+    let mut prev = Vec::new();
     for _ in 0..file_count {
-        files.push(PathBuf::from(wire_path(Path::new(&read_snapshot_string(reader)?))));
+        let path_flag = if all_relative {
+            1u8
+        } else {
+            let mut b = [0u8; 1];
+            reader.read_exact(&mut b)?;
+            b[0]
+        };
+        let decoded = read_front_coded(reader, &mut prev, INVENTORY_SNAPSHOT_MAX_STRING_BYTES)?;
+        let restored = restore_operand_prefix(&root_prefix, path_flag, decoded)?;
+        files.push(PathBuf::from(wire_path(Path::new(&restored))));
     }
     files.par_sort_unstable();
     files.dedup();
@@ -156,7 +139,7 @@ pub(super) fn read_inventory_entry<R: Read>(reader: &mut R, now: Instant, ttl: D
             no_ignore: flags[0] & 2 != 0,
             no_require_git: flags[0] & 4 != 0,
             directories: flags[0] & 8 != 0,
-            max_depth: (max_depth != u32::MAX).then_some(max_depth as usize),
+            max_depth: (max_depth != u64::from(u32::MAX)).then_some(max_depth as usize),
             prune,
             iglobs,
         },
@@ -172,34 +155,31 @@ pub(super) fn read_inventory_entry<R: Read>(reader: &mut R, now: Instant, ttl: D
     ))
 }
 
-pub(super) fn load_file_list_snapshot() -> (HashMap<WalkKey, ReadyEntry>, Option<Vec<crate::serve_search_usn::JournalCheckpoint>>) {
-    ensure_content_signature_cache_loaded();
-    let Some(ttl) = file_list_ttl() else {
-        return (HashMap::new(), None);
-    };
-    let Some(path) = inventory_snapshot_path() else {
-        return (HashMap::new(), None);
-    };
-    if fs::metadata(&path).ok().is_none_or(|metadata| metadata.len() > INVENTORY_SNAPSHOT_MAX_BYTES) {
-        return (HashMap::new(), None);
-    }
-    let Ok(file) = File::open(path) else {
+pub(super) fn load_file_list_snapshot_from(
+    path: &Path,
+    ttl: Duration,
+) -> (HashMap<WalkKey, ReadyEntry>, Option<Vec<crate::serve_search_usn::JournalCheckpoint>>) {
+    let Some(payload) = read_verified_snapshot(path, INVENTORY_SNAPSHOT_MAGIC, INVENTORY_SNAPSHOT_VERSION, INVENTORY_SNAPSHOT_MAX_BYTES) else {
         return (HashMap::new(), None);
     };
     let loaded = (|| -> io::Result<_> {
-        let mut reader = BufReader::new(file);
-        let (checkpoint_count, entry_count) = read_inventory_header(&mut reader)?;
-        let checkpoints = read_snapshot_checkpoints(&mut reader, checkpoint_count)?;
+        let mut cursor = io::Cursor::new(payload.as_slice());
+        let checkpoint_count = read_varint_usize(&mut cursor, 256, "inventory checkpoint count")?;
+        let entry_count = read_varint_usize(&mut cursor, FILE_LIST_CACHE_MAX, "inventory entry count")?;
+        let checkpoints = read_snapshot_checkpoints(&mut cursor, checkpoint_count)?;
         let mut ready = HashMap::new();
         let now = Instant::now();
         let mut total_bytes = 0usize;
         for _ in 0..entry_count {
-            let (key, entry) = read_inventory_entry(&mut reader, now, ttl)?;
+            let (key, entry) = read_inventory_entry(&mut cursor, now, ttl)?;
             total_bytes = total_bytes.saturating_add(entry.estimated_bytes);
             if total_bytes > file_list_cache_bytes() {
                 continue;
             }
             ready.insert(key, entry);
+        }
+        if cursor.position() as usize != payload.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "inventory trailing bytes"));
         }
         Ok((ready, checkpoints))
     })();
@@ -208,8 +188,22 @@ pub(super) fn load_file_list_snapshot() -> (HashMap<WalkKey, ReadyEntry>, Option
             crate::serve_search_usn::restore_journal_checkpoints(&checkpoints);
             (ready, Some(checkpoints))
         }
-        _ => (HashMap::new(), None),
+        _ => {
+            remove_damaged_cache_file(path);
+            (HashMap::new(), None)
+        }
     }
+}
+
+pub(super) fn load_file_list_snapshot() -> (HashMap<WalkKey, ReadyEntry>, Option<Vec<crate::serve_search_usn::JournalCheckpoint>>) {
+    ensure_content_signature_cache_loaded();
+    let Some(ttl) = file_list_ttl() else {
+        return (HashMap::new(), None);
+    };
+    let Some(path) = inventory_snapshot_path() else {
+        return (HashMap::new(), None);
+    };
+    load_file_list_snapshot_from(&path, ttl)
 }
 
 pub(super) fn write_inventory_entry<W: Write>(
@@ -218,25 +212,70 @@ pub(super) fn write_inventory_entry<W: Write>(
     files: &[PathBuf],
     root_identity: crate::serve_search_usn::FileIdentity,
 ) -> io::Result<()> {
-    write_snapshot_string(writer, &key.operand)?;
-    writer.write_all(&root_identity.volume.to_le_bytes())?;
-    writer.write_all(&root_identity.file_id.to_le_bytes())?;
-    let flags = u8::from(key.hidden) | (u8::from(key.no_ignore) << 1) | (u8::from(key.no_require_git) << 2) | (u8::from(key.directories) << 3);
+    let operand_wire = wire_path(&key.operand);
+    let root_prefix = normalized_root_prefix(&key.operand);
+    let normalized_files: Vec<String> = files.iter().map(|file| wire_path(file)).collect();
+    let all_relative = !root_prefix.is_empty() && normalized_files.iter().all(|path| path.strip_prefix(&root_prefix).is_some_and(|rel| !rel.is_empty()));
+
+    write_compact_str(writer, &operand_wire, INVENTORY_SNAPSHOT_MAX_STRING_BYTES)?;
+    write_varint_u64(writer, u64::from(root_identity.volume))?;
+    write_varint_u64(writer, root_identity.file_id)?;
+    let flags = u8::from(key.hidden)
+        | (u8::from(key.no_ignore) << 1)
+        | (u8::from(key.no_require_git) << 2)
+        | (u8::from(key.directories) << 3)
+        | if all_relative { ENTRY_FLAG_ALL_RELATIVE } else { 0 };
     writer.write_all(&[flags])?;
-    writer.write_all(&key.max_depth.map(|depth| depth as u32).unwrap_or(u32::MAX).to_le_bytes())?;
-    writer.write_all(&(key.prune.len() as u32).to_le_bytes())?;
-    writer.write_all(&(key.iglobs.len() as u32).to_le_bytes())?;
-    writer.write_all(&(files.len() as u32).to_le_bytes())?;
+    write_varint_u64(writer, u64::from(key.max_depth.map(|depth| depth as u32).unwrap_or(u32::MAX)))?;
+    write_varint_usize(writer, key.prune.len())?;
+    write_varint_usize(writer, key.iglobs.len())?;
+    write_varint_usize(writer, normalized_files.len())?;
     for prune in &key.prune {
-        write_snapshot_string(writer, Path::new(prune))?;
+        write_compact_str(writer, prune, INVENTORY_SNAPSHOT_MAX_STRING_BYTES)?;
     }
     for glob in &key.iglobs {
-        write_snapshot_string(writer, Path::new(glob))?;
+        write_compact_str(writer, glob, INVENTORY_SNAPSHOT_MAX_STRING_BYTES)?;
     }
-    for file in files {
-        write_snapshot_string(writer, file)?;
+    let mut prev: &[u8] = &[];
+    for normalized in &normalized_files {
+        let (flag, slice) = strip_operand_prefix(&root_prefix, normalized);
+        if !all_relative {
+            writer.write_all(&[flag])?;
+        }
+        write_front_coded(writer, prev, slice.as_bytes(), INVENTORY_SNAPSHOT_MAX_STRING_BYTES)?;
+        prev = slice.as_bytes();
     }
     Ok(())
+}
+
+pub(super) fn persist_file_list_snapshot_to(
+    path: &Path,
+    checkpoints: &[crate::serve_search_usn::JournalCheckpoint],
+    entries: &[(WalkKey, Arc<Vec<PathBuf>>, crate::serve_search_usn::FileIdentity)],
+) -> bool {
+    if checkpoints.is_empty() {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let mut payload = Vec::new();
+    let encoded = (|| -> io::Result<()> {
+        write_varint_usize(&mut payload, checkpoints.len())?;
+        write_varint_usize(&mut payload, entries.len())?;
+        write_snapshot_checkpoints(&mut payload, checkpoints)?;
+        for (key, files, root_identity) in entries {
+            write_inventory_entry(&mut payload, key, files, *root_identity)?;
+        }
+        Ok(())
+    })();
+    if encoded.is_err() {
+        return false;
+    }
+    write_verified_snapshot(path, INVENTORY_SNAPSHOT_MAGIC, INVENTORY_SNAPSHOT_VERSION, &payload)
 }
 
 pub(super) fn persist_file_list_snapshot(ready_cache: &Mutex<HashMap<WalkKey, ReadyEntry>>) {
@@ -252,28 +291,7 @@ pub(super) fn persist_file_list_snapshot(ready_cache: &Mutex<HashMap<WalkKey, Re
         .filter(|(_, entry)| entry.directory_failures.is_empty())
         .filter_map(|(key, entry)| entry.root_identity.map(|identity| (key.clone(), Arc::clone(&entry.files), identity)))
         .collect::<Vec<_>>();
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    if fs::create_dir_all(parent).is_err() {
-        return;
-    }
-    replace_snapshot_file(&path, |writer| {
-        writer.write_all(INVENTORY_SNAPSHOT_MAGIC)?;
-        writer.write_all(&INVENTORY_SNAPSHOT_VERSION.to_le_bytes())?;
-        writer.write_all(&(checkpoints.len() as u32).to_le_bytes())?;
-        writer.write_all(&0u32.to_le_bytes())?;
-        write_snapshot_checkpoints(writer, &checkpoints)?;
-        let mut count = 0u32;
-        for (key, files, root_identity) in &entries {
-            write_inventory_entry(writer, key, files, *root_identity)?;
-            count = count.saturating_add(1);
-        }
-        writer.flush()?;
-        writer.seek(SeekFrom::Start(16))?;
-        writer.write_all(&count.to_le_bytes())?;
-        writer.flush()
-    });
+    let _ = persist_file_list_snapshot_to(&path, &checkpoints, &entries);
 }
 
 pub(super) static INVENTORY_SNAPSHOT_DIRTY: AtomicBool = AtomicBool::new(false);
@@ -317,6 +335,67 @@ mod replace_tests {
         assert_eq!(fs::read(&path).expect("previous snapshot"), b"old");
         assert!(replace_snapshot_file(&path, |w| w.write_all(b"new")));
         assert_eq!(fs::read(&path).expect("replaced snapshot"), b"new");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inventory_snapshot_shrinks_over_3x_and_safely_rebuilds_damaged_or_foreign_caches() {
+        let dir = std::env::temp_dir().join(format!("easyhub-inv-compact-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("file-inventories-v1.bin");
+        let operand = PathBuf::from("/workspace/monorepo/packages/feature-area");
+        let mut files = Vec::new();
+        for module in 0..20 {
+            for idx in 0..25 {
+                files.push(operand.join(format!("src/modules/domain_{module:02}/components/widget_{idx:02}.tsx")));
+            }
+        }
+        files.sort();
+        // Legacy uncompressed size: 4-byte length prefix + full absolute path string per entry.
+        let legacy_bytes: usize = files.iter().map(|f| 4 + wire_path(f).len()).sum();
+
+        let key = WalkKey {
+            operand: operand.clone(),
+            hidden: false,
+            no_ignore: false,
+            no_require_git: true,
+            directories: false,
+            max_depth: None,
+            prune: Vec::new(),
+            iglobs: Vec::new(),
+        };
+        let checkpoints = vec![crate::serve_search_usn::JournalCheckpoint { volume: 67, volume_serial: 7, journal_id: 99, next_usn: 1024 }];
+        let entries = vec![(key.clone(), Arc::new(files.clone()), crate::serve_search_usn::FileIdentity { volume: 7, file_id: 1 })];
+        assert!(persist_file_list_snapshot_to(&path, &checkpoints, &entries));
+
+        let compact_bytes = fs::metadata(&path).unwrap().len() as usize;
+        assert!(compact_bytes * 3 <= legacy_bytes, "expected >= 3x shrink for inventory snapshot: compact={compact_bytes}, legacy={legacy_bytes}");
+
+        let (loaded, loaded_cp) = load_file_list_snapshot_from(&path, Duration::from_secs(30));
+        assert_eq!(loaded_cp.as_ref().map(Vec::len), Some(1));
+        assert_eq!(*loaded.get(&key).expect("restored entry").files, files);
+
+        // 1. Bit-flipped damaged cache is safely removed and returns empty state for rebuild.
+        let mut corrupted = fs::read(&path).unwrap();
+        let mid = corrupted.len() / 2;
+        corrupted[mid] ^= 0xFF;
+        fs::write(&path, &corrupted).unwrap();
+        let (rebuilt, rebuilt_cp) = load_file_list_snapshot_from(&path, Duration::from_secs(30));
+        assert!(rebuilt.is_empty() && rebuilt_cp.is_none());
+        assert!(!path.exists(), "damaged cache must be removed so server rebuilds cleanly");
+
+        // 2. Foreign / legacy magic cache is safely removed instead of failing.
+        fs::write(&path, b"MDINV001\x03\x00\x00\x00foreign-payload-data-padding").unwrap();
+        let (foreign, foreign_cp) = load_file_list_snapshot_from(&path, Duration::from_secs(30));
+        assert!(foreign.is_empty() && foreign_cp.is_none());
+        assert!(!path.exists(), "foreign cache must be removed for safe rebuild");
+
+        // 3. Re-persisting after removal succeeds cleanly.
+        assert!(persist_file_list_snapshot_to(&path, &checkpoints, &entries));
+        let (after_rebuild, _) = load_file_list_snapshot_from(&path, Duration::from_secs(30));
+        assert_eq!(*after_rebuild.get(&key).expect("rebuilt entry").files, files);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

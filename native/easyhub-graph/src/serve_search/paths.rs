@@ -100,6 +100,21 @@ pub(super) fn wire_path(path: &Path) -> String {
     value.into_owned()
 }
 
+pub(super) fn display_path(operand: &str, operand_path: &Path, file: &Path) -> String {
+    let Some(rel) = relative_inventory_path(file, operand_path) else {
+        return wire_path(file);
+    };
+    // An exact-file operand is its own empty relative path. No per-result
+    // filesystem stat is needed to distinguish it from a directory operand.
+    if rel.is_empty() {
+        return operand.to_string();
+    }
+    let sep = if operand.contains('/') && !operand.contains('\\') { "/" } else { std::path::MAIN_SEPARATOR_STR };
+    let rel = rel.replace(['/', '\\'], sep);
+    let trimmed = operand.trim_end_matches(['/', '\\']);
+    format!("{trimmed}{sep}{rel}")
+}
+
 #[cfg(test)]
 mod path_starts_with_tests {
     use super::*;
@@ -154,19 +169,4 @@ mod path_starts_with_tests {
         assert!(path_starts_with(p(r"C:\"), p(r"C:\")));
         assert!(!path_starts_with(p(r"D:\a"), p(r"C:\")));
     }
-}
-
-pub(super) fn display_path(operand: &str, operand_path: &Path, file: &Path) -> String {
-    let Some(rel) = relative_inventory_path(file, operand_path) else {
-        return wire_path(file);
-    };
-    // An exact-file operand is its own empty relative path. No per-result
-    // filesystem stat is needed to distinguish it from a directory operand.
-    if rel.is_empty() {
-        return operand.to_string();
-    }
-    let sep = if operand.contains('/') && !operand.contains('\\') { "/" } else { std::path::MAIN_SEPARATOR_STR };
-    let rel = rel.replace(['/', '\\'], sep);
-    let trimmed = operand.trim_end_matches(['/', '\\']);
-    format!("{trimmed}{sep}{rel}")
 }

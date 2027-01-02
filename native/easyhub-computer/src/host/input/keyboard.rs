@@ -107,10 +107,10 @@ impl Host {
             self.report_current_pointer("type");
             return;
         }
-        if let Some(reference) = req.str("ref") {
-            if let Ok(resolved) = self.el_point(&reference, false) {
-                self.report_pointer(resolved.x, resolved.y, false, "type");
-            }
+        if let Some(reference) = req.str("ref")
+            && let Ok(resolved) = self.el_point(&reference, false)
+        {
+            self.report_pointer(resolved.x, resolved.y, false, "type");
         }
     }
 
@@ -156,10 +156,10 @@ impl Host {
         if let Err(error) = self.authorize(req, target) {
             return self.background_failure("key", &error, id, false);
         }
-        return match background.keys_to(target, preferred, &keys_text) {
+        match background.keys_to(target, preferred, &keys_text) {
             Ok(message_target) => Ok(self.complete_native_action("key", &message_target, id, before, element.as_ref(), "keys delivered as native key events")),
             Err(error) => self.background_failure("key", &error, id, false),
-        };
+        }
     }
 
     fn do_key_foreground(&self, req: &Req) -> Res<Obj> {
@@ -270,7 +270,7 @@ impl Host {
             match type_route(preferred != 0, keyboard_ok, value_target) {
                 TypeRoute::Keyboard => {}
                 TypeRoute::Value => {
-                    let mut valued = self.background_semantic(req, "type", |host| host.do_set_value(req, &text))?;
+                    let mut valued = self.background_semantic(req, "type", |host| host.do_set_value(req, text))?;
                     valued.insert("action".into(), json!("type"));
                     return Ok(valued);
                 }
@@ -288,15 +288,15 @@ impl Host {
                 sleep_ms(80);
             }
             self.authorize(req, target)?;
-            background.text_to(target, preferred, &text)
+            background.text_to(target, preferred, text)
         });
-        return match outcome {
+        match outcome {
             Ok(message_target) => {
                 let message = format!("typed {} literal characters as native key events", text.chars().count());
                 Ok(self.complete_native_action("type", &message_target, id, before, element.as_ref(), &message))
             }
             Err(error) => self.background_failure("type", &error, id, pointer_completed),
-        };
+        }
     }
 
     fn do_type_foreground(&self, req: &Req, text: &str) -> Res<Obj> {
@@ -307,7 +307,7 @@ impl Host {
         let mut body = || -> Res<()> {
             self.focus_typing_point(req, target, &point)?;
             self.report_typing_point(req, &point);
-            self.fg_text(&text)
+            self.fg_text(text)
         };
         self.foreground_input(target, "type", false, &mut body)
     }

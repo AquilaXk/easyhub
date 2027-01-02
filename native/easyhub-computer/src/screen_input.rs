@@ -23,8 +23,10 @@
 
 /// The longest literal text one `t` command may carry, in UTF-16 units
 /// (`MAX_REMOTE_SCREEN_TEXT`, shared/remote-webrtc.ts).
+#[cfg(any(windows, test))]
 pub const MAX_TEXT: usize = 256;
 
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
     Left,
@@ -33,6 +35,7 @@ pub enum Button {
 }
 
 /// One command, as read off its line.
+#[cfg(any(windows, test))]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Move { x: i32, y: i32 },
@@ -44,14 +47,17 @@ pub enum Command {
 }
 
 /// The id a reply names: the second field, or "0" when there is none.
+#[cfg(any(windows, test))]
 pub fn id_of(line: &str) -> &str {
     line.split(' ').nth(1).unwrap_or("0")
 }
 
+#[cfg(any(windows, test))]
 fn protocol(reason: &str) -> String {
     format!("protocol_error: {reason}")
 }
 
+#[cfg(any(windows, test))]
 fn int(field: Option<&str>) -> Result<i32, String> {
     let text = field.ok_or_else(|| protocol("bad number"))?;
     // Int32.TryParse with a leading sign only: no spaces, no fractions.
@@ -62,11 +68,13 @@ fn int(field: Option<&str>) -> Result<i32, String> {
     text.parse::<i32>().map_err(|_| protocol("bad number"))
 }
 
+#[cfg(any(windows, test))]
 fn flag(field: Option<&str>) -> bool {
     field == Some("1")
 }
 
 /// Reads one command line (`EasyHubScreenHost.Handle`).
+#[cfg(any(windows, test))]
 pub fn parse(line: &str) -> Result<Command, String> {
     let fields: Vec<&str> = line.split(' ').collect();
     let at = |index: usize| fields.get(index).copied();
@@ -106,6 +114,7 @@ pub fn parse(line: &str) -> Result<Command, String> {
 
 /// The code an error's text leads with, or `input_failed` when it leads with
 /// none (`EasyHubScreenHost.Code`).
+#[cfg(any(windows, test))]
 pub fn code(error: &str) -> &str {
     match error.find(':') {
         Some(colon) if colon > 0 && error[..colon].bytes().all(|b| b == b'_' || b.is_ascii_lowercase()) => &error[..colon],
@@ -114,6 +123,7 @@ pub fn code(error: &str) -> &str {
 }
 
 /// Whether a point lies on the virtual screen `(left, top, width, height)`.
+#[cfg(any(windows, test))]
 pub fn on_screen(screen: (i32, i32, i32, i32), x: i32, y: i32) -> Result<(), String> {
     let (left, top, width, height) = screen;
     if width < 2 || height < 2 {
@@ -127,6 +137,7 @@ pub fn on_screen(screen: (i32, i32, i32, i32), x: i32, y: i32) -> Result<(), Str
 
 /// The `desktop` line's body: the input desktop's name with only printable
 /// ASCII kept (`-` when unreadable), then the consent and LogonUI flags.
+#[cfg(any(windows, test))]
 pub fn desktop_state(name: Option<&str>, consent: bool, logon: bool) -> String {
     let clean: String = name.unwrap_or_default().chars().filter(|ch| *ch > ' ' && *ch < '\u{7f}').collect();
     let name = if clean.is_empty() { "-".to_string() } else { clean };

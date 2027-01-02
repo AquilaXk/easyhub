@@ -172,15 +172,15 @@ impl<'a> FuzzyRanking<'a> {
     fn consider(&mut self, path: &str, path_mask: Option<u128>) {
         if let Some(path_bits) = path_mask {
             for token in self.tokens {
-                if let Some(query_bits) = token.mask {
-                    if (path_bits & query_bits) != query_bits {
-                        return;
-                    }
+                if let Some(query_bits) = token.mask
+                    && (path_bits & query_bits) != query_bits
+                {
+                    return;
                 }
-                if let Some(query_lower) = token.ascii_lower.as_deref() {
-                    if !fuzzy_ascii_lower_subsequence(query_lower, path) {
-                        return;
-                    }
+                if let Some(query_lower) = token.ascii_lower.as_deref()
+                    && !fuzzy_ascii_lower_subsequence(query_lower, path)
+                {
+                    return;
                 }
             }
         }
@@ -196,11 +196,11 @@ impl<'a> FuzzyRanking<'a> {
         self.total_matches += 1;
         if self.matches.len() < self.limit {
             self.matches.push(FuzzyHit { score, path: path.to_string() });
-        } else if let Some(worst) = self.matches.peek() {
-            if score > worst.score || (score == worst.score && path < worst.path.as_str()) {
-                self.matches.pop();
-                self.matches.push(FuzzyHit { score, path: path.to_string() });
-            }
+        } else if let Some(worst) = self.matches.peek()
+            && (score > worst.score || (score == worst.score && path < worst.path.as_str()))
+        {
+            self.matches.pop();
+            self.matches.push(FuzzyHit { score, path: path.to_string() });
         }
     }
 }

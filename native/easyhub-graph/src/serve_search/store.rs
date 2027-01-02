@@ -552,12 +552,12 @@ impl FileListStore {
             // Notifications queued during repair invalidate it after
             // this guard is released, just like a fresh inventory.
             let changes = lock_recover(&self.changes);
-            if let Some(paths) = changes.since(live.change_sequence, &key.operand).filter(|paths| !paths.is_empty()) {
-                if let Ok(repaired) = repair_inventory(&key, files, &paths) {
-                    if !live.cancelled.load(Ordering::Acquire) && self.watcher_healthy.load(Ordering::Acquire) {
-                        self.remember_inventory(key.clone(), repaired, self.generation(&key.operand), failures);
-                    }
-                }
+            if let Some(paths) = changes.since(live.change_sequence, &key.operand).filter(|paths| !paths.is_empty())
+                && let Ok(repaired) = repair_inventory(&key, files, &paths)
+                && !live.cancelled.load(Ordering::Acquire)
+                && self.watcher_healthy.load(Ordering::Acquire)
+            {
+                self.remember_inventory(key.clone(), repaired, self.generation(&key.operand), failures);
             }
         }
         if live.keep_warm.load(Ordering::Acquire) {

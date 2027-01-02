@@ -1,4 +1,5 @@
 /// The host's answer to one acquire, in the words the reply's facts use.
+#[cfg(any(windows, test))]
 #[derive(Clone, Debug, PartialEq)]
 pub enum LeaseAnswer {
     /// This host was started without a lease channel.
@@ -18,6 +19,7 @@ pub enum LeaseAnswer {
     Locked { lease: u32, deadline_at: f64 },
 }
 
+#[cfg(any(windows, test))]
 impl LeaseAnswer {
     /// The `host_answer` fact.
     pub fn as_str(&self) -> &str {
@@ -36,11 +38,14 @@ pub trait ForegroundLease {
     /// Asks the host to hold the foreground lock for `hold_ms` on behalf of
     /// request `action`; `seq` numbers this process's asks and `answer_by` is
     /// the lease-clock time after which no answer counts.
+    #[cfg(any(windows, test))]
     fn acquire(&self, action: i64, seq: u32, hold_ms: u32, answer_by: f64) -> LeaseAnswer;
     /// Ends the lease and says how the host ended it: released, failed,
     /// unknown or none, or no_ack when no answer arrived in time.
+    #[cfg(any(windows, test))]
     fn release(&self, action: i64, seq: u32, lease: u32) -> String;
     /// Whether this host was started with a lease channel at all.
+    #[cfg(any(windows, test))]
     fn offered(&self) -> bool;
 }
 
@@ -48,12 +53,15 @@ pub trait ForegroundLease {
 pub struct NoLease;
 
 impl ForegroundLease for NoLease {
+    #[cfg(any(windows, test))]
     fn acquire(&self, _action: i64, _seq: u32, _hold_ms: u32, _answer_by: f64) -> LeaseAnswer {
         LeaseAnswer::NotOffered
     }
+    #[cfg(any(windows, test))]
     fn release(&self, _action: i64, _seq: u32, _lease: u32) -> String {
         "none".into()
     }
+    #[cfg(any(windows, test))]
     fn offered(&self) -> bool {
         false
     }

@@ -12,7 +12,6 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::Entry;
-use super::FramePublisher;
 use super::ORDER_DEADLINE;
 use super::ProcessFeeds;
 use super::publisher::exited_params;
@@ -20,8 +19,6 @@ use crate::service::relay_buffer::RelayBuffer;
 use crate::service::relay_buffer::RelayFrame;
 use crate::service::terminal::terminal_json;
 use crate::terminal::PumpPoint;
-use crate::terminal::REPLAY_BUFFER_LIMIT;
-use crate::terminal::ReplayBuffer;
 
 impl ProcessFeeds {
     pub(super) fn start_pump(self: Arc<Self>, entry: Arc<Entry>) {
@@ -68,17 +65,11 @@ impl ProcessFeeds {
             }
             params
         };
-        // The window a late subscriber is given: Node's replay buffer, the last 200,000 UTF-16 units (a cut may fall inside a non-BMP
-        // character, which then reads as U+FFFD at the window's start).
-        let mut screen = ReplayBuffer::new(REPLAY_BUFFER_LIMIT, 0);
         // The relay feed's framing (Node's relay lane), timed on the runtime's clock.
         let mut relay = RelayBuffer::default();
         // Each delta names where its bytes start in the process's output, as a relay frame does: a client sees the output a pump
         // the ring overtook lost as a gap in the offsets.
-        let output = |publisher: &FramePublisher, bytes: &[u8], offset: u64, state: Value| {
-            let params = named(json!({ "processHandle": handle, "bytesB64": STANDARD.encode(bytes), "outputOffset": offset }));
-            publisher.publish("process/outputDelta", params, state);
-        };
+        let output_params = |bytes: &[u8], offset: u64| named(json!({ "processHandle": handle, "bytesB64": STANDARD.encode(bytes), "outputOffset": offset }));
         let mut relay_start = taken;
         let mut relay_end = taken;
         let stream = entry.publisher.feed.position().epoch;
@@ -142,13 +133,19 @@ impl ProcessFeeds {
             };
             match event {
                 Some(ProcessEvent::Output { bytes, .. }) => {
-                    let state = if entry.text {
-                        screen.append(&String::from_utf8_lossy(&bytes));
-                        json!({ "text": screen.read() })
+                    let params = output_params(&bytes, taken);
+                    if let Some(screen) = &entry.screen {
+                        // Append directly into the shared replay buffer without copying or decoding
+                        // the full buffer; snapshot text is built only when a subscriber snapshots.
+                        let cursor = {
+                            let mut guard = screen.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.buffer.append_utf8_lossy(&bytes);
+                            guard.buffer.cursor()
+                        };
+                        entry.publisher.publish_screen("process/outputDelta", params, Arc::clone(screen), cursor, false);
                     } else {
-                        json!({})
-                    };
-                    output(&entry.publisher, &bytes, taken, state);
+                        entry.publisher.publish("process/outputDelta", params, json!({}));
+                    }
                     // Node's relay lane takes output into its buffer only while a phone reads the terminal lane
                     // (remote-relay-push-lanes.ts:98-101): output from before the first reader never reaches it, and with no reader
                     // nothing is buffered. What already waits goes out when due, to whoever reads then.
@@ -171,8 +168,13 @@ impl ProcessFeeds {
                     }
                 }
                 Some(ProcessEvent::Exited { exit, .. }) => {
-                    let state = if entry.text { json!({ "text": screen.read(), "exited": true }) } else { json!({ "exited": true }) };
-                    entry.publisher.publish("process/exited", named(exited_params(handle, &exit)), state);
+                    let params = named(exited_params(handle, &exit));
+                    if let Some(screen) = &entry.screen {
+                        let cursor = screen.lock().unwrap_or_else(|e| e.into_inner()).buffer.cursor();
+                        entry.publisher.publish_screen("process/exited", params, Arc::clone(screen), cursor, true);
+                    } else {
+                        entry.publisher.publish("process/exited", params, json!({ "exited": true }));
+                    }
                     // Node's relay lane sends what waits when its 16 ms are up, exit or not; the tab's exit on the lane follows it.
                     if let Some(due) = relay.due() {
                         tokio::time::sleep_until(due).await;

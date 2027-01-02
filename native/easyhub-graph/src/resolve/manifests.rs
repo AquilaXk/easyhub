@@ -376,11 +376,11 @@ fn parse_pubspec_name(text: &str) -> Option<String> {
 pub(crate) fn load_dart_packages(root: &Path) -> HashMap<String, String> {
     let mut out = HashMap::new();
     visit_shallow_files_depth(root, 2, &["pubspec.yaml"], |yaml, dir| {
-        if let Ok(text) = read_input(&yaml) {
-            if let Some(name) = parse_pubspec_name(&text) {
-                let lib_dir = if dir.is_empty() { "lib".to_string() } else { format!("{dir}/lib") };
-                out.insert(name, lib_dir);
-            }
+        if let Ok(text) = read_input(&yaml)
+            && let Some(name) = parse_pubspec_name(&text)
+        {
+            let lib_dir = if dir.is_empty() { "lib".to_string() } else { format!("{dir}/lib") };
+            out.insert(name, lib_dir);
         }
     });
     out
@@ -434,7 +434,9 @@ pub(crate) struct TsConfigScope {
     pub(crate) aliases: Vec<(String, Vec<String>)>,
 }
 
-fn parse_tsconfig_raw(text: &str) -> Option<(Option<String>, Option<String>, Vec<(String, Vec<String>)>)> {
+type RawTsConfig = (Option<String>, Option<String>, Vec<(String, Vec<String>)>);
+
+fn parse_tsconfig_raw(text: &str) -> Option<RawTsConfig> {
     let cleaned = strip_jsonc_comments(text);
     let value: serde_json::Value = serde_json::from_str(&cleaned).ok()?;
     let extends = value.get("extends").and_then(|item| item.as_str()).map(|s| s.to_string());
@@ -472,20 +474,20 @@ pub(crate) fn load_ts_configs(root: &Path) -> Vec<TsConfigScope> {
         let (extends, base_url, paths) = parse_tsconfig_raw(&text)?;
         stack.push(path.to_path_buf());
         let mut scope = TsConfigScope { dir: dir.to_string(), base_url: base_url.clone().unwrap_or_else(|| ".".to_string()), aliases: paths.clone() };
-        if let Some(ext) = extends {
-            if !ext.starts_with('@') {
-                let file = if ext.ends_with(".json") { ext.clone() } else { format!("{ext}.json") };
-                let parent_path = path.parent().unwrap_or(root).join(file);
-                let parent_dir =
-                    parent_path.strip_prefix(root).ok().and_then(|rel| rel.parent()).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
-                if let Some(parent) = resolve_one(&parent_path, &parent_dir, root, stack) {
-                    if paths.is_empty() {
-                        scope.aliases = parent.aliases;
-                        scope.dir = parent.dir;
-                        if base_url.is_none() {
-                            scope.base_url = parent.base_url;
-                        }
-                    }
+        if let Some(ext) = extends
+            && !ext.starts_with('@')
+        {
+            let file = if ext.ends_with(".json") { ext.clone() } else { format!("{ext}.json") };
+            let parent_path = path.parent().unwrap_or(root).join(file);
+            let parent_dir =
+                parent_path.strip_prefix(root).ok().and_then(|rel| rel.parent()).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+            if let Some(parent) = resolve_one(&parent_path, &parent_dir, root, stack)
+                && paths.is_empty()
+            {
+                scope.aliases = parent.aliases;
+                scope.dir = parent.dir;
+                if base_url.is_none() {
+                    scope.base_url = parent.base_url;
                 }
             }
         }
@@ -494,10 +496,10 @@ pub(crate) fn load_ts_configs(root: &Path) -> Vec<TsConfigScope> {
         Some(scope)
     }
     for (dir, path) in files {
-        if let Some(scope) = resolve_one(&path, &dir, root, &mut Vec::new()) {
-            if !scope.aliases.is_empty() || scope.base_url != "." {
-                out.push(scope);
-            }
+        if let Some(scope) = resolve_one(&path, &dir, root, &mut Vec::new())
+            && (!scope.aliases.is_empty() || scope.base_url != ".")
+        {
+            out.push(scope);
         }
     }
     out.sort_by(|left, right| by_key_length_desc(&left.dir, &right.dir));
@@ -525,10 +527,10 @@ fn parse_js_package(text: &str, dir: String) -> Option<(String, JsPackage)> {
                 .or_else(|| item.get("default").and_then(|v| v.as_str()))
                 .or_else(|| item.get("require").and_then(|v| v.as_str()))
         });
-        if let Some(entry) = entry {
-            if main.is_empty() {
-                main = entry.trim_start_matches("./").replace('\\', "/");
-            }
+        if let Some(entry) = entry
+            && main.is_empty()
+        {
+            main = entry.trim_start_matches("./").replace('\\', "/");
         }
     }
     Some((name.to_string(), JsPackage { dir, main: main.trim_start_matches("./").to_string(), imports: parse_js_imports_field(&value) }))
@@ -540,10 +542,10 @@ pub(crate) fn load_js_packages(root: &Path) -> Vec<(String, JsPackage)> {
         if is_same_or_under(&dir, "node_modules") {
             return;
         }
-        if let Ok(text) = read_input(&path) {
-            if let Some(entry) = parse_js_package(&text, dir) {
-                out.push(entry);
-            }
+        if let Ok(text) = read_input(&path)
+            && let Some(entry) = parse_js_package(&text, dir)
+        {
+            out.push(entry);
         }
     });
     out.sort_by(|left, right| by_key_length_desc(&left.0, &right.0));
@@ -704,15 +706,15 @@ pub(crate) fn load_rust_crates(root: &Path, file_set: &HashSet<String>) -> RustC
 fn parse_go_module_path(text: &str) -> String {
     for line in text.lines() {
         let t = line.trim_start();
-        if let Some(rest) = t.strip_prefix("module") {
-            if rest.starts_with(char::is_whitespace) {
-                let mut toks = rest.split_whitespace();
-                if let Some(tok) = toks.next() {
-                    // `\S+\s*$` — exactly one token after `module`.
-                    if toks.next().is_none() && !tok.is_empty() {
-                        return tok.to_string();
-                    }
-                }
+        if let Some(rest) = t.strip_prefix("module")
+            && rest.starts_with(char::is_whitespace)
+        {
+            let mut toks = rest.split_whitespace();
+            if let Some(tok) = toks.next()
+                && toks.next().is_none()
+                && !tok.is_empty()
+            {
+                return tok.to_string();
             }
         }
     }

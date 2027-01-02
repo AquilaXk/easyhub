@@ -466,4 +466,8 @@ impl Desktop for MacDesktop {
     fn ocr_status(&self, language: &str) -> Value {
         ocr::status(language)
     }
+
+    fn process_fate(&self, pid: &str, created: &str) -> Value {
+        super::unix_process::fate(pid, created)
+    }
 }

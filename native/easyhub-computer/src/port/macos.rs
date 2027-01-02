@@ -38,6 +38,7 @@ impl Hold for MacHold {
         post_raw(event, route, flags)
     }
 
+    #[cfg(any(target_os = "linux", test))]
     fn boundary(&self) -> Boundary {
         Boundary::Local
     }
@@ -244,8 +245,18 @@ pub(crate) fn terminate(pid: i64) -> Result<(), String> {
 
 /// `/usr/bin/open` with these arguments, handed over (it hands the request to Launch Services before it exits).
 pub(crate) fn open(arguments: &[String]) -> Result<std::io::Result<std::process::Output>, String> {
+    use std::os::unix::process::CommandExt;
     let mut command = std::process::Command::new("/usr/bin/open");
     command.args(arguments).stdin(std::process::Stdio::null());
+    // SAFETY: `setsid` is async-signal-safe and detaches `/usr/bin/open` from this host's process group.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     let _admitted = port()?.admit(Boundary::HandOver)?;
     Ok(command.output())
 }

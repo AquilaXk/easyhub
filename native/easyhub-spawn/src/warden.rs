@@ -72,6 +72,18 @@ pub fn tie(pid: u32, end: End) -> io::Result<()> {
     write_name(fd, &line[..len])
 }
 
+/// Releases session `pid` from the warden so background servers left behind by a finished user
+/// command survive EasyHub quit, update, or crash. Nothing is written while no warden is installed.
+pub fn untie(pid: u32) -> io::Result<()> {
+    let fd = TIE.load(Ordering::Acquire);
+    if fd < 0 {
+        return Ok(());
+    }
+    let mut line = [0u8; NAME_MAX];
+    let len = untie_line(pid, &mut line);
+    write_name(fd, &line[..len])
+}
+
 /// One write of a name to the warden's input, again when interrupted. A name is at most PIPE_BUF bytes, so the write is whole
 /// or fails, whatever other processes write at the same time. Async-signal-safe.
 fn write_name(fd: i32, name: &[u8]) -> io::Result<()> {
@@ -98,6 +110,14 @@ fn name_line(pid: u32, wait_ms: Option<u32>, out: &mut [u8; NAME_MAX]) -> usize 
         out[at] = b' ';
         at = put_decimal(wait_ms, out, at + 1);
     }
+    out[at] = b'\n';
+    at + 1
+}
+
+/// Encodes `-<pid>\n` into `out` without allocation to release a followed session from the warden.
+fn untie_line(pid: u32, out: &mut [u8; NAME_MAX]) -> usize {
+    out[0] = b'-';
+    let at = put_decimal(pid, out, 1);
     out[at] = b'\n';
     at + 1
 }
@@ -248,22 +268,27 @@ mod watch {
         end(&followed)
     }
 
-    /// Follows the session named by each line `bytes` ends; `line` holds what came of a line not ended yet.
+    /// Follows or releases the session named by each line `bytes` ends; `line` holds what came of a line not ended yet.
     fn named(bytes: &[u8], line: &mut Vec<u8>, followed: &mut Vec<Session>) {
         for &byte in bytes {
             if byte != b'\n' {
                 line.push(byte);
                 continue;
             }
-            let parsed = std::str::from_utf8(line).ok().and_then(|text| {
-                let (pid, wait_ms) = match text.split_once(' ') {
-                    Some((pid, wait_ms)) => (pid, Some(wait_ms.parse::<u64>().ok()?)),
-                    None => (text, None),
-                };
-                Some((pid.parse::<u32>().ok()?, wait_ms.map(Duration::from_millis)))
-            });
-            if let Some((sid, interrupt)) = parsed {
-                followed.push(Session { sid, token: OsReader::identity(sid), interrupt });
+            if let Ok(text) = std::str::from_utf8(line) {
+                if let Some(rest) = text.strip_prefix('-') {
+                    if let Ok(sid) = rest.parse::<u32>() {
+                        followed.retain(|session| session.sid != sid);
+                    }
+                } else {
+                    let parsed = match text.split_once(' ') {
+                        Some((pid, wait_ms)) => pid.parse::<u32>().ok().zip(wait_ms.parse::<u64>().ok().map(|ms| Some(Duration::from_millis(ms)))),
+                        None => text.parse::<u32>().ok().map(|pid| (pid, None)),
+                    };
+                    if let Some((sid, interrupt)) = parsed {
+                        followed.push(Session { sid, token: OsReader::identity(sid), interrupt });
+                    }
+                }
             }
             line.clear();
         }
@@ -392,6 +417,50 @@ mod tests {
         assert_eq!(&line[..len], b"4294967295\n");
         let len = name_line(u32::MAX, Some(u32::MAX), &mut line);
         assert_eq!(&line[..len], b"4294967295 4294967295\n");
+        let len = untie_line(u32::MAX, &mut line);
+        assert_eq!(&line[..len], b"-4294967295\n");
+    }
+
+    /// An untied session (a finished user command's background server) survives when the owner ends,
+    /// while a still-tied session (an unfinished command or EasyHub child) is killed cleanly.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_untied_session_survives_owner_exit_while_tied_sessions_end() {
+        use std::io::BufRead;
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::process::CommandExt;
+        use std::os::unix::process::ExitStatusExt;
+
+        let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (input, tie_end) = std::io::pipe().unwrap();
+        TIE.store(tie_end.into_raw_fd(), Ordering::Release);
+        let warden = std::thread::spawn(move || watch::watch(input));
+
+        let spawn_tied = |script: &str| {
+            let mut shell = std::process::Command::new("sh");
+            shell.args(["-c", script]).stdout(std::process::Stdio::piped());
+            // SAFETY: `enter_session` only invokes async-signal-safe syscalls.
+            unsafe { shell.pre_exec(enter_session) };
+            let mut shell = shell.spawn().unwrap();
+            let mut ready = String::new();
+            std::io::BufReader::new(shell.stdout.take().unwrap()).read_line(&mut ready).unwrap();
+            assert_eq!(ready, "ready\n");
+            shell
+        };
+
+        let mut surviving = spawn_tied("echo ready; exec sleep 60");
+        let mut tied = spawn_tied("echo ready; exec sleep 60");
+        untie(surviving.id()).unwrap();
+
+        // Simulate owner exit/crash by closing the warden's input write end.
+        // SAFETY: the descriptor is the write end stored above, closed once.
+        unsafe { libc::close(TIE.swap(-1, Ordering::AcqRel)) };
+        warden.join().unwrap().unwrap();
+
+        assert_eq!(tied.wait().unwrap().signal(), Some(libc::SIGKILL), "still-tied session must terminate on owner exit");
+        assert!(surviving.try_wait().unwrap().is_none(), "untied session must survive owner exit");
+        let _ = surviving.kill();
+        let _ = surviving.wait();
     }
 
     /// The defect this catches: a server tied to stop on SIGINT (the memory's PostgreSQL) was killed at once when its owner

@@ -29,17 +29,23 @@ pub struct Replay {
     pub reset: bool,
 }
 
-fn decode_utf16_slices(a: &[u16], b: &[u16]) -> String {
-    if b.is_empty() {
-        return String::from_utf16_lossy(a);
+fn decode_utf16_into(a: &[u16], b: &[u16], out: &mut String) {
+    out.reserve(a.len() + b.len());
+    if a.iter().all(|&u| u < 0x80) && b.iter().all(|&u| u < 0x80) {
+        // SAFETY: Every `u16` in `a` and `b` is strictly `< 0x80`, so pushing their low bytes preserves valid UTF-8.
+        let bytes = unsafe { out.as_mut_vec() };
+        bytes.extend(a.iter().map(|&u| u as u8));
+        bytes.extend(b.iter().map(|&u| u as u8));
+        return;
     }
-    if a.is_empty() {
-        return String::from_utf16_lossy(b);
-    }
-    let mut out = String::with_capacity(a.len() + b.len());
     for ch in char::decode_utf16(a.iter().chain(b.iter()).copied()) {
         out.push(ch.unwrap_or(char::REPLACEMENT_CHARACTER));
     }
+}
+
+fn decode_utf16_slices(a: &[u16], b: &[u16]) -> String {
+    let mut out = String::new();
+    decode_utf16_into(a, b, &mut out);
     out
 }
 
@@ -50,11 +56,35 @@ impl ReplayBuffer {
         Self { units: VecDeque::new(), limit: limit.max(1), appended: start_offset, start_offset }
     }
 
+    fn push_unit(&mut self, unit: u16) {
+        self.appended += 1;
+        if self.units.len() >= self.limit {
+            self.units.pop_front();
+        }
+        self.units.push_back(unit);
+    }
+
     pub fn append(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
-        let count = if text.is_ascii() { text.len() } else { text.chars().map(char::len_utf16).sum() };
+        if text.is_ascii() {
+            let bytes = text.as_bytes();
+            let count = bytes.len();
+            self.appended += count as u64;
+            if count >= self.limit {
+                self.units.clear();
+                self.units.extend(bytes[count - self.limit..].iter().map(|&b| u16::from(b)));
+                return;
+            }
+            let overflow = self.units.len().saturating_add(count).saturating_sub(self.limit);
+            if overflow > 0 {
+                self.units.drain(..overflow);
+            }
+            self.units.extend(bytes.iter().map(|&b| u16::from(b)));
+            return;
+        }
+        let count: usize = text.chars().map(char::len_utf16).sum();
         self.appended += count as u64;
         if count >= self.limit {
             self.units.clear();
@@ -69,9 +99,54 @@ impl ReplayBuffer {
         self.units.extend(text.encode_utf16());
     }
 
+    /// Appends raw UTF-8 bytes directly into the replay buffer without allocating an intermediate
+    /// `String` (even for invalid UTF-8 sequences, which emit `U+FFFD`).
+    pub fn append_utf8_lossy(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if bytes.is_ascii() {
+            let count = bytes.len();
+            self.appended += count as u64;
+            if count >= self.limit {
+                self.units.clear();
+                self.units.extend(bytes[count - self.limit..].iter().map(|&b| u16::from(b)));
+                return;
+            }
+            let overflow = self.units.len().saturating_add(count).saturating_sub(self.limit);
+            if overflow > 0 {
+                self.units.drain(..overflow);
+            }
+            self.units.extend(bytes.iter().map(|&b| u16::from(b)));
+            return;
+        }
+        for chunk in bytes.utf8_chunks() {
+            if !chunk.valid().is_empty() {
+                self.append(chunk.valid());
+            }
+            if !chunk.invalid().is_empty() {
+                self.push_unit(char::REPLACEMENT_CHARACTER as u16);
+            }
+        }
+    }
+
     pub fn read(&self) -> String {
         let (a, b) = self.units.as_slices();
         decode_utf16_slices(a, b)
+    }
+
+    /// Builds the retained replay text up to `cursor` (inclusive) directly from the ring slices,
+    /// excluding any units appended after `cursor`. Used by lazy feed snapshot views so hidden
+    /// output never copies the full buffer until a snapshot is actually requested.
+    pub fn read_up_to(&self, cursor: u64) -> String {
+        let oldest = self.appended - self.units.len() as u64;
+        if cursor <= oldest {
+            return String::new();
+        }
+        let take = (cursor.min(self.appended) - oldest) as usize;
+        let (a, b) = self.units.as_slices();
+        let (a_slice, b_slice) = if take <= a.len() { (&a[..take], &[][..]) } else { (a, &b[..take - a.len()]) };
+        decode_utf16_slices(a_slice, b_slice)
     }
 
     /// The window as Node's string: a cut inside a non-BMP character leaves its low surrogate first, which Node keeps (it slices the JS
@@ -138,5 +213,31 @@ mod tests {
         buf.append("0123456789");
         assert_eq!(buf.read(), "456789");
         assert!(buf.read_since(100).reset);
+    }
+
+    #[test]
+    fn append_utf8_lossy_and_read_up_to_match_point_in_time_snapshots() {
+        let mut lossy = ReplayBuffer::new(12, 0);
+        let mut reference = ReplayBuffer::new(12, 0);
+        let chunks: &[&[u8]] = &[b"hello ", "한글😀".as_bytes(), b"\xff\xfe", b"end"];
+        let mut cursors = Vec::new();
+        for chunk in chunks {
+            lossy.append_utf8_lossy(chunk);
+            reference.append(&String::from_utf8_lossy(chunk));
+            cursors.push((lossy.cursor(), reference.read()));
+        }
+        assert_eq!(lossy.read(), reference.read());
+        assert_eq!(lossy.cursor(), reference.cursor());
+
+        // Verify point-in-time read_up_to excludes trailing chunks while respecting ring eviction.
+        let mut wrapped = ReplayBuffer::new(8, 0);
+        wrapped.append_utf8_lossy(b"abcd");
+        let mid = wrapped.cursor();
+        wrapped.append_utf8_lossy(b"efgh");
+        assert_eq!(wrapped.read_up_to(mid), "abcd");
+        assert_eq!(wrapped.read_up_to(wrapped.cursor()), "abcdefgh");
+        wrapped.append_utf8_lossy(b"ij");
+        assert_eq!(wrapped.read_up_to(mid), "cd");
+        assert_eq!(wrapped.read_up_to(2), "");
     }
 }

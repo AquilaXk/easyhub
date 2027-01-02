@@ -412,3 +412,76 @@ async fn output_with_no_relay_reader_never_enters_the_relay_buffer() {
     assert!(entry.publisher.feed.position().seq >= 2, "the raw feed has the output and the exit");
     assert_eq!(feeds.lane.feed.position().seq, 1, "the lane has only the exit");
 }
+
+/// Hidden terminal output must never copy/materialize the full replay buffer on each chunk;
+/// snapshot text is built inside the replay buffer only when a subscriber actually snapshots.
+#[tokio::test(flavor = "multi_thread")]
+async fn hidden_terminal_output_builds_replay_snapshot_text_only_on_snapshot() {
+    use easyhub_core_api::domain::common::AbsPath;
+    use easyhub_core_api::domain::process::CommandSpec;
+    use easyhub_core_api::domain::process::EnvSpec;
+    use easyhub_core_api::domain::process::OutputMode;
+    use easyhub_core_api::domain::process::ProcessOwner;
+    use easyhub_core_api::domain::process::SpawnRequest;
+    use easyhub_core_api::feed::Window;
+    use easyhub_core_api::feed::subscribe;
+    use easyhub_core_api::ids::ConnectionId;
+    use easyhub_core_api::ids::SubscriptionId;
+    use easyhub_core_api::mock::MockConnection;
+    use easyhub_core_api::mock::MockLimits;
+    use easyhub_core_api::sink::ConnectionSink;
+    let manager = LocalProcessManager::new(easyhub_rt::testing::tokens().spawn_io, crate::manager::ProcessConfig::default());
+    let handle = ProcessHandle::from("lazy-replay-snapshot");
+    let (program, args) = if cfg!(windows) {
+        ("cmd.exe", vec!["/c".to_owned(), "for /L %i in (1,1,50) do @echo line-%i".to_owned()])
+    } else {
+        ("sh", vec!["-c".to_owned(), "i=1; while [ $i -le 50 ]; do echo line-$i; i=$((i+1)); done".to_owned()])
+    };
+    manager
+        .spawn_with(
+            SpawnRequest {
+                handle: handle.clone(),
+                command: CommandSpec::Argv { program: program.to_owned(), args },
+                cwd: AbsPath::new(std::env::temp_dir()).unwrap(),
+                env: EnvSpec { inherit: true, ..EnvSpec::default() },
+                pty: None,
+                stdin_piped: false,
+                output: OutputMode::Merged,
+                owner: ProcessOwner::Internal,
+                time_limit: None,
+                no_child_processes: false,
+                sandbox: None,
+            },
+            crate::manager::SpawnOptions { replays_after_exit: true, ..Default::default() },
+        )
+        .await
+        .unwrap();
+    let feeds = ProcessFeeds::new(manager, Arc::new(easyhub_core_api::mock::MockScopedFeeds::new(MockLimits::default())));
+    let source = feeds.feed("lazy-replay-snapshot", true);
+    let entry = feeds.entries.lock().unwrap().get("lazy-replay-snapshot").cloned().unwrap();
+    feeds.pump(&entry).await;
+
+    let screen = entry.screen.as_ref().expect("terminal feed carries a lazy screen");
+    assert_eq!(screen.lock().unwrap().snapshot_builds, 0, "hidden output must never materialize replay text");
+
+    // Attaching a subscriber now triggers snapshot encoding exactly once and returns full text.
+    let conn = MockConnection::new(ConnectionId(1), MockLimits::default());
+    let attached = subscribe(&source, SubscriptionId::from("snap"), Window::Fixed, None, &conn).unwrap();
+    conn.send_control_release(Bytes::from_static(b"ok"), attached.release).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let snapshot_frame = loop {
+        if let Some(found) = conn.drain_text().into_iter().find_map(|line| {
+            let raw = line.strip_prefix("snap:")?;
+            let note: Value = serde_json::from_str(raw).ok()?;
+            (note["method"] == "feed/snapshot").then_some(note)
+        }) {
+            break found;
+        }
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for feed/snapshot");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    let text = snapshot_frame["params"]["state"]["text"].as_str().unwrap_or_default();
+    assert!(text.contains("line-1") && text.contains("line-50"), "snapshot must contain full replay output: {text}");
+    assert_eq!(snapshot_frame["params"]["state"]["exited"], true);
+    assert_eq!(screen.lock().unwrap().snapshot_builds, 1, "snapshot text built exactly once on attach");
+}

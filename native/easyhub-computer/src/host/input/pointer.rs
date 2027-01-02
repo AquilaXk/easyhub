@@ -19,11 +19,14 @@ impl Host {
             return Err("background_unsupported|a held pointer button is background-only; no input sent".into());
         }
         let modifiers = parse_modifiers(&req.text("modifiers"))?;
-        if req.has("ref") && kind == "click" && !foreground && modifiers.is_empty() {
-            if let Some(mut semantic) = self.background_semantic_opt(req, "release", |host| host.do_invoke(req, true))? {
-                semantic.insert("action".into(), json!(action));
-                return Ok(semantic);
-            }
+        if req.has("ref")
+            && kind == "click"
+            && !foreground
+            && modifiers.is_empty()
+            && let Some(mut semantic) = self.background_semantic_opt(req, "release", |host| host.do_invoke(req, true))?
+        {
+            semantic.insert("action".into(), json!(action));
+            return Ok(semantic);
         }
         let point = self.point_arg(req)?;
         let mut target = point.target;
@@ -125,13 +128,13 @@ impl Host {
         } else {
             0
         };
-        return match background.pointer(target, point.x, point.y, kind, modifiers) {
+        match background.pointer(target, point.x, point.y, kind, modifiers) {
             Ok(message_target) => {
                 self.report_pointer(point.x, point.y, kind == "press", if kind == "press" { "press" } else { "release" });
-                if matches!(kind, "press" | "release") {
-                    if let Err(error) = self.record_held_pointer(background, target, (point.x, point.y), kind == "press", hold) {
-                        return self.background_failure(action, &error, id, false);
-                    }
+                if matches!(kind, "press" | "release")
+                    && let Err(error) = self.record_held_pointer(background, target, (point.x, point.y), kind == "press", hold)
+                {
+                    return self.background_failure(action, &error, id, false);
                 }
                 let message = format!("{action} delivered as a native pointer event");
                 Ok(self.complete_native_action(action, &message_target, id, before, element, &message))
@@ -142,7 +145,7 @@ impl Host {
                 let _ = background.release_hold(hold);
                 self.background_failure(action, &error, id, false)
             }
-        };
+        }
     }
 
     /// Record-HeldPointer (input-pointer.ps1:149-165): a press records the
@@ -420,10 +423,11 @@ impl Host {
                 Err(result) => return Ok(result),
             };
             self.authorize(req, target)?;
-            if element.is_none() && modifiers.is_empty() {
-                if let Some(result) = self.scroll_area_at(target, x, y, clicks, horizontal, direction)? {
-                    return Ok(result);
-                }
+            if element.is_none()
+                && modifiers.is_empty()
+                && let Some(result) = self.scroll_area_at(target, x, y, clicks, horizontal, direction)?
+            {
+                return Ok(result);
             }
             let before = element.and_then(|element| self.observable_state(element, "scroll"));
             self.announce_background_target(x, y);
@@ -560,6 +564,22 @@ struct ScrollAt<'a> {
     element: Option<&'a Rc<dyn Element>>,
 }
 
+fn scroll_clicks(req: &Req, direction: &str) -> i32 {
+    let amount = if let Some(amount) = req.int("amount") {
+        amount.abs().clamp(1, 100)
+    } else if let Some(dy) = req.int("dy") {
+        dy.abs().clamp(1, 100)
+    } else {
+        3
+    } as i32;
+    match direction {
+        "up" | "left" => -amount,
+        "down" | "right" => amount,
+        _ if req.int("dy").is_some_and(|dy| dy < 0) => -amount,
+        _ => amount,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,21 +645,5 @@ mod tests {
         assert_eq!(steps.get(), 3);
         assert_eq!(seen, Ok(Some(("x".into(), "y".into()))));
         assert_eq!(step_scroll(2, || Ok(()), |_| Ok(None)), Ok(None));
-    }
-}
-
-fn scroll_clicks(req: &Req, direction: &str) -> i32 {
-    let amount = if let Some(amount) = req.int("amount") {
-        amount.abs().clamp(1, 100)
-    } else if let Some(dy) = req.int("dy") {
-        dy.abs().clamp(1, 100)
-    } else {
-        3
-    } as i32;
-    match direction {
-        "up" | "left" => -amount,
-        "down" | "right" => amount,
-        _ if req.int("dy").is_some_and(|dy| dy < 0) => -amount,
-        _ => amount,
     }
 }

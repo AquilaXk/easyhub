@@ -24,20 +24,20 @@ impl Host {
                 parts.push(format!("expanded={expanded}"));
             }
         }
-        if matches!(action, "key" | "type") {
-            if let Some(value) = element.value() {
-                parts.push(format!("value={value}"));
-            }
+        if matches!(action, "key" | "type")
+            && let Some(value) = element.value()
+        {
+            parts.push(format!("value={value}"));
         }
-        if action == "drag" {
-            if let Some(range) = element.range_value() {
-                parts.push(format!("range={range}"));
-            }
+        if action == "drag"
+            && let Some(range) = element.range_value()
+        {
+            parts.push(format!("range={range}"));
         }
-        if action == "scroll" {
-            if let Some((horizontal, vertical)) = element.scroll_percent() {
-                parts.push(format!("scroll={horizontal},{vertical}"));
-            }
+        if action == "scroll"
+            && let Some((horizontal, vertical)) = element.scroll_percent()
+        {
+            parts.push(format!("scroll={horizontal},{vertical}"));
         }
         let native = self.desktop.background().and_then(|background| background.native_state(element.native_handle(), action));
         parts.extend(native);

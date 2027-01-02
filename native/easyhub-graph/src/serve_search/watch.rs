@@ -99,7 +99,7 @@ impl FileListStore {
     /// Claims pending repairs that are demanded or past their minimum gap;
     /// `waiting` is true while a claimable one is still gap-delayed. Batches
     /// over `REPAIR_BATCH_LIMIT` fall back to lazy invalidation.
-    fn take_due_repair_jobs(&self) -> (Vec<(WalkKey, Arc<Vec<PathBuf>>, Vec<PathBuf>, Arc<()>)>, bool) {
+    fn take_due_repair_jobs(&self) -> (Vec<RepairJob>, bool) {
         let demanded = std::mem::take(&mut *lock_recover(&self.repair_demanded));
         let now = Instant::now();
         let recent = {
@@ -392,6 +392,33 @@ fn select_notification_paths<'a>(paths: &'a [PathBuf], affected_roots: &'a [Path
     paths
 }
 
+pub(super) fn is_ignore_rule_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    [".gitignore", ".ignore", "exclude"].iter().any(|candidate| if cfg!(windows) { name.eq_ignore_ascii_case(candidate) } else { name == *candidate })
+}
+
+pub(super) fn inventory_event_change(event: notify::Event) -> Option<(Vec<PathBuf>, bool)> {
+    if event.need_rescan() || matches!(event.kind, EventKind::Any | EventKind::Other) {
+        return Some((Vec::new(), true));
+    }
+    inventory_changed_by_event(&event.kind, &event.paths).map(|changed| (event.paths, changed))
+}
+
+pub(super) fn inventory_changed_by_event(kind: &EventKind, paths: &[PathBuf]) -> Option<bool> {
+    match kind {
+        EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_)) | EventKind::Remove(_) => Some(true),
+        EventKind::Modify(ModifyKind::Data(_)) => Some(paths.iter().any(|path| is_ignore_rule_path(path))),
+        // Windows reports attributes and security changes as Modify(Any).
+        // Only an explicitly data-only notification can retain membership.
+        EventKind::Modify(_) => Some(true),
+        _ => None,
+    }
+}
+
+type RepairJob = (WalkKey, Arc<Vec<PathBuf>>, Vec<PathBuf>, Arc<()>);
+
 #[cfg(test)]
 mod notification_selection_tests {
     use super::*;
@@ -440,30 +467,5 @@ mod notification_selection_tests {
     fn no_affected_roots_sends_nothing() {
         assert!(select_notification_paths(&[p("/r/a.txt")], &[]).is_empty());
         assert!(select_notification_paths(&[], &[]).is_empty());
-    }
-}
-
-pub(super) fn is_ignore_rule_path(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    [".gitignore", ".ignore", "exclude"].iter().any(|candidate| if cfg!(windows) { name.eq_ignore_ascii_case(candidate) } else { name == *candidate })
-}
-
-pub(super) fn inventory_event_change(event: notify::Event) -> Option<(Vec<PathBuf>, bool)> {
-    if event.need_rescan() || matches!(event.kind, EventKind::Any | EventKind::Other) {
-        return Some((Vec::new(), true));
-    }
-    inventory_changed_by_event(&event.kind, &event.paths).map(|changed| (event.paths, changed))
-}
-
-pub(super) fn inventory_changed_by_event(kind: &EventKind, paths: &[PathBuf]) -> Option<bool> {
-    match kind {
-        EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_)) | EventKind::Remove(_) => Some(true),
-        EventKind::Modify(ModifyKind::Data(_)) => Some(paths.iter().any(|path| is_ignore_rule_path(path))),
-        // Windows reports attributes and security changes as Modify(Any).
-        // Only an explicitly data-only notification can retain membership.
-        EventKind::Modify(_) => Some(true),
-        _ => None,
     }
 }

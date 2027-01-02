@@ -110,9 +110,12 @@ impl Inner {
         for owned in &mut table.owned {
             if owned.handle.as_ref() == Some(handle) {
                 owned.handle = None;
-                // End the previous Windows job on handle reuse while keeping the handle to confirm its exit.
+                // End the previous Windows job on handle reuse while keeping the handle to confirm its exit,
+                // unless the prior command finished naturally and preserved its background servers.
                 #[cfg(windows)]
-                owned.containment.kill();
+                if !owned.containment.preserved_on_exit() {
+                    owned.containment.kill();
+                }
             }
         }
         table.slots.insert(handle.clone(), Slot::Reserved);

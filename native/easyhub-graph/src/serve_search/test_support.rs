@@ -7,6 +7,8 @@ pub(super) fn request(args: &[&str], limit: usize) -> ServeRequest {
         args: args.iter().map(|value| (*value).to_string()).collect(),
         offset: 0,
         limit,
+        after: None,
+        keyset: false,
         deadline_ms: None,
         keep_warm: false,
         keep_inventory: false,

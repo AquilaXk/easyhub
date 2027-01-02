@@ -9,6 +9,8 @@ where
     catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| Err(format!("{label} panicked; request isolated")))
 }
 
+pub(super) type OperandFilesResult = (Arc<Vec<PathBuf>>, bool, usize, Vec<String>, bool);
+
 pub(super) fn complete_operand_files(
     store: &Arc<FileListStore>,
     operand_path: &Path,
@@ -16,7 +18,7 @@ pub(super) fn complete_operand_files(
     cancelled: &AtomicBool,
     deadline_at: Option<Instant>,
     keep_warm: bool,
-) -> Result<(Arc<Vec<PathBuf>>, bool, usize, Vec<String>, bool), String> {
+) -> Result<OperandFilesResult, String> {
     let watched = store.watch_root(operand_path);
     const MAX_WALK_RESTARTS: usize = 1;
     let mut restarts = 0usize;
@@ -197,7 +199,7 @@ pub(super) fn scan_operand(
         None => {
             let mut found: Vec<(PathBuf, Vec<String>)> = scanned.into_iter().filter_map(|(file, block)| block.map(|block| (file, block))).collect();
             found.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            (append_blocks(found.into_iter().map(|(_, block)| block), parsed, out), true)
+            (append_blocks(found.into_iter().map(|(file, block)| (display_path(scope.operand, scope.operand_path, &file), block)), parsed, out), true)
         }
     };
     Ok((reached_limit, timed_out, live.cacheable.load(Ordering::Acquire), live_walk_error_details(&live)))
@@ -220,7 +222,8 @@ pub(super) fn handle(
     if parsed.files_list && req.mtime_top_k && req.limit > 0 {
         return handle_mtime_inventory(req, &parsed, cancelled, store, deadline_at);
     }
-    let collect_until = if req.limit > 0 { req.offset.saturating_add(req.limit).saturating_add(1) } else { usize::MAX };
+    let effective_offset = if req.after.is_some() { 0 } else { req.offset };
+    let collect_until = if req.limit > 0 { effective_offset.saturating_add(req.limit).saturating_add(1) } else { usize::MAX };
     if parsed.files_list {
         return handle_inventory(req, &parsed, cancelled, store, deadline_at, collect_until);
     }
@@ -237,6 +240,7 @@ struct InventoryCtx<'a> {
     deadline_at: Option<Instant>,
     keep_warm: bool,
     collect_until: usize,
+    after: Option<&'a str>,
 }
 
 /// What an inventory run accumulates across its operands: the display paths
@@ -248,10 +252,12 @@ struct InventoryAccum {
     scan_errors: usize,
     walk_error_details: Vec<String>,
     cache_safe: bool,
+    sorted: bool,
 }
 
 /// Inventory mode for glob/find: consume paths as the two-thread walker
-/// discovers them while the shared inventory continues to completion.
+/// discovers them while the shared inventory continues to completion, or
+/// binary-search past `req.after` on sorted inventories for keyset pagination.
 fn handle_inventory(
     req: &ServeRequest,
     parsed: &ParsedArgs,
@@ -260,9 +266,11 @@ fn handle_inventory(
     deadline_at: Option<Instant>,
     collect_until: usize,
 ) -> Result<serde_json::Value, String> {
+    let after_path = req.after.as_deref().map(parse_inventory_cursor).transpose()?;
+    let keyset_mode = after_path.is_some() || req.keyset;
     let cwd = Path::new(&req.cwd);
-    let ctx = InventoryCtx { store, parsed, cancelled, deadline_at, keep_warm: req.keep_warm, collect_until };
-    let mut out = InventoryAccum { lines: Vec::new(), timed_out: false, scan_errors: 0, walk_error_details: Vec::new(), cache_safe: true };
+    let ctx = InventoryCtx { store, parsed, cancelled, deadline_at, keep_warm: req.keep_warm, collect_until, after: after_path.as_deref() };
+    let mut out = InventoryAccum { lines: Vec::new(), timed_out: false, scan_errors: 0, walk_error_details: Vec::new(), cache_safe: true, sorted: true };
     for operand in &parsed.targets {
         if cancelled.load(Ordering::Relaxed) {
             return Err(CANCELLED.to_string());
@@ -277,7 +285,9 @@ fn handle_inventory(
         out.cache_safe &= watched;
         let filter = PathFilter::new(&operand_path, parsed)?;
         let scope = OperandScope { operand, operand_path: &operand_path, filter: &filter };
-        if collect_until == usize::MAX {
+        if keyset_mode {
+            collect_keyset_inventory(&ctx, &scope, &mut out)?;
+        } else if collect_until == usize::MAX {
             collect_whole_inventory(&ctx, &scope, &mut out)?;
         } else {
             collect_bounded_inventory(&ctx, &scope, watched, &mut out)?;
@@ -291,10 +301,14 @@ fn handle_inventory(
     }
     let timed_out = out.timed_out || deadline_expired(deadline_at);
     let window = response_window(&out.lines, req, collect_until, timed_out, out.scan_errors);
+    let has_more = req.limit > 0 && window.total_after_offset > req.limit;
+    let next_cursor = (has_more && out.sorted).then(|| window.lines.last().map(|line| encode_inventory_cursor(line))).flatten();
     Ok(serde_json::json!({
         "id": req.id,
         "lines": window.lines,
         "complete": window.complete,
+        "hasMore": has_more,
+        "nextCursor": next_cursor,
         "totalSeen": window.total_after_offset,
         "partial": timed_out || out.scan_errors > 0,
         "timeout": timed_out,
@@ -303,6 +317,34 @@ fn handle_inventory(
         "inventoryChecked": window.complete,
         "cacheSafe": out.cache_safe,
     }))
+}
+
+/// Collect a sorted keyset page strictly after `ctx.after`, binary-searching
+/// directly past earlier entries in O(log N) on sorted inventories.
+fn collect_keyset_inventory(ctx: &InventoryCtx<'_>, scope: &OperandScope<'_>, out: &mut InventoryAccum) -> Result<(), String> {
+    let (files, complete, walk_errors, details, operand_cache_safe) =
+        complete_operand_files(ctx.store, scope.operand_path, ctx.parsed, ctx.cancelled, ctx.deadline_at, ctx.keep_warm)?;
+    out.cache_safe &= operand_cache_safe;
+    out.scan_errors = out.scan_errors.saturating_add(walk_errors);
+    append_walk_error_details(&mut out.walk_error_details, details);
+    let start = match ctx.after {
+        Some(after) => files.partition_point(|file| display_path(scope.operand, scope.operand_path, file).as_str() <= after),
+        None => 0,
+    };
+    for file in files[start..].iter().filter(|file| scope.filter.allows(file)) {
+        let display = display_path(scope.operand, scope.operand_path, file);
+        if ctx.after.is_some_and(|after| display.as_str() <= after) {
+            continue;
+        }
+        out.lines.push(display);
+        if out.lines.len() >= ctx.collect_until {
+            break;
+        }
+    }
+    if !complete {
+        out.timed_out = true;
+    }
+    Ok(())
 }
 
 /// Append one operand's whole inventory. An unlimited request has no window
@@ -336,6 +378,7 @@ fn collect_bounded_inventory(ctx: &InventoryCtx<'_>, scope: &OperandScope<'_>, w
         }
         return Ok(());
     }
+    out.sorted = false;
     let (live, _waiter) = ctx.store.join_live_walk(key, scope.operand_path, ctx.parsed, ctx.keep_warm, 0, watched);
     let mut cursor = 0usize;
     'inventory: loop {
@@ -375,9 +418,10 @@ struct ResponseWindow<'a> {
 /// finished inside its budget, read every file it meant to, stopped short of
 /// the collection cap, and fits the requested window.
 fn response_window<'a>(all_lines: &'a [String], req: &ServeRequest, collect_until: usize, timed_out: bool, scan_error_count: usize) -> ResponseWindow<'a> {
-    let total_after_offset = all_lines.len().saturating_sub(req.offset);
+    let offset = if req.after.is_some() { 0 } else { req.offset };
+    let total_after_offset = all_lines.len().saturating_sub(offset);
     ResponseWindow {
-        lines: all_lines.iter().skip(req.offset).take(if req.limit > 0 { req.limit } else { usize::MAX }).collect(),
+        lines: all_lines.iter().skip(offset).take(if req.limit > 0 { req.limit } else { usize::MAX }).collect(),
         total_after_offset,
         complete: !timed_out && scan_error_count == 0 && all_lines.len() < collect_until && (req.limit == 0 || total_after_offset <= req.limit),
     }
@@ -393,10 +437,12 @@ fn handle_content_search(
     deadline_at: Option<Instant>,
     collect_until: usize,
 ) -> Result<serde_json::Value, String> {
+    let after_cursor = req.after.as_deref().map(parse_content_cursor).transpose()?;
     let matcher = build_matcher(parsed)?;
     let cwd = Path::new(&req.cwd);
     let multi_target = parsed.targets.len() > 1;
     let mut all_lines: Vec<String> = Vec::new();
+    let mut line_keys: Vec<Option<(String, usize)>> = Vec::new();
     let mut emitted_blocks = 0usize;
     let mut timed_out = false;
     let scan_errors = AtomicUsize::new(0);
@@ -418,7 +464,13 @@ fn handle_content_search(
         let filter = PathFilter::new(&operand_path, parsed)?;
         let scope = OperandScope { operand, operand_path: &operand_path, filter: &filter };
         let (reached_limit, operand_timed_out, operand_cache_safe, details) = {
-            let mut out = ScanOutput { all_lines: &mut all_lines, emitted_blocks: &mut emitted_blocks, collect_until };
+            let mut out = ScanOutput {
+                all_lines: &mut all_lines,
+                line_keys: &mut line_keys,
+                emitted_blocks: &mut emitted_blocks,
+                collect_until,
+                after: after_cursor.as_ref(),
+            };
             scan_operand(store, &scope, use_prefix, req.keep_warm, &ctx, &mut out)?
         };
         cache_safe &= operand_cache_safe;
@@ -436,10 +488,20 @@ fn handle_content_search(
     // "not fully searched" (rg's stderr + exit-2 contract, JSONL-shaped).
     let scan_error_count = scan_errors.load(Ordering::Relaxed);
     let window = response_window(&all_lines, req, collect_until, timed_out, scan_error_count);
+    let offset = if req.after.is_some() { 0 } else { req.offset };
+    let has_more = req.limit > 0 && window.total_after_offset > req.limit;
+    let next_cursor = has_more
+        .then(|| {
+            let end = offset.saturating_add(window.lines.len()).min(line_keys.len());
+            line_keys[offset..end].iter().rev().find_map(Option::as_ref).map(|(file, idx)| encode_content_cursor(file, *idx))
+        })
+        .flatten();
     let response = serde_json::json!({
         "id": req.id,
         "lines": window.lines,
         "complete": window.complete,
+        "hasMore": has_more,
+        "nextCursor": next_cursor,
         "totalSeen": window.total_after_offset,
         "partial": timed_out || scan_error_count > 0,
         "timeout": timed_out,

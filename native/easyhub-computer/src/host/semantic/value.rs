@@ -155,12 +155,11 @@ impl Host {
                 "selection_not_exclusive",
             );
         }
-        if let (Route::Keys(preferred), Some(background)) = (route, background) {
-            if let Some(result) =
+        if let (Route::Keys(preferred), Some(background)) = (route, background)
+            && let Some(result) =
                 self.write_by_keys(background, KeyWrite { reference: &reference, element: &*element, top, preferred, text, id: id.clone() })?
-            {
-                return Ok(result);
-            }
+        {
+            return Ok(result);
         }
         self.write_by_pattern(&reference, &*element, top, text, id)
     }

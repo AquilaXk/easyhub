@@ -319,10 +319,12 @@ pub(super) fn launch_process(
     // Before the reader threads start, so it holds the first byte (see `spawn_subscribed`).
     let first = subscribe.then(|| feed.subscribe_holder());
     let input = writer.is_some().then(|| InputQueue::new(inner.config.input_queue_bytes));
+    let confined = request.sandbox.is_some() || request.no_child_processes;
     let proc = Arc::new(Proc {
         handle: request.handle.clone(),
         pid,
         owner: Mutex::new(request.owner.clone()),
+        confined,
         pty_size: Mutex::new(request.pty),
         feed: Arc::clone(&feed),
         containment: Arc::new(containment),

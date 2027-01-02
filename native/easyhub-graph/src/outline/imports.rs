@@ -93,10 +93,10 @@ fn leading_elixir_alias(spec: &str) -> &str {
             index += 1;
             continue;
         }
-        if byte == b'{' {
-            if let Some(close) = spec[index..].find('}') {
-                return &spec[..index + close + 1];
-            }
+        if byte == b'{'
+            && let Some(close) = spec[index..].find('}')
+        {
+            return &spec[..index + close + 1];
         }
         break;
     }
@@ -121,10 +121,8 @@ fn expand_braced_spec(spec: &str, separator: char, strip_alias: bool) -> Vec<Str
         .split(',')
         .filter_map(|part| {
             let mut name = part.trim();
-            if strip_alias {
-                if let Some(index) = name.find(" as ") {
-                    name = name[..index].trim();
-                }
+            if strip_alias && let Some(index) = name.find(" as ") {
+                name = name[..index].trim();
             }
             if name.is_empty() || name == "*" {
                 return None;

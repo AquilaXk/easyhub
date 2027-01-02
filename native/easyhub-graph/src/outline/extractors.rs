@@ -263,46 +263,43 @@ impl LangExtractors {
         let has_calls = !self.calls.is_empty();
         // Explicit stack: source files nest deeply enough that recursion is a
         // stack-overflow risk on generated code.
-        let mut stack: Vec<(Node<'t, StrDoc<ScanLang>>, Option<(usize, usize)>)> = vec![(root, None)];
+        type WalkStack<'a> = Vec<(Node<'a, StrDoc<ScanLang>>, Option<(usize, usize)>)>;
+        let mut stack: WalkStack<'t> = vec![(root, None)];
         while let Some((node, scope)) = stack.pop() {
             let kind = node.kind_id();
             let mut next_scope = scope;
             let mut matched_member = false;
-            if let Some((scope_index, owner)) = scope {
-                if let Some(indices) = self.member_scopes[scope_index].get(&kind) {
-                    for &index in indices {
-                        if let Some(node_match) = self.members[index].match_node(&node) {
-                            let owner_item = &mut items[owner];
-                            owner_item.item.members.push(self.members[index].extract(&node_match));
-                            owner_item.member_declared.push(self.member_kinds[index]);
-                            matched_member = true;
-                            break;
-                        }
+            if let Some((scope_index, owner)) = scope
+                && let Some(indices) = self.member_scopes[scope_index].get(&kind)
+            {
+                for &index in indices {
+                    if let Some(node_match) = self.members[index].match_node(&node) {
+                        let owner_item = &mut items[owner];
+                        owner_item.item.members.push(self.members[index].extract(&node_match));
+                        owner_item.member_declared.push(self.member_kinds[index]);
+                        matched_member = true;
+                        break;
                     }
                 }
             }
-            if !matched_member {
-                if let Some(indices) = self.item_by_kind.get(kind as usize) {
-                    for &index in indices {
-                        if let Some(node_match) = self.items[index].match_node(&node) {
-                            items.push(WalkedItem {
-                                item: self.items[index].extract(&node_match, Vec::new()),
-                                declared: self.item_kinds[index],
-                                member_declared: Vec::new(),
-                            });
-                            next_scope = self.item_scope[index].map(|scope| (scope, items.len() - 1));
-                            break;
-                        }
+            if !matched_member && let Some(indices) = self.item_by_kind.get(kind as usize) {
+                for &index in indices {
+                    if let Some(node_match) = self.items[index].match_node(&node) {
+                        items.push(WalkedItem {
+                            item: self.items[index].extract(&node_match, Vec::new()),
+                            declared: self.item_kinds[index],
+                            member_declared: Vec::new(),
+                        });
+                        next_scope = self.item_scope[index].map(|scope| (scope, items.len() - 1));
+                        break;
                     }
                 }
             }
             // A node can be both a declaration and a call site (a decorator, a
             // binding initialised by a call), so calls are tried on every
             // node regardless of what matched above.
-            if has_calls {
-                if let Some(call) = self.calls.match_at(&node, text) {
-                    calls.push(call);
-                }
+            if has_calls && let Some(call) = self.calls.match_at(&node, text) {
+                calls.push(call);
             }
             let mut has_named_child = false;
             for child in node.children() {

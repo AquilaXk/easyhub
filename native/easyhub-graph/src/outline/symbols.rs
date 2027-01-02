@@ -203,12 +203,11 @@ pub fn identifier_hits_multi<'a>(text: &str, lang: ScanLang, symbols: &HashSet<&
     let mut counts: HashMap<&'a str, usize> = HashMap::new();
     let mut stack = vec![ast.root()];
     while let Some(node) = stack.pop() {
-        if kinds.role(node.kind_id()) == KindRole::Identifier {
-            if let Some(slice) = text.get(node.range()) {
-                if let Some(&key) = present.get(slice) {
-                    *counts.entry(key).or_insert(0) += 1;
-                }
-            }
+        if kinds.role(node.kind_id()) == KindRole::Identifier
+            && let Some(slice) = text.get(node.range())
+            && let Some(&key) = present.get(slice)
+        {
+            *counts.entry(key).or_insert(0) += 1;
         }
         for child in node.children() {
             if child.is_named() {
@@ -325,10 +324,10 @@ fn append_rust_qualified_call_imports(calls: &[crate::calls::RawCall], text: &st
     let mut seen: HashSet<String> = imports.iter().cloned().collect();
     let mut added: Vec<(usize, String)> = Vec::new();
     for call in calls {
-        if let Some(spec) = rust_qualified_call_import(call, text) {
-            if seen.insert(spec.clone()) {
-                added.push((call.name_start, spec));
-            }
+        if let Some(spec) = rust_qualified_call_import(call, text)
+            && seen.insert(spec.clone())
+        {
+            added.push((call.name_start, spec));
         }
     }
     added.sort_by_key(|(offset, _)| *offset);

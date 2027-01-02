@@ -11,7 +11,9 @@
 // The Windows build runs this core's tests only; macOS and Linux use it.
 #![cfg_attr(windows, allow(dead_code))]
 
-use super::{Admitted, Boundary, Cleanup, Holder, Ledger, NOT_OWNED, Outcome, Owned, REVOKED, Receipt, Scope, Settled, Ticket};
+use super::{Admitted, Boundary, Cleanup, Holder, Ledger, NOT_OWNED, Owned, REVOKED, Receipt, Scope};
+#[cfg(any(target_os = "linux", test))]
+use super::{Outcome, Settled, Ticket};
 use std::sync::{Arc, OnceLock};
 
 /// A key or button one device or destination holds.
@@ -21,11 +23,13 @@ pub(crate) trait Hold: Clone + PartialEq + Send + Sync + 'static {
 
     /// Whether `other` names the same key or button on the same device or destination (what a receipt is matched by; what the
     /// release then carries is the receipt's own, never the caller's).
+    #[cfg(any(target_os = "linux", test))]
     fn same(&self, other: &Self) -> bool {
         self == other
     }
 
     /// The boundary of this hold's release when it is an ordinary submission (no receipt).
+    #[cfg(any(target_os = "linux", test))]
     fn boundary(&self) -> Boundary;
 }
 
@@ -48,12 +52,14 @@ impl<H: Hold> Port<H> {
     }
 
     /// A press about to be submitted: pending until [`Port::finish`].
+    #[cfg(any(target_os = "linux", test))]
     pub(super) fn begin(&self, hold: H) -> Option<Ticket> {
         self.ledger.find(|held| held.same(&hold)).is_none().then(|| self.ledger.begin(hold))
     }
 
     /// The press completed with `outcome` (`NotApplied` too when its admission was refused). Applied after its release was
     /// asked for (by the revocation or a release), its release follows here, built from the receipt.
+    #[cfg(any(target_os = "linux", test))]
     pub(super) fn finish(&self, ticket: Option<Ticket>, outcome: Outcome) {
         let Some(ticket) = ticket else { return };
         if let Settled::Compensate(receipt) = self.ledger.settle(ticket, outcome) {
@@ -65,6 +71,7 @@ impl<H: Hold> Port<H> {
     /// The release of `hold`, built from the hold: with a receipt it goes out whatever the scope says and consumes it; one the
     /// revocation cleanup already let go of (or a pending one, whose completion lets go of it) sends nothing; without either it
     /// is an ordinary submission.
+    #[cfg(any(target_os = "linux", test))]
     pub(super) fn release(&self, hold: &H) -> Result<(), String> {
         match self.ledger.take(|held| held.same(hold)) {
             Owned::Held(receipt) => {
@@ -115,6 +122,7 @@ impl<H: Hold> Port<H> {
         self.ledger.update(wanted, change);
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn holds(&self) -> Vec<H> {
         self.ledger.holds()
     }

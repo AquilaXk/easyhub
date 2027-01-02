@@ -12,6 +12,14 @@ pub(super) struct ServeRequest {
     pub(super) offset: usize,
     #[serde(default)]
     pub(super) limit: usize,
+    /// Optional keyset pagination cursor (also accepted as `cursor`). When set,
+    /// results start strictly after the anchored sort key rather than skipping
+    /// by numeric offset, preventing duplicates and dropped rows across edits.
+    #[serde(default, alias = "cursor")]
+    pub(super) after: Option<String>,
+    /// When `true`, forces deterministic sorted keyset order even on page 1 of a cold inventory walk.
+    #[serde(default)]
+    pub(super) keyset: bool,
     #[serde(default, rename = "deadlineMs")]
     pub(super) deadline_ms: Option<u64>,
     #[serde(default, rename = "keepWarm")]

@@ -122,3 +122,75 @@ fn signature_entry_writer_round_trips_trusted_entries_and_skips_untrusted_ones()
     assert!(!write_signature_entry(&mut skipped, path, &entry, &HashSet::from([8])).unwrap());
     assert!(skipped.is_empty());
 }
+
+#[test]
+fn content_signature_snapshot_shrinks_over_3x_and_safely_rebuilds_damaged_or_foreign_files() {
+    let dir = std::env::temp_dir().join(format!("easyhub-sig-compact-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("content-signatures-v2.bin");
+
+    let serial = u32::MAX - 53;
+    let checkpoints = vec![crate::serve_search_usn::JournalCheckpoint { volume: 67, volume_serial: serial, journal_id: 500, next_usn: 8192 }];
+    let mut rows = Vec::new();
+    let mut legacy_bytes = 24usize + checkpoints.len() * 22;
+    for i in 0..80u64 {
+        let mut sig = TrigramSignature::new();
+        let source = format!("pub fn handler_{i}(input: &str) -> usize {{\n    let count = input.len() + {i};\n    count * 2\n}}\n");
+        sig.push(source.as_bytes());
+        sig.complete = true;
+        let file_path = PathBuf::from(format!("/workspace/project/src/services/domain_{}/handler_{i:03}.rs", i / 10));
+        legacy_bytes += 4 + file_path.to_string_lossy().len() + 8 + 16 + 4 + 8 + CONTENT_SIGNATURE_WORDS * 8 * 2;
+        rows.push((
+            file_path,
+            ContentSignatureEntry {
+                size: source.len() as u64,
+                modified_ns: 1_700_000_000_000_000_000 + u128::from(i),
+                identity: Some(crate::serve_search_usn::FileIdentity { volume: serial, file_id: 1000 + i }),
+                persisted: false,
+                signature: sig,
+            },
+        ));
+    }
+
+    assert!(persist_content_signature_snapshot_to(&path, &checkpoints, rows.clone()));
+    let compact_bytes = fs::metadata(&path).unwrap().len() as usize;
+    assert!(compact_bytes * 3 <= legacy_bytes, "expected >= 3x shrink for content signature snapshot: compact={compact_bytes}, legacy={legacy_bytes}");
+
+    assert!(load_content_signature_cache_binary(&path));
+    for (entry_path, expected) in &rows {
+        let shard = content_signature_shard(entry_path);
+        let guard = lock_recover(&raw_content_signature_cache()[shard]);
+        let restored = guard.get(entry_path).expect("restored signature entry");
+        assert_eq!(restored.signature.bits, expected.signature.bits);
+        assert_eq!(restored.signature.folded_bits, expected.signature.folded_bits);
+        assert_eq!(restored.size, expected.size);
+        assert_eq!(restored.modified_ns, expected.modified_ns);
+    }
+
+    // Cleanup shards before testing damaged/foreign load behavior.
+    for (entry_path, _) in &rows {
+        lock_recover(&raw_content_signature_cache()[content_signature_shard(entry_path)]).remove(entry_path);
+    }
+
+    // 1. Corrupted payload bit flip triggers safe removal and clean false return.
+    let mut damaged = fs::read(&path).unwrap();
+    let mid = damaged.len() / 2;
+    damaged[mid] ^= 0x5A;
+    fs::write(&path, &damaged).unwrap();
+    assert!(!load_content_signature_cache_binary(&path));
+    assert!(!path.exists(), "damaged signature cache must be removed for safe rebuild");
+
+    // 2. Foreign / old-version magic triggers safe removal and clean false return.
+    fs::write(&path, b"MDCSIG02\x02\x00\x00\x00foreign-signature-payload-bytes").unwrap();
+    assert!(!load_content_signature_cache_binary(&path));
+    assert!(!path.exists(), "foreign signature cache must be removed for safe rebuild");
+
+    // 3. Rebuilding after removal succeeds cleanly.
+    assert!(persist_content_signature_snapshot_to(&path, &checkpoints, rows.clone()));
+    assert!(load_content_signature_cache_binary(&path));
+    for (entry_path, _) in &rows {
+        lock_recover(&raw_content_signature_cache()[content_signature_shard(entry_path)]).remove(entry_path);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

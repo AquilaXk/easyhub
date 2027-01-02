@@ -29,6 +29,7 @@ fn main() {
         "--version" => println!("easyhub-computer {}", env!("CARGO_PKG_VERSION")),
         "--probe" => std::process::exit(host::probe()),
         "--cursor-watchdog" => std::process::exit(platform::cursor_watchdog(&std::env::args().nth(2).unwrap_or_default())),
+        "--detached-shell-execute" => std::process::exit(platform::detached_shell_execute()),
         "--screen-input" => std::process::exit(screen_input::run()),
         "--elevated-request" => {
             let args: Vec<String> = std::env::args().skip(2).collect();

@@ -201,17 +201,17 @@ impl SearchScheduler {
         Self { inner, dispatcher: Some(dispatcher) }
     }
 
-    pub(super) fn enqueue(&self, search: ScheduledSearch) -> Result<(), ScheduledSearch> {
+    pub(super) fn enqueue(&self, search: ScheduledSearch) -> Result<(), Box<ScheduledSearch>> {
         let mut state = self.inner.lock_state();
         if state.closed {
-            return Err(search);
+            return Err(Box::new(search));
         }
         let class = search_class(&search.req);
         let queue_depth = state.queue_depth();
         let admission_capacity = queue_admission_capacity(class, self.inner.queue_capacity, self.inner.priority_queue_reserve);
         if queue_depth >= admission_capacity {
             state.saturation_count = state.saturation_count.saturating_add(1);
-            return Err(search);
+            return Err(Box::new(search));
         }
         match class {
             SearchClass::Interactive => state.interactive.push_back(search),

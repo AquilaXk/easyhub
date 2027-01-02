@@ -235,6 +235,10 @@ impl Desktop for WaylandDesktop {
     fn ocr_status(&self, language: &str) -> Value {
         apps::ocr_status(language)
     }
+
+    fn process_fate(&self, pid: &str, created: &str) -> Value {
+        crate::platform::unix_process::fate(pid, created)
+    }
 }
 
 impl Accessibility for WaylandDesktop {

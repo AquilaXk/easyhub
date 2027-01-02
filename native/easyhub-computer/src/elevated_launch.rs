@@ -41,6 +41,7 @@ impl Cancellation {
         }
         self.word.set(word).map_err(|_| "privileged worker admission was set twice".to_string())
     }
+    #[cfg(any(windows, test))]
     pub fn arm(&self, path: PathBuf) -> Result<(), String> {
         let mut marker = self.marker.lock().unwrap_or_else(|error| error.into_inner());
         if self.requested() {

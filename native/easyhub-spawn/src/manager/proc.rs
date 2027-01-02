@@ -59,6 +59,8 @@ pub(crate) struct Proc {
     pub(super) pid: u32,
     /// Changes once at most: a process spawned ahead of its use is claimed by its user ([`easyhub_core_api::domain::process::ProcessManager::claim`]).
     pub(super) owner: Mutex<ProcessOwner>,
+    /// True when sandbox or `no_child_processes` prevents preserving survivors on natural exit.
+    pub(super) confined: bool,
     pub(super) pty_size: Mutex<Option<PtySize>>,
     pub(super) feed: Arc<Feed>,
     pub(super) containment: Arc<Containment>,
@@ -87,6 +89,12 @@ impl Proc {
 
     pub(super) fn owner(&self) -> MutexGuard<'_, ProcessOwner> {
         self.owner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// True when this process is an unconfined user-requested tool command whose background servers
+    /// should outlive EasyHub once the root command finishes naturally.
+    pub(super) fn preserves_finished_survivors(&self) -> bool {
+        !self.confined && matches!(*self.owner(), ProcessOwner::Tool { .. })
     }
 
     pub(super) fn kill(&self, reason: KillReason) -> Result<(), ProcessError> {

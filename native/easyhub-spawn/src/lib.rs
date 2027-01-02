@@ -20,6 +20,7 @@ pub mod manager;
 #[cfg(unix)]
 mod osproc;
 pub mod owned;
+pub mod pid_probe;
 pub mod ports;
 pub mod priority;
 mod pty;

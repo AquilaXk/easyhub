@@ -185,10 +185,10 @@ fn run_end(text: &str, mut at: usize) -> usize {
         }
         at += next.len_utf8();
     }
-    if let Some(next) = text[at..].chars().next() {
-        if next == '!' || next == '?' {
-            at += next.len_utf8();
-        }
+    if let Some(next) = text[at..].chars().next()
+        && (next == '!' || next == '?')
+    {
+        at += next.len_utf8();
     }
     at
 }
