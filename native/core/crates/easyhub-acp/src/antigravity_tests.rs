@@ -249,6 +249,8 @@ enum PromptBehavior {
     Chunks { chunks: Vec<String>, stop_reason: String },
     /// Streams an announcement + available_commands_update + text, then finishes.
     WithAnnouncements { announcement: String, commands: Vec<String>, text: String },
+    /// Simulates a hung `agy` process that never emits any updates or response to `session/prompt`.
+    HangSilently,
 }
 
 /// Programmable in-process fake `agy acp` JSON-RPC agent process manager.
@@ -498,6 +500,9 @@ impl ProcessManager for FakeAgyProcesses {
                                 }),
                             );
                             Self::send_json(&tx, json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }));
+                        }
+                        PromptBehavior::HangSilently => {
+                            // Intentionally send nothing to simulate a hung `agy` process.
                         }
                     }
                 }
@@ -1651,4 +1656,108 @@ async fn returning_to_primary_clears_stale_acp_fallback_header_so_future_unload_
     assert!(unset_fb, "drive() must unset stale acpFallback header on return to primary: {:?}", surface.saved_headers());
     let prompts = processes.received_prompts.lock().unwrap().clone();
     assert_eq!(prompts.last().map(|(m, _)| m.as_str()), Some("claude-sonnet-5-5-high"));
+}
+
+#[tokio::test]
+async fn agy_cli_inlines_up_to_10_kib_replaces_hung_process_and_fails_fast_on_non_retryable_google_rejection() {
+    let _ = easyhub_rt::testing::tokens();
+    let preset = cli_preset();
+    assert_eq!(preset.quirks.max_inline_text_bytes, Some(crate::preset::AGY_CLI_MAX_INLINE_TEXT_BYTES));
+    assert_eq!(crate::preset::AGY_CLI_MAX_INLINE_TEXT_BYTES, 10 * 1024);
+
+    // 1. Verify patient default steering/cancel close grace (>= 15s) and clean hung-process replacement so the turn continues!
+    let data_dir = temp_data_dir("hung-replace");
+    let processes = Arc::new(FakeAgyProcesses::default());
+    let agents = make_agents(vec![preset.clone()], processes.clone(), Arc::new(MemFiles::default()), data_dir.clone());
+    assert!(agents.cancel_close_grace_duration() >= Duration::from_secs(15), "must wait patiently for slow agy steering responses");
+
+    // Configure a short hung-process timeout for deterministic testing: first process hangs silently,
+    // replacement process answers normally and completes the turn!
+    agents.set_hung_process_timeout(Some(Duration::from_millis(80)));
+    processes.queue_behavior("*", PromptBehavior::HangSilently);
+    processes.queue_behavior("*", PromptBehavior::Chunks { chunks: vec!["Recovered after hung agy replacement.".into()], stop_reason: "end_turn".into() });
+
+    let surface = Arc::new(CaptureSurface::default());
+    let cwd = AbsPath::new(data_dir.clone()).unwrap();
+    let end = serve_with_recovery(
+        &agents,
+        &preset,
+        TurnRequest {
+            thread: ThreadId::from("thread-hung-agy"),
+            cwd: cwd.clone(),
+            stored: None,
+            rules: None,
+            input: json!({ "role": "user", "content": "complete the task" }),
+            conversation: Arc::new(StubConversation { summary: None }),
+            attachments: Arc::new(NoAttachments),
+            last_context_tokens: None,
+            context_window: None,
+        },
+        surface.clone(),
+        base_turn_context("claude-sonnet-5-5", Some("high"), 1_700_000_000_000),
+        RecoveryPolicy::default(),
+    )
+    .await;
+
+    assert!(matches!(end, TurnEnd::Completed { .. }), "turn must continue and complete after replacing hung agy process: {end:?}");
+    assert_eq!(surface.emitted_text(), "Recovered after hung agy replacement.");
+    assert_eq!(processes.prompt_count.load(Ordering::SeqCst), 2, "hung process replaced once and prompt re-sent");
+    assert!(!processes.killed.lock().unwrap().is_empty(), "hung agy process must be cleanly terminated");
+    assert!(surface.notices().iter().any(|n| n.contains("stopped responding")), "replacement notice emitted: {:?}", surface.notices());
+
+    // 2. Non-retryable Google rejection fails fast on attempt 0 without quota fallback.
+    let fb = FallbackRoute { provider: preset.provider.clone(), model: "claude-opus-5-5".into(), effort: Some("high".into()) };
+    agents.configure_fallback_route(&preset.provider, "claude-sonnet-5-5", fb);
+    processes.queue_behavior(
+        "*",
+        PromptBehavior::Chunks { chunks: vec!["\n⚠ RESOURCE_EXHAUSTED: Quota exceeded (limit: 0) on this account\n".into()], stop_reason: "end_turn".into() },
+    );
+    let surface2 = Arc::new(CaptureSurface::default());
+    let before = processes.prompt_count.load(Ordering::SeqCst);
+    let end2 = serve_with_recovery(
+        &agents,
+        &preset,
+        TurnRequest {
+            thread: ThreadId::from("thread-fail-fast"),
+            cwd,
+            stored: None,
+            rules: None,
+            input: json!({ "role": "user", "content": "hello" }),
+            conversation: Arc::new(StubConversation { summary: None }),
+            attachments: Arc::new(NoAttachments),
+            last_context_tokens: None,
+            context_window: None,
+        },
+        surface2,
+        base_turn_context("claude-sonnet-5-5", Some("high"), 1_700_000_000_000),
+        RecoveryPolicy::default(),
+    )
+    .await;
+    assert!(matches!(end2, TurnEnd::Failed { .. }), "non-retryable Google rejection must fail fast: {end2:?}");
+    assert_eq!(processes.prompt_count.load(Ordering::SeqCst) - before, 1, "must fail fast on attempt 0 without retrying or falling back");
+
+    // 3. Unified RefusalJudgment rests rate-limited accounts per-model instead of globally.
+    let mut pool = AccountPool::default();
+    pool.upsert_account(AccountProfile::new("acct-1", "One")).unwrap();
+    pool.upsert_account(AccountProfile::new("acct-2", "Two")).unwrap();
+    let now_time = std::time::SystemTime::UNIX_EPOCH + Duration::from_millis(1_700_000_000_000);
+    let rl = easyhub_ai::retry::classify_refusal(
+        &easyhub_ai::retry::classify::Facts {
+            status: Some(429),
+            code: Some("rate_limit_exceeded"),
+            retry_after: Some(Duration::from_secs(30)),
+            ..Default::default()
+        },
+        None,
+        now_time,
+    );
+    assert!(pool.record_refusal_judgment("acct-1", "gemini-4-neon-high", rl, 1_700_000_000_000, 60_000, "429"));
+    assert!(matches!(
+        pool.select("gemini-4-neon-high", Some("acct-1"), 1_700_000_005_000),
+        AccountSelection::Selected { ref account_id, .. } if account_id == "acct-2"
+    ));
+    assert!(matches!(
+        pool.select("claude-sonnet-5-5-high", Some("acct-1"), 1_700_000_005_000),
+        AccountSelection::Selected { ref account_id, .. } if account_id == "acct-1"
+    ));
 }

@@ -214,15 +214,24 @@ fn unnamed_quota_block_model(block: &Block) -> Option<String> {
     (limit.is_empty() && !earned.is_empty() && !is_auth_block(block)).then(|| earned.to_owned())
 }
 
+/// A non-quota rate-limit cooldown block (e.g. HTTP 429 RPM/TPM without quota exhaustion)
+/// scopes strictly to the refused model so unrelated models on the same account stay usable.
+fn is_per_model_rate_limit_block(block: &Block) -> bool {
+    let limit = js_trim(block.blocked_limit.as_deref().unwrap_or(""));
+    let earned = js_trim(block.blocked_model.as_deref().unwrap_or(""));
+    block.blocked_quota == Some(false) && limit.is_empty() && !earned.is_empty() && !is_auth_block(block)
+}
+
 /// A refusal earned by one model must not idle a model drawing on another
-/// meter. When a quota refusal names no meter and no scoped window matches it,
-/// scope it to the refused model rather than blocking unrelated models.
+/// meter. Rate-limit blocks rest only the refused model, and when a quota
+/// refusal names no meter and no scoped window matches it, scope it to the
+/// refused model rather than blocking unrelated models.
 fn block_applies_to_model(usage: &Option<Usage>, block: &Block, model: &str) -> bool {
     let earned = js_trim(block.blocked_model.as_deref().unwrap_or(""));
     if model.is_empty() {
         return true;
     }
-    if is_auth_block(block) {
+    if is_auth_block(block) || is_per_model_rate_limit_block(block) {
         return earned.is_empty() || earned == model;
     }
     let windows = block_windows(usage, block);
@@ -386,6 +395,9 @@ pub fn account_limit(row: &Account, now: i64, use_credits: bool) -> Option<Limit
         .iter()
         .filter(|b| b.blocked_until > now)
         .map(|b| {
+            if is_per_model_rate_limit_block(b) {
+                return (Vec::new(), b.blocked_model.clone());
+            }
             let scoped = claim_family(b).or_else(|| auth_block_model(b)).or_else(|| has_windows.then(|| unnamed_quota_block_model(b)).flatten());
             (block_windows(&row.usage, b), scoped)
         })

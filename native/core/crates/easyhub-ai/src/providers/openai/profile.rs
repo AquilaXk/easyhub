@@ -33,6 +33,7 @@ use super::input::lower_from;
 use crate::providers::compat::schema::Rule;
 use crate::providers::compat::schema::SchemaMemo;
 use crate::providers::compat::schema::ToolExclusion;
+use crate::providers::compat::schema::shared_schema_memo;
 use std::sync::Arc;
 
 const ENCRYPTED_REASONING: &str = "reasoning.encrypted_content";
@@ -495,10 +496,9 @@ pub fn build_body(profile: &ResponsesProfile, inputs: &BuildInputs<'_>) -> Built
         SystemPlacement::InputItems => {}
     }
     let keyed_instructions = keyed_instructions.or_else(|| instructions.clone());
-    let fallback_memo = SchemaMemo::default();
     let mut excluded = Vec::new();
     let custom = profile.input.custom_tools;
-    let accepted = inputs.schemas.unwrap_or(&fallback_memo).accepted_wire_tools_except(
+    let accepted = inputs.schemas.unwrap_or_else(|| shared_schema_memo()).accepted_wire_tools_except(
         &request.tools,
         Rule::OpenAi,
         &profile.tool_label,

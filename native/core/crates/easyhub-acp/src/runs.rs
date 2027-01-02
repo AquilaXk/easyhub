@@ -731,6 +731,7 @@ async fn serve_with_refusal(
     let mut accumulated_text = String::new();
     let mut recovery_tracker = crate::guards::RecoveryTracker::new(recovery);
     let mut fallback_attempted = false;
+    let mut hung_replaced = false;
     let mut after_rollover = rolled_over;
     let mut needs_settle: bool;
     let left_behind = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -743,7 +744,8 @@ async fn serve_with_refusal(
         segment_context.model = active_model.clone();
         segment_context.effort = active_effort.clone();
         segment_context.defer_final = Some(defer_slot.clone());
-        let segment_end = crate::turn::run(&session, surface.clone(), Ask::Prompt(prompt), segment_context).await;
+        let segment_end =
+            crate::turn::run_with_hung_timeout(&session, surface.clone(), Ask::Prompt(prompt), segment_context, agents.hung_process_timeout()).await;
         // Only a window the agent reported in this turn is the turn's model's.
         if let Some(reported) = session.context_use().filter(|_| session.reported_context_reports() > reports) {
             let capped = active_preset.quirks.effective_context_window_for(&active_model, session.models().current.as_deref(), reported.size);
@@ -946,6 +948,80 @@ async fn serve_with_refusal(
                         break TurnEnd::Completed { text: accumulated_text, stop_reason, tool_calls: accumulated_tool_calls };
                     }
                 }
+            }
+            TurnEnd::Failed { message, code: Some(crate::turn::HUNG_PROCESS_CODE), reported } if !hung_replaced => {
+                hung_replaced = true;
+                needs_settle = true;
+                let _ = defer_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                session.clear_announcements();
+                let prev_cwd = session.cwd.clone();
+                let prev_rules = session.rules.clone();
+                drop(session_use.take());
+                if active_preset.scope == ProcessScope::Shared {
+                    agents.abandon_shared(&active_preset, &session.session_id);
+                }
+                agents.end_process(&thread);
+                let (new_session, new_use) = tokio::select! {
+                    biased;
+                    () = context.cancel.cancelled() => {
+                        break TurnEnd::Interrupted;
+                    }
+                    opened = agents.open_session(&thread, &active_preset, prev_cwd, None, prev_rules) => match opened {
+                        Ok(opened) => opened,
+                        Err(refusal) => {
+                            break TurnEnd::Failed {
+                                message: refusal.message(&active_preset),
+                                code: refusal.signed_out().then_some(AUTH_REQUIRED),
+                                reported: false,
+                            };
+                        }
+                    },
+                };
+                if active_model != DEFAULT_MODEL {
+                    let agent_model =
+                        crate::tiers::agent_model(&new_session.models(), &active_preset.quirks.effort_tiers, &active_model, active_effort.as_deref());
+                    let selected = tokio::select! {
+                        biased;
+                        () = context.cancel.cancelled() => {
+                            drop(new_use);
+                            cancel_started_session(agents, &active_preset, &thread, &new_session.session_id, None, &surface).await;
+                            break TurnEnd::Interrupted;
+                        }
+                        selected = new_session.select_model_with_effort(&agent_model, active_effort.as_deref()) => selected,
+                    };
+                    if let Err(fault) = selected {
+                        drop(new_use);
+                        if active_preset.scope == ProcessScope::Shared {
+                            agents.abandon_shared(&active_preset, &new_session.session_id);
+                        }
+                        agents.end_process(&thread);
+                        break TurnEnd::Failed { message: Refusal::Fault(fault).message(&active_preset), code: None, reported: false };
+                    }
+                }
+                for path in &attached {
+                    new_session.allow_attached(path);
+                }
+                let mut next_prompt: Vec<Value> = new_session.take_unsent_prompt().into_iter().map(|text| json!({ "type": "text", "text": text })).collect();
+                if !accumulated_text.trim().is_empty() {
+                    next_prompt.push(json!({
+                        "type": "text",
+                        "text": format!("[easyhub-runtime] The previous {} process stopped responding and was cleanly replaced. Continue from this partial output:\n{}", active_preset.label, accumulated_text.trim())
+                    }));
+                }
+                next_prompt.extend(original_blocks.clone());
+                let _ = surface.notice(format!("{} stopped responding; replaced the process and continued the turn.", active_preset.label), true).await;
+                let mut set = serde_json::Map::new();
+                set.insert(SESSION_KEY.to_owned(), json!({ "agent": active_preset.id, "sessionId": new_session.session_id, "prompt": new_session.prompt }));
+                session = new_session;
+                session_use = new_use;
+                prompt = next_prompt;
+                record = Some(HeaderChange { set, unset: Vec::new(), patch: Default::default() });
+                let _ = (message, reported);
+            }
+            TurnEnd::Failed { message, code, reported } if crate::guards::is_non_retryable_google_rejection(&message) => {
+                // Fail fast on non-retryable Google rejections instead of retrying or rotating.
+                needs_settle = false;
+                break TurnEnd::Failed { message, code, reported };
             }
             TurnEnd::Failed { message, code, reported }
                 if enable_quota_fallback && !fallback_attempted && crate::fallback::is_quota_exhaustion_text(&message) =>

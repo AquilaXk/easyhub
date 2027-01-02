@@ -272,16 +272,28 @@ impl Worktrees {
             // A built-in fsmonitor daemon holds the folder open (Windows) until stopped.
             self.git_try(cancel, &path, &["fsmonitor--daemon", "stop"]).await?;
         }
-        if self.registration_for(record, cancel).await?.is_some() {
+        let registered = self.registration_for(record, cancel).await?.is_some();
+        if registered {
             self.git_try(cancel, &cwd, &["worktree", "unlock", &record.path]).await?;
-            if self.path_exists(&path, cancel).await? {
-                self.git_try(cancel, &cwd, &["worktree", "remove", "--force", &record.path]).await?;
-            }
         }
+        // Rename-and-delete asynchronously in the background so removal frees the worktree slot immediately.
         if self.path_exists(&path, cancel).await? {
-            let error = self.remove_tree(&path, cancel).await?;
-            if self.path_exists(&path, cancel).await? {
-                return Ok(vec![remnant("directory", Some(&record.path), Some(error.as_deref().unwrap_or("busy")))]);
+            let trash_root = crate::worktree::async_cleanup::trash_root_for(self.data_dir(), Path::new(&record.repo_common_dir));
+            match self.trash_queue().stage_and_enqueue(self.scm().lane, &path, &trash_root, &record.id, cancel).await? {
+                crate::worktree::async_cleanup::AsyncDeleteOutcome::AlreadyGone
+                | crate::worktree::async_cleanup::AsyncDeleteOutcome::StagedAndQueued { .. }
+                | crate::worktree::async_cleanup::AsyncDeleteOutcome::StagedQueueFull { .. } => {}
+                crate::worktree::async_cleanup::AsyncDeleteOutcome::RenameFailed { .. } => {
+                    if registered && self.path_exists(&path, cancel).await? {
+                        self.git_try(cancel, &cwd, &["worktree", "remove", "--force", &record.path]).await?;
+                    }
+                    if self.path_exists(&path, cancel).await? {
+                        let error = self.remove_tree(&path, cancel).await?;
+                        if self.path_exists(&path, cancel).await? {
+                            return Ok(vec![remnant("directory", Some(&record.path), Some(error.as_deref().unwrap_or("busy")))]);
+                        }
+                    }
+                }
             }
         }
         self.prune_registration(record, true, cancel).await?;
@@ -838,8 +850,25 @@ impl Worktrees {
         let roots = self.include_roots(record);
         let mut dirty = Self::user_status_paths(record, changed, &roots);
         dirty.extend(self.modified_include_copies(record, cancel).await?);
-        let ignored = self.unreproducible_ignored(record, ignored, artefacts.clone(), cancel).await?;
-        Ok((dirty, ignored, artefacts))
+        let mut kept_ignored = self.unreproducible_ignored(record, ignored.clone(), artefacts.clone(), cancel).await?;
+        // Protect clean worktrees holding any unique gitignored file not present identically elsewhere.
+        if !ignored.is_empty() {
+            let all_records = self.all_records(cancel).await?;
+            let peers = crate::worktree::async_cleanup::peer_roots_for(record, &all_records);
+            let identity = Self::identity_path(record);
+            let wt_path = path.clone();
+            let artefacts_for_unique = artefacts.clone();
+            let unique_ignored = in_lane(self.scm().lane, cancel, move |lane| {
+                crate::worktree::async_cleanup::find_unique_gitignored_files(lane, &wt_path, &ignored, &artefacts_for_unique, &identity, &peers)
+            })
+            .await?;
+            for item in unique_ignored {
+                if !kept_ignored.contains(&item) {
+                    kept_ignored.push(item);
+                }
+            }
+        }
+        Ok((dirty, kept_ignored, artefacts))
     }
 
     /// The cleanup's last word before a removal, under the folder hold: the full status and

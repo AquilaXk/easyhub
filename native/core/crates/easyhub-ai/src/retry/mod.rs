@@ -8,6 +8,7 @@
 pub mod advice;
 pub mod classify;
 mod decider;
+pub mod refusal;
 pub mod stage;
 
 pub use decider::FallbackAwareRetryDecider;
@@ -20,3 +21,7 @@ pub use decider::escalate_retry_state;
 pub use decider::random_samples;
 pub use decider::sequence_retries;
 pub use decider::with_sequence_retries;
+pub use refusal::RefusalJudgment;
+pub use refusal::RefusalScope;
+pub use refusal::classify_refusal;
+pub use refusal::judge_provider_error;

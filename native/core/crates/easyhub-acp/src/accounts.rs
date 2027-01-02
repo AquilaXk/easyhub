@@ -200,6 +200,21 @@ impl QuotaBucketWindow {
     }
 }
 
+fn strip_effort_tier(model: &str) -> &str {
+    for tier in ["-low", "-medium", "-high", "-xhigh"] {
+        if let Some(base) = model.strip_suffix(tier)
+            && !base.is_empty()
+        {
+            return base;
+        }
+    }
+    model
+}
+
+fn same_base_model(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || strip_effort_tier(a).eq_ignore_ascii_case(strip_effort_tier(b))
+}
+
 fn is_token_separator(c: char) -> bool {
     matches!(c, '-' | '_' | '/' | '.' | '@')
 }
@@ -244,6 +259,12 @@ impl ModelBlock {
         Self { model, bucket_label, blocked_at_ms, blocked_until_ms, is_auth: false, reason: reason.into() }
     }
 
+    /// Creates a per-model rate-limit cooldown block resting ONLY `model` (never unrelated models
+    /// on the same account).
+    pub fn rate_limit(model: impl Into<String>, blocked_at_ms: i64, blocked_until_ms: i64, reason: impl Into<String>) -> Self {
+        Self { model: Some(model.into()), bucket_label: None, blocked_at_ms, blocked_until_ms, is_auth: false, reason: reason.into() }
+    }
+
     pub fn auth(model: Option<String>, blocked_at_ms: i64, blocked_until_ms: i64, reason: impl Into<String>) -> Self {
         Self { model, bucket_label: None, blocked_at_ms, blocked_until_ms, is_auth: true, reason: reason.into() }
     }
@@ -253,34 +274,30 @@ impl ModelBlock {
     }
 
     /// Whether this block applies to `model` given the account's latest known windows.
+    ///
+    /// - Account-wide blocks (`model == None`, `bucket_label == None`) apply to every model.
+    /// - Bucket-labeled blocks (`bucket_label == Some(...)`) apply to models governed by that bucket.
+    /// - Model-scoped blocks (`model == Some(m)`, `bucket_label == None`) rest ONLY that model
+    ///   (matching base model ignoring effort tier suffix) rather than globally idling unrelated models.
     pub fn applies_to_model(&self, usage: Option<&AccountUsage>, model: &str) -> bool {
         let model = model.trim();
         if model.is_empty() {
             return true;
         }
-        if let Some(label) = self.bucket_label.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            && let Some(usage) = usage
-            && let Some(win) = usage.windows.iter().find(|w| w.label.eq_ignore_ascii_case(label))
-        {
-            return win.applies_to_model(model);
+        if let Some(label) = self.bucket_label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(usage) = usage
+                && let Some(win) = usage.windows.iter().find(|w| w.label.eq_ignore_ascii_case(label))
+            {
+                return win.applies_to_model(model);
+            }
+            if let Some(blocked_model) = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                return same_base_model(blocked_model, model);
+            }
+            return true;
         }
         match self.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             None => true,
-            Some(blocked_model) if blocked_model.eq_ignore_ascii_case(model) => true,
-            Some(blocked_model) => {
-                // If usage windows scope `blocked_model` to specific buckets, share the block only with models
-                // sharing at least one of those buckets. Without scoped windows, only exact model matches apply
-                // for auth blocks, while quota blocks fall back to account-wide unless scoped.
-                if self.is_auth {
-                    return false;
-                }
-                let Some(usage) = usage else {
-                    return true;
-                };
-                let scoped: Vec<&QuotaBucketWindow> =
-                    usage.windows.iter().filter(|w| (w.models.is_some() || w.except.is_some()) && w.applies_to_model(blocked_model)).collect();
-                if scoped.is_empty() { true } else { scoped.iter().any(|w| w.applies_to_model(model)) }
-            }
+            Some(blocked_model) => same_base_model(blocked_model, model),
         }
     }
 
@@ -513,6 +530,48 @@ impl AccountPool {
         }
         account.blocks.push(block);
         true
+    }
+
+    /// Applies a unified [`easyhub_ai::retry::RefusalJudgment`] to `account_id`:
+    /// - [`easyhub_ai::retry::RefusalScope::Account`] rests the whole account (auth or quota).
+    /// - [`easyhub_ai::retry::RefusalScope::Model`] rests ONLY `model` (per-model cooldown).
+    /// - [`easyhub_ai::retry::RefusalScope::Request`] records no account/model block.
+    pub fn record_refusal_judgment(
+        &mut self,
+        account_id: &str,
+        model: &str,
+        judgment: easyhub_ai::retry::RefusalJudgment,
+        now_ms: i64,
+        default_cooldown_ms: i64,
+        reason: impl Into<String>,
+    ) -> bool {
+        use easyhub_ai::retry::RefusalScope;
+        let blocked_until_ms = judgment
+            .reset_at
+            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .filter(|&at| at > now_ms)
+            .or_else(|| judgment.retry_after.map(|d| now_ms.saturating_add(d.as_millis() as i64)))
+            .unwrap_or_else(|| now_ms.saturating_add(default_cooldown_ms.max(1_000)));
+        let is_auth = matches!(judgment.kind, easyhub_core_api::domain::provider::ErrorKind::Auth | easyhub_core_api::domain::provider::ErrorKind::Permission);
+        let block = match judgment.scope {
+            RefusalScope::Request => return false,
+            RefusalScope::Model => {
+                if is_auth {
+                    ModelBlock::auth(Some(model.to_owned()), now_ms, blocked_until_ms, reason)
+                } else {
+                    ModelBlock::rate_limit(model, now_ms, blocked_until_ms, reason)
+                }
+            }
+            RefusalScope::Account => {
+                if is_auth {
+                    ModelBlock::auth(None, now_ms, blocked_until_ms, reason)
+                } else {
+                    ModelBlock::quota(None, None, now_ms, blocked_until_ms, reason)
+                }
+            }
+        };
+        self.record_block(account_id, block)
     }
 
     /// Updates `account_id` with a live `/usage` report (`command.data` or gateway summary) and
@@ -948,5 +1007,31 @@ mod tests {
 
         let huge = vec![b' '; MAX_ACCOUNT_JSON_BYTES + 1];
         assert!(AccountPool::from_json_bytes(&huge).is_err());
+    }
+
+    #[test]
+    fn rate_limited_account_rests_per_model_instead_of_globally_across_unrelated_models() {
+        let mut pool = AccountPool::default();
+        pool.upsert_account(AccountProfile::new("acct-a", "Account A")).unwrap();
+        pool.upsert_account(AccountProfile::new("acct-b", "Account B")).unwrap();
+
+        // Rate-limit acct-a on gemini-4-neon-high without any usage windows yet.
+        let cooldown_until = NOW + 60_000;
+        assert!(pool.record_block("acct-a", ModelBlock::rate_limit("gemini-4-neon-high", NOW, cooldown_until, "HTTP 429 rate limited")));
+
+        // Same model family/tiers on acct-a rest and route to acct-b.
+        assert_eq!(
+            pool.select("gemini-4-neon-low", Some("acct-a"), NOW + 5_000),
+            AccountSelection::Selected { account_id: "acct-b".into(), pinned: false, switched_from: Some("acct-a".into()), headroom_pct: None }
+        );
+        // Unrelated models on acct-a remain immediately usable (NOT globally rested)!
+        assert_eq!(
+            pool.select("claude-sonnet-5-5-high", Some("acct-a"), NOW + 5_000),
+            AccountSelection::Selected { account_id: "acct-a".into(), pinned: false, switched_from: None, headroom_pct: None }
+        );
+        assert_eq!(
+            pool.select("gpt-oss-120b", Some("acct-a"), NOW + 5_000),
+            AccountSelection::Selected { account_id: "acct-a".into(), pinned: false, switched_from: None, headroom_pct: None }
+        );
     }
 }

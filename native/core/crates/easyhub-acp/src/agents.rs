@@ -38,8 +38,10 @@ pub(crate) const AUTH_REQUIRED: i64 = -32000;
 /// The model id of the agent's own default model, which a route or a call that names no model runs on.
 pub const DEFAULT_MODEL: &str = "default";
 
-// WHY: How long a new turn waits for an agent to close a previously cancelled prompt before dropping the stuck session.
-const CANCEL_CLOSE_GRACE: Duration = Duration::from_secs(2);
+// WHY: Wait patiently for slow `agy` steering/cancel responses before treating the session as hung.
+pub const CANCEL_CLOSE_GRACE: Duration = Duration::from_secs(15);
+// WHY: Detect genuinely hung `agy` processes after 90 seconds with zero protocol activity so they can be replaced cleanly.
+pub const DEFAULT_HUNG_PROCESS_TIMEOUT: Duration = Duration::from_secs(90);
 // WHY: Release idle ACP server process trees after 17 minutes of inactivity while keeping session state for transparent resume.
 pub const IDLE_TREE_RELEASE_AFTER: Duration = Duration::from_secs(17 * 60);
 // WHY: Check interval for the periodic idle server tree reaper (60 seconds).
@@ -370,6 +372,7 @@ pub struct Agents {
     /// The sessions' tools, handed to every agent started once they are bound; unbound, an agent is handed none.
     tools: OnceLock<Arc<dyn crate::mcp::SessionTools>>,
     cancel_close_grace_ms: AtomicU64,
+    hung_process_timeout_ms: AtomicU64,
     /// Multi-account pools keyed by preset id (e.g. `antigravity-cli`, `antigravity`).
     pub(crate) account_pools: Mutex<HashMap<String, crate::accounts::AccountPool>>,
     /// Automatic quota fallback and cache-aware stickiness state across routes and threads.
@@ -480,6 +483,7 @@ impl Agents {
             wake: OnceLock::new(),
             tools: OnceLock::new(),
             cancel_close_grace_ms: AtomicU64::new(CANCEL_CLOSE_GRACE.as_millis() as u64),
+            hung_process_timeout_ms: AtomicU64::new(DEFAULT_HUNG_PROCESS_TIMEOUT.as_millis() as u64),
             account_pools: Mutex::default(),
             fallbacks: Mutex::default(),
             probe_sessions: Mutex::default(),
@@ -771,9 +775,35 @@ impl Agents {
         Duration::from_millis(self.cancel_close_grace_ms.load(std::sync::atomic::Ordering::Relaxed))
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    /// Configured grace period waited for slow steering/cancel acknowledgements before replacing a hung session.
+    pub fn cancel_close_grace_duration(&self) -> Duration {
+        self.cancel_close_grace()
+    }
+
     pub fn set_cancel_close_grace(&self, grace: Duration) {
         self.cancel_close_grace_ms.store(grace.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Timeout after which an `agy` process producing zero protocol activity while the turn waits on it
+    /// is treated as hung and replaced cleanly (`None` when disabled with 0).
+    pub fn hung_process_timeout(&self) -> Option<Duration> {
+        let ms = self.hung_process_timeout_ms.load(std::sync::atomic::Ordering::Relaxed);
+        (ms > 0).then(|| Duration::from_millis(ms))
+    }
+
+    pub fn set_hung_process_timeout(&self, timeout: Option<Duration>) {
+        let ms = timeout.map_or(0, |d| d.as_millis() as u64);
+        self.hung_process_timeout_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Prunes ACP log files older than 3 days inside `log_dir` through the configured file backend.
+    pub async fn prune_expired_logs(
+        &self,
+        log_dir: &std::path::Path,
+        entries: &[crate::checkpoints::LogFileEntry],
+        now_ms: i64,
+    ) -> crate::checkpoints::LogRetentionReport {
+        crate::checkpoints::prune_expired_logs(self.parts.files.as_ref(), log_dir, entries, now_ms).await
     }
 
     /// Binds the sessions' tools: every agent started from here on is handed its session's tool surface.
@@ -1251,9 +1281,11 @@ impl Agents {
                     {
                         return Ok(ExistingSession::Reuse(running, use_guard));
                     }
-                    if !closed && preset.scope.uses_server_lifecycle() {
-                        // Reopening the same session id after an unanswered cancel would reattach to the stuck prompt.
-                        self.abandon_shared(preset, &running.session_id);
+                    if !closed {
+                        // Reopening the same session id after an unanswered cancel would reattach to a hung prompt.
+                        if preset.scope.uses_server_lifecycle() {
+                            self.abandon_shared(preset, &running.session_id);
+                        }
                         stored = None;
                         abandoned = true;
                     }

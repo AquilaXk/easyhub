@@ -275,3 +275,33 @@ fn an_occurrence_is_the_same_whatever_name_it_is_shown_under() {
 fn named_like(origin: &Origin) -> Origin {
     Origin { display_name: "scan.png".into(), ..origin.clone() }
 }
+
+#[test]
+fn sent_images_stay_byte_for_byte_stable_for_prompt_cache_hits() {
+    let cache = StableImageCache::default();
+    let p = plan(Column::Messages);
+    let img_facts = ImageFacts::for_test_with(ImageKind::Heic, 100, 80, 1, 4, Some((ImageKind::Jpeg, 100, 80, 2)));
+    let o1 = origin(Role::User, 0);
+    let o2 = origin(Role::User, 1);
+
+    // Turn 1 pins the first rendition bytes `[0xFF, 0xD8]`.
+    let turn1_img = p.prepare_local_stable(&cache, &o1, &img_facts, Arc::from(&[1u8, 2, 3, 4][..]), Some(Arc::from(&[0xFFu8, 0xD8][..]))).unwrap();
+    let mut b1 = p.batch(vec![o1.clone()]);
+    b1.accept(turn1_img.clone());
+    let batch1 = b1.seal().unwrap();
+
+    // Turn 2 receives a slightly different re-encoded rendition `[0xFF, 0xE0]` for the same original image,
+    // plus a second image. StableImageCache pins turn 1's exact bytes so the prompt-cache prefix stays byte-identical!
+    let turn2_img1 = p.prepare_local_stable(&cache, &o1, &img_facts, Arc::from(&[1u8, 2, 3, 4][..]), Some(Arc::from(&[0xFFu8, 0xE0][..]))).unwrap();
+    let turn2_img2 = p.prepare_local_stable(&cache, &o2, &facts(ImageKind::Png, 1, false), Arc::from(&[9u8, 8, 7, 6][..]), None).unwrap();
+    assert_eq!(turn2_img1.body(), turn1_img.body(), "pinned image must stay byte-for-byte identical across turns");
+    assert_eq!(turn2_img1.wire_fingerprint(), turn1_img.wire_fingerprint());
+    assert!(turn2_img1.content_sha256().is_some());
+
+    let mut b2 = p.batch(vec![o1, o2]);
+    b2.accept(turn2_img1);
+    b2.accept(turn2_img2);
+    let batch2 = b2.seal().unwrap();
+    assert!(batch2.matches_prefix_bytes(&batch1), "turn 2 prefix images must stay byte-identical to turn 1");
+    assert_eq!(batch2.wire_fingerprints()[0], batch1.wire_fingerprints()[0]);
+}

@@ -163,6 +163,8 @@ enum Ended {
     /// Mid-turn compaction triggered before the agent could start another round; the agent's answer of the cancel.
     Compact(crate::runs::Due, u64, Value),
     Stopped,
+    /// The agent's process stopped responding past the configured hung-process timeout.
+    Hung,
     /// The agent's process ended.
     Gone,
     /// The session stopped taking the turn's reports: it is closing, or the run was cancelled.
@@ -211,6 +213,8 @@ fn timing_of(started_at_ms: i64, request_ms: u64, now_ms: i64) -> (i64, u64, u64
 /// The protocol's answer to a request about a resource the agent does not hold (`RESOURCE_NOT_FOUND`): the code a
 /// turn whose agent lost its session fails with, and the one an agent answers a prompt of a session it lost with.
 pub(crate) const SESSION_NOT_FOUND: i64 = -32002;
+// WHY: Internal error code distinguishing a hung agent process timeout so `runs` can replace it cleanly and continue the turn.
+pub(crate) const HUNG_PROCESS_CODE: i64 = -32098;
 
 /// The turn failed with what the agent said, `message`, any structured `data`, and the error code it answered with, if
 /// any. A failure that says the sign-in no longer holds is the protocol's `AUTH_REQUIRED`, and one that says the
@@ -272,7 +276,19 @@ async fn handle_permission_request(
 
 /// Runs one turn on `session` and reports it to `surface`.
 pub async fn run(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, ask: Ask, context: TurnContext) -> TurnEnd {
-    Box::pin(run_inner(session, surface, ask, context)).await
+    Box::pin(run_inner(session, surface, ask, context, None)).await
+}
+
+/// Runs one turn on `session`, replacing a hung agent process if no protocol activity arrives within `hung_timeout`
+/// while the turn waits on the agent with no open tool calls.
+pub async fn run_with_hung_timeout(
+    session: &Arc<AgentSession>,
+    surface: Arc<dyn TurnSurface>,
+    ask: Ask,
+    context: TurnContext,
+    hung_timeout: Option<std::time::Duration>,
+) -> TurnEnd {
+    Box::pin(run_inner(session, surface, ask, context, hung_timeout)).await
 }
 
 async fn send_turn_prompt(
@@ -351,10 +367,18 @@ struct TurnLoopState<'a> {
     context: &'a TurnContext,
     prompt: Option<u64>,
     replying: bool,
+    hung_timeout: Option<std::time::Duration>,
     queued: &'a mut VecDeque<Incoming>,
     stream: &'a mut mpsc::UnboundedReceiver<Incoming>,
     launched_rows: &'a mut mpsc::UnboundedReceiver<LaunchedResult>,
     progress_rx: &'a mut Option<watch::Receiver<RunProgress>>,
+}
+
+async fn wait_hung(timeout: Option<std::time::Duration>) {
+    match timeout {
+        Some(limit) => easyhub_rt::time::sleep(limit).await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn await_next_event(reply: &mut Reply<'_>, state: &mut TurnLoopState<'_>) -> NextEvent {
@@ -374,6 +398,7 @@ async fn await_next_event(reply: &mut Reply<'_>, state: &mut TurnLoopState<'_>) 
     // What streamed since the last progress record is written once it is due, whether or not more arrives.
     let due = reply.draft.due();
     let running = reply.running > 0;
+    let hung_limit = (!running && !reply.calls_open() && !state.replying).then_some(state.hung_timeout).flatten();
     let slot = (!running && !state.replying).then(|| state.context.calls.as_ref().and_then(|c| c.slot())).flatten();
     if let Some(slot) = slot {
         enum IdleEvent {
@@ -403,6 +428,10 @@ async fn await_next_event(reply: &mut Reply<'_>, state: &mut TurnLoopState<'_>) 
                                 false
                             }
                         },
+                        () = wait_hung(hung_limit) => {
+                            *idle_slot = Some(IdleEvent::Ended(Ended::Hung));
+                            false
+                        }
                         () = until(due) => {
                             *idle_slot = Some(IdleEvent::WriteDraft);
                             true
@@ -452,6 +481,7 @@ async fn await_next_event(reply: &mut Reply<'_>, state: &mut TurnLoopState<'_>) 
             Some(incoming) => NextEvent::Incoming(incoming),
             None => NextEvent::End(Ended::Gone),
         },
+        () = wait_hung(hung_limit) => NextEvent::End(Ended::Hung),
         () = until(due) => {
             if reply.write_draft(true).await.is_err() {
                 NextEvent::End(Ended::Surface)
@@ -701,6 +731,15 @@ async fn settle_turn_end(
                 withheld_tool_results: std::mem::take(&mut reply.withheld_tool_results),
             }
         }
+        Ended::Hung => {
+            ctx.session.cancel(ctx.prompt);
+            ctx.session.end();
+            reply.launches_ended(ctx.surface.as_ref(), ctx.stop, launched_rows).await;
+            let _ = reply.show_held().await;
+            let _ = reply.close(ctx.surface.as_ref(), ("The agent process stopped responding before this call ended.", true), TextClose::Plain).await;
+            ctx.session.detach(stream, Vec::new()).await;
+            TurnEnd::Failed { message: "The agent process stopped responding (hung).".to_owned(), code: Some(HUNG_PROCESS_CODE), reported: false }
+        }
         Ended::Gone => {
             reply.launches_ended(ctx.surface.as_ref(), ctx.stop, launched_rows).await;
             let _ = reply.show_held().await;
@@ -738,7 +777,13 @@ async fn settle_turn_end(
     }
 }
 
-async fn run_inner(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, ask: Ask, mut context: TurnContext) -> TurnEnd {
+async fn run_inner(
+    session: &Arc<AgentSession>,
+    surface: Arc<dyn TurnSurface>,
+    ask: Ask,
+    mut context: TurnContext,
+    hung_timeout: Option<std::time::Duration>,
+) -> TurnEnd {
     let record = context.record.take();
     let started_at_ms = (context.now_ms)();
     let (waiting, mut stream, owed) = session.attach_reported(matches!(ask, Ask::Prompt(_)));
@@ -823,6 +868,7 @@ async fn run_inner(session: &Arc<AgentSession>, surface: Arc<dyn TurnSurface>, a
         context: &context,
         prompt,
         replying,
+        hung_timeout,
         queued: &mut queued,
         stream: &mut stream,
         launched_rows: &mut launched_rows,

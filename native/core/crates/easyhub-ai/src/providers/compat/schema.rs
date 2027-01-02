@@ -16,6 +16,8 @@ use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::sync::RwLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use easyhub_core_api::domain::provider::RequestOptions;
 use easyhub_core_api::domain::provider::ToolDefinition;
@@ -450,16 +452,17 @@ fn same_schema(a: &JsonValue, b: &JsonValue) -> bool {
 }
 
 /// The verdict on `schema` under `tag` from `memo`, else made by `make` and kept (the memo is cleared past `MEMO_LIMIT`).
+/// Returns `(verdict, cache_hit)`.
 fn memoized<T: Eq + std::hash::Hash>(
     memo: &RwLock<Verdicts<T>>,
     tag: T,
     schema: &JsonValue,
     make: impl FnOnce() -> Result<JsonValue, Problem>,
-) -> Result<JsonValue, Problem> {
+) -> (Result<JsonValue, Problem>, bool) {
     let key = (tag, schema_hash(schema));
     let found = memo.read().ok().and_then(|m| m.get(&key).and_then(|row| row.iter().find(|(kept, _)| same_schema(kept, schema)).map(|(_, v)| v.clone())));
     if let Some(found) = found {
-        return found;
+        return (found, true);
     }
     let verdict = make();
     if let Ok(mut memo) = memo.write() {
@@ -468,7 +471,7 @@ fn memoized<T: Eq + std::hash::Hash>(
         }
         memo.entry(key).or_default().push((schema.clone(), verdict.clone()));
     }
-    verdict
+    (verdict, false)
 }
 
 /// The report for a tool left out of request `tools[index]` for `problem`
@@ -480,13 +483,21 @@ pub(crate) fn exclusion(name: &str, index: usize, problem: Problem, source: &str
     ToolExclusion { name: name.to_owned(), index, pointer: at, reason, message }
 }
 
-/// `warned` (`claude-bridge-schema.mjs:382`): the exclusion messages already logged in this process.
-static WARNED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+#[derive(Default)]
+struct SchemaProcessState {
+    warned: Mutex<HashSet<String>>,
+    memo: SchemaMemo,
+}
 
-/// No exclusion logged yet, as in a new process.
+/// `warned` (`claude-bridge-schema.mjs:382`) plus the process-wide shared schema validator memo,
+/// both cleared together by [`reset_warned`] during replay state resets.
+static WARNED: LazyLock<SchemaProcessState> = LazyLock::new(SchemaProcessState::default);
+
+/// No exclusion logged yet and no cached schema verdicts, as in a new process.
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) fn reset_warned() {
-    WARNED.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    WARNED.warned.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    WARNED.memo.clear();
 }
 
 /// Where an adapter reports a tool it leaves out (`opts.onToolExcluded`): the request's sink, else
@@ -498,11 +509,18 @@ pub(crate) fn report_exclusion(options: &RequestOptions, found: ToolExclusion) {
         }
         None => {
             // Node's `console.warn` fires once per distinct message (`warned`).
-            if WARNED.lock().unwrap_or_else(PoisonError::into_inner).insert(found.message.clone()) {
+            if WARNED.warned.lock().unwrap_or_else(PoisonError::into_inner).insert(found.message.clone()) {
                 easyhub_rt::node_console_warn!("{}", found.message);
             }
         }
     }
+}
+
+/// Cache hit/miss counters for [`SchemaMemo`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SchemaMemoStats {
+    pub hits: u64,
+    pub misses: u64,
 }
 
 /// Verdicts by schema and rule: validating a schema compiles it, which a
@@ -510,13 +528,41 @@ pub(crate) fn report_exclusion(options: &RequestOptions, found: ToolExclusion) {
 #[derive(Default, Debug)]
 pub struct SchemaMemo {
     verdicts: RwLock<Verdicts<Rule>>,
+    hits: AtomicU64,
+    misses: AtomicU64,
 }
 
-const MEMO_LIMIT: usize = 256;
+// WHY: Bound process-wide memoized schema verdicts so distinct MCP tools stay cached across turns without unbounded growth.
+const MEMO_LIMIT: usize = 512;
+
+/// Process-wide shared [`SchemaMemo`] used across OpenAI and Anthropic request builders to avoid
+/// re-compiling JSON Schema 2020-12 validators on every turn.
+pub fn shared_schema_memo() -> &'static SchemaMemo {
+    &WARNED.memo
+}
 
 impl SchemaMemo {
-    fn verdict(&self, schema: &JsonValue, rule: Rule) -> Result<JsonValue, Problem> {
-        memoized(&self.verdicts, rule, schema, || wire_input_schema(schema, rule))
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn clear(&self) {
+        if let Ok(mut verdicts) = self.verdicts.write() {
+            verdicts.clear();
+        }
+        self.hits.store(0, Ordering::Relaxed);
+        self.misses.store(0, Ordering::Relaxed);
+    }
+
+    pub fn stats(&self) -> SchemaMemoStats {
+        SchemaMemoStats { hits: self.hits.load(Ordering::Relaxed), misses: self.misses.load(Ordering::Relaxed) }
+    }
+
+    pub fn verdict(&self, schema: &JsonValue, rule: Rule) -> Result<JsonValue, Problem> {
+        let (verdict, hit) = memoized(&self.verdicts, rule, schema, || wire_input_schema(schema, rule));
+        if hit {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+        }
+        verdict
     }
 
     /// `tools` with each unacceptable one left out (reported through
@@ -736,5 +782,26 @@ mod tests {
         // Root combinator schemas accepted on OpenAI must not receive synthetic empty properties.
         let combinator = json!({"type": "object", "anyOf": [{"required": ["a"]}, {"required": ["b"]}]});
         assert_eq!(wire_input_schema(&combinator, Rule::OpenAi).unwrap(), combinator);
+    }
+
+    #[test]
+    fn shared_schema_memo_caches_across_openai_and_anthropic_requests() {
+        let memo = SchemaMemo::default();
+        let schema = json!({
+            "type": "object",
+            "properties": { "query": { "type": "string" } },
+            "required": ["query"]
+        });
+        let defs = vec![tool("search", schema.clone())];
+
+        // First OpenAI and Anthropic passes miss once each (distinct Rule keys).
+        let _ = memo.accepted_wire_tools(&defs, Rule::OpenAi, "[openai] tool", &mut |_| {});
+        let _ = memo.verdict(&schema, Rule::Anthropic).unwrap();
+        assert_eq!(memo.stats(), SchemaMemoStats { hits: 0, misses: 2 });
+
+        // Subsequent OpenAI and Anthropic turns hit the shared memo without re-validating.
+        let _ = memo.accepted_wire_tools(&defs, Rule::OpenAi, "[openai] tool", &mut |_| {});
+        let _ = memo.verdict(&schema, Rule::Anthropic).unwrap();
+        assert_eq!(memo.stats(), SchemaMemoStats { hits: 2, misses: 2 });
     }
 }

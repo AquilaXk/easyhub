@@ -148,7 +148,9 @@ pub fn kind_from_code(code: &str) -> Option<ErrorKind> {
         return Some(ErrorKind::Policy);
     }
     Some(match code {
-        "cyber_policy" | "bio_policy" | "content_filter" | "safety" | "recitation" | "invalid_prompt" => ErrorKind::Policy,
+        "cyber_policy" | "bio_policy" | "content_filter" | "safety" | "recitation" | "invalid_prompt" | "prohibited_content" | "tos_violation" => {
+            ErrorKind::Policy
+        }
         "insufficient_quota"
         | "credit_balance_exhausted"
         | "organization_spend_limit_exceeded"
@@ -176,7 +178,27 @@ pub fn kind_from_code(code: &str) -> Option<ErrorKind> {
         | "access_token_expired"
         | "auth_context_expired"
         | "auth_expired" => ErrorKind::Auth,
-        "permission_error" | "permission_denied" | "forbidden" | "service_disabled" | "api_key_service_blocked" => ErrorKind::Permission,
+        "permission_error"
+        | "permission_denied"
+        | "forbidden"
+        | "service_disabled"
+        | "api_key_service_blocked"
+        | "api_key_http_referrer_blocked"
+        | "api_key_ip_address_blocked"
+        | "consumer_suspended"
+        | "consumer_invalid"
+        | "account_suspended"
+        | "account_disabled"
+        | "account_blocked"
+        | "account_closed"
+        | "validation_required"
+        | "user_project_denied"
+        | "iam_permission_denied"
+        | "project_deleted"
+        | "organization_disabled"
+        | "workspace_disabled"
+        | "subscription_required"
+        | "subscription_inactive" => ErrorKind::Permission,
         "server_is_overloaded" | "overloaded_error" | "overloaded" | "server_overloaded" | "model_capacity_exhausted" | "model_capacity_exceeded" => {
             ErrorKind::Overloaded
         }
@@ -204,6 +226,7 @@ pub fn kind_from_code(code: &str) -> Option<ErrorKind> {
         | "not_found_error"
         | "model_not_found"
         | "model_not_supported"
+        | "location_not_supported"
         | "unsupported_parameter" => ErrorKind::InvalidRequest,
         _ => return None,
     })

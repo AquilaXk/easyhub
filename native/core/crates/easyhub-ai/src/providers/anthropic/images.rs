@@ -4,9 +4,12 @@
 //! host's `sharp`, so the bytes are Node's), a resized one is announced by a text part ahead of it, and an image that
 //! cannot be prepared fails the request before anything is sent.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -82,12 +85,21 @@ fn preparation_failed(path: &str, detail: &str, failing: Option<FailingImage>) -
 /// queue on the lane. Not the 600 s a model has for its first byte, which says nothing of a resize.
 const PREPARATION: Liveness = Liveness::unary(Duration::from_secs(120));
 
+// WHY: Bound per-fitter memoized image results so sent images stay byte-for-byte stable for prompt-cache hits without unbounded memory growth.
+const MAX_STABLE_RESIZE_CACHE: usize = 256;
+
+type StableResizeKey = (&'static str, String, String);
+type StableResizeCache = Arc<Mutex<HashMap<StableResizeKey, ResizedImage>>>;
+
 /// What fits the images of a request: the extension host's resizer, and the bulk lane the body is parsed on and the base64
 /// of a large image is decoded and hashed on (never on the turn's thread).
 #[derive(Clone)]
 pub struct ImageFitter {
     resizer: Arc<dyn ProfiledImageResizer>,
     lane: CpuBulk,
+    /// Pins resized outputs by `(profile_tag, sha256(raw_bytes), declared_mime)` so repeated turns
+    /// emit byte-for-byte identical image payloads for prompt-cache hits even if the resizer varies.
+    stable_cache: StableResizeCache,
 }
 
 type Fitted<'a> = Pin<Box<dyn Future<Output = Result<bool, ProviderError>> + Send + 'a>>;
@@ -98,7 +110,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 impl ImageFitter {
     pub fn new(resizer: Arc<dyn ProfiledImageResizer>, lane: CpuBulk) -> Self {
-        Self { resizer, lane }
+        Self { resizer, lane, stable_cache: Arc::default() }
     }
 
     /// `None` when the lane never ran the job (full, wedged, or the job was dropped).
@@ -200,12 +212,18 @@ impl ImageFitter {
         };
         let mime = source.get("media_type").and_then(Value::as_str).unwrap_or_default();
         let raw = data.to_owned();
-        let Some(decoded) = self.on_lane(move || STANDARD.decode(raw)).await else { return Err(runtime_unavailable(path)) };
-        let Ok(bytes) = decoded else {
+        let Some(decoded) = self.on_lane(move || STANDARD.decode(raw).map(|b| (sha256_hex(&b), b))).await else {
+            return Err(runtime_unavailable(path));
+        };
+        let Ok((input_sha, bytes)) = decoded else {
             return Err(self.undecodable(path, data, None).await);
         };
         let bytes = Arc::new(bytes);
         let declared = if mime.is_empty() { "image/png" } else { mime };
+        let cache_key = ("anthropic", input_sha, declared.to_owned());
+        if let Some(pinned) = self.stable_cache.lock().unwrap_or_else(PoisonError::into_inner).get(&cache_key).cloned() {
+            return if pinned.data_base64 == data && pinned.mime == mime { Ok(None) } else { Ok(Some(pinned)) };
+        }
         let ext = declared.split('/').nth(1).unwrap_or_default();
         let resized = match self.resizer.resize_profiled(thread, &bytes, ext, ImageProfile::Anthropic).await {
             Ok(Some(resized)) => resized,
@@ -220,6 +238,13 @@ impl ImageFitter {
         {
             let failing = self.failing(data, Some(&bytes)).await;
             return Err(preparation_failed(path, "image still exceeds the supported size; use a smaller image", Some(failing)));
+        }
+        {
+            let mut cache = self.stable_cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if cache.len() >= MAX_STABLE_RESIZE_CACHE {
+                cache.clear();
+            }
+            cache.insert(cache_key, resized.clone());
         }
         if resized.data_base64 == data && resized.mime == mime {
             return Ok(None);
@@ -498,5 +523,29 @@ mod tests {
         let down = format!("{RUNTIME_DOWN_AT}messages.0.content.1{RUNTIME_DOWN_TAIL}");
         refused(fit(Ok(None), &messages).await.unwrap_err(), RUNTIME_UNAVAILABLE, &down);
         refused(fit(Err(ProfiledResizeError::Host(ExtError::Overloaded)), &messages).await.unwrap_err(), RUNTIME_UNAVAILABLE, &down);
+    }
+
+    #[tokio::test]
+    async fn sent_images_stay_byte_for_byte_stable_across_turns_even_if_resizer_varies() {
+        struct VaryingResizer {
+            calls: std::sync::atomic::AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl ProfiledImageResizer for VaryingResizer {
+            async fn resize_profiled(&self, _: &ThreadId, _: &[u8], _: &str, _: ImageProfile) -> Result<Option<ResizedImage>, ProfiledResizeError> {
+                let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let data = if n == 0 { "QkJC" } else { "Q0ND" };
+                Ok(Some(resized(data, "image/jpeg", (2000, 1000), (1568, 784))))
+            }
+        }
+
+        let resizer = Arc::new(VaryingResizer { calls: std::sync::atomic::AtomicUsize::new(0) });
+        let fitter = ImageFitter::new(resizer.clone(), easyhub_rt::testing::tokens().cpu_bulk);
+        let msg = json!([user(json!([image("QUFB")]))]);
+        let turn1 = fitter.fit_wire(&request(), wire(&msg)).await.unwrap();
+        let turn2 = fitter.fit_wire(&request(), wire(&msg)).await.unwrap();
+        assert_eq!(turn1.body, turn2.body, "sent image bytes must stay byte-for-byte identical across turns for prompt-cache hits");
+        assert_eq!(resizer.calls.load(std::sync::atomic::Ordering::SeqCst), 1, "second turn must reuse pinned bytes without re-encoding");
     }
 }

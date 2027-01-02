@@ -17,6 +17,7 @@ pub mod accounts;
 pub mod agents;
 #[cfg(test)]
 mod antigravity_tests;
+pub mod checkpoints;
 pub mod connection;
 pub mod fallback;
 pub mod files;

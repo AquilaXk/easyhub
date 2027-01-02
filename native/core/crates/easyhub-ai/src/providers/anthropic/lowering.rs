@@ -544,12 +544,34 @@ fn assistant_blocks(message: &Message, cx: &LowerContext<'_>, wire_id: &dyn Fn(&
     }
     let ordered = message.assistant_blocks.as_ref().and_then(Value::as_array);
     let thinking = message.thinking_blocks.as_ref().and_then(Value::as_array);
+    let current_text = assistant_text(&message.content);
+    let rebuild_after_edit = || {
+        let mut blocks = Vec::new();
+        if !is_blank(&current_text) {
+            blocks.push(json!({ "type": "text", "text": current_text }));
+        }
+        for call in &message.tool_calls {
+            blocks.push(json!({
+                "type": "tool_use",
+                "id": wire_id(&call.id),
+                "name": call.name,
+                "input": call.arguments,
+            }));
+        }
+        (!blocks.is_empty()).then_some(blocks)
+    };
     if !replay.is_empty() {
+        if super::replay_blocks::signed_blocks_stale_after_edit(&replay, &current_text) {
+            return rebuild_after_edit();
+        }
         return Some(replay);
     }
     if let Some(blocks) = ordered
         && !blocks.is_empty()
     {
+        if super::replay_blocks::signed_blocks_stale_after_edit(blocks, &current_text) {
+            return rebuild_after_edit();
+        }
         return Some(blocks.clone());
     }
     if message.tool_calls.is_empty() && thinking.is_none_or(|t| t.is_empty()) {
@@ -557,9 +579,8 @@ fn assistant_blocks(message: &Message, cx: &LowerContext<'_>, wire_id: &dyn Fn(&
     }
     // Thinking blocks come back unmodified and ahead of the tool calls.
     let mut blocks: Vec<Value> = thinking.into_iter().flatten().filter(|b| b.is_object()).cloned().collect();
-    let text = assistant_text(&message.content);
-    if !is_blank(&text) {
-        blocks.push(json!({ "type": "text", "text": text }));
+    if !is_blank(&current_text) {
+        blocks.push(json!({ "type": "text", "text": current_text }));
     }
     for call in &message.tool_calls {
         blocks.push(json!({

@@ -30,7 +30,7 @@ use crate::providers::compat::schema::Rule;
 use crate::providers::compat::schema::ToolExclusion;
 use crate::providers::compat::schema::exclusion;
 use crate::providers::compat::schema::report_exclusion;
-use crate::providers::compat::schema::wire_input_schema;
+use crate::providers::compat::schema::shared_schema_memo;
 use crate::providers::flat_schema::merge_flat_schema_property;
 use crate::providers::js_value::entries;
 use crate::providers::js_value::js_ordered_map;
@@ -485,7 +485,7 @@ pub(crate) fn sanitize_input_schema(schema: &Value) -> Value {
 /// (`actionInputUnionFor`); a gateway on the same wire would keep the advertised flat schema.
 fn input_schema(tool: &ToolDefinition, native: bool) -> Result<Value, Problem> {
     let advertised = if native { action_input_union_for(&tool.input_schema) } else { tool.input_schema.clone() };
-    wire_input_schema(&sanitize_input_schema(&advertised), Rule::Anthropic)
+    shared_schema_memo().verdict(&sanitize_input_schema(&advertised), Rule::Anthropic)
 }
 
 /// `ANTHROPIC_NATIVE_PROVIDERS`: the providers whose Messages wire takes the nested per-action

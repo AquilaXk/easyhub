@@ -567,6 +567,41 @@ pub enum RecoveryAction {
     Stop,
 }
 
+/// Returns `true` when an error message or failure notice describes a deterministic non-retryable
+/// Google rejection that must fail fast instead of retrying for minutes.
+pub fn is_non_retryable_google_rejection(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "invalid_argument",
+        "permission_denied",
+        "unauthenticated",
+        "failed_precondition",
+        "validation_required",
+        "consumer_suspended",
+        "consumer_invalid",
+        "billing_disabled",
+        "billing_not_active",
+        "tos_violation",
+        "iam_permission_denied",
+        "user_project_denied",
+        "api_key_invalid",
+        "api_key_expired",
+        "api_key_service_blocked",
+        "service_disabled",
+        "location_not_supported",
+        "prohibited_content",
+        "project_deleted",
+        "account_suspended",
+        "account_disabled",
+        "has been disabled in this account",
+        "monthly spending cap",
+        "spending cap",
+        "limit: 0",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 /// Stateful per-turn tracker enforcing bounded output-limit continuations and single refusal retry.
 #[derive(Clone, Copy, Debug)]
 pub struct RecoveryTracker {
@@ -705,5 +740,20 @@ mod tests {
         assert!(matches!(tracker.next_action(Some("refusal")), RecoveryAction::RetryRefusal { .. }));
         assert_eq!(tracker.next_action(Some("refusal")), RecoveryAction::Stop);
         assert_eq!(tracker.next_action(Some("end_turn")), RecoveryAction::Stop);
+    }
+
+    #[test]
+    fn non_retryable_google_rejections_are_detected_for_fail_fast_handling() {
+        for text in [
+            "PERMISSION_DENIED: Consumer suspended (CONSUMER_SUSPENDED)",
+            "RESOURCE_EXHAUSTED: Quota exceeded (limit: 0) on this tier",
+            "FAILED_PRECONDITION: LOCATION_NOT_SUPPORTED",
+            "VALIDATION_REQUIRED: account verification required",
+            "BILLING_DISABLED for project",
+        ] {
+            assert!(is_non_retryable_google_rejection(text), "must detect fail-fast Google rejection: {text}");
+        }
+        assert!(!is_non_retryable_google_rejection("RESOURCE_EXHAUSTED: transient per-minute rate limit, retry in 10s"));
+        assert!(!is_non_retryable_google_rejection("UNAVAILABLE: backend temporarily overloaded"));
     }
 }

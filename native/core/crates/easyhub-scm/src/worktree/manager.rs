@@ -153,6 +153,7 @@ pub struct Worktrees {
     activity: Option<Arc<crate::worktree::activity::Activity>>,
     cleanups: Vec<Arc<dyn crate::worktree::removal::RootCleanup>>,
     sizes: Arc<crate::worktree::disk::SizeCache>,
+    trash_queue: Arc<crate::worktree::async_cleanup::TrashQueue>,
 }
 
 /// The public shape of a record.
@@ -327,9 +328,26 @@ impl Worktrees {
             activity: None,
             cleanups: Vec::new(),
             sizes: Arc::default(),
+            trash_queue: Arc::default(),
             scm,
             data_dir,
         }
+    }
+
+    /// Bounded asynchronous rename-and-delete queue for removed worktrees.
+    pub fn trash_queue(&self) -> &Arc<crate::worktree::async_cleanup::TrashQueue> {
+        &self.trash_queue
+    }
+
+    /// Replaces the asynchronous trash deletion queue (e.g. with a smaller capacity in tests).
+    pub fn with_trash_queue(mut self, queue: Arc<crate::worktree::async_cleanup::TrashQueue>) -> Self {
+        self.trash_queue = queue;
+        self
+    }
+
+    /// Current status of the asynchronous cleanup queue (never reports idle when full or deferred).
+    pub fn cleanup_queue_status(&self) -> crate::worktree::async_cleanup::CleanupQueueStatus {
+        self.trash_queue.status()
     }
 
     pub(crate) fn sizes(&self) -> &Arc<crate::worktree::disk::SizeCache> {

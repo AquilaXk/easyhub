@@ -521,6 +521,10 @@ fn gemini() -> Vec<String> {
     vec!["gemini-".into()]
 }
 
+// WHY: `agy acp` CLI shows ~10 KiB of an MCP tool call result inline and cuts the middle out of longer ones;
+// capping inline tool results at 10 KiB offloads larger text cleanly to an artifact file with its path.
+pub const AGY_CLI_MAX_INLINE_TEXT_BYTES: usize = 10 * 1024;
+
 /// What the agy CLI and Google's official ACP server share.
 fn antigravity_quirks() -> Quirks {
     Quirks {
@@ -985,7 +989,7 @@ pub fn builtin() -> Vec<AgentPreset> {
         usage_server: Some(UsageServer { preset_id: "antigravity".into(), command: "usage".into() }),
         // Below it the CLI lists only Gemini models to a client that is not an allowed editor.
         minimum_version: Version::new(1, 5, 1),
-        quirks: antigravity_quirks(),
+        quirks: Quirks { max_inline_text_bytes: Some(AGY_CLI_MAX_INLINE_TEXT_BYTES), ..antigravity_quirks() },
     };
     let mut presets = vec![official, cli];
     presets.extend(official_cli_presets());

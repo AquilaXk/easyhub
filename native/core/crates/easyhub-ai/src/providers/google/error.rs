@@ -32,8 +32,48 @@ impl ErrorDialect {
 const CAPACITY_REASONS: [&str; 2] = ["model_capacity_exhausted", "model_capacity_exceeded"];
 /// `ErrorInfo` reasons that name a spent allowance with no window of its own.
 const TERMINAL_REASONS: [&str; 2] = ["quota_exhausted", "insufficient_g1_credits_balance"];
+// WHY: Google ErrorInfo reasons that represent non-retryable rejections and must fail fast instead of retrying for minutes.
+const NON_RETRYABLE_GOOGLE_REASONS: [&str; 20] = [
+    "quota_exhausted",
+    "insufficient_g1_credits_balance",
+    "billing_disabled",
+    "billing_not_active",
+    "consumer_suspended",
+    "consumer_invalid",
+    "validation_required",
+    "account_suspended",
+    "account_disabled",
+    "account_blocked",
+    "tos_violation",
+    "api_key_invalid",
+    "api_key_expired",
+    "api_key_service_blocked",
+    "service_disabled",
+    "user_project_denied",
+    "iam_permission_denied",
+    "project_deleted",
+    "location_not_supported",
+    "prohibited_content",
+];
 /// A per-minute quota with no RetryInfo is retried after one quota window (`GEMINI_PER_MINUTE_RETRY_MS`).
 const PER_MINUTE_RETRY_MS: f64 = 60_000.0;
+
+/// Returns true when a Google error carries a deterministic non-retryable rejection reason or
+/// terminal gRPC status so callers fail fast instead of retrying across a multi-minute ladder.
+pub fn is_non_retryable_google_rejection(error: &ProviderError) -> bool {
+    if error.kind.is_deterministic() {
+        return true;
+    }
+    if let Some(code) = error.code.as_deref() {
+        let lower = easyhub_js::js_trim(code).to_ascii_lowercase();
+        if NON_RETRYABLE_GOOGLE_REASONS.contains(&lower.as_str())
+            || matches!(lower.as_str(), "invalid_argument" | "unauthenticated" | "permission_denied" | "not_found" | "failed_precondition")
+        {
+            return true;
+        }
+    }
+    false
+}
 
 fn re(pattern: &str, flags: &str) -> JsRegex {
     JsRegex::new_static(pattern, flags)
@@ -239,7 +279,7 @@ pub fn contract(details: Option<&Value>, google_status: Option<&Value>, message:
     {
         reset_at_ms = Some(now_ms + ms);
     }
-    if !capacity && quota_scope.is_none() && (TERMINAL_REASONS.contains(&reason.as_str()) || zero_limit) {
+    if !capacity && quota_scope.is_none() && (TERMINAL_REASONS.contains(&reason.as_str()) || zero_limit || LIMIT_ZERO.is_match(text)) {
         quota_scope = Some(QuotaScope::Plan);
     }
     let status = google_status.and_then(Value::as_str).map(|s| easyhub_js::js_trim(s).to_lowercase()).unwrap_or_default();
@@ -330,6 +370,9 @@ fn typed_error(message: String, status: Option<u16>, code: Option<String>, detai
     err.reset_at = contract.reset_at();
     err.quota_scope = contract.quota_scope;
     err.message = message;
+    if is_non_retryable_google_rejection(&err) {
+        err.should_retry = Some(false);
+    }
     err
 }
 
@@ -597,5 +640,43 @@ mod tests {
         assert_eq!(classify(&r).retry_after, Some(Duration::from_secs(2)));
         r.headers.push(("retry-after-ms".into(), "1500".into()));
         assert_eq!(classify(&r).retry_after, Some(Duration::from_millis(1500)));
+    }
+
+    #[test]
+    fn non_retryable_google_rejections_fail_fast_instead_of_retrying_for_minutes() {
+        use easyhub_core_api::domain::retry::{JitterSamples, RetryClass, RetryDecider, RetryState, Verdict};
+
+        let policy = crate::providers::google::policy::gemini();
+        let decider = crate::retry::StandardRetryDecider;
+        let samples = JitterSamples { step: 0.5, advice: 0.5 };
+        let state = RetryState::new(RetryClass::Request, "gemini-2.5-pro".to_owned());
+
+        let cases = [
+            // Non-retryable ErrorInfo reason carried on a 429 or 503 must fail fast on attempt 0.
+            response(
+                429,
+                json!({"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Validation required",
+                "details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED"}]}}),
+            ),
+            response(
+                403,
+                json!({"error":{"code":403,"status":"PERMISSION_DENIED","message":"Consumer suspended",
+                "details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"CONSUMER_SUSPENDED"}]}}),
+            ),
+            response(429, json!({"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded (limit: 0) for this tier"}})),
+            response(
+                400,
+                json!({"error":{"code":400,"status":"FAILED_PRECONDITION","message":"Location not supported",
+                "details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_SUPPORTED"}]}}),
+            ),
+        ];
+
+        for raw in cases {
+            let err = classify(&raw);
+            assert!(is_non_retryable_google_rejection(&err), "expected non-retryable rejection: {err:?}");
+            assert_eq!(err.should_retry, Some(false), "should_retry must be Some(false): {err:?}");
+            let decision = decider.verdict(&err, &state, &policy, samples);
+            assert_eq!(decision.verdict, Verdict::Surface, "non-retryable Google rejection must fail fast on attempt 0: {err:?}");
+        }
     }
 }

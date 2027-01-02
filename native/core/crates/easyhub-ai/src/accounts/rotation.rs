@@ -280,58 +280,23 @@ fn normalized_error_code(error: &ProviderError) -> Option<String> {
     Some(lower.strip_prefix("error_").unwrap_or(&lower).to_owned())
 }
 
-fn is_account_wide_block_code(code: &str) -> bool {
-    matches!(
-        code,
-        "api_key_service_blocked"
-            | "service_disabled"
-            | "validation_required"
-            | "suspicious_usage_blocked"
-            | "account_closed"
-            | "account_blocked"
-            | "account_disabled"
-            | "account_suspended"
-            | "organization_disabled"
-            | "workspace_disabled"
-            | "subscription_required"
-            | "subscription_inactive"
-            | "billing_disabled"
-            | "billing_not_active"
-    )
-}
-
-fn is_model_entitlement_code(code: &str) -> bool {
-    matches!(
-        code,
-        "not_high_enough_permissions"
-            | "pro_user_only"
-            | "model_blocked"
-            | "usage_not_included"
-            | "model_access_denied"
-            | "model_not_allowed"
-            | "plan_required"
-            | "tier_required"
-            | "entitlement_required"
-            | "insufficient_tier"
-    )
-}
-
 fn auth_failure_scope(error: &ProviderError) -> Option<AuthFailureScope> {
     if is_server_side(error.kind) {
         return None;
     }
+    let judgment = crate::retry::refusal::judge_provider_error(error, std::time::SystemTime::UNIX_EPOCH);
     if error.reauth_required || error.account_blocked || error.verification_url.is_some() || error.kind == ErrorKind::Auth {
         return Some(AuthFailureScope::Account);
     }
-    let code = normalized_error_code(error);
     if error.status == Some(401) && (error.kind.is_quota() || error.kind == ErrorKind::Unknown) {
         return Some(AuthFailureScope::Account);
     }
     if error.status == Some(403) && error.kind == ErrorKind::Billing {
         return Some(AuthFailureScope::Account);
     }
+    let code = normalized_error_code(error);
     if let Some(code) = code.as_deref()
-        && is_account_wide_block_code(code)
+        && crate::retry::refusal::is_account_wide_code(code)
         && (error.kind == ErrorKind::Permission || matches!(error.status, Some(401 | 403)))
     {
         return Some(AuthFailureScope::Account);
@@ -342,7 +307,10 @@ fn auth_failure_scope(error: &ProviderError) -> Option<AuthFailureScope> {
     if (error.kind == ErrorKind::Permission && matches!(error.status, None | Some(401 | 403)))
         || (error.status == Some(403) && error.kind == ErrorKind::Unknown)
     {
-        return code.as_deref().filter(|c| is_model_entitlement_code(c)).map(|_| AuthFailureScope::Model);
+        return code.as_deref().filter(|c| crate::retry::refusal::is_model_entitlement_code(c)).map(|_| match judgment.scope {
+            crate::retry::refusal::RefusalScope::Account => AuthFailureScope::Account,
+            crate::retry::refusal::RefusalScope::Model | crate::retry::refusal::RefusalScope::Request => AuthFailureScope::Model,
+        });
     }
     None
 }

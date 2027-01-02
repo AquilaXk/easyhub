@@ -2,6 +2,8 @@
 //! merge backend, the registry and the manager.
 
 pub mod activity;
+pub mod archive;
+pub mod async_cleanup;
 pub mod auto_archive;
 pub mod branches;
 pub mod carry;
